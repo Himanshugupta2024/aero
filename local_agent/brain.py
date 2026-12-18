@@ -9,6 +9,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+import uuid
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,13 +19,15 @@ DEFAULT_HOME_DIR = Path.home() / ".freefall"
 DEFAULT_ENV_PATH = DEFAULT_HOME_DIR / ".env"
 DEFAULT_CONFIG_PATH = DEFAULT_HOME_DIR / "brain.json"
 
-VALID_MODES = ("auto", "ollama", "gemini", "openrouter")
+VALID_MODES = ("auto", "ollama", "gemini", "openrouter", "groq")
 KEY_MAP = {
     "gemini": "GEMINI_API_KEY",
     "google": "GEMINI_API_KEY",
     "GEMINI_API_KEY": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "OPENROUTER_API_KEY": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "GROQ_API_KEY": "GROQ_API_KEY",
     "openai": "OPENAI_API_KEY",
     "OPENAI_API_KEY": "OPENAI_API_KEY",
 }
@@ -35,14 +38,18 @@ DEFAULT_CONFIG: dict[str, str] = {
     "ollama_model": "qwen3.5:2b",
     "gemini_model": "gemini-2.5-flash-lite",
     "openrouter_model": "openrouter/free",
+    "groq_model": "openai/gpt-oss-20b",
+    "groq_stt_model": "whisper-large-v3-turbo",
     "ollama_url": "http://127.0.0.1:11434/api/chat",
 }
 
 _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+_GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+_GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 _SECRET_RE = re.compile(
-    r"(?:AIza[0-9A-Za-z\-_]{18,}|sk-or-v1-[0-9A-Za-z\-_]{16,}|sk-[0-9A-Za-z\-_]{18,})"
+    r"(?:AIza[0-9A-Za-z\-_]{18,}|sk-or-v1-[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z]{20,}|sk-[0-9A-Za-z\-_]{18,})"
 )
 
 
@@ -182,16 +189,16 @@ def extract_json_object(raw: str) -> dict[str, Any] | None:
         return None
 
 
-def _http_post_json(
+def _http_post_raw(
     url: str,
     headers: dict[str, str],
-    payload: dict[str, Any],
+    body: bytes,
     *,
     timeout_s: float = 12.0,
     secrets: tuple[str, ...] = (),
 ) -> tuple[int, dict[str, Any] | None, str]:
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    hdrs = {"User-Agent": "Aero/1.0", **headers}
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
@@ -207,6 +214,45 @@ def _http_post_json(
         return int(exc.code), None, msg
     except Exception as exc:
         return 0, None, scrub_secrets(str(exc), secrets)
+
+
+def _http_post_json(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    timeout_s: float = 12.0,
+    secrets: tuple[str, ...] = (),
+) -> tuple[int, dict[str, Any] | None, str]:
+    return _http_post_raw(
+        url, headers, json.dumps(payload).encode("utf-8"), timeout_s=timeout_s, secrets=secrets
+    )
+
+
+def _http_post_multipart(
+    url: str,
+    headers: dict[str, str],
+    fields: dict[str, str],
+    file_field: tuple[str, str, bytes, str],
+    *,
+    timeout_s: float = 12.0,
+    secrets: tuple[str, ...] = (),
+) -> tuple[int, dict[str, Any] | None, str]:
+    boundary = f"----AeroForm{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    fname, field_name, fbytes, mime = file_field
+    chunks.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{fname}\"\r\n"
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(fbytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}", **headers}
+    return _http_post_raw(url, hdrs, b"".join(chunks), timeout_s=timeout_s, secrets=secrets)
 
 
 class AeroBrain:
@@ -255,13 +301,13 @@ class AeroBrain:
     def set_mode(self, mode: str, *, model: str | None = None) -> dict[str, str]:
         m = (mode or "").strip().lower()
         if m not in VALID_MODES:
-            raise ValueError(f"Unsupported brain '{mode}'. Choose auto, gemini, openrouter, or ollama.")
+            raise ValueError(f"Unsupported brain '{mode}'. Choose auto, gemini, groq, openrouter, or ollama.")
         cfg = self.load_config()
         cfg["mode"] = m
-        if m in {"gemini", "openrouter"}:
+        if m in {"gemini", "openrouter", "groq"}:
             cfg["cloud_first"] = m
         if model and model.strip():
-            key = f"{m}_model" if m in {"ollama", "gemini", "openrouter"} else ""
+            key = f"{m}_model" if m in {"ollama", "gemini", "openrouter", "groq"} else ""
             if key:
                 cfg[key] = model.strip()
         self._fixed_mode = None
@@ -275,7 +321,11 @@ class AeroBrain:
         return (self.environ.get(var) or "").strip()
 
     def _active_secrets(self) -> tuple[str, ...]:
-        return tuple(v for v in (self.get_key("gemini"), self.get_key("openrouter"), self.get_key("openai")) if v)
+        return tuple(
+            v
+            for v in (self.get_key("gemini"), self.get_key("groq"), self.get_key("openrouter"), self.get_key("openai"))
+            if v
+        )
 
     def provider_chain(self, *, allow_fallback: bool | None = None) -> list[str]:
         cfg = self.load_config()
@@ -283,7 +333,9 @@ class AeroBrain:
         if mode == "ollama":
             return ["ollama"]
         if mode == "auto":
-            order = ["gemini", "openrouter"] if cfg.get("cloud_first") != "openrouter" else ["openrouter", "gemini"]
+            pref = cfg.get("cloud_first", "gemini")
+            base = ["gemini", "groq", "openrouter"]
+            order = [pref] + [p for p in base if p != pref] if pref in base else base
             chain = [p for p in order if self.get_key(p)]
             chain.append("ollama")
             return chain
@@ -294,23 +346,29 @@ class AeroBrain:
         cfg = self.load_config()
         mode = cfg["mode"]
         g_set = "SET" if self.get_key("gemini") else "missing"
+        q_set = "SET" if self.get_key("groq") else "missing"
         o_set = "SET" if self.get_key("openrouter") else "missing"
         if mode == "ollama":
             head = f"Ollama {cfg['ollama_model']} (100% Free & Offline)"
         elif mode == "gemini":
             head = f"Gemini {cfg['gemini_model']}"
+        elif mode == "groq":
+            head = f"Groq {cfg['groq_model']} (STT: {cfg['groq_stt_model']})"
         elif mode == "openrouter":
             head = f"OpenRouter {cfg['openrouter_model']}"
         else:
             chain = self.provider_chain()
             primary = chain[0]
             if primary == "gemini":
-                head = f"Auto (Gemini {cfg['gemini_model']} -> Ollama {cfg['ollama_model']})"
+                nxt = "Groq" if self.get_key("groq") else f"Ollama {cfg['ollama_model']}"
+                head = f"Auto (Gemini {cfg['gemini_model']} -> {nxt})"
+            elif primary == "groq":
+                head = f"Auto (Groq {cfg['groq_model']} -> Ollama {cfg['ollama_model']})"
             elif primary == "openrouter":
                 head = f"Auto (OpenRouter {cfg['openrouter_model']} -> Ollama {cfg['ollama_model']})"
             else:
                 head = f"Auto (Local Ollama {cfg['ollama_model']})"
-        return f"{head} | Keys: Gemini={g_set}, OpenRouter={o_set}"
+        return f"{head} | Keys: Gemini={g_set}, Groq={q_set}, OpenRouter={o_set}"
 
     def _call_gemini(
         self,
@@ -359,21 +417,24 @@ class AeroBrain:
             return BrainReply(False, "", "gemini", model, "No text returned by Gemini")
         return BrainReply(True, txt, "gemini", model)
 
-    def _call_openrouter(
+    def _call_openai_chat(
         self,
-        prompt: str,
         *,
-        cfg: dict[str, str],
+        provider: str,
+        url: str,
+        key: str,
+        model: str,
+        prompt: str,
         system: str = "",
         image_png: bytes | None = None,
         json_mode: bool = False,
         max_tokens: int = 450,
         timeout_s: float = 14.0,
+        extra_headers: dict[str, str] | None = None,
+        extra_payload: dict[str, Any] | None = None,
     ) -> BrainReply:
-        key = self.get_key("openrouter")
-        model = cfg["openrouter_model"]
         if not key:
-            return BrainReply(False, "", "openrouter", model, "OPENROUTER_API_KEY not set")
+            return BrainReply(False, "", provider, model, f"{provider.upper()} API key not set")
         msgs: list[dict[str, Any]] = []
         if system.strip():
             msgs.append({"role": "system", "content": system.strip()})
@@ -391,21 +452,15 @@ class AeroBrain:
             "messages": msgs,
             "max_tokens": max_tokens,
             "temperature": 0.1 if json_mode else 0.2,
+            **(extra_payload or {}),
         }
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/Himanshugupta2024/aero",
-            "X-Title": "Aero Windows Agent",
-        }
-        code, data, err = _http_post_json(
-            _OPENROUTER_URL, headers, payload, timeout_s=timeout_s, secrets=self._active_secrets()
-        )
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", **(extra_headers or {})}
+        code, data, err = _http_post_json(url, headers, payload, timeout_s=timeout_s, secrets=self._active_secrets())
         if err or not data:
-            return BrainReply(False, "", "openrouter", model, err or f"HTTP {code}")
+            return BrainReply(False, "", provider, model, err or f"HTTP {code}")
         choices = data.get("choices") or []
         if not choices:
-            return BrainReply(False, "", "openrouter", model, "Empty OpenRouter response")
+            return BrainReply(False, "", provider, model, f"Empty {provider} response")
         msg_obj = choices[0].get("message") or {}
         raw_content = msg_obj.get("content", "")
         if isinstance(raw_content, list):
@@ -413,8 +468,62 @@ class AeroBrain:
         else:
             txt = str(raw_content or "").strip()
         if not txt:
-            return BrainReply(False, "", "openrouter", model, "No text returned by OpenRouter")
-        return BrainReply(True, txt, "openrouter", model)
+            return BrainReply(False, "", provider, model, f"No text returned by {provider}")
+        return BrainReply(True, txt, provider, model)
+
+    def _call_openrouter(
+        self,
+        prompt: str,
+        *,
+        cfg: dict[str, str],
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        max_tokens: int = 450,
+        timeout_s: float = 14.0,
+    ) -> BrainReply:
+        return self._call_openai_chat(
+            provider="openrouter",
+            url=_OPENROUTER_URL,
+            key=self.get_key("openrouter"),
+            model=cfg["openrouter_model"],
+            prompt=prompt,
+            system=system,
+            image_png=image_png,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+            extra_headers={"HTTP-Referer": "https://github.com/Himanshugupta2024/aero", "X-Title": "Aero Windows Agent"},
+        )
+
+    def _call_groq(
+        self,
+        prompt: str,
+        *,
+        cfg: dict[str, str],
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        max_tokens: int = 450,
+        timeout_s: float = 12.0,
+    ) -> BrainReply:
+        if image_png:
+            return BrainReply(False, "", "groq", cfg["groq_model"], "Groq chat model is text-only")
+        model = cfg["groq_model"]
+        extra_payload: dict[str, Any] | None = {"reasoning_effort": "low"} if "gpt-oss" in model else None
+        tokens = max(max_tokens, 512) if "gpt-oss" in model else max_tokens
+        return self._call_openai_chat(
+            provider="groq",
+            url=_GROQ_CHAT_URL,
+            key=self.get_key("groq"),
+            model=model,
+            prompt=prompt,
+            system=system,
+            json_mode=json_mode,
+            max_tokens=tokens,
+            timeout_s=timeout_s,
+            extra_payload=extra_payload,
+        )
 
     def _call_ollama(
         self,
@@ -476,6 +585,10 @@ class AeroBrain:
                 rep = self._call_gemini(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
                 )
+            elif prov == "groq":
+                rep = self._call_groq(
+                    prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
+                )
             elif prov == "openrouter":
                 rep = self._call_openrouter(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
@@ -515,6 +628,10 @@ class AeroBrain:
                 rep = self._call_gemini(
                     prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
                 )
+            elif prov == "groq":
+                rep = self._call_groq(
+                    prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
+                )
             else:
                 rep = self._call_openrouter(
                     prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
@@ -524,6 +641,34 @@ class AeroBrain:
                 if isinstance(obj, dict):
                     return obj, f"{rep.provider}:{rep.model}"
         return None, ""
+
+    def transcribe_audio_groq(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 12.0) -> BrainReply:
+        """Transcribe English/Hindi/Hinglish PCM16 audio via Groq whisper-large-v3-turbo."""
+        cfg = self.load_config()
+        key = self.get_key("groq")
+        model = cfg.get("groq_stt_model") or "whisper-large-v3-turbo"
+        if cfg["mode"] == "ollama" or not key:
+            return BrainReply(False, "", "groq", model, "Groq STT unavailable")
+        fields = {
+            "model": model,
+            "response_format": "json",
+            "temperature": "0",
+            "prompt": (
+                "Aero, Himanshu here. Open Chrome, Close Chrome, Open WhatsApp, Notepad, YouTube, "
+                "Chrome band karo, WhatsApp open karo, awaz kam karo, niche scroll karo, स्क्रीन पढ़ो."
+            ),
+        }
+        code, data, err = _http_post_multipart(
+            _GROQ_STT_URL,
+            {"Authorization": f"Bearer {key}"},
+            fields,
+            ("audio.wav", "file", _pcm_to_wav(pcm, rate), "audio/wav"),
+            timeout_s=timeout_s,
+            secrets=self._active_secrets(),
+        )
+        if err or data is None:
+            return BrainReply(False, "", "groq", model, err or f"HTTP {code}")
+        return BrainReply(True, str(data.get("text") or "").strip(), "groq", model)
 
     def transcribe_audio(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 10.0) -> BrainReply:
         """Transcribe English/Hindi/Hinglish PCM16 audio via Gemini Flash (offline mode skips cleanly)."""

@@ -25,10 +25,6 @@ _POLITE_PREFIX = re.compile(
     r"zara\s+|kripya\s+|bhai\s+|yaar\s+|ek\s+kaam\s+karo[,\s]+)+",
     re.I,
 )
-_VERB_COMMA = re.compile(
-    r"\b(open|launch|start|close|quit|play|pause|type|write|likho|message|whatsapp|email)\s*,\s*",
-    re.I,
-)
 _TRAILING_PLEASE = re.compile(r"\s+(?:please|now)[.!?,]*$", re.I)
 _WHISPER_TAG_ONLY = re.compile(r"^\s*(?:\[[^\]]+\]|\([^)]+\)|\*[^*]+\*|[♪♫\s.,!?;:\-–—]+)\s*$")
 _DEVANAGARI_WORD_RE = re.compile(r"[\u0900-\u097f]+")
@@ -382,13 +378,45 @@ _WORD_NUMS: dict[str, int] = {
     "ten": 10,
 }
 
+_PLACEHOLDER_CONTACTS = frozenset(
+    {
+        "contact",
+        "someone",
+        "somebody",
+        "person",
+        "friend",
+        "user",
+        "recipient",
+        "name",
+        "open",
+        "close",
+        "quit",
+        "stop",
+        "start",
+        "launch",
+        "kholo",
+        "band",
+        "chalu",
+        "par",
+        "pe",
+        "app",
+    }
+)
+
 _STEP_VERBS = (
     r"open|launch|start|close|quit|switch|focus|type|write|likho|search|youtube|google|"
     r"press|play|go\s+to|scroll|volume|brightness|mute|unmute|click|(?:double|right)[\s-]+click|"
-    r"check|set|adjust|fill|enter|remind|schedule|wait|pause|resume|next|prev|previous"
+    r"check|set|adjust|fill|enter|remind|schedule|wait|pause|resume|next|prev|previous|"
+    r"send|message|msg|whatsapp|email|mail"
+)
+_VERB_COMMA = re.compile(
+    rf"\b(open|launch|start|close|quit|play|pause|type|write|likho|message|whatsapp|email)\s*,(?!\s*(?:{_STEP_VERBS})\b)\s*",
+    re.I,
 )
 _CHAIN_SPLIT_RE = re.compile(
-    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir)\s+|\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS})\b))",
+    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir)\s+|"
+    rf"\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS})\b)|"
+    rf"\s*,\s+(?=(?:{_STEP_VERBS})\b))",
     re.I,
 )
 
@@ -649,8 +677,8 @@ def _match_brain_config(text: str) -> Intent | None:
     if not s:
         return None
     m_key = re.match(
-        r"^(?:(?:set|save|add)\s+(?:key\s+)?(gemini|openrouter|openai)\s+(?:key\s+)?|"
-        r"(?:set|save|add)\s+(?:api\s+)?key\s+(?:for\s+)?(gemini|openrouter|openai)\s+)(\S+)$",
+        r"^(?:(?:set|save|add)\s+(?:key\s+)?(gemini|groq|openrouter|openai)\s+(?:key\s+)?|"
+        r"(?:set|save|add)\s+(?:api\s+)?key\s+(?:for\s+)?(gemini|groq|openrouter|openai)\s+)(\S+)$",
         s,
         re.I,
     )
@@ -670,7 +698,7 @@ def _match_brain_config(text: str) -> Intent | None:
 
     m_use = re.match(
         r"^(?:use|switch(?:\s+ai|\s+brain)?\s+to|connect(?:\s+to)?)\s+"
-        r"(auto|gemini|openrouter|ollama|local(?:\s+ollama)?|offline)"
+        r"(auto|gemini|groq|openrouter|ollama|local(?:\s+ollama)?|offline)"
         r"(?:\s+(?:model\s+)?([a-z0-9._:/-]+))?$",
         low,
         re.I,
@@ -943,7 +971,8 @@ class IntentRouter:
             "Use media_key with arg=play_pause|next|prev|stop; volume/brightness with up|down|mute or integer 0-100; "
             "scroll with up|down; system_info with time|date|battery; "
             "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
-            "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; send_message with arg=contact and extra=text. "
+            "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; "
+            "send_message with arg=<person name or phone, e.g. 'Akash'> and extra=<message body, e.g. 'Hello'> (NEVER output placeholder 'contact'). "
             f"{lang_rule} (NEVER output placeholder words like 'concise' or 'reply'.) "
             "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
         )
@@ -1046,7 +1075,10 @@ class IntentRouter:
                 return []
             return [Intent("answer", target=arg[:240], raw_text=raw_text)]
         if tool == "send_message" and arg and extra:
-            return [Intent("send_message", target=arg, args={"text": extra, "channel": "whatsapp"}, raw_text=raw_text)]
+            clean_arg = arg.strip(" .!\"'<>")
+            if clean_arg.lower() in _PLACEHOLDER_CONTACTS:
+                return []
+            return [Intent("send_message", target=clean_arg, args={"text": extra, "channel": "whatsapp"}, raw_text=raw_text)]
         if tool == "screen_qa":
             prompt_q = arg or extra or raw_text
             mode = arg.lower() if arg.lower() in {"summarize", "explain", "read"} else "question"
@@ -1126,19 +1158,22 @@ class IntentRouter:
         # Messaging: WhatsApp / Email (English + Hinglish patterns)
         _NAME_CLS = r"[a-z\u0900-\u097f][a-z0-9\u0900-\u097f ]{0,24}?"
         _SHORT_NAME_CLS = r"[a-z\u0900-\u097f][a-z0-9\u0900-\u097f]{1,20}"
+        _CONTACT_FILLER = r"(?:(?:my\s+)?(?:contact|friend|person)\s+)?"
         for pat in (
-            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b)\s+(.+)$",
-            rf"^(?:whatsapp|message|msg|text|dm)\s+({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b|\bko\b)\s+(.+)$",
-            rf"^(?:whatsapp\s+par\s+)?({_NAME_CLS})\s+ko\s+(?:message|whatsapp|msg)\s+(?:karo|kar\s+do|bhejo|bhej\s+do|likho|send\s+karo)(?:\s+(?:that|ki|:|-))?\s+(.+)$",
-            rf"^(?:whatsapp\s+par\s+)?({_NAME_CLS})\s+ko\s+(.+?)\s+(?:bhejo|bhej\s+do|message\s+karo|whatsapp\s+karo)$",
-            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+({_SHORT_NAME_CLS})\s+(.+)$",
-            rf"^(?:whatsapp|message)\s+({_SHORT_NAME_CLS})\s+(.+)$",
+            rf"^(?:whatsapp\s+(?:par|pe)\s+){_CONTACT_FILLER}({_NAME_CLS})\s+ko\s+(?:message|whatsapp|msg)\s+(?:karo|kar\s+do|bhejo|bhej\s+do|likho|send\s+karo)(?:\s+(?:that|ki|:|-))?\s+(.+)$",
+            rf"^(?:whatsapp\s+(?:par|pe)\s+){_CONTACT_FILLER}({_NAME_CLS})\s+ko\s+(.+?)\s+(?:bhejo|bhej\s+do|message\s+karo|whatsapp\s+karo)$",
+            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+{_CONTACT_FILLER}({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b)\s+(.+)$",
+            rf"^(?:whatsapp|message|msg|text|dm)\s+{_CONTACT_FILLER}({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b|\bko\b)\s+(.+)$",
+            rf"^({_NAME_CLS})\s+ko\s+(?:message|whatsapp|msg)\s+(?:karo|kar\s+do|bhejo|bhej\s+do|likho|send\s+karo)(?:\s+(?:that|ki|:|-))?\s+(.+)$",
+            rf"^({_NAME_CLS})\s+ko\s+(.+?)\s+(?:bhejo|bhej\s+do|message\s+karo|whatsapp\s+karo)$",
+            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+{_CONTACT_FILLER}({_SHORT_NAME_CLS})[,:\s]+(.+)$",
+            rf"^(?:whatsapp|message)\s+{_CONTACT_FILLER}({_SHORT_NAME_CLS})[,:\s]+(.+)$",
         ):
             m_msg = re.match(pat, text, re.I)
             if m_msg:
                 tgt = m_msg.group(1).strip()
                 msg_body = m_msg.group(2).strip()
-                if tgt.lower() in {"open", "close", "quit", "stop", "start", "launch", "kholo", "band", "chalu", "par", "pe", "app"}:
+                if tgt.lower() in _PLACEHOLDER_CONTACTS:
                     continue
                 if re.search(r"\b(?:open|close|band|kholo|chalao|chalu)\s*(?:karo|kar\s+do)?$", f"{tgt} {msg_body}", re.I) and ":" not in text and " to " not in f" {low} " and " ko " not in f" {low} ":
                     continue

@@ -415,21 +415,30 @@ async def _run_text(
 
 
 class HybridSTT:
-    """Bilingual (English/Hindi/Hinglish) Gemini STT with automatic local Whisper fallback."""
+    """Bilingual (English/Hindi/Hinglish) Groq + Gemini STT with automatic local Whisper fallback."""
 
     def __init__(self, brain: AeroBrain, fallback: LocalWhisper) -> None:
         self.brain = brain
         self.fallback = fallback
-        self._cooldown_until = 0.0
+        self._groq_cooldown_until = 0.0
+        self._gemini_cooldown_until = 0.0
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         cfg = self.brain.load_config()
-        if time.monotonic() >= self._cooldown_until and cfg["mode"] != "ollama" and self.brain.get_key("gemini"):
-            rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
-            if rep.ok:
-                return rep.text
-            if "429" in rep.error or "quota" in rep.error.lower():
-                self._cooldown_until = time.monotonic() + (300.0 if "quota" in rep.error.lower() else 60.0)
+        now = time.monotonic()
+        if cfg["mode"] != "ollama":
+            if now >= self._groq_cooldown_until and self.brain.get_key("groq"):
+                rep = await asyncio.to_thread(self.brain.transcribe_audio_groq, pcm, rate)
+                if rep.ok:
+                    return rep.text
+                if "429" in rep.error or "quota" in rep.error.lower() or "401" in rep.error:
+                    self._groq_cooldown_until = now + (300.0 if "quota" in rep.error.lower() else 60.0)
+            if now >= self._gemini_cooldown_until and self.brain.get_key("gemini"):
+                rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
+                if rep.ok:
+                    return rep.text
+                if "429" in rep.error or "quota" in rep.error.lower() or "401" in rep.error:
+                    self._gemini_cooldown_until = now + (300.0 if "quota" in rep.error.lower() else 60.0)
         return await self.fallback.transcribe(pcm, rate)
 
 
