@@ -172,7 +172,54 @@ _HINDI_WORD_MAP: dict[str, str] = {
     "लिखा": "likha",
     "है": "hai",
     "कितना": "kitna",
+    "तुम": "tum",
+    "आप": "aap",
+    "कैसे": "kaise",
+    "हो": "ho",
+    "कौन": "kaun",
+    "सकते": "sakte",
+    "सकती": "sakte",
+    "बताओ": "batao",
+    "दिखाओ": "dikhao",
+    "खोलना": "kholo",
+    "करना": "karo",
+    "चलाना": "chalao",
+    "मेरा": "mera",
+    "मेरी": "meri",
+    "मेरे": "mere",
+    "मुझे": "mujhe",
+    "फोटो": "image",
+    "फ़ोटो": "image",
+    "तस्वीर": "image",
+    "समय": "time",
+    "तारीख": "date",
+    "बैटरी": "battery",
+    "मदद": "help",
+    "नहीं": "nahi",
+    "हाँ": "haan",
 }
+
+_STRONG_HINGLISH_RE = re.compile(
+    r"\b(?:karo|kholo|bhejo|samjhao|padho|batao|likho|chalao|kitna|kitni|kaise|kyun|kya|"
+    r"nahi|haan|mujhe|mera|meri|mere|band|awaz|dikhao|banao|dilana|mein|hain|sakte|aap|tum|chahiye)\b",
+    re.I,
+)
+_WEAK_HINGLISH_RE = re.compile(
+    r"\b(?:bhai|yaar|kar|khol|bhej|chala|hai|ko|ka|ki|ke|se|par|pe|rakh|jao|baad)\b",
+    re.I,
+)
+
+
+def detect_reply_language(text: str) -> str:
+    """Detect whether the user spoke/wrote in Hindi ('hi'), Hinglish ('hinglish'), or English ('en')."""
+    s = (text or "").strip()
+    if not s:
+        return "en"
+    if _DEVANAGARI_WORD_RE.search(s):
+        return "hi"
+    if _STRONG_HINGLISH_RE.search(s) or len(_WEAK_HINGLISH_RE.findall(s)) >= 2:
+        return "hinglish"
+    return "en"
 
 
 def _is_devanagari_char(ch: str) -> bool:
@@ -364,7 +411,7 @@ _WAKE_PHRASE_RE = re.compile(
     r"^\s*(?:(?:hey|hi|hello|ok|okay|please|himanshu|himanshoo|himansu|himanso|bhai|yaar|so|haan|listen)[,\s.!?;:-]+)*"
     r"(?:aero|arrow|airo|ayro|airoo|aro|era|ero|eros|error|hero|euro|hi\s*ro|heero|iro)\b[,\s.!?;:-]+"
     r"(?:i\s+am\s+|i['’]?m\s+|this\s+is\s+|my\s+name\s+is\s+)?"
-    r"(?:himanshu|himanshoo|hemanshu|himansu|himanshus|himanshoe|himanso|himansho|himanchu|himamshu|emanshu|imanshu|manshu|"
+    r"(?:himanshu|himanshoo|himangshu|hemanshu|himansu|himanshus|himanshoe|himanso|himansho|himanchu|himamshu|emanshu|imanshu|manshu|"
     r"himan\s*sh(?:u|oo|oe|o)|"
     r"hi\s+manshu|he\s+manshu|hey\s+manshu|"
     r"(?:him|he|hi|hey)\s+(?:on|an|and|man)\s+sh(?:u|oo|oe|o))"
@@ -745,6 +792,7 @@ class IntentRouter:
         self.app_index = app_index or AppIndex()
         self.brain = brain or AeroBrain()
         self._history: deque[tuple[str, str]] = deque(maxlen=3)
+        self.last_reply_lang: str = "en"
 
     def remember(self, user_text: str, outcome: str) -> None:
         u = " ".join((user_text or "").split())[:100]
@@ -768,6 +816,7 @@ class IntentRouter:
         return "\n".join(parts)
 
     def route(self, text: str) -> list[Intent]:
+        self.last_reply_lang = detect_reply_language(text)
         woke, trailing_cmd = match_wake_phrase(text)
         if woke:
             if not trailing_cmd:
@@ -863,8 +912,9 @@ class IntentRouter:
         if len(cleaned.split()) < 2:
             return []
         ctx = self._build_llm_context()
-        system_msg = self._llm_system_prompt()
-        prompt = f"{ctx}\nUser request: {cleaned}" if ctx else cleaned
+        reply_lang = self.last_reply_lang
+        system_msg = self._llm_system_prompt(reply_lang=reply_lang)
+        prompt = f"{ctx}\nReply language: {reply_lang}\nUser request: {cleaned}" if ctx else f"Reply language: {reply_lang}\nUser request: {cleaned}"
         picked, _used = self.brain.ask_json(
             prompt,
             system=system_msg,
@@ -874,7 +924,13 @@ class IntentRouter:
             return []
         return self._resolve_llm_pick(picked, raw_text=cleaned)
 
-    def _llm_system_prompt(self) -> str:
+    def _llm_system_prompt(self, reply_lang: str = "en") -> str:
+        if reply_lang == "hi":
+            lang_rule = "For tool='answer', write your actual 1-2 sentence reply naturally in Hindi (Devanagari script)."
+        elif reply_lang == "hinglish":
+            lang_rule = "For tool='answer', write your actual 1-2 sentence reply in natural Indian Hinglish (spoken Hindi in Roman letters, e.g. 'Haan, main bilkul madad kar sakta hoon')."
+        else:
+            lang_rule = "For tool='answer', write your actual 1-2 sentence reply concisely in natural English."
         return (
             "You are Aero, a smart Windows desktop assistant. The user may speak English, Hindi (Devanagari), or Hinglish. "
             "Return EITHER ONE JSON object {\"tool\":...,\"arg\":...,\"extra\":...} OR multi-step {\"steps\":[{\"tool\":...,\"arg\":...,\"extra\":...}]} (max 4 steps). "
@@ -888,7 +944,7 @@ class IntentRouter:
             "scroll with up|down; system_info with time|date|battery; "
             "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
             "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; send_message with arg=contact and extra=text. "
-            "For questions, greetings, or capability requests, set tool='answer' and write the actual full 1-2 sentence reply text in 'arg' (NEVER output placeholder words like 'concise' or 'reply'). "
+            f"{lang_rule} (NEVER output placeholder words like 'concise' or 'reply'.) "
             "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
         )
 
@@ -1032,16 +1088,24 @@ class IntentRouter:
                 return [hit]
 
         if re.match(
-            r"^(?:what\s+(?:all\s+)?(?:things\s+)?can\s+you\s+do|which\s+(?:of\s+the\s+)?things\s+(?:can\s+you\s+do|you\s+have\s+to\s+do)|what\s+are\s+your\s+features|kya\s+kya\s+kar\s+sakte\s+ho)$",
+            r"^(?:what\s+(?:all\s+)?(?:things\s+)?can\s+you\s+do|which\s+(?:of\s+the\s+)?things\s+(?:can\s+you\s+do|you\s+have\s+to\s+do)|"
+            r"what\s+are\s+your\s+features|(?:(?:aap|tum)\s+)?(?:kya\s+)+kar\s+sakte\s+ho)$",
             low,
         ):
-            return [
-                Intent(
-                    "answer",
-                    target="I can open or close apps, control volume and brightness, click UI buttons, read or explain your screen, summarize or translate clipboard text, open latest downloads or screenshots, calculate math, set timers, and draft WhatsApp messages.",
-                    raw_text=text,
-                )
-            ]
+            caps = {
+                "hi": "मैं ऐप खोल या बंद कर सकता हूँ, आवाज़ और ब्राइटनेस सेट कर सकता हूँ, स्क्रीन पढ़ या एरर समझा सकता हूँ, क्लिपबोर्ड समरी या अनुवाद कर सकता हूँ, और व्हाट्सएप मैसेज लिख सकता हूँ।",
+                "hinglish": "Main apps khol ya band kar sakta hoon, volume aur brightness set kar sakta hoon, screen padh ya error samjha sakta hoon, clipboard summarize ya translate kar sakta hoon, latest download khol sakta hoon, aur WhatsApp message draft kar sakta hoon.",
+                "en": "I can open or close apps, control volume and brightness, click UI buttons, read or explain your screen, summarize or translate clipboard text, open latest downloads or screenshots, calculate math, set timers, and draft WhatsApp messages.",
+            }
+            return [Intent("answer", target=caps.get(self.last_reply_lang, caps["en"]), raw_text=text)]
+
+        if re.match(r"^(?:kaise\s+ho|kya\s+haal(?:\s+hai)?|(?:aap|tum)\s+kaise\s+ho)$", low):
+            hi_map = {
+                "hi": "मैं बिल्कुल ठीक हूँ! बताइए आज क्या काम करूँ?",
+                "hinglish": "Main bilkul theek hoon! Bataiye kya kaam hai?",
+                "en": "I am doing great! Tell me what you want to do.",
+            }
+            return [Intent("answer", target=hi_map.get(self.last_reply_lang, hi_map["en"]), raw_text=text)]
 
         math_ans = _eval_quick_math(text)
         if math_ans is not None:

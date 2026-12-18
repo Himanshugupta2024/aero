@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
 import urllib.error
 import urllib.request
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
@@ -145,6 +147,16 @@ def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
         if len(s) >= 8:
             out = out.replace(s, "***")
     return _SECRET_RE.sub("***", out)
+
+
+def _pcm_to_wav(pcm: bytes, rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(rate or 16000))
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 
 def extract_json_object(raw: str) -> dict[str, Any] | None:
@@ -307,7 +319,10 @@ class AeroBrain:
         cfg: dict[str, str],
         system: str = "",
         image_png: bytes | None = None,
+        audio_wav: bytes | None = None,
         json_mode: bool = False,
+        allow_empty: bool = False,
+        temperature: float | None = None,
         max_tokens: int = 450,
         timeout_s: float = 12.0,
     ) -> BrainReply:
@@ -318,8 +333,11 @@ class AeroBrain:
         parts: list[dict[str, Any]] = []
         if image_png:
             parts.append({"inline_data": {"mime_type": "image/png", "data": base64.b64encode(image_png).decode("ascii")}})
+        if audio_wav:
+            parts.append({"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(audio_wav).decode("ascii")}})
         parts.append({"text": prompt})
-        gen: dict[str, Any] = {"maxOutputTokens": max_tokens, "temperature": 0.1 if json_mode else 0.2}
+        temp = (0.1 if json_mode else 0.2) if temperature is None else temperature
+        gen: dict[str, Any] = {"maxOutputTokens": max_tokens, "temperature": temp}
         if "2." in model and "flash" in model:
             gen["thinkingConfig"] = {"thinkingBudget": 0}
         if json_mode:
@@ -334,10 +352,10 @@ class AeroBrain:
             return BrainReply(False, "", "gemini", model, err or f"HTTP {code}")
         cands = data.get("candidates") or []
         if not cands:
-            return BrainReply(False, "", "gemini", model, "Empty Gemini response")
+            return BrainReply(True, "", "gemini", model) if allow_empty else BrainReply(False, "", "gemini", model, "Empty Gemini response")
         res_parts = (cands[0].get("content") or {}).get("parts") or []
         txt = "".join(str(p.get("text", "")) for p in res_parts if isinstance(p, dict)).strip()
-        if not txt:
+        if not txt and not allow_empty:
             return BrainReply(False, "", "gemini", model, "No text returned by Gemini")
         return BrainReply(True, txt, "gemini", model)
 
@@ -506,3 +524,25 @@ class AeroBrain:
                 if isinstance(obj, dict):
                     return obj, f"{rep.provider}:{rep.model}"
         return None, ""
+
+    def transcribe_audio(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 10.0) -> BrainReply:
+        """Transcribe English/Hindi/Hinglish PCM16 audio via Gemini Flash (offline mode skips cleanly)."""
+        cfg = self.load_config()
+        if cfg["mode"] == "ollama" or not self.get_key("gemini"):
+            return BrainReply(False, "", error="Gemini STT unavailable")
+        stt_prompt = (
+            "Transcribe this voice clip verbatim. The speaker talks to a Windows desktop assistant named Aero "
+            "(wake phrase: 'Aero, Himanshu here') in English, Hindi, or mixed Hinglish. Return ONLY the exact spoken words: "
+            "use natural Devanagari for pure Hindi sentences, English for English sentences, and clear Roman Hinglish "
+            "or Devanagari+English app names for mixed Hinglish commands (e.g. 'WhatsApp open karo', 'Chrome band karo'). "
+            "If there is only silence or noise, return an empty string."
+        )
+        return self._call_gemini(
+            stt_prompt,
+            cfg=cfg,
+            audio_wav=_pcm_to_wav(pcm, rate),
+            allow_empty=True,
+            temperature=0.0,
+            max_tokens=160,
+            timeout_s=timeout_s,
+        )

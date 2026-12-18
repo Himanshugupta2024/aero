@@ -23,12 +23,14 @@ from local_agent.models import ExecutionResult, Intent
 from local_agent.overlay import OverlayUI
 from local_agent.router import (
     IntentRouter,
+    detect_reply_language,
     is_noise_hallucination,
     is_sleep_phrase,
     is_unclear_transcript,
     match_wake_phrase,
 )
 from local_agent.runner import (
+    HybridSTT,
     _run_voice,
     acquire_voice_mutex,
     install_startup_shortcut,
@@ -38,7 +40,7 @@ from local_agent.runner import (
     vad_threshold_db,
 )
 from local_agent.screen_find import ScreenBox, _best_uia_candidate, match_ocr_words, score_label_match
-from local_agent.speaker import Speaker, format_speech_text
+from local_agent.speaker import Speaker, format_speech_text, pick_neural_voice
 
 
 def _tone_pcm16(duration_s: float, dbfs: float, rate: int = 16000, freq_hz: float = 440.0) -> bytes:
@@ -1298,6 +1300,70 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertIn("WhatsApp", cap[0].target)
         with mock.patch.object(self.router, "_ollama_classify", return_value={"tool": "answer", "arg": "concise", "extra": ""}):
             self.assertEqual(self.router.route_with_llm("tell me something random"), [])
+
+    def test_multilingual_same_language_reply_hybrid_stt_and_neural_tts(self) -> None:
+        # 1) Language detection precision (no English false positives on 'remind me' / 'for me')
+        self.assertEqual(detect_reply_language("Open Chrome"), "en")
+        self.assertEqual(detect_reply_language("remind me in 2 minutes check tea"), "en")
+        self.assertEqual(detect_reply_language("Chrome open karo aur time batao"), "hinglish")
+        self.assertEqual(detect_reply_language("स्क्रीन पर क्या लिखा है"), "hi")
+
+        # 2) Same-language capability/greeting/system_info/screen_qa replies
+        self.assertIn("मैं", self.router.route("तुम क्या कर सकते हो")[0].target)
+        self.assertIn("Main ", self.router.route("kya kya kar sakte ho")[0].target)
+        self.assertIn("Theek", self.router.route("kaise ho")[0].target.title())
+
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain)
+        t_hi = ex.run_one(self.router.route("time")[0], reply_lang="hi")
+        self.assertIn("अभी समय", t_hi.message)
+        t_hing = ex.run_one(self.router.route("time")[0], reply_lang="hinglish")
+        self.assertIn("Abhi time", t_hing.message)
+        loc_open = ex._localize_result(ExecutionResult(True, "Opened Google Chrome", action_taken="open_app"), Intent("open_app", target="Chrome"), "hinglish")
+        self.assertEqual(loc_open.message, "Chrome khol diya hai.")
+
+        seen_sys: list[str] = []
+        with (
+            mock.patch("local_agent.executor.read_screen_text", return_value=("PowerShell", "Error 404")),
+            mock.patch.object(
+                self.brain,
+                "ask_text",
+                side_effect=lambda p, **kw: (seen_sys.append(kw.get("system", "")), BrainReply(True, "Server band hai.", "gemini", "gemini-2.5-flash-lite"))[1],
+            ),
+        ):
+            qa_h = ex.run_one(self.router.route("explain this error")[0], reply_lang="hinglish")
+            self.assertEqual(qa_h.message, "Server band hai.")
+            self.assertIn("Hinglish", seen_sys[0])
+
+        # 3) Neural TTS voice selector matches Hindi, Hinglish, and English accurately
+        self.assertEqual(pick_neural_voice("Chrome खोल दिया है।"), "hi-IN-SwaraNeural")
+        self.assertEqual(pick_neural_voice("Chrome khol diya hai."), "hi-IN-SwaraNeural")
+        self.assertEqual(pick_neural_voice("Opened Google Chrome"), "en-IN-NeerjaNeural")
+
+        # 4) HybridSTT uses Gemini primary when ok and falls back to local Whisper cleanly on HTTP 429
+        class _FallbackSTT:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def transcribe(self, pcm: bytes, rate: int) -> str:
+                self.calls += 1
+                return "open notepad fallback"
+
+        async def _hybrid_scenario() -> tuple[str, str, int]:
+            with tempfile.TemporaryDirectory() as tmp:
+                env: dict[str, str] = {"GEMINI_API_KEY": "AIza" + "DummyHybridSttTest1234567890"}
+                b = AeroBrain(env_path=Path(tmp) / ".env", config_path=Path(tmp) / "brain.json", environ=env, mode="auto")
+                fb = _FallbackSTT()
+                hstt = HybridSTT(b, fb)  # type: ignore[arg-type]
+                with mock.patch.object(b, "transcribe_audio", return_value=BrainReply(True, "स्क्रीन समझाओ", "gemini", "gemini-2.5-flash-lite")):
+                    r1 = await hstt.transcribe(b"\x00\x00" * 800, 16000)
+                with mock.patch.object(b, "transcribe_audio", return_value=BrainReply(False, "", "gemini", "gemini-2.5-flash-lite", "HTTP 429: quota exceeded")):
+                    r2 = await hstt.transcribe(b"\x00\x00" * 800, 16000)
+                return r1, r2, fb.calls
+
+        r1, r2, fb_calls = asyncio.run(_hybrid_scenario())
+        self.assertEqual(r1, "स्क्रीन समझाओ")
+        self.assertEqual(r2, "open notepad fallback")
+        self.assertEqual(fb_calls, 1)
 
 
 if __name__ == "__main__":

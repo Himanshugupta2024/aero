@@ -6,3 +6,4 @@ mss>=9.0
 pillow>=10.0
 pywin32>=306
 sounddevice>=0.4
+edge-tts>=7.0
