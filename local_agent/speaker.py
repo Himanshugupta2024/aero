@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
+import os
 import queue
 import re
+import tempfile
 import threading
 import time
 from typing import Callable
+
+try:
+    import edge_tts  # type: ignore
+except Exception:
+    edge_tts = None  # type: ignore
 
 
 _SVS_ASYNC = 1
@@ -15,6 +24,34 @@ _SVS_PURGE = 2
 _PATH_RE = re.compile(r"[A-Za-z]:\\[^\s]+")
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _WS_RE = re.compile(r"\s+")
+
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+_HINGLISH_TTS_RE = re.compile(
+    r"\b(?:karo|kholo|khol|band|bhejo|samjhao|padho|batao|likho|chalao|kitna|kaise|haan|nahi|hai|hain|hua|hui|rah|raha|rahi|hoon|kar|diya|di|gaya|gayi|chahiye|sakta|sakte)\b",
+    re.I,
+)
+
+
+def pick_neural_voice(text: str, lang_hint: str = "auto") -> str:
+    """Select natural Indian Edge Neural voice matching Devanagari Hindi, Hinglish, or English."""
+    lang = (lang_hint or "auto").lower()
+    if lang == "auto":
+        if _DEVANAGARI_RE.search(text or ""):
+            lang = "hi"
+        elif _HINGLISH_TTS_RE.search(text or ""):
+            lang = "hinglish"
+        else:
+            lang = "en"
+    if lang in {"hi", "hinglish"}:
+        return "hi-IN-SwaraNeural"
+    return "en-IN-NeerjaNeural"
+
+
+def _mci(cmd: str) -> tuple[int, str]:
+    buf = ctypes.create_unicode_buffer(256)
+    rc = int(ctypes.windll.winmm.mciSendStringW(cmd, buf, 255, None))
+    return rc, buf.value.strip()
 
 
 def format_speech_text(text: str, *, max_chars: int = 140) -> str:
@@ -59,12 +96,14 @@ class Speaker:
         rate: int = 1,
         volume: int = 100,
         voice_factory: Callable[[], object] | None = None,
+        use_neural: bool = True,
     ) -> None:
         self.enabled = bool(enabled)
         self._rate = int(rate)
         self._volume = max(0, min(100, int(volume)))
         self._voice_factory = voice_factory
-        self._q: queue.Queue[tuple[str, float, threading.Event] | None] = queue.Queue()
+        self._use_neural = bool(use_neural) and (voice_factory is None) and (edge_tts is not None)
+        self._q: queue.Queue[tuple[str, float, threading.Event, str] | None] = queue.Queue()
         self._cancel_evt = threading.Event()
         self._stop_evt = threading.Event()
         self._ready_evt = threading.Event()
@@ -96,6 +135,52 @@ class Speaker:
         voice.Rate = self._rate
         voice.Volume = self._volume
         return voice
+
+    def _speak_neural_sync(self, text: str, *, timeout_s: float, lang: str = "auto") -> bool:
+        """Synthesize Hindi/Hinglish/English via Edge Neural TTS and play via Win32 MCI with instant cancel."""
+        if not self._use_neural or edge_tts is None:
+            return False
+        voice_name = pick_neural_voice(text, lang)
+        fd, mp3_path = tempfile.mkstemp(prefix="aero_tts_", suffix=".mp3")
+        os.close(fd)
+        alias = f"aero_tts_{threading.get_ident()}"
+        opened = False
+        try:
+            async def _gen() -> None:
+                comm = edge_tts.Communicate(text, voice_name, rate="+8%")
+                await asyncio.wait_for(comm.save(mp3_path), timeout=min(5.0, float(timeout_s)))
+
+            asyncio.run(_gen())
+            if self._stop_evt.is_set() or self._cancel_evt.is_set() or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 128:
+                return False
+            rc, _ = _mci(f'open "{mp3_path}" type mpegvideo alias {alias}')
+            if rc != 0:
+                return False
+            opened = True
+            _mci(f"setaudio {alias} volume to {self._volume * 10}")
+            rc_p, _ = _mci(f"play {alias}")
+            if rc_p != 0:
+                return False
+            deadline = time.monotonic() + max(1.0, float(timeout_s))
+            while not self._stop_evt.is_set() and not self._cancel_evt.is_set():
+                if time.monotonic() >= deadline:
+                    break
+                _, mode = _mci(f"status {alias} mode")
+                if mode.lower() != "playing":
+                    return True
+                time.sleep(0.04)
+            return True
+        except Exception:
+            return False
+        finally:
+            if opened:
+                _mci(f"stop {alias}")
+                _mci(f"close {alias}")
+            try:
+                if os.path.exists(mp3_path):
+                    os.remove(mp3_path)
+            except OSError:
+                pass
 
     def _worker(self) -> None:
         pythoncom = None
@@ -137,10 +222,15 @@ class Speaker:
                     continue
                 if item is None:
                     break
-                text, timeout_s, done_evt = item
+                text, timeout_s, done_evt, lang = item
                 try:
                     self._cancel_evt.clear()
                     if text and self.enabled and not self._stop_evt.is_set():
+                        if self._speak_neural_sync(text, timeout_s=timeout_s, lang=lang):
+                            continue
+                        if _DEVANAGARI_RE.search(text):
+                            # Local SAPI on this host lacks a hi-IN voice; avoid stalling on Devanagari tokens.
+                            continue
                         voice.Speak(text, _SVS_ASYNC | _SVS_PURGE)
                         deadline = time.monotonic() + max(0.5, float(timeout_s))
                         timed_out = False
@@ -178,11 +268,11 @@ class Speaker:
                 except Exception:
                     pass
 
-    def say_sync(self, text: str, *, timeout_s: float = 8.0, clean: bool = True) -> bool:
+    def say_sync(self, text: str, *, timeout_s: float = 10.0, clean: bool = True, lang: str = "auto") -> bool:
         """Speak text synchronously and return True if spoken without cancellation."""
         if not self.enabled or self._stop_evt.is_set():
             return False
-        spoken = format_speech_text(text) if clean else (text or "").strip()
+        spoken = format_speech_text(text, max_chars=220) if clean else (text or "").strip()
         if not spoken:
             return False
         self.start()
@@ -190,7 +280,7 @@ class Speaker:
             return False
         done_evt = threading.Event()
         self._cancel_evt.clear()
-        self._q.put((spoken, timeout_s, done_evt))
+        self._q.put((spoken, timeout_s, done_evt, lang))
         done_evt.wait(timeout=max(1.0, float(timeout_s) + 1.0))
         return not self._cancel_evt.is_set()
 

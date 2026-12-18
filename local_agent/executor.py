@@ -203,7 +203,7 @@ class WindowsExecutor:
             self._pointer(nx, ny, pulse=False, label=label)
             time.sleep(0.012)
 
-    def run_all(self, intents: list[Intent]) -> list[ExecutionResult]:
+    def run_all(self, intents: list[Intent], *, reply_lang: str = "en") -> list[ExecutionResult]:
         results: list[ExecutionResult] = []
         last_sig: tuple[str, str] | None = None
         repeat_count = 0
@@ -221,7 +221,7 @@ class WindowsExecutor:
             if intent.confirm and not self._confirm(intent):
                 results.append(ExecutionResult(False, f"Cancelled: {intent.raw_text}", verified=True))
                 continue
-            res = self.run_one(intent)
+            res = self.run_one(intent, reply_lang=reply_lang)
             results.append(res)
             if not res.ok:
                 break
@@ -235,7 +235,44 @@ class WindowsExecutor:
             return False
         return ans in {"y", "yes"}
 
-    def run_one(self, intent: Intent) -> ExecutionResult:
+    def _localize_result(self, res: ExecutionResult, intent: Intent, reply_lang: str) -> ExecutionResult:
+        if reply_lang not in {"hi", "hinglish"} or not res.ok:
+            return res
+        k = intent.kind
+        t = intent.target
+        msg = res.message
+        if k == "open_app" and t:
+            msg = f"{t} खोल दिया है।" if reply_lang == "hi" else f"{t} khol diya hai."
+        elif k == "close_app" and t:
+            msg = f"{t} बंद कर दिया है।" if reply_lang == "hi" else f"{t} band kar diya hai."
+        elif k == "focus_app" and t:
+            msg = f"{t} सामने ले आया हूँ।" if reply_lang == "hi" else f"{t} samne kar diya hai."
+        elif k == "open_folder" and t:
+            name = Path(t).name or t
+            msg = f"{name} फ़ोल्डर खोल दिया है।" if reply_lang == "hi" else f"{name} folder khol diya hai."
+        elif k == "open_url":
+            lbl = str(intent.args.get("label") or t)
+            msg = f"{lbl} खोल दिया है।" if reply_lang == "hi" else f"{lbl} khol diya hai."
+        elif k == "find_file":
+            fname = res.message.removeprefix("Opened ")
+            msg = f"{fname} खोल दिया है।" if reply_lang == "hi" else f"{fname} khol diya hai."
+        elif k == "volume":
+            msg = "आवाज़ अपडेट कर दी है।" if reply_lang == "hi" else "Awaz update kar di hai."
+        elif k == "brightness":
+            msg = "ब्राइटनेस सेट कर दी है।" if reply_lang == "hi" else "Brightness set kar di hai."
+        elif k == "scroll":
+            msg = "स्क्रॉल कर दिया है।" if reply_lang == "hi" else "Scroll kar diya hai."
+        elif k == "hotkey":
+            msg = "कमांड चला दी है।" if reply_lang == "hi" else "Done."
+        if msg == res.message:
+            return res
+        return ExecutionResult(res.ok, msg, verified=res.verified, action_taken=res.action_taken)
+
+    def run_one(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        res = self._run_one_raw(intent, reply_lang=reply_lang)
+        return self._localize_result(res, intent, reply_lang)
+
+    def _run_one_raw(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         k = intent.kind
         if k == "wait_ms":
             time.sleep(max(0, int(intent.args.get("ms", 500))) / 1000.0)
@@ -313,7 +350,7 @@ class WindowsExecutor:
             return self._run_vision(intent.target)
 
         if k == "system_info":
-            return self._system_info(intent.target)
+            return self._system_info(intent.target, reply_lang=reply_lang)
 
         if k == "answer":
             self._status(intent.target[:36], "#38bdf8")
@@ -321,10 +358,10 @@ class WindowsExecutor:
             return ExecutionResult(True, intent.target, verified=True, action_taken="answer")
 
         if k == "screen_qa":
-            return self._screen_qa(intent)
+            return self._screen_qa(intent, reply_lang=reply_lang)
 
         if k == "clipboard_ai":
-            return self._clipboard_ai(intent)
+            return self._clipboard_ai(intent, reply_lang=reply_lang)
 
         if k == "find_file":
             return self._find_file(intent)
@@ -965,14 +1002,26 @@ class WindowsExecutor:
         self._status("Vision done" if ok else f"Vision exited ({proc.returncode})", "#22c55e" if ok else "#ef4444")
         return ExecutionResult(ok, f"Aero vision finished (code={proc.returncode})", verified=ok, action_taken="vision")
 
-    def _system_info(self, metric: str) -> ExecutionResult:
+    def _system_info(self, metric: str, *, reply_lang: str = "en") -> ExecutionResult:
         import datetime
 
         now = datetime.datetime.now()
         if metric == "time":
-            msg = f"The time is {now.strftime('%I:%M %p').lstrip('0')}"
+            t_str = now.strftime("%I:%M %p").lstrip("0")
+            if reply_lang == "hi":
+                msg = f"अभी समय {t_str} हुआ है।"
+            elif reply_lang == "hinglish":
+                msg = f"Abhi time {t_str} hua hai."
+            else:
+                msg = f"The time is {t_str}"
         elif metric == "date":
-            msg = f"Today is {now.strftime('%A, %d %B %Y')}"
+            d_str = now.strftime("%A, %d %B %Y")
+            if reply_lang == "hi":
+                msg = f"आज की तारीख {d_str} है।"
+            elif reply_lang == "hinglish":
+                msg = f"Aaj {d_str} hai."
+            else:
+                msg = f"Today is {d_str}"
         elif metric == "battery":
             class _SPS(ctypes.Structure):
                 _fields_ = [
@@ -988,15 +1037,22 @@ class WindowsExecutor:
             if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)) or sps.BatteryLifePercent > 100:
                 msg = "Battery status unavailable"
             else:
-                state = "charging" if sps.ACLineStatus == 1 else "on battery"
-                msg = f"Battery is {sps.BatteryLifePercent} percent, {state}"
+                pct = sps.BatteryLifePercent
+                charging = sps.ACLineStatus == 1
+                if reply_lang == "hi":
+                    msg = f"बैटरी {pct} प्रतिशत है, {'चार्ज हो रही है' if charging else 'बैटरी पर है'}।"
+                elif reply_lang == "hinglish":
+                    msg = f"Battery {pct} percent hai, {'charging chal rahi hai' if charging else 'battery par hai'}."
+                else:
+                    state = "charging" if charging else "on battery"
+                    msg = f"Battery is {pct} percent, {state}"
         else:
             return ExecutionResult(False, f"Unknown info query: {metric}", verified=True)
         self._pulse_here(msg[:24], pulse=False)
         self._status(msg[:38], "#22c55e")
         return ExecutionResult(True, msg, verified=True, action_taken="system_info")
 
-    def _screen_qa(self, intent: Intent) -> ExecutionResult:
+    def _screen_qa(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         prompt_q = str(intent.args.get("prompt") or intent.raw_text or "What is on screen?").strip()
         self._status("Reading screen (OCR)...", "#38bdf8")
         self._pulse_here("Reading screen", pulse=False)
@@ -1008,9 +1064,14 @@ class WindowsExecutor:
             return ExecutionResult(False, "Could not read any text from the screen.", verified=True)
 
         self._status("Thinking about screen...", "#a855f7")
+        lang_note = (
+            " Reply naturally in Hindi (Devanagari script)."
+            if reply_lang == "hi"
+            else (" Reply naturally in simple Hinglish (spoken Hindi in Roman English letters)." if reply_lang == "hinglish" else "")
+        )
         sys_msg = (
             "You are Aero, a concise Windows screen assistant. Answer clearly in 1-3 short plain sentences "
-            "suitable for speech output (no markdown headers, bullets, or code fences)."
+            f"suitable for speech output (no markdown headers, bullets, or code fences).{lang_note}"
         )
         full_prompt = (
             f"Active window: {fg_title or 'Desktop'}\n"
@@ -1030,7 +1091,7 @@ class WindowsExecutor:
         self._pulse_here(f"{rep.provider}: ready", pulse=True)
         return ExecutionResult(True, rep.text, verified=True, action_taken="screen_qa")
 
-    def _clipboard_ai(self, intent: Intent) -> ExecutionResult:
+    def _clipboard_ai(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         clip = (_read_clipboard_text() or "").strip()
         if not clip:
             self._status("Clipboard is empty", "#f59e0b")
@@ -1049,7 +1110,12 @@ class WindowsExecutor:
         elif task == "reply":
             sys_msg = "Draft a polite, natural 1-2 sentence reply to the user's copied message. Return ONLY the reply text."
         else:
-            sys_msg = "Summarize the copied text clearly in 1-2 short plain sentences suitable for speech."
+            sum_lang = (
+                " in clear Devanagari Hindi"
+                if reply_lang == "hi"
+                else (" in natural Indian Hinglish (Roman script)" if reply_lang == "hinglish" else "")
+            )
+            sys_msg = f"Summarize the copied text clearly in 1-2 short plain sentences{sum_lang} suitable for speech."
 
         rep = self.brain.ask_text(clip[:3500], system=sys_msg, max_tokens=320)
         if not rep.ok:

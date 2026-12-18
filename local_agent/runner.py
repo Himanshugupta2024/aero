@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import array
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -25,10 +26,12 @@ from freefall.audio.vad import EnergyVAD, rms_dbfs
 from freefall.config import load_config
 from freefall.safety.killswitch import KillSwitch
 
+from .brain import AeroBrain
 from .executor import WindowsExecutor
 from .overlay import OverlayUI
 from .router import (
     IntentRouter,
+    detect_reply_language,
     is_noise_hallucination,
     is_sleep_phrase,
     is_unclear_transcript,
@@ -121,16 +124,22 @@ def ensure_local_servers(
     )
     prompt = whisper_prompt or os.environ.get("WHISPER_PROMPT") or _DEFAULT_WHISPER_PROMPT
     try:
-        stt_lang = (load_config().stt_language or "en").strip() or "en"
+        stt_lang = (load_config().stt_language or "").strip()
     except Exception:
-        stt_lang = "en"
+        stt_lang = ""
 
     w_ok = _probe_http("http://127.0.0.1:8178/", timeout=0.8)
     if not w_ok:
         w_exe = home / "whisper.cpp" / "Release" / "whisper-server.exe"
         models_dir = home / "whisper.cpp" / "models"
         w_mod_en = models_dir / "ggml-small.en.bin"
-        w_mod = w_mod_en if (stt_lang.startswith("en") and w_mod_en.is_file()) else (models_dir / "ggml-base.bin")
+        w_mod_multi = models_dir / "ggml-small-q5_1.bin"
+        if stt_lang.startswith("en") and w_mod_en.is_file():
+            w_mod = w_mod_en
+        elif w_mod_multi.is_file():
+            w_mod = w_mod_multi
+        else:
+            w_mod = models_dir / "ggml-base.bin"
         if w_exe.is_file() and w_mod.is_file():
             with (
                 open(home / "whisper.log", "w", encoding="utf-8", errors="ignore") as out_f,
@@ -143,7 +152,7 @@ def ensure_local_servers(
                         "--port", "8178",
                         "--inference-path", "/v1/audio/transcriptions",
                         "-t", "6",
-                        "-l", stt_lang,
+                        "-l", stt_lang or "auto",
                         "-sns",
                         "--prompt", prompt,
                         "-m", str(w_mod),
@@ -386,7 +395,7 @@ async def _run_text(
     try:
         executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj, brain=router.brain)
         print(f"Plan: {', '.join(i.describe() for i in intents)}")
-        results = await asyncio.to_thread(executor.run_all, intents)
+        results = await asyncio.to_thread(executor.run_all, intents, reply_lang=router.last_reply_lang)
         for res in results:
             tag = "OK" if res.ok else "FAIL"
             print(f"  [{tag}] {res.message}")
@@ -403,6 +412,25 @@ async def _run_text(
             overlay_obj.stop()
         elif overlay_obj.enabled:
             overlay_obj.show_status("Aero Ready", "#38bdf8")
+
+
+class HybridSTT:
+    """Bilingual (English/Hindi/Hinglish) Gemini STT with automatic local Whisper fallback."""
+
+    def __init__(self, brain: AeroBrain, fallback: LocalWhisper) -> None:
+        self.brain = brain
+        self.fallback = fallback
+        self._cooldown_until = 0.0
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        cfg = self.brain.load_config()
+        if time.monotonic() >= self._cooldown_until and cfg["mode"] != "ollama" and self.brain.get_key("gemini"):
+            rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
+            if rep.ok:
+                return rep.text
+            if "429" in rep.error or "quota" in rep.error.lower():
+                self._cooldown_until = time.monotonic() + (300.0 if "quota" in rep.error.lower() else 60.0)
+        return await self.fallback.transcribe(pcm, rate)
 
 
 async def _run_voice(
@@ -422,8 +450,10 @@ async def _run_voice(
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
-    stt = stt if stt is not None else LocalWhisper("", whisper_url, language=cfg.stt_language)
     router = router or IntentRouter()
+    if stt is None:
+        local_stt = LocalWhisper("", whisper_url, language=cfg.stt_language)
+        stt = HybridSTT(brain=router.brain, fallback=local_stt)
     ks = executor.killswitch if executor is not None else KillSwitch()
     own_overlay = executor is None and overlay is None
     own_sched = executor is None and scheduler is None
@@ -551,14 +581,17 @@ async def _run_voice(
     stream_err: BaseException | None = None
     last_rate = 16000
 
-    async def _say_reply(msg: str) -> None:
+    async def _say_reply(msg: str, *, lang: str = "auto") -> None:
         if not speaker_obj.enabled or ks.stopped:
             return
-        spoken = format_speech_text(msg)
+        spoken = format_speech_text(msg, max_chars=220)
         if not spoken:
             return
         overlay.show_status("Speaking...", "#22c55e")
-        spoke = await asyncio.to_thread(speaker_obj.say_sync, spoken, clean=False)
+        say_kw: dict[str, Any] = {"clean": False}
+        if "lang" in inspect.signature(speaker_obj.say_sync).parameters:
+            say_kw["lang"] = lang
+        spoke = await asyncio.to_thread(speaker_obj.say_sync, spoken, **say_kw)
         if spoke and not ks.stopped:
             # Keep mic paused briefly so room echo from speakers cannot retrigger VAD.
             await asyncio.sleep(0.28)
@@ -625,6 +658,7 @@ async def _run_voice(
                 rearm_listening = True
                 return "noise"
 
+            raw_lang = detect_reply_language(text)
             woke, trailing = match_wake_phrase(text)
             if standby and not active:
                 if not woke:
@@ -636,23 +670,39 @@ async def _run_voice(
                 print(f"\n[Wake] Activated by '{text}'!", flush=True)
                 overlay.show_status("Active — Listening...", "#22c55e")
                 if not trailing:
-                    await _say_reply("Yes Himanshu, listening.")
+                    wake_ack = (
+                        "हाँ हिमांशु, सुन रहा हूँ।"
+                        if raw_lang == "hi"
+                        else ("Haan Himanshu, sun raha hoon." if raw_lang == "hinglish" else "Yes Himanshu, listening.")
+                    )
+                    await _say_reply(wake_ack, lang=raw_lang)
                     rearm_listening = True
                     return "wake"
                 text = trailing
 
             if active and woke:
                 if not trailing:
-                    await _say_reply("Yes Himanshu, listening.")
+                    wake_ack = (
+                        "हाँ हिमांशु, सुन रहा हूँ।"
+                        if raw_lang == "hi"
+                        else ("Haan Himanshu, sun raha hoon." if raw_lang == "hinglish" else "Yes Himanshu, listening.")
+                    )
+                    await _say_reply(wake_ack, lang=raw_lang)
                     rearm_listening = True
                     return "wake"
                 text = trailing
 
+            reply_lang = detect_reply_language(text)
             print(f"\n[Heard] {text}", flush=True)
             if standby and active and is_sleep_phrase(text):
                 _enter_standby_state()
                 print("[Standby] Returning to sleep — say 'Aero, Himanshu here' to wake.", flush=True)
-                await _say_reply("Going to sleep. Say Aero, Himanshu here to wake me.")
+                slp_msg = (
+                    "सोने जा रहा हूँ, जगाने के लिए एरो हिमांशु हियर बोलें।"
+                    if reply_lang == "hi"
+                    else ("Ab standby par ja raha hoon, wapas bulane ke liye Aero, Himanshu here bolein." if reply_lang == "hinglish" else "Going to sleep. Say Aero, Himanshu here to wake me.")
+                )
+                await _say_reply(slp_msg, lang=reply_lang)
                 rearm_listening = True
                 return "sleep"
 
@@ -662,9 +712,9 @@ async def _run_voice(
                 return "stop"
 
             if is_unclear_transcript(text):
-                print(f"[Unclear] Heard '{text}' — please repeat in English/Hinglish", flush=True)
-                overlay.show_status("Unclear — repeat in English/Hinglish", "#f59e0b")
-                await _say_reply("Didn't catch that. Please repeat.")
+                print(f"[Unclear] Heard '{text}' — please repeat in English/Hinglish/Hindi", flush=True)
+                overlay.show_status("Unclear — repeat please", "#f59e0b")
+                await _say_reply("Didn't catch that. Please repeat.", lang="en")
                 rearm_listening = True
                 return "unclear"
 
@@ -673,20 +723,33 @@ async def _run_voice(
                 print(_not_understood_hint(text), flush=True)
                 overlay.show_status("Not understood — try open/play/ask", "#f59e0b")
                 if len(text.split()) >= 2:
-                    await _say_reply(f"Didn't understand {text[:45]}")
+                    nu_msg = (
+                        "समझ नहीं आया, कृपया दोबारा बोलें।"
+                        if reply_lang == "hi"
+                        else (f"Samajh nahi aaya {text[:35]}" if reply_lang == "hinglish" else f"Didn't understand {text[:45]}")
+                    )
+                    await _say_reply(nu_msg, lang=reply_lang)
                 rearm_listening = True
                 return "not_understood"
 
             if any(i.confirm for i in intents):
                 print(f"[Confirm required] Run '{text}' from Aero> prompt to confirm [y/N].", flush=True)
                 overlay.show_status("Confirm needed at Aero> prompt", "#f59e0b")
-                await _say_reply("Please confirm in the terminal.")
+                conf_msg = (
+                    "कृपया टर्मिनल में कन्फर्म करें।"
+                    if reply_lang == "hi"
+                    else ("Please terminal me confirm karein." if reply_lang == "hinglish" else "Please confirm in the terminal.")
+                )
+                await _say_reply(conf_msg, lang=reply_lang)
                 rearm_listening = True
                 return "confirm_blocked"
 
             overlay.show_status(f"Heard: {text[:30]}", "#38bdf8")
             _print_plan(intents)
-            results = await asyncio.to_thread(executor.run_all, intents)
+            run_kw: dict[str, Any] = {}
+            if "reply_lang" in inspect.signature(executor.run_all).parameters:
+                run_kw["reply_lang"] = reply_lang
+            results = await asyncio.to_thread(executor.run_all, intents, **run_kw)
             for res in results:
                 print(f"  -> {res.message}", flush=True)
                 if res.action_taken == "tts_off":
@@ -715,7 +778,7 @@ async def _run_voice(
                 chosen = (meaningful[-1] if meaningful else results[-1])
                 router.remember(text, chosen.message)
                 if chosen.action_taken != "tts_off":
-                    await _say_reply(chosen.message)
+                    await _say_reply(chosen.message, lang=reply_lang)
             rearm_listening = True
             return "ok"
         finally:
