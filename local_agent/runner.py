@@ -9,9 +9,11 @@ import json
 import math
 import os
 import signal
+import subprocess
 import sys
 import threading
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from freefall.act.interrupt import UserInputMonitor
@@ -24,7 +26,13 @@ from freefall.safety.killswitch import KillSwitch
 
 from .executor import WindowsExecutor
 from .overlay import OverlayUI
-from .router import IntentRouter, is_noise_hallucination, is_unclear_transcript
+from .router import (
+    IntentRouter,
+    is_noise_hallucination,
+    is_sleep_phrase,
+    is_unclear_transcript,
+    match_wake_phrase,
+)
 from .scheduler import ScheduleManager
 from .speaker import Speaker, format_speech_text
 
@@ -39,6 +47,92 @@ _VAD_START_MS = 90
 _VAD_HANGOVER_MS = 500
 _VAD_NOISE_DB = -60.0
 _VAD_MAX_UTTERANCE_S = 10.0
+
+
+_VOICE_MUTEX_NAME = "Local\\AeroVoiceStandbyMutex"
+
+
+def acquire_voice_mutex(name: str = _VOICE_MUTEX_NAME) -> int | None:
+    """Acquire a named Win32 single-instance mutex; returns handle or None if already running."""
+    if os.name != "nt":
+        return -1
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.GetLastError.argtypes = []
+        k32.GetLastError.restype = ctypes.c_uint32
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.SetLastError(0)
+        h = k32.CreateMutexW(None, False, name)
+        if not h:
+            return None
+        if int(k32.GetLastError()) == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(h)
+            return None
+        return int(h)
+    except Exception:
+        return -1
+
+
+def release_voice_mutex(handle: int | None) -> None:
+    """Release a handle returned by acquire_voice_mutex."""
+    if os.name != "nt" or handle is None or handle <= 0:
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
+
+
+def startup_shortcut_path() -> Path:
+    """Windows Startup folder shortcut path for minimized Standby auto-launch."""
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "Aero Standby.lnk"
+
+
+def install_startup_shortcut(*, aero_home: Path | None = None, lnk_path: Path | None = None) -> tuple[bool, str]:
+    """Create minimized Startup .lnk launching Aero.cmd --startup on Windows login."""
+    home = aero_home or Path(__file__).resolve().parent.parent
+    aero_cmd = home / "Aero.cmd"
+    if not aero_cmd.exists():
+        return False, f"Launcher not found: {aero_cmd}"
+    lnk = lnk_path or startup_shortcut_path()
+    lnk.parent.mkdir(parents=True, exist_ok=True)
+    ps = (
+        f"$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({json.dumps(str(lnk))}); "
+        f"$sc.TargetPath = {json.dumps(str(aero_cmd))}; "
+        f"$sc.Arguments = '--startup'; "
+        f"$sc.WorkingDirectory = {json.dumps(str(home))}; "
+        f"$sc.WindowStyle = 7; "
+        f"$sc.Description = {json.dumps('Aero Local Voice Assistant (Standby: say Aero, Himanshu here)')}; "
+        f"$sc.Save()"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    return True, f"Installed minimized startup shortcut: {lnk}"
+
+
+def remove_startup_shortcut(*, lnk_path: Path | None = None) -> tuple[bool, str]:
+    """Remove the Windows Startup shortcut if present."""
+    lnk = lnk_path or startup_shortcut_path()
+    if not lnk.exists():
+        return False, f"No startup shortcut at {lnk}"
+    lnk.unlink()
+    return True, f"Removed startup shortcut: {lnk}"
 
 
 def warm_ollama_async(
@@ -131,8 +225,8 @@ def _print_plan(intents) -> None:
 
 def _not_understood_hint(text: str) -> str:
     return (
-        f"[Not understood] '{text}' — try 'open <app/folder>', 'play <movie/song>', "
-        "'message <name> <text>', 'pause', 'brightness up', or prefix 'vision <task>'"
+        f"[Not understood] '{text}' — try 'open <app/folder>', 'read screen', 'explain this error', "
+        "'summarize clipboard', 'open latest download', 'message <name> <text>', or 'which ai'"
     )
 
 
@@ -197,12 +291,14 @@ async def _run_text(
     sched_obj = scheduler if scheduler is not None else ScheduleManager()
     monitor = UserInputMonitor(ks).start()
     try:
-        executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj)
+        executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj, brain=router.brain)
         print(f"Plan: {', '.join(i.describe() for i in intents)}")
         results = await asyncio.to_thread(executor.run_all, intents)
         for res in results:
             tag = "OK" if res.ok else "FAIL"
             print(f"  [{tag}] {res.message}")
+        if results:
+            router.remember(text, results[-1].message)
         if own_overlay and overlay_obj.enabled:
             await asyncio.sleep(0.75)
         return 0 if all(r.ok for r in results) else 1
@@ -213,12 +309,13 @@ async def _run_text(
         if own_overlay:
             overlay_obj.stop()
         elif overlay_obj.enabled:
-            overlay_obj.show_status("Aero Companion Ready", "#38bdf8")
+            overlay_obj.show_status("Aero Ready", "#38bdf8")
 
 
 async def _run_voice(
     *,
     use_overlay: bool,
+    standby: bool = False,
     audio_source=None,
     stt=None,
     router: IntentRouter | None = None,
@@ -240,6 +337,8 @@ async def _run_voice(
 
     loop = asyncio.get_running_loop()
     chunk_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    active = not standby
+    monitor: UserInputMonitor | None = None
 
     def _post_reminder(msg: str) -> None:
         try:
@@ -252,7 +351,7 @@ async def _run_voice(
         sched_obj = scheduler if scheduler is not None else ScheduleManager(on_reminder=_post_reminder)
         prev_cb = sched_obj.on_reminder
         sched_obj.on_reminder = _post_reminder
-        executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj)
+        executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj, brain=router.brain)
     else:
         overlay_obj = executor.overlay if executor.overlay is not None else OverlayUI(enabled=False)
         sched_obj = getattr(executor, "scheduler", None)
@@ -278,6 +377,27 @@ async def _run_voice(
         overlay.show_status("Stopped (Esc x2)", "#ef4444")
         _wake_loop()
 
+    def _start_active_monitor() -> None:
+        nonlocal monitor
+        if monitor is None:
+            monitor = UserInputMonitor(ks, on_kill=_on_kill).start()
+
+    def _stop_active_monitor() -> None:
+        nonlocal monitor
+        if monitor is not None:
+            monitor.stop()
+            monitor = None
+
+    def _reset_killswitch() -> None:
+        ks._stopped.clear()
+        ks.reason = None
+        ks._last_esc = None
+
+    def _idle_status() -> tuple[str, str]:
+        if standby and not active:
+            return "Standby: Aero, Himanshu here", "#64748b"
+        return "Listening...", "#38bdf8"
+
     prev_sigint = None
     installed_sigint = False
     if threading.current_thread() is threading.main_thread():
@@ -299,24 +419,37 @@ async def _run_voice(
         except ValueError:
             installed_sigint = False
 
-    monitor = UserInputMonitor(ks, on_kill=_on_kill).start()
+    if active:
+        _start_active_monitor()
     vad = vad or make_voice_vad(rate=16000)
 
     mic_label = _active_input_device_label()
     init_thresh = vad_threshold_db(vad)
     lang_label = cfg.stt_language or "auto"
-    print("Aero Local Voice Ready (100% Offline Whisper + Fast Windows Router).")
-    print(
-        f"- Mic: {mic_label} | VAD threshold: {init_thresh:.1f} dBFS "
-        f"(min_db={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label}"
-        f" | Voice reply: {'on' if speaker_obj.enabled else 'off'}"
-    )
-    print(
-        "- Speak naturally: 'open chrome', 'set brightness 50%', 'set volume 60%', "
-        "'click submit', 'message rahul hi', 'mute voice'"
-    )
-    print("- Say 'stop listening' or 'exit voice', or press Esc twice to quit.")
-    overlay.show_status("Listening...", "#38bdf8")
+    if standby:
+        print("Aero Standby Ready (100% Offline Whisper — Waiting for wake phrase).")
+        print(
+            f"- Mic: {mic_label} | VAD threshold: {init_thresh:.1f} dBFS "
+            f"(min_db={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label}"
+            f" | Voice reply: {'on' if speaker_obj.enabled else 'off'}"
+        )
+        print("- Wake word : Say 'Aero, Himanshu here' (or 'Aero, Himanshu here open Chrome')")
+        print("- Sleep word: Say 'go to sleep' or 'stop listening' (Esc twice also stops active mode)")
+        print("- Quit      : Say 'exit aero' while active, or press Ctrl+C.")
+    else:
+        print("Aero Local Voice Ready (100% Offline Whisper + Fast Windows Router).")
+        print(
+            f"- Mic: {mic_label} | VAD threshold: {init_thresh:.1f} dBFS "
+            f"(min_db={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label}"
+            f" | Voice reply: {'on' if speaker_obj.enabled else 'off'}"
+        )
+        print(
+            "- Speak naturally: 'open chrome', 'set brightness 50%', 'set volume 60%', "
+            "'click submit', 'message rahul hi', 'mute voice'"
+        )
+        print("- Say 'stop listening' or 'exit voice', or press Esc twice to quit.")
+    idle_txt, idle_col = _idle_status()
+    overlay.show_status(idle_txt, idle_col)
 
     stream = audio_source if audio_source is not None else mic_chunks(rate=16000)
     discard_audio = False
@@ -350,35 +483,86 @@ async def _run_voice(
         finally:
             await chunk_q.put(("eof", None))
 
+    def _enter_standby_state() -> None:
+        nonlocal active
+        _stop_active_monitor()
+        active = False
+        _reset_killswitch()
+        overlay.show_status("Standby: Aero, Himanshu here", "#64748b")
+
+    def _drain_into_flags() -> None:
+        nonlocal stream_eof, stream_err
+        eof, err = _drain_chunk_queue(chunk_q)
+        if eof:
+            stream_eof = True
+        if err is not None and stream_err is None:
+            stream_err = err
+
     async def _handle_utterance(audio: bytes, rate: int) -> str:
-        nonlocal discard_audio, stream_eof, stream_err
+        nonlocal discard_audio, active
         dur_s = len(audio) / 2 / rate
         if dur_s < _MIN_AUDIO_S or not heard_speech(audio, rate):
-            print(f"[Mic] (ignored short/quiet audio: {dur_s:.2f}s)", flush=True)
+            if active:
+                print(f"[Mic] (ignored short/quiet audio: {dur_s:.2f}s)", flush=True)
             reset_vad(vad, baseline_noise_db=baseline_noise_db)
-            overlay.show_status("Listening...", "#38bdf8")
+            idle_txt, idle_col = _idle_status()
+            overlay.show_status(idle_txt, idle_col)
             return "noise"
 
         # Pause/discard incoming mic audio during Whisper STT and command execution.
         discard_audio = True
         rearm_listening = False
         try:
-            overlay.show_status("Transcribing...", "#a855f7")
+            if active:
+                overlay.show_status("Transcribing...", "#a855f7")
             try:
                 raw = await stt.transcribe(audio, rate)
             except Exception as exc:
                 print(f"[STT error] {exc}", flush=True)
                 overlay.show_status("Whisper server offline?", "#ef4444")
+                if standby and not active:
+                    await asyncio.sleep(0.5)
+                    rearm_listening = True
                 return "error"
 
             text = clean_transcript(raw)
             if is_noise_hallucination(text):
-                if raw and not raw.strip().startswith("["):
+                if active and raw and not raw.strip().startswith("["):
                     print(f"[Mic] (ignored noise/silence: {raw.strip()!r})", flush=True)
                 rearm_listening = True
                 return "noise"
 
+            woke, trailing = match_wake_phrase(text)
+            if standby and not active:
+                if not woke:
+                    print(f"[Standby] Ignored '{text}' (waiting for 'Aero, Himanshu here')", flush=True)
+                    rearm_listening = True
+                    return "standby_ignore"
+                active = True
+                _start_active_monitor()
+                print(f"\n[Wake] Activated by '{text}'!", flush=True)
+                overlay.show_status("Active — Listening...", "#22c55e")
+                if not trailing:
+                    await _say_reply("Yes Himanshu, listening.")
+                    rearm_listening = True
+                    return "wake"
+                text = trailing
+
+            if active and woke:
+                if not trailing:
+                    await _say_reply("Yes Himanshu, listening.")
+                    rearm_listening = True
+                    return "wake"
+                text = trailing
+
             print(f"\n[Heard] {text}", flush=True)
+            if standby and active and is_sleep_phrase(text):
+                _enter_standby_state()
+                print("[Standby] Returning to sleep — say 'Aero, Himanshu here' to wake.", flush=True)
+                await _say_reply("Going to sleep. Say Aero, Himanshu here to wake me.")
+                rearm_listening = True
+                return "sleep"
+
             if is_stop(text):
                 print("[Stop] Cancelled.", flush=True)
                 rearm_listening = True
@@ -388,6 +572,7 @@ async def _run_voice(
                 print(f"[Unclear] Heard '{text}' — please repeat in English/Hinglish", flush=True)
                 overlay.show_status("Unclear — repeat in English/Hinglish", "#f59e0b")
                 await _say_reply("Didn't catch that. Please repeat.")
+                rearm_listening = True
                 return "unclear"
 
             intents = await asyncio.to_thread(router.route_with_llm, text) if use_llm else router.route(text)
@@ -396,12 +581,14 @@ async def _run_voice(
                 overlay.show_status("Not understood — try open/play/ask", "#f59e0b")
                 if len(text.split()) >= 2:
                     await _say_reply(f"Didn't understand {text[:45]}")
+                rearm_listening = True
                 return "not_understood"
 
             if any(i.confirm for i in intents):
                 print(f"[Confirm required] Run '{text}' from Aero> prompt to confirm [y/N].", flush=True)
                 overlay.show_status("Confirm needed at Aero> prompt", "#f59e0b")
                 await _say_reply("Please confirm in the terminal.")
+                rearm_listening = True
                 return "confirm_blocked"
 
             overlay.show_status(f"Heard: {text[:30]}", "#38bdf8")
@@ -415,13 +602,25 @@ async def _run_voice(
                 elif res.action_taken == "tts_on":
                     speaker_obj.enabled = True
                     speaker_obj.start()
-            if any(r.action_taken == "exit_voice" for r in results) or ks.stopped:
+            if standby and active and any(r.action_taken == "sleep_voice" for r in results) and not ks.stopped:
+                _enter_standby_state()
+                await _say_reply("Going to sleep. Say Aero, Himanshu here to wake me.")
+                rearm_listening = True
+                return "sleep"
+            if any(r.action_taken in {"exit_voice", "sleep_voice"} for r in results) or ks.stopped:
+                if standby and ks.stopped and ks.reason != "Ctrl+C":
+                    _enter_standby_state()
+                    print("\n[Safety] Stopped active mode — back in Standby.", flush=True)
+                    await _say_reply("Stopped. Standing by.")
+                    rearm_listening = True
+                    return "sleep"
                 if not ks.stopped:
                     await _say_reply("Voice paused.")
                 return "exit"
             if results:
                 meaningful = [r for r in results if r.action_taken != "wait_ms"]
                 chosen = (meaningful[-1] if meaningful else results[-1])
+                router.remember(text, chosen.message)
                 if chosen.action_taken != "tts_off":
                     await _say_reply(chosen.message)
             rearm_listening = True
@@ -429,22 +628,36 @@ async def _run_voice(
         finally:
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            eof, err = _drain_chunk_queue(chunk_q)
-            if eof:
-                stream_eof = True
-            if err is not None and stream_err is None:
-                stream_err = err
+            _drain_into_flags()
             reset_vad(vad, baseline_noise_db=baseline_noise_db)
             discard_audio = False
             if rearm_listening and not ks.stopped:
-                overlay.show_status("Listening...", "#38bdf8")
+                idle_txt, idle_col = _idle_status()
+                overlay.show_status(idle_txt, idle_col)
 
     pump_task = asyncio.create_task(_pump_audio(), name="aero-mic-pump")
     try:
         exit_requested = False
-        while not ks.stopped and not stream_eof and not exit_requested:
+        while not stream_eof and not exit_requested:
+            if ks.stopped:
+                if standby and ks.reason != "Ctrl+C":
+                    _enter_standby_state()
+                    _drain_into_flags()
+                    reset_vad(vad, baseline_noise_db=baseline_noise_db)
+                    print("\n[Safety] Stopped active mode — back in Standby.", flush=True)
+                else:
+                    break
             kind, payload = await chunk_q.get()
             if kind == "kill":
+                if standby and ks.reason != "Ctrl+C":
+                    _enter_standby_state()
+                    discard_audio = True
+                    _drain_into_flags()
+                    reset_vad(vad, baseline_noise_db=baseline_noise_db)
+                    discard_audio = False
+                    print("\n[Safety] Stopped active mode — back in Standby.", flush=True)
+                    await _say_reply("Stopped. Standing by.")
+                    continue
                 break
             if kind == "reminder":
                 discard_audio = True
@@ -457,7 +670,8 @@ async def _run_voice(
                     reset_vad(vad, baseline_noise_db=baseline_noise_db)
                     discard_audio = False
                     if not ks.stopped:
-                        overlay.show_status("Listening...", "#38bdf8")
+                        idle_txt, idle_col = _idle_status()
+                        overlay.show_status(idle_txt, idle_col)
                 continue
             if kind == "eof":
                 for ev in vad.flush():
@@ -472,13 +686,14 @@ async def _run_voice(
             pcm, rate = payload
             last_rate = rate
             if ks.stopped:
-                break
+                continue
 
             for ev in vad.feed(pcm, emit_speech=False):
                 if ev.kind == "start":
                     baseline_noise_db = vad.noise_db
-                    print("[Mic] Hearing...", flush=True)
-                    overlay.show_status("Hearing speech...", "#f59e0b")
+                    if active:
+                        print("[Mic] Hearing...", flush=True)
+                        overlay.show_status("Hearing speech...", "#f59e0b")
                 elif ev.kind == "end":
                     status = await _handle_utterance(ev.pcm, rate)
                     if status == "exit":
@@ -486,7 +701,7 @@ async def _run_voice(
                         break
                     if stream_err is not None:
                         raise stream_err
-                    if stream_eof or ks.stopped:
+                    if stream_eof:
                         break
         if ks.stopped:
             reason = "Esc x2" if ks.reason == "Esc pressed twice" else (ks.reason or "stopped")
@@ -509,7 +724,7 @@ async def _run_voice(
                 await stream.aclose()
             except Exception:
                 pass
-        monitor.stop()
+        _stop_active_monitor()
         if sched_obj is not None:
             if own_sched:
                 sched_obj.clear_timers()
@@ -535,12 +750,13 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
             repl_speaker.say_sync(f"Reminder: {msg}", clean=False)
 
     repl_scheduler = ScheduleManager(on_reminder=_on_repl_reminder)
-    print("\nAero Hybrid Local Agent Ready (100% Free & Offline).")
-    print("- voice        : Continuous mic mode (Whisper + Fast Windows Router + Status Pill)")
-    print("- mic          : Test active microphone level")
-    print("- contacts     : List saved contacts (or 'add contact <name> <phone>')")
-    print("- <task>       : Run directly (e.g. open spotify, set brightness 50%, remind me in 1 minute stretch)")
-    print("- dry <task>   : Preview parsed plan only (no actions)")
+    print(f"\nAero Hybrid Agent Ready ({router.brain.status_summary()}).")
+    print("- standby      : Wake-word Standby mode (say 'Aero, Himanshu here' to activate)")
+    print("- voice        : Continuous mic mode immediately (Whisper + Multi-Brain Router)")
+    print("- mic / contacts: Check mic level or list saved WhatsApp contacts")
+    print("- AI brains    : 'which ai', 'use gemini|openrouter|ollama|auto', 'set key openrouter <KEY>'")
+    print("- Smart tasks  : 'read screen', 'explain this error', 'summarize clipboard', 'open latest download', '18% of 2450'")
+    print("- <task> / dry : Run task (e.g. open spotify, snap left, fix grammar) or 'dry <task>'")
     print("- Safety       : Esc twice stops actions. Shutdown/Close window ask [y/N]. Type exit to quit.\n")
 
     try:
@@ -555,19 +771,35 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
             low = line.lower()
             if low in {"exit", "quit"}:
                 return 0
-            if low == "voice":
+            if low in {"standby", "wake"}:
                 await _run_voice(
                     use_overlay=use_overlay,
+                    standby=True,
                     router=router,
                     use_tts=use_tts,
                     overlay=repl_overlay,
                     scheduler=repl_scheduler,
                 )
                 repl_scheduler.on_reminder = _on_repl_reminder
-                repl_overlay.show_status("Aero Companion Ready", "#38bdf8")
+                repl_overlay.show_status("Aero Ready", "#38bdf8")
+                continue
+            if low == "voice":
+                await _run_voice(
+                    use_overlay=use_overlay,
+                    standby=False,
+                    router=router,
+                    use_tts=use_tts,
+                    overlay=repl_overlay,
+                    scheduler=repl_scheduler,
+                )
+                repl_scheduler.on_reminder = _on_repl_reminder
+                repl_overlay.show_status("Aero Ready", "#38bdf8")
                 continue
             if low == "mic":
                 await asyncio.to_thread(_run_mic_check)
+                continue
+            if low in {"ai", "brain"}:
+                print(f"  {router.brain.status_summary()}")
                 continue
             if low == "contacts":
                 from .app_index import ContactStore
@@ -608,7 +840,11 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aero Local Windows Voice Agent")
-    parser.add_argument("--voice", action="store_true", help="Run continuous microphone voice loop")
+    parser.add_argument("--standby", action="store_true", help="Listen in Standby until 'Aero, Himanshu here'")
+    parser.add_argument("--startup", action="store_true", help="Launched from Windows Startup (exit quietly if already active)")
+    parser.add_argument("--install-startup", action="store_true", help="Add minimized Aero Standby shortcut to Windows Startup")
+    parser.add_argument("--remove-startup", action="store_true", help="Remove Aero Standby shortcut from Windows Startup")
+    parser.add_argument("--voice", action="store_true", help="Run continuous microphone voice loop immediately")
     parser.add_argument("--repl", action="store_true", help="Run interactive Aero> terminal loop")
     parser.add_argument("--text", help="Run a single text command")
     parser.add_argument("--dry-run", action="store_true", help="Preview parsed plan without executing")
@@ -630,8 +866,36 @@ def main(argv: list[str] | None = None) -> int:
             from .mcp_server import main as mcp_main
 
             return mcp_main()
+        if args.install_startup:
+            ok, msg = install_startup_shortcut()
+            print(msg)
+            return 0 if ok else 1
+        if args.remove_startup:
+            ok, msg = remove_startup_shortcut()
+            print(msg)
+            return 0 if ok else 1
+        if args.standby:
+            mutex_h = acquire_voice_mutex()
+            if mutex_h is None:
+                if args.startup:
+                    print("[Aero] Standby already running in background; skipping duplicate startup.")
+                    return 0
+                print("\n[Aero] Standby listener is already running (say 'Aero, Himanshu here' anytime).")
+                print("[Aero] Opening interactive Aero> text prompt in this window...")
+                return asyncio.run(_run_repl(use_overlay=False, use_tts=False))
+            try:
+                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=True))
+            finally:
+                release_voice_mutex(mutex_h)
         if args.voice:
-            return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts))
+            mutex_h = acquire_voice_mutex()
+            if mutex_h is None:
+                print("[Aero] Another Aero voice/standby listener is already active.")
+                return 1
+            try:
+                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False))
+            finally:
+                release_voice_mutex(mutex_h)
         if args.repl:
             return asyncio.run(_run_repl(use_overlay=use_overlay, use_tts=use_tts))
         if args.text:

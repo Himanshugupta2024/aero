@@ -62,6 +62,7 @@ def score_label_match(query: str, candidate: str) -> float:
     if c == q_core:
         return 0.94
     ratio = min(1.0, len(q_core) / max(1, len(c)))
+    too_long = len(c) > max(72, len(q_core) * 6)
     for q in (q_raw, q_core):
         if not q:
             continue
@@ -69,7 +70,11 @@ def score_label_match(query: str, candidate: str) -> float:
             # Avoid accidental 1-2 char substring hits on unrelated UI words.
             continue
         if c.startswith(q + " ") or c.endswith(" " + q):
+            if too_long and not c.startswith(q + " "):
+                continue
             return 0.86 + 0.04 * ratio
+        if too_long:
+            continue
         if re.search(rf"\b{re.escape(q)}\b", c):
             return 0.80 + 0.04 * ratio
         if len(q) >= 4 and q in c:
@@ -203,7 +208,8 @@ while ($true) {
                     $cx = [int]($r.X + $r.Width / 2)
                     $cy = [int]($r.Y + $r.Height / 2)
                     $cleanName = $c.Name -replace "[\r\n\t|]+", " "
-                    Write-Output ("$ri|$i|$cx|$cy|" + [int]$r.Width + "|" + [int]$r.Height + "|" + $cleanName)
+                    $ct = ($c.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                    Write-Output ("$ri|$i|$cx|$cy|" + [int]$r.Width + "|" + [int]$r.Height + "|$ct|$cleanName")
                 }
             }
         } elseif ($req.op -eq "uia_act") {
@@ -343,11 +349,16 @@ class _PsBridge:
 _PS_BRIDGE = _PsBridge()
 
 
-def _best_uia_candidate(query: str, lines: list[str]) -> tuple[float, int, int, int, str, int, int] | None:
+_INVOKE_TYPES = frozenset({"Button", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "SplitButton", "ListItem"})
+_VALUE_TYPES = frozenset({"Edit", "ComboBox", "Document"})
+
+
+def _best_uia_candidate(query: str, lines: list[str], *, prefer_action: str = "invoke") -> tuple[float, int, int, int, str, int, int] | None:
     best: tuple[float, int, int, int, str, int, int] | None = None
+    preferred = _VALUE_TYPES if prefer_action == "value" else _INVOKE_TYPES
     for line in lines:
-        parts = line.split("|", 6)
-        if len(parts) != 7:
+        parts = line.split("|", 7)
+        if len(parts) != 8:
             continue
         try:
             ri, idx, cx, cy, w, h = (
@@ -360,10 +371,13 @@ def _best_uia_candidate(query: str, lines: list[str]) -> tuple[float, int, int, 
             )
         except ValueError:
             continue
-        name = parts[6].strip()
+        ct = parts[6].strip()
+        name = parts[7].strip()
         sc = score_label_match(query, name)
         if sc <= 0.0:
             continue
+        if ct in preferred:
+            sc += 0.05
         area = max(1, w * h)
         cand = (sc, -area, cx, cy, name, ri, idx)
         if best is None or cand > best:
@@ -395,7 +409,7 @@ def uia_act(
     if not fg:
         return None
     lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
-    best = _best_uia_candidate(query, lines)
+    best = _best_uia_candidate(query, lines, prefer_action=action)
     if best is None:
         return None
     _, _, cx, cy, name, ri, idx = best
@@ -438,13 +452,13 @@ def mean_abs_diff(img_a, img_b) -> float:
     return float(ImageStat.Stat(diff).mean[0])
 
 
-def find_via_ocr(query: str, *, timeout_s: float = 4.5) -> tuple[int, int, str] | None:
-    """Capture screen via mss and match on-screen words via warm WinRT Windows.Media.Ocr."""
+def _ocr_screen_boxes(*, timeout_s: float = 4.5) -> list[ScreenBox]:
+    """Capture screen via mss and extract OCR word boxes via warm WinRT OCR."""
     try:
         import mss
         from PIL import Image
     except Exception:
-        return None
+        return []
 
     fd, tmp_path = tempfile.mkstemp(prefix="ff_ocr_", suffix=".png")
     os.close(fd)
@@ -460,7 +474,7 @@ def find_via_ocr(query: str, *, timeout_s: float = 4.5) -> tuple[int, int, str] 
 
         lines = _PS_BRIDGE.request({"op": "ocr", "path": tmp_path}, timeout_s=timeout_s)
     except Exception:
-        return None
+        return []
     finally:
         try:
             os.remove(tmp_path)
@@ -479,11 +493,106 @@ def find_via_ocr(query: str, *, timeout_s: float = 4.5) -> tuple[int, int, str] 
         txt = parts[5].strip()
         if txt and w > 0 and h > 0:
             boxes.append(ScreenBox(text=txt, x=off_x + x, y=off_y + y, w=w, h=h, line_id=li))
+    return boxes
 
+
+def find_via_ocr(query: str, *, timeout_s: float = 4.5) -> tuple[int, int, str] | None:
+    """Capture screen via mss and match on-screen words via warm WinRT Windows.Media.Ocr."""
+    boxes = _ocr_screen_boxes(timeout_s=timeout_s)
+    if not boxes:
+        return None
     matched = match_ocr_words(query, boxes)
     if matched is None:
         return None
     return matched[0], matched[1], f"ocr:{matched[2]}"
+
+
+def get_foreground_title() -> str:
+    """Return active foreground window title cleanly (excluding Aero overlays)."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        title = buf.value.strip()
+        return "" if title in {"AeroOverlay", "AeroPointer"} else title
+    except Exception:
+        return ""
+
+
+def get_screen_context(*, max_labels: int = 14, timeout_s: float = 1.2) -> tuple[str, list[str]]:
+    """Return (foreground_title, concise_uia_labels) using 0-VRAM UIA discovery."""
+    fg_title = get_foreground_title()
+    try:
+        fg = int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        fg = 0
+    if not fg:
+        return fg_title, []
+    lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
+    interactive = _INVOKE_TYPES | _VALUE_TYPES
+    seen: set[str] = set()
+    labels: list[str] = []
+    # Pass 1: interactive controls first; Pass 2: other short visible labels
+    for only_interactive in (True, False):
+        for line in lines:
+            parts = line.split("|", 7)
+            if len(parts) != 8:
+                continue
+            ct = parts[6].strip()
+            name = _WS_RE.sub(" ", parts[7]).strip()
+            if not name or len(name) > 48:
+                continue
+            if only_interactive and ct not in interactive:
+                continue
+            low = name.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            labels.append(f"{name} ({ct})")
+            if len(labels) >= max_labels:
+                return fg_title, labels
+    return fg_title, labels
+
+
+def capture_screen_png(*, max_width: int = 1024) -> bytes | None:
+    """Capture downscaled PNG bytes of the primary screen for optional multimodal vision QA."""
+    import io
+
+    try:
+        import mss
+        from PIL import Image
+    except Exception:
+        return None
+    mss_cls = getattr(mss, "MSS", mss.mss)
+    with mss_cls() as sct:
+        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        raw = sct.grab(mon)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        if img.width > max_width and max_width > 0:
+            nh = max(1, int(img.height * (max_width / img.width)))
+            img = img.resize((max_width, nh))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+def read_screen_text(*, max_chars: int = 3200, timeout_s: float = 4.5) -> tuple[str, str]:
+    """Read visible on-screen text lines via WinRT OCR (0 VRAM) plus foreground window title."""
+    fg_title = get_foreground_title()
+    boxes = _ocr_screen_boxes(timeout_s=timeout_s)
+    if not boxes:
+        return fg_title, ""
+    by_line: dict[int, list[str]] = {}
+    for b in sorted(boxes, key=lambda item: (item.line_id, item.x)):
+        by_line.setdefault(b.line_id, []).append(b.text)
+    lines = [" ".join(words) for _, words in sorted(by_line.items()) if words]
+    joined = "\n".join(lines).strip()
+    if len(joined) > max_chars:
+        joined = joined[:max_chars].rstrip() + "..."
+    return fg_title, joined
 
 
 def find_target_xy(

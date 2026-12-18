@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import operator
 import re
 import unicodedata
 import urllib.request
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote_plus
 
 from freefall.act.keys import parse_combo
 
 from .app_index import AppIndex
+from .brain import AeroBrain
 from .models import Intent
+from .screen_find import get_screen_context
 
 _POLITE_PREFIX = re.compile(
     r"^(?:please\s+|(?:hey|hi|hello)\s+aero[,\s]+|aero[,\s]+|jarvis[,\s]+|"
@@ -140,6 +145,19 @@ _HINDI_WORD_MAP: dict[str, str] = {
     "बोलना": "bolna",
     "शुरू": "shuru",
     "सुनना": "sunna",
+    "एयरो": "aero",
+    "हिमांशु": "himanshu",
+    "लेटेस्ट": "latest",
+    "डाउनलोड": "download",
+    "स्क्रीनशॉट": "screenshot",
+    "समझाओ": "samjhao",
+    "पढ़ो": "padho",
+    "क्लिपबोर्ड": "clipboard",
+    "रिप्लाई": "reply",
+    "क्या": "kya",
+    "लिखा": "likha",
+    "है": "hai",
+    "कितना": "kitna",
 }
 
 
@@ -319,6 +337,27 @@ _EXIT_VOICE_RE = re.compile(
     re.I,
 )
 
+_SLEEP_VOICE_RE = re.compile(
+    r"^(?:(?:go\s+(?:back\s+)?to\s+|goto\s+)?sleep(?:\s+(?:aero|voice|mode|now))?|"
+    r"sleep\s+(?:aero|voice|mode|now)|"
+    r"(?:go\s+(?:to\s+)?|enter\s+)?stand\s*by(?:\s+mode)?|"
+    r"so\s+jao|sleep\s+karo|standby\s+karo|"
+    r"stop\s+listening|(?:voice|listening|sunna)\s+(?:band\s+karo|band\s+kar\s+do|rok\s+do))$",
+    re.I,
+)
+
+_WAKE_PHRASE_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|hello|ok|okay|please)[,\s]+)*"
+    r"(?:aero|arrow|airo|ero|eros|error|hero|euro|hi\s*ro)[,\s.!?;:-]+"
+    r"(?:i\s+am\s+|i['’]?m\s+|this\s+is\s+)?"
+    r"(?:himanshu|himanshoo|hemanshu|himansu|himanshus|himanshoe|himan\s*sh(?:u|oo|oe)|"
+    r"hi\s+manshu|he\s+manshu|hey\s+manshu|"
+    r"(?:him|he|hi|hey)\s+(?:on|an|and|man)\s+sh(?:u|oo|oe))[,\s.!?;:-]+"
+    r"(?:is\s+)?(?:here|hear|speaking|online|ready|back|present)\b"
+    r"(?:[,\s.!?;:-]*(?:please|now)\b)?[,\s.!?;:-]*(.*)$",
+    re.I,
+)
+
 _VISION_COMMAND_RE = re.compile(
     r"^(?:"
     r"vision(?:\s+task)?[:,\s]+\S|"
@@ -326,8 +365,6 @@ _VISION_COMMAND_RE = re.compile(
     r"drag\s+\S|"
     r"hover\s+\S|"
     r"look\s+at\s+\S|"
-    r"read\s+(?:(?:the|my)\s+)?screen\b|"
-    r"what(?:'s|\s+is)\s+on\s+(?:(?:the|my)\s+)?screen\b|"
     r"find\s+.+?\s+on\s+(?:(?:the|my)\s+)?screen\b"
     r")",
     re.I,
@@ -364,6 +401,9 @@ _HOTKEY_MAP: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"^(?:task\s+view|show\s+all\s+windows|all\s+windows)$", re.I), "cmd+tab", False),
     (re.compile(r"^(?:minimize|minimise)(?:\s+(?:this\s+|the\s+)?window)?$", re.I), "cmd+down", False),
     (re.compile(r"^(?:maximize|maximise)(?:\s+(?:this\s+|the\s+)?window)?$", re.I), "cmd+up", False),
+    (re.compile(r"^snap(?:\s+(?:this\s+|the\s+)?window)?\s+(?:to\s+)?(?:the\s+)?left$", re.I), "cmd+left", False),
+    (re.compile(r"^snap(?:\s+(?:this\s+|the\s+)?window)?\s+(?:to\s+)?(?:the\s+)?right$", re.I), "cmd+right", False),
+    (re.compile(r"^(?:create|make|new)\s+(?:a\s+)?folder$", re.I), "control+shift+n", False),
     (re.compile(r"^(?:show\s+desktop|minimize\s+all)$", re.I), "cmd+d", False),
     (re.compile(r"^(?:(?:take\s+(?:a\s+)?|grab\s+(?:a\s+)?)?(?:screenshot|screen\s+shot|capture(?:\s+(?:this|screen|desktop))?)|snip(?:\s+screen)?|ss)$", re.I), "cmd+shift+s", False),
     (re.compile(r"^(?:emoji|emoji\s+panel|open\s+emoji)$", re.I), "cmd+.", False),
@@ -377,9 +417,26 @@ _SAFE_LLM_HOTKEYS = frozenset(
         "control+c", "control+v", "control+x", "control+z", "control+y",
         "control+s", "control+f", "control+l", "control+a",
         "control+tab", "control+shift+tab", "option+tab", "option+left", "option+right",
-        "cmd+d", "cmd+down", "cmd+up", "cmd+shift+s", "cmd", "f11", "return", "escape",
+        "cmd+d", "cmd+down", "cmd+up", "cmd+left", "cmd+right", "cmd+shift+s", "cmd", "control+shift+n", "f11", "return", "escape",
     }
 )
+
+
+def match_wake_phrase(text: str) -> tuple[bool, str]:
+    """Match 'Aero, Himanshu here' wake phrase and return (matched, trailing_command)."""
+    s = hindi_to_hinglish(text or "")
+    s = " ".join(s.replace("’", "'").split())
+    m = _WAKE_PHRASE_RE.match(s)
+    if not m:
+        return False, ""
+    trailing = (m.group(1) or "").strip(" .,!?;:-")
+    return True, trailing
+
+
+def is_sleep_phrase(text: str) -> bool:
+    """Return True when transcript instructs Active voice mode to return to Standby."""
+    s = normalize_spoken(text)
+    return bool(s and _SLEEP_VOICE_RE.match(s))
 
 
 def normalize_spoken(text: str) -> str:
@@ -446,18 +503,264 @@ def is_unclear_transcript(text: str) -> bool:
     return False
 
 
-class IntentRouter:
-    """Routes voice/text commands into deterministic OS actions or Aero vision fallback."""
+_SAFE_AST_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
 
-    def __init__(self, app_index: AppIndex | None = None) -> None:
+
+def _eval_ast_node(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _eval_ast_node(node.operand)
+        return val if isinstance(node.op, ast.UAdd) else -val
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_AST_OPS:
+        left = _eval_ast_node(node.left)
+        right = _eval_ast_node(node.right)
+        if isinstance(node.op, ast.Pow) and (abs(right) > 100 or abs(left) > 1e6):
+            raise ValueError("exponent too large")
+        return float(_SAFE_AST_OPS[type(node.op)](left, right))
+    raise ValueError("unsupported expression")
+
+
+def _format_number(val: float) -> str:
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return f"{val:.4f}".rstrip("0").rstrip(".")
+
+
+def _eval_quick_math(text: str) -> str | None:
+    """Safely evaluate basic arithmetic and percentage queries without eval()."""
+    s = (text or "").strip()
+    if not s or len(s) > 120:
+        return None
+    s = re.sub(r"^(?:what(?:'s|\s+is)|whats|calculate|compute|solve|find|how\s+much\s+is)\s+", "", s, flags=re.I)
+    s = re.sub(r"\s+(?:kitna\s+(?:hai|hota\s+hai|hoga)|kya\s+hoga)[?!.]*$", "", s, flags=re.I).strip(" ?!.")
+
+    m_hin_pct = re.match(r"^(\d+(?:\.\d+)?)\s+(?:ka|ke|of)\s+(\d+(?:\.\d+)?)\s*(?:%|percent|pct)$", s, re.I)
+    if m_hin_pct:
+        base, pct = float(m_hin_pct.group(1)), float(m_hin_pct.group(2))
+        return f"{_format_number(pct)}% of {_format_number(base)} is {_format_number(base * pct / 100.0)}"
+
+    m_pct = re.match(r"^(\d+(?:\.\d+)?)\s*(?:%|percent|pct)\s+of\s+(\d+(?:\.\d+)?)$", s, re.I)
+    if m_pct:
+        pct, base = float(m_pct.group(1)), float(m_pct.group(2))
+        return f"{_format_number(pct)}% of {_format_number(base)} is {_format_number(base * pct / 100.0)}"
+
+    expr = s.replace("×", "*").replace("÷", "/").replace(",", "")
+    expr = re.sub(r"\bplus\b", "+", expr, flags=re.I)
+    expr = re.sub(r"\bminus\b", "-", expr, flags=re.I)
+    expr = re.sub(r"\b(?:times|multiplied\s+by|into)\b", "*", expr, flags=re.I)
+    expr = re.sub(r"\bdivided\s+by\b", "/", expr, flags=re.I)
+    if not re.match(r"^[\d\s.+\-*/()%]+$", expr) or not re.search(r"[+\-*/%]", expr):
+        return None
+    if re.search(r"\d\s+/\s+\d.*\d/\d", expr):
+        return None
+    try:
+        tree = ast.parse(expr, mode="eval")
+        res = _eval_ast_node(tree)
+    except Exception:
+        return None
+    return _format_number(res)
+
+
+def _match_brain_config(text: str) -> Intent | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    m_key = re.match(
+        r"^(?:(?:set|save|add)\s+(?:key\s+)?(gemini|openrouter|openai)\s+(?:key\s+)?|"
+        r"(?:set|save|add)\s+(?:api\s+)?key\s+(?:for\s+)?(gemini|openrouter|openai)\s+)(\S+)$",
+        s,
+        re.I,
+    )
+    if m_key:
+        prov = (m_key.group(1) or m_key.group(2)).lower()
+        key_val = m_key.group(3).strip()
+        return Intent(
+            "brain_config",
+            target="set_key",
+            args={"provider": prov, "key": key_val},
+            raw_text=f"set key {prov} ***",
+        )
+
+    low = normalize_spoken(s).lower()
+    if low in {"which ai", "which brain", "active brain", "brain status", "ai status", "model status"}:
+        return Intent("brain_config", target="status", raw_text=s)
+
+    m_use = re.match(
+        r"^(?:use|switch(?:\s+ai|\s+brain)?\s+to|connect(?:\s+to)?)\s+"
+        r"(auto|gemini|openrouter|ollama|local(?:\s+ollama)?|offline)"
+        r"(?:\s+(?:model\s+)?([a-z0-9._:/-]+))?$",
+        low,
+        re.I,
+    )
+    if m_use:
+        raw_mode = m_use.group(1).lower()
+        mode = "ollama" if raw_mode.startswith(("local", "offline")) else raw_mode
+        model = (m_use.group(2) or "").strip()
+        if model in {"ai", "brain", "mode", "model"}:
+            model = ""
+        return Intent(
+            "brain_config",
+            target="mode",
+            args={"mode": mode, "model": model},
+            raw_text=s,
+        )
+    return None
+
+
+def _match_screen_qa(text: str) -> Intent | None:
+    s = (text or "").strip()
+    low = s.lower()
+    m_ask = re.match(r"^(?:ask\s+screen|screen\s+qa)[:,\s]+(.+)$", s, re.I)
+    if m_ask:
+        return Intent("screen_qa", target="question", args={"prompt": m_ask.group(1).strip()}, raw_text=s)
+
+    if re.match(
+        r"^(?:(?:please\s+)?(?:read|scan)\s+(?:(?:the|my)\s+)?screen|"
+        r"what(?:'s|\s+is)\s+on\s+(?:(?:the|my)\s+)?screen|"
+        r"screen\s+(?:par|pe)\s+kya\s+(?:likha\s+)?hai|screen\s+padho)$",
+        low,
+    ):
+        return Intent("screen_qa", target="read", args={"prompt": "Read and briefly summarize what is currently visible on the screen."}, raw_text=s)
+
+    if re.match(
+        r"^(?:(?:explain|fix|solve|debug)\s+(?:this|the)\s+(?:error|bug|issue|popup)|"
+        r"what(?:'s|\s+is)\s+(?:this|the)\s+error|why\s+did\s+this\s+fail|"
+        r"(?:ye|yeh)\s+error\s+(?:kya\s+hai|samjhao)|error\s+samjhao)$",
+        low,
+    ):
+        return Intent("screen_qa", target="explain", args={"prompt": f"{s}. Explain the root cause and how to fix it concisely."}, raw_text=s)
+
+    if re.match(
+        r"^(?:summarize|summarise|summary\s+of|explain)\s+(?:(?:this|the|my)\s+)?(?:screen|page|window|screen\s+content)$|"
+        r"^(?:screen|page)\s+(?:samjhao|summarize\s+karo)$",
+        low,
+    ):
+        return Intent("screen_qa", target="summarize", args={"prompt": "Summarize the main content shown on screen concisely."}, raw_text=s)
+    return None
+
+
+def _match_clipboard_ai(text: str) -> Intent | None:
+    s = (text or "").strip()
+    paste = bool(re.search(r"\b(?:and\s+)?paste(?:\s+it)?$", s, re.I))
+    core = re.sub(r"\s*,?\s*(?:and\s+)?paste(?:\s+it)?$", "", s, flags=re.I).strip()
+    low = core.lower()
+
+    if re.match(r"^(?:summarize|summarise)\s+(?:my\s+|the\s+)?clipboard$|^clipboard\s+(?:summary|summarize\s+karo)$", low):
+        return Intent("clipboard_ai", target="summarize", args={"paste": paste}, raw_text=s)
+
+    if re.match(r"^(?:fix|correct|improve|proofread)\s+(?:my\s+|the\s+)?(?:clipboard\s+)?(?:grammar|spelling|writing|text)(?:\s+in\s+clipboard)?$|^grammar\s+(?:fix|sahi)\s+karo$", low):
+        return Intent("clipboard_ai", target="grammar", args={"paste": paste}, raw_text=s)
+
+    m_tr = re.match(
+        r"^translate\s+(?:my\s+|the\s+)?clipboard(?:\s+(?:to|into|in)\s+([a-z]+))?$",
+        low,
+    ) or re.match(r"^(hindi|english|hinglish)\s+(?:me|mein)\s+translate\s+karo$", low)
+    if m_tr:
+        lang = (m_tr.group(1) or "hindi").strip().lower()
+        return Intent("clipboard_ai", target="translate", args={"lang": lang, "paste": paste}, raw_text=s)
+
+    if re.match(
+        r"^(?:draft\s+(?:a\s+)?reply|write\s+(?:a\s+)?reply|reply\s+to\s+(?:this|clipboard))(?:\s+message)?$|"
+        r"^(?:iska|clipboard\s+ka)\s+reply\s+(?:likho|banao)$",
+        low,
+    ):
+        return Intent("clipboard_ai", target="reply", args={"paste": paste}, raw_text=s)
+    return None
+
+
+def _match_find_file(text: str) -> Intent | None:
+    s = (text or "").strip()
+    m = re.match(
+        r"^(?:open|show|find|launch|kholo)\s+(?:my\s+)?(?:the\s+)?(latest|last|newest|recent)\s+(screenshot|screenshots|download|downloads|file|pdf|resume|image|photo)$",
+        s,
+        re.I,
+    )
+    if not m:
+        m_hin = re.match(r"^(latest|last|newest|recent)\s+(screenshot|download|pdf|resume|file)\s+(?:kholo|open\s+karo)$", s, re.I)
+        if m_hin:
+            kind_tok = m_hin.group(2).lower()
+            folder = "screenshots" if "screenshot" in kind_tok else ("downloads" if "download" in kind_tok else "all")
+            ext = "pdf" if kind_tok in {"pdf", "resume"} else ""
+            kw = "resume" if kind_tok == "resume" else ""
+            return Intent("find_file", target=kind_tok, args={"folder": folder, "ext": ext, "keywords": kw}, raw_text=s)
+    else:
+        kind_tok = m.group(2).lower().rstrip("s")
+        folder = "screenshots" if kind_tok == "screenshot" else ("downloads" if kind_tok == "download" else "all")
+        ext = "pdf" if kind_tok in {"pdf", "resume"} else ("image" if kind_tok in {"image", "photo"} else "")
+        kw = "resume" if kind_tok == "resume" else ""
+        return Intent("find_file", target=kind_tok, args={"folder": folder, "ext": ext, "keywords": kw}, raw_text=s)
+
+    m_kw = re.match(
+        r"^(?:open|find)\s+(?:my\s+)?(?:(?:latest|last|recent)\s+)?(.+?)\s+(pdf|docx?|xlsx?|csv|pptx?|txt)\b(?:\s+file)?$",
+        s,
+        re.I,
+    )
+    if m_kw:
+        kw = m_kw.group(1).strip()
+        ext = m_kw.group(2).lower()
+        return Intent("find_file", target=f"{kw}.{ext}", args={"folder": "all", "ext": ext, "keywords": kw}, raw_text=s)
+    return None
+
+
+class IntentRouter:
+    """Routes voice/text commands into deterministic OS actions, multi-brain AI tools, or vision fallback."""
+
+    def __init__(self, app_index: AppIndex | None = None, brain: AeroBrain | None = None) -> None:
         self.app_index = app_index or AppIndex()
+        self.brain = brain or AeroBrain()
+        self._history: deque[tuple[str, str]] = deque(maxlen=3)
+
+    def remember(self, user_text: str, outcome: str) -> None:
+        u = " ".join((user_text or "").split())[:100]
+        o = " ".join((outcome or "").split())[:120]
+        if u and not u.lower().startswith(("set key ", "save key ")):
+            self._history.append((u, o))
+
+    def _build_llm_context(self) -> str:
+        parts: list[str] = []
+        try:
+            fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
+            if fg_title:
+                parts.append(f"Active window: {fg_title[:70]}")
+            if labels:
+                parts.append("Visible controls: " + ", ".join(labels[:10]))
+        except Exception:
+            pass
+        if self._history:
+            hist = " | ".join(f"{u} -> {o}" for u, o in self._history)
+            parts.append(f"Recent turns: {hist[:220]}")
+        return "\n".join(parts)
 
     def route(self, text: str) -> list[Intent]:
+        woke, trailing_cmd = match_wake_phrase(text)
+        if woke:
+            if not trailing_cmd:
+                return [Intent("control", target="wake_voice", raw_text="wake")]
+            text = trailing_cmd
+
+        brain_cfg = _match_brain_config(text)
+        if brain_cfg is not None:
+            return [brain_cfg]
+
         if is_unclear_transcript(text):
             return []
         cleaned = normalize_spoken(text)
         if not cleaned or is_unclear_transcript(cleaned):
             return []
+
+        if _SLEEP_VOICE_RE.match(cleaned) and cleaned.lower() not in {"stop listening"} and "band" not in cleaned.lower() and "rok" not in cleaned.lower():
+            return [Intent("control", target="sleep_voice", raw_text=cleaned)]
 
         if _EXIT_VOICE_RE.match(cleaned):
             return [Intent("control", target="exit_voice", raw_text=cleaned)]
@@ -527,36 +830,45 @@ class IntentRouter:
         return self._route_single(cleaned)
 
     def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
-        """Try fast deterministic routing first; fall back to bounded text-only Ollama JSON classification."""
+        """Try fast deterministic routing first; fall back to context-aware Gemini/OpenRouter/Ollama AI brain."""
         intents = self.route(text)
         if intents or is_unclear_transcript(text):
             return intents
         cleaned = normalize_spoken(text)
         if len(cleaned.split()) < 2:
             return []
-        picked = self._ollama_classify(cleaned, llm_url=llm_url, model=model)
+        ctx = self._build_llm_context()
+        system_msg = self._llm_system_prompt()
+        prompt = f"{ctx}\nUser request: {cleaned}" if ctx else cleaned
+        picked, _used = self.brain.ask_json(
+            prompt,
+            system=system_msg,
+            ollama_fn=lambda: self._ollama_classify(cleaned, llm_url=llm_url, model=model),
+        )
         if not picked:
             return []
         return self._resolve_llm_pick(picked, raw_text=cleaned)
 
-    def _ollama_classify(self, text: str, *, llm_url: str, model: str) -> dict | None:
-        system_msg = (
-            "The user may speak English, Hindi (Devanagari), or Hinglish (e.g. 'brightness badhao', 'awaz kam karo', 'rahul ko message bhejo'). "
+    def _llm_system_prompt(self) -> str:
+        return (
+            "You are Aero, a smart Windows desktop assistant. The user may speak English, Hindi (Devanagari), or Hinglish. "
             "Return EITHER ONE JSON object {\"tool\":...,\"arg\":...,\"extra\":...} OR multi-step {\"steps\":[{\"tool\":...,\"arg\":...,\"extra\":...}]} (max 4 steps). "
             "Allowed tools ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, system_info, answer, lock, none. "
-            "Use media_key with arg=play_pause|next|prev|stop. "
-            "Use volume with arg=up|down|mute or an integer string like '60'. "
-            "Use brightness with arg=up|down or an integer string like '50'. "
-            "Use scroll with arg=up|down. Use system_info with arg=time|date|battery. "
-            "Use hotkey with arg in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+shift+s,option+tab,f11}. "
-            "Use type_text with arg=literal_text. Use click_target with arg=button/text label on screen. "
-            "Use fill_field with arg=field_label and extra=text_to_enter. "
-            "Use send_message with arg=contact_name and extra=message_text. "
-            "For general questions or casual conversation, use answer with arg=concise 1-2 sentence reply. "
+            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, answer, lock, none. "
+            "Use screen_qa when user asks about text/errors/content visible on screen (arg=summarize|explain|read|question). "
+            "Use clipboard_ai when user asks to summarize/translate/fix grammar/draft reply for copied text (arg=summarize|grammar|translate|reply, extra=target language or 'paste'). "
+            "Use find_file to open latest downloads, screenshots, PDFs or named files (arg=keywords or 'latest download'|'latest screenshot', extra=extension). "
+            "Use media_key with arg=play_pause|next|prev|stop; volume/brightness with up|down|mute or integer 0-100; "
+            "scroll with up|down; system_info with time|date|battery; "
+            "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
+            "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; send_message with arg=contact and extra=text. "
+            "For general questions, advice, or short math/explanations, use answer with arg=concise 1-2 sentence reply. "
             "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
         )
+
+    def _ollama_classify(self, text: str, *, llm_url: str, model: str) -> dict | None:
+        system_msg = self._llm_system_prompt()
         body = json.dumps(
             {
                 "model": model,
@@ -651,6 +963,19 @@ class IntentRouter:
             return [Intent("answer", target=arg[:240], raw_text=raw_text)]
         if tool == "send_message" and arg and extra:
             return [Intent("send_message", target=arg, args={"text": extra, "channel": "whatsapp"}, raw_text=raw_text)]
+        if tool == "screen_qa":
+            prompt_q = arg or extra or raw_text
+            mode = arg.lower() if arg.lower() in {"summarize", "explain", "read"} else "question"
+            return [Intent("screen_qa", target=mode, args={"prompt": prompt_q}, raw_text=raw_text)]
+        if tool == "clipboard_ai":
+            task = arg.lower() if arg.lower() in {"summarize", "grammar", "translate", "reply"} else "summarize"
+            lang = extra.lower() if extra and extra.lower() != "paste" else "hindi"
+            return [Intent("clipboard_ai", target=task, args={"lang": lang, "paste": "paste" in extra.lower()}, raw_text=raw_text)]
+        if tool == "find_file" and (arg or extra):
+            low_a = arg.lower()
+            folder = "screenshots" if "screenshot" in low_a else ("downloads" if "download" in low_a else "all")
+            kw = "" if folder != "all" else arg
+            return [Intent("find_file", target=arg or extra, args={"folder": folder, "ext": extra.lower().lstrip("."), "keywords": kw}, raw_text=raw_text)]
         if tool == "lock":
             return [Intent("control", target="lock", raw_text=raw_text)]
         return []
@@ -672,6 +997,15 @@ class IntentRouter:
 
     def _route_single(self, text: str) -> list[Intent]:
         low = text.lower().strip()
+
+        for matcher in (_match_brain_config, _match_screen_qa, _match_clipboard_ai, _match_find_file):
+            hit = matcher(text)
+            if hit is not None:
+                return [hit]
+
+        math_ans = _eval_quick_math(text)
+        if math_ans is not None:
+            return [Intent("answer", target=math_ans, raw_text=text)]
 
         # Add contact: "add contact rahul 919876543210"
         m_contact = re.match(r"^(?:add|save)\s+contact\s+([a-z][a-z0-9 ]{0,24}?)\s+([+\d().\-\s@a-zA-Z0-9_]+)$", text, re.I)
@@ -778,7 +1112,16 @@ class IntentRouter:
             ]
         if low in {"list reminders", "show reminders", "my reminders", "list timers", "list schedules", "show schedules", "my schedules"}:
             return [Intent("schedule", target="list", raw_text=text)]
-        if low in {"clear reminders", "cancel reminders", "cancel all timers"}:
+        if low in {
+            "clear reminders",
+            "clear all reminders",
+            "cancel reminders",
+            "cancel all reminders",
+            "clear timers",
+            "clear all timers",
+            "cancel timers",
+            "cancel all timers",
+        }:
             return [Intent("schedule", target="clear_timers", raw_text=text)]
         m_del_sched = re.match(r"^(?:delete|remove|cancel)\s+schedule\s+(.+)$", text, re.I)
         if m_del_sched:
@@ -793,9 +1136,9 @@ class IntentRouter:
             return [Intent("wait_ms", args={"ms": max(100, min(15000, ms))}, raw_text=text)]
 
         # System info queries (time / date / battery — instant 0ms local read)
-        if re.match(r"^(?:what\s+time(?:\s+is\s+it)?|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+(?:the\s+)?time|current\s+time|time|kitna\s+baja(?:\s+hai)?|time\s+kya\s+hua(?:\s+hai)?)$", low):
+        if re.match(r"^(?:what\s+time(?:\s+is\s+it)?|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+(?:the\s+)?time|(?:check|show)\s+(?:the\s+)?(?:current\s+)?time|current\s+time|time|kitna\s+baja(?:\s+hai)?|time\s+kya\s+hua(?:\s+hai)?)$", low):
             return [Intent("system_info", target="time", raw_text=text)]
-        if re.match(r"^(?:what(?:'s|\s+is)\s+(?:today'?s\s+|the\s+)?date|today'?s\s+date|date\s+today|date|aaj\s+ki\s+(?:date|tarikh)(?:\s+kya\s+hai)?)$", low):
+        if re.match(r"^(?:what(?:'s|\s+is)\s+(?:today'?s\s+|the\s+)?date|(?:check|show)\s+(?:today'?s\s+|the\s+)?date|today'?s\s+date|date\s+today|date|aaj\s+ki\s+(?:date|tarikh)(?:\s+kya\s+hai)?)$", low):
             return [Intent("system_info", target="date", raw_text=text)]
         if re.match(r"^(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?battery(?:\s+(?:level|percent(?:age)?|status))?|(?:check|show)\s+battery(?:\s+(?:level|status))?|battery(?:\s+(?:level|status|percentage|kitni\s+hai))?)$", low):
             return [Intent("system_info", target="battery", raw_text=text)]

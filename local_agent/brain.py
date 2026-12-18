@@ -1,0 +1,508 @@
+"""Multi-brain AI provider manager for Aero: Auto fallback, OpenRouter, Gemini, and Local Ollama."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, MutableMapping
+
+DEFAULT_HOME_DIR = Path.home() / ".freefall"
+DEFAULT_ENV_PATH = DEFAULT_HOME_DIR / ".env"
+DEFAULT_CONFIG_PATH = DEFAULT_HOME_DIR / "brain.json"
+
+VALID_MODES = ("auto", "ollama", "gemini", "openrouter")
+KEY_MAP = {
+    "gemini": "GEMINI_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "GEMINI_API_KEY": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "OPENROUTER_API_KEY": "OPENROUTER_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "OPENAI_API_KEY": "OPENAI_API_KEY",
+}
+
+DEFAULT_CONFIG: dict[str, str] = {
+    "mode": "auto",
+    "cloud_first": "gemini",
+    "ollama_model": "qwen3.5:2b",
+    "gemini_model": "gemini-2.5-flash-lite",
+    "openrouter_model": "openrouter/free",
+    "ollama_url": "http://127.0.0.1:11434/api/chat",
+}
+
+_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+_SECRET_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z\-_]{18,}|sk-or-v1-[0-9A-Za-z\-_]{16,}|sk-[0-9A-Za-z\-_]{18,})"
+)
+
+
+@dataclass(slots=True)
+class BrainReply:
+    ok: bool
+    text: str
+    provider: str = ""
+    model: str = ""
+    error: str = ""
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines from a .env file."""
+    out: dict[str, str] = {}
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        out[key] = val
+    return out
+
+
+def load_dotenv(
+    env_path: Path = DEFAULT_ENV_PATH,
+    *,
+    environ: MutableMapping[str, str] | None = None,
+    override: bool = False,
+) -> dict[str, str]:
+    """Read entries from env_path and populate missing keys in environ."""
+    env = os.environ if environ is None else environ
+    if not env_path.exists():
+        return {}
+    try:
+        parsed = parse_dotenv(env_path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    for k, v in parsed.items():
+        if v and (override or not env.get(k)):
+            env[k] = v
+    return parsed
+
+
+def save_env_key(
+    provider_or_var: str,
+    value: str,
+    *,
+    env_path: Path = DEFAULT_ENV_PATH,
+    environ: MutableMapping[str, str] | None = None,
+) -> tuple[str, Path]:
+    """Persist an API key safely into ~/.freefall/.env and update environ."""
+    var_name = KEY_MAP.get((provider_or_var or "").strip(), "")
+    if not var_name:
+        var_name = KEY_MAP.get((provider_or_var or "").strip().lower(), "")
+    if not var_name:
+        raise ValueError(f"Unknown key provider '{provider_or_var}'. Use gemini or openrouter.")
+    clean_val = (value or "").strip().strip("'\"")
+    if not clean_val or any(ch.isspace() for ch in clean_val):
+        raise ValueError("API key cannot be empty or contain spaces.")
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k == var_name:
+                new_lines.append(f"{var_name}={clean_val}")
+                updated = True
+                continue
+        new_lines.append(line)
+    if not updated:
+        new_lines.append(f"{var_name}={clean_val}")
+
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    env = os.environ if environ is None else environ
+    env[var_name] = clean_val
+    return var_name, env_path
+
+
+def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
+    """Remove API keys or known token patterns from logs or spoken errors."""
+    out = text or ""
+    for secret in extra:
+        s = (secret or "").strip()
+        if len(s) >= 8:
+            out = out.replace(s, "***")
+    return _SECRET_RE.sub("***", out)
+
+
+def extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Parse a JSON dict from plain text or fenced markdown output."""
+    txt = (raw or "").strip()
+    if not txt:
+        return None
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
+        txt = re.sub(r"\s*```$", "", txt).strip()
+    try:
+        parsed = json.loads(txt)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(0))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _http_post_json(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    timeout_s: float = 12.0,
+    secrets: tuple[str, ...] = (),
+) -> tuple[int, dict[str, Any] | None, str]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            code = int(getattr(resp, "status", 200))
+        return code, json.loads(raw), ""
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:240]
+        except Exception:
+            pass
+        msg = scrub_secrets(f"HTTP {exc.code}: {err_body or exc.reason}", secrets)
+        return int(exc.code), None, msg
+    except Exception as exc:
+        return 0, None, scrub_secrets(str(exc), secrets)
+
+
+class AeroBrain:
+    """Unified multi-provider brain supporting Gemini, OpenRouter, and local Ollama."""
+
+    def __init__(
+        self,
+        *,
+        env_path: Path | None = None,
+        config_path: Path | None = None,
+        environ: MutableMapping[str, str] | None = None,
+        mode: str | None = None,
+    ) -> None:
+        self.env_path = env_path or DEFAULT_ENV_PATH
+        self.config_path = config_path or DEFAULT_CONFIG_PATH
+        self.environ: MutableMapping[str, str] = os.environ if environ is None else environ
+        self._fixed_mode = mode if mode in VALID_MODES else None
+        load_dotenv(self.env_path, environ=self.environ, override=False)
+
+    def load_config(self) -> dict[str, str]:
+        cfg = dict(DEFAULT_CONFIG)
+        if self.config_path.exists():
+            try:
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if k in cfg and isinstance(v, str) and v.strip():
+                            cfg[k] = v.strip()
+            except Exception:
+                pass
+        if cfg["mode"] not in VALID_MODES:
+            cfg["mode"] = "auto"
+        if self._fixed_mode is not None:
+            cfg["mode"] = self._fixed_mode
+        return cfg
+
+    def save_config(self, cfg: dict[str, str]) -> dict[str, str]:
+        clean = dict(DEFAULT_CONFIG)
+        for k, v in cfg.items():
+            if k in clean and isinstance(v, str) and v.strip():
+                clean[k] = v.strip()
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+        return clean
+
+    def set_mode(self, mode: str, *, model: str | None = None) -> dict[str, str]:
+        m = (mode or "").strip().lower()
+        if m not in VALID_MODES:
+            raise ValueError(f"Unsupported brain '{mode}'. Choose auto, gemini, openrouter, or ollama.")
+        cfg = self.load_config()
+        cfg["mode"] = m
+        if m in {"gemini", "openrouter"}:
+            cfg["cloud_first"] = m
+        if model and model.strip():
+            key = f"{m}_model" if m in {"ollama", "gemini", "openrouter"} else ""
+            if key:
+                cfg[key] = model.strip()
+        self._fixed_mode = None
+        return self.save_config(cfg)
+
+    def get_key(self, provider: str) -> str:
+        var = KEY_MAP.get((provider or "").strip().lower(), "")
+        if not var:
+            return ""
+        load_dotenv(self.env_path, environ=self.environ, override=False)
+        return (self.environ.get(var) or "").strip()
+
+    def _active_secrets(self) -> tuple[str, ...]:
+        return tuple(v for v in (self.get_key("gemini"), self.get_key("openrouter"), self.get_key("openai")) if v)
+
+    def provider_chain(self, *, allow_fallback: bool | None = None) -> list[str]:
+        cfg = self.load_config()
+        mode = cfg["mode"]
+        if mode == "ollama":
+            return ["ollama"]
+        if mode == "auto":
+            order = ["gemini", "openrouter"] if cfg.get("cloud_first") != "openrouter" else ["openrouter", "gemini"]
+            chain = [p for p in order if self.get_key(p)]
+            chain.append("ollama")
+            return chain
+        fb = (mode == "auto") if allow_fallback is None else allow_fallback
+        return [mode, "ollama"] if fb else [mode]
+
+    def status_summary(self) -> str:
+        cfg = self.load_config()
+        mode = cfg["mode"]
+        g_set = "SET" if self.get_key("gemini") else "missing"
+        o_set = "SET" if self.get_key("openrouter") else "missing"
+        if mode == "ollama":
+            head = f"Ollama {cfg['ollama_model']} (100% Free & Offline)"
+        elif mode == "gemini":
+            head = f"Gemini {cfg['gemini_model']}"
+        elif mode == "openrouter":
+            head = f"OpenRouter {cfg['openrouter_model']}"
+        else:
+            chain = self.provider_chain()
+            primary = chain[0]
+            if primary == "gemini":
+                head = f"Auto (Gemini {cfg['gemini_model']} -> Ollama {cfg['ollama_model']})"
+            elif primary == "openrouter":
+                head = f"Auto (OpenRouter {cfg['openrouter_model']} -> Ollama {cfg['ollama_model']})"
+            else:
+                head = f"Auto (Local Ollama {cfg['ollama_model']})"
+        return f"{head} | Keys: Gemini={g_set}, OpenRouter={o_set}"
+
+    def _call_gemini(
+        self,
+        prompt: str,
+        *,
+        cfg: dict[str, str],
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        max_tokens: int = 450,
+        timeout_s: float = 12.0,
+    ) -> BrainReply:
+        key = self.get_key("gemini")
+        model = cfg["gemini_model"].removeprefix("models/")
+        if not key:
+            return BrainReply(False, "", "gemini", model, "GEMINI_API_KEY not set")
+        parts: list[dict[str, Any]] = []
+        if image_png:
+            parts.append({"inline_data": {"mime_type": "image/png", "data": base64.b64encode(image_png).decode("ascii")}})
+        parts.append({"text": prompt})
+        gen: dict[str, Any] = {"maxOutputTokens": max_tokens, "temperature": 0.1 if json_mode else 0.2}
+        if "2." in model and "flash" in model:
+            gen["thinkingConfig"] = {"thinkingBudget": 0}
+        if json_mode:
+            gen["responseMimeType"] = "application/json"
+        payload: dict[str, Any] = {"contents": [{"role": "user", "parts": parts}], "generationConfig": gen}
+        if system.strip():
+            payload["systemInstruction"] = {"parts": [{"text": system.strip()}]}
+        url = f"{_GEMINI_BASE}/models/{model}:generateContent"
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        code, data, err = _http_post_json(url, headers, payload, timeout_s=timeout_s, secrets=self._active_secrets())
+        if err or not data:
+            return BrainReply(False, "", "gemini", model, err or f"HTTP {code}")
+        cands = data.get("candidates") or []
+        if not cands:
+            return BrainReply(False, "", "gemini", model, "Empty Gemini response")
+        res_parts = (cands[0].get("content") or {}).get("parts") or []
+        txt = "".join(str(p.get("text", "")) for p in res_parts if isinstance(p, dict)).strip()
+        if not txt:
+            return BrainReply(False, "", "gemini", model, "No text returned by Gemini")
+        return BrainReply(True, txt, "gemini", model)
+
+    def _call_openrouter(
+        self,
+        prompt: str,
+        *,
+        cfg: dict[str, str],
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        max_tokens: int = 450,
+        timeout_s: float = 14.0,
+    ) -> BrainReply:
+        key = self.get_key("openrouter")
+        model = cfg["openrouter_model"]
+        if not key:
+            return BrainReply(False, "", "openrouter", model, "OPENROUTER_API_KEY not set")
+        msgs: list[dict[str, Any]] = []
+        if system.strip():
+            msgs.append({"role": "system", "content": system.strip()})
+        if image_png:
+            b64 = base64.b64encode(image_png).decode("ascii")
+            content: Any = [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            ]
+        else:
+            content = prompt
+        msgs.append({"role": "user", "content": content})
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": msgs,
+            "max_tokens": max_tokens,
+            "temperature": 0.1 if json_mode else 0.2,
+        }
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/Himanshugupta2024/aero",
+            "X-Title": "Aero Windows Agent",
+        }
+        code, data, err = _http_post_json(
+            _OPENROUTER_URL, headers, payload, timeout_s=timeout_s, secrets=self._active_secrets()
+        )
+        if err or not data:
+            return BrainReply(False, "", "openrouter", model, err or f"HTTP {code}")
+        choices = data.get("choices") or []
+        if not choices:
+            return BrainReply(False, "", "openrouter", model, "Empty OpenRouter response")
+        msg_obj = choices[0].get("message") or {}
+        raw_content = msg_obj.get("content", "")
+        if isinstance(raw_content, list):
+            txt = "".join(str(x.get("text", "")) for x in raw_content if isinstance(x, dict)).strip()
+        else:
+            txt = str(raw_content or "").strip()
+        if not txt:
+            return BrainReply(False, "", "openrouter", model, "No text returned by OpenRouter")
+        return BrainReply(True, txt, "openrouter", model)
+
+    def _call_ollama(
+        self,
+        prompt: str,
+        *,
+        cfg: dict[str, str],
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        schema: dict[str, Any] | None = None,
+        max_tokens: int = 350,
+        timeout_s: float = 18.0,
+    ) -> BrainReply:
+        model = cfg["ollama_model"]
+        url = cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"])
+        msgs: list[dict[str, Any]] = []
+        if system.strip():
+            msgs.append({"role": "system", "content": system.strip()})
+        u_msg: dict[str, Any] = {"role": "user", "content": prompt}
+        if image_png:
+            u_msg["images"] = [base64.b64encode(image_png).decode("ascii")]
+        msgs.append(u_msg)
+        payload: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "messages": msgs,
+            "options": {"temperature": 0.1 if json_mode else 0.2, "num_predict": max_tokens},
+        }
+        if schema is not None:
+            payload["format"] = schema
+        elif json_mode:
+            payload["format"] = "json"
+        code, data, err = _http_post_json(
+            url, {"Content-Type": "application/json"}, payload, timeout_s=timeout_s, secrets=self._active_secrets()
+        )
+        if err or not data:
+            return BrainReply(False, "", "ollama", model, err or f"HTTP {code}")
+        txt = str((data.get("message") or {}).get("content", "")).strip()
+        if not txt:
+            return BrainReply(False, "", "ollama", model, "Empty Ollama response")
+        return BrainReply(True, txt, "ollama", model)
+
+    def ask_text(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        image_png: bytes | None = None,
+        timeout_s: float = 15.0,
+        max_tokens: int = 420,
+        allow_fallback: bool | None = None,
+    ) -> BrainReply:
+        """Ask the configured AI brain for a concise natural-language reply with auto-fallback."""
+        cfg = self.load_config()
+        last_err = "No AI provider available"
+        for prov in self.provider_chain(allow_fallback=allow_fallback):
+            if prov == "gemini":
+                rep = self._call_gemini(
+                    prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
+                )
+            elif prov == "openrouter":
+                rep = self._call_openrouter(
+                    prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
+                )
+            else:
+                rep = self._call_ollama(
+                    prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=max(timeout_s, 20.0)
+                )
+            if rep.ok:
+                return rep
+            last_err = rep.error or f"{prov} failed"
+        return BrainReply(False, "", error=scrub_secrets(last_err, self._active_secrets()))
+
+    def ask_json(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        schema: dict[str, Any] | None = None,
+        timeout_s: float = 14.0,
+        allow_fallback: bool | None = None,
+        ollama_fn: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Request a structured JSON dict from the active brain (falls back to Ollama on error)."""
+        cfg = self.load_config()
+        for prov in self.provider_chain(allow_fallback=allow_fallback):
+            if prov == "ollama":
+                if ollama_fn is not None:
+                    obj = ollama_fn()
+                    if isinstance(obj, dict):
+                        return obj, f"ollama:{cfg['ollama_model']}"
+                    continue
+                rep = self._call_ollama(
+                    prompt, cfg=cfg, system=system, json_mode=True, schema=schema, max_tokens=300, timeout_s=max(timeout_s, 15.0)
+                )
+            elif prov == "gemini":
+                rep = self._call_gemini(
+                    prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
+                )
+            else:
+                rep = self._call_openrouter(
+                    prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
+                )
+            if rep.ok:
+                obj = extract_json_object(rep.text)
+                if isinstance(obj, dict):
+                    return obj, f"{rep.provider}:{rep.model}"
+        return None, ""

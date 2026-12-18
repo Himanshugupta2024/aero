@@ -12,6 +12,7 @@ tasks.sqlite*
 Freefall.cmd
 .env
 .env.*
+brain.json
 *.bin
 *.log
 *.jsonl
