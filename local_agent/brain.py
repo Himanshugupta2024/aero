@@ -612,7 +612,9 @@ class AeroBrain:
         prompt: str,
         *,
         system: str = "",
+        image_png: bytes | None = None,
         schema: dict[str, Any] | None = None,
+        max_tokens: int = 700,
         timeout_s: float = 14.0,
         allow_fallback: bool | None = None,
         ollama_fn: Callable[[], dict[str, Any] | None] | None = None,
@@ -621,25 +623,25 @@ class AeroBrain:
         cfg = self.load_config()
         for prov in self.provider_chain(allow_fallback=allow_fallback):
             if prov == "ollama":
-                if ollama_fn is not None:
+                if ollama_fn is not None and image_png is None:
                     obj = ollama_fn()
                     if isinstance(obj, dict):
                         return obj, f"ollama:{cfg['ollama_model']}"
                     continue
                 rep = self._call_ollama(
-                    prompt, cfg=cfg, system=system, json_mode=True, schema=schema, max_tokens=300, timeout_s=max(timeout_s, 15.0)
+                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, schema=schema, max_tokens=max_tokens, timeout_s=max(timeout_s, 18.0)
                 )
             elif prov == "gemini":
                 rep = self._call_gemini(
-                    prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
+                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, max_tokens=max_tokens, timeout_s=timeout_s
                 )
             elif prov == "groq":
                 rep = self._call_groq(
-                    prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
+                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, max_tokens=max_tokens, timeout_s=timeout_s
                 )
             else:
                 rep = self._call_openrouter(
-                    prompt, cfg=cfg, system=system, json_mode=True, max_tokens=320, timeout_s=timeout_s
+                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, max_tokens=max_tokens, timeout_s=timeout_s
                 )
             if rep.ok:
                 obj = extract_json_object(rep.text)

@@ -10,7 +10,7 @@ from typing import Any
 class Intent:
     """Structured command emitted by the Intent Router worker."""
 
-    kind: str  # open_app | close_app | focus_app | open_folder | play_media | open_url | hotkey | type_text | scroll | click | click_target | fill_field | move | volume | media_key | brightness | send_message | add_contact | system_info | answer | screen_qa | clipboard_ai | find_file | brain_config | schedule | wait_ms | control | vision_task
+    kind: str  # open_app | close_app | focus_app | open_folder | play_media | open_url | hotkey | type_text | scroll | click | click_target | fill_field | move | volume | media_key | brightness | send_message | add_contact | system_info | answer | screen_qa | clipboard_ai | find_file | brain_config | memory | goal_task | schedule | wait_ms | control | vision_task
     target: str = ""
     args: dict[str, Any] = field(default_factory=dict)
     confirm: bool = False

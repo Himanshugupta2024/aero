@@ -28,6 +28,7 @@ from local_agent.router import (
     is_noise_hallucination,
     is_sleep_phrase,
     is_unclear_transcript,
+    match_send_confirmation,
     match_wake_phrase,
 )
 from local_agent.runner import (
@@ -1541,6 +1542,145 @@ class TestLocalAgentRouter(unittest.TestCase):
         ):
             hi_extra = r_hi.route_with_llm("क्या तुम मुझसे बात करोगे?")
         self.assertEqual((hi_extra[0].kind, hi_extra[0].target), ("answer", "जी हाँ, मैं आपसे बात कर सकता हूँ।"))
+
+    def test_whatsapp_voice_confirmation_gate_and_safety(self) -> None:
+        # 1) match_send_confirmation accepts English, Hinglish, and Hindi yes/no without swallowing unrelated commands
+        for y in ("Yes", "ok", "haan bhej do", "हाँ भेज दो", "bhej do", "Send it"):
+            self.assertEqual(match_send_confirmation(y), "yes", y)
+        for n in ("No", "nahi", "mat bhejo", "Cancel", "रहने दो"):
+            self.assertEqual(match_send_confirmation(n), "no", n)
+        for other in ("open chrome", "what time is it", "no, open notepad"):
+            self.assertIsNone(match_send_confirmation(other), other)
+
+        # 2) confirm_whatsapp_send refuses to press Enter when WhatsApp cannot be focused, and presses Return when focused
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+        with (
+            mock.patch("local_agent.executor._foreground_info", return_value=(10, "Windows PowerShell")),
+            mock.patch.object(ex, "_focus_app", return_value=ExecutionResult(False, "not open")),
+            mock.patch("time.sleep"),
+            mock.patch.object(ex, "_press_combo") as press_mock,
+        ):
+            blocked = ex.confirm_whatsapp_send("Rahul", reply_lang="hinglish")
+        self.assertFalse(blocked.ok)
+        self.assertIn("WhatsApp samne nahi hai", blocked.message)
+        press_mock.assert_not_called()
+
+        with (
+            mock.patch("local_agent.executor._foreground_info", return_value=(20, "WhatsApp")),
+            mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "Pressed return")) as press_ok,
+        ):
+            sent = ex.confirm_whatsapp_send("Rahul", reply_lang="en")
+        self.assertTrue(sent.ok)
+        self.assertEqual(sent.action_taken, "send_confirmed")
+        press_ok.assert_called_once_with("return")
+
+        # 3) Full voice loop flow: draft -> confirm ('ok' bypasses noise drop) -> draft -> cancel ('nahi') -> draft -> unrelated command ('open notepad')
+        async def _confirm_voice_scenario() -> tuple[list[tuple[str, str]], list[str]]:
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            confirmed: list[tuple[str, str]] = []
+            spoken: list[str] = []
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _ConfirmExec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+                    self.opened: list[str] = []
+
+                def run_all(self, intents, reply_lang="en"):
+                    it = intents[0]
+                    if it.kind == "send_message":
+                        return [
+                            ExecutionResult(
+                                True,
+                                f"'{it.target}' ko '{it.args['text']}' bhejoon?",
+                                action_taken="await_send_confirm",
+                            )
+                        ]
+                    if it.kind == "open_app":
+                        self.opened.append(it.target)
+                        return [ExecutionResult(True, f"Opened {it.target}", action_taken="open_app")]
+                    return [ExecutionResult(True, "Exiting", action_taken="exit_voice")]
+
+                def confirm_whatsapp_send(self, recipient: str = "", *, reply_lang: str = "en"):
+                    confirmed.append((recipient, reply_lang))
+                    return ExecutionResult(True, f"Sent message to '{recipient}'.", action_taken="send_confirmed")
+
+            class _SpySpeak:
+                enabled = True
+
+                def start(self) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+                def cancel(self) -> None:
+                    pass
+
+                def say_sync(self, text: str, clean: bool = True, lang: str = "auto") -> bool:
+                    spoken.append(text)
+                    return True
+
+            async def _mock_stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        break
+                    yield item
+
+            steps = [
+                ("message Rahul hello", "Confirm send? Say Yes/No"),
+                ("ok", "Listening..."),
+                ("message Akash hi", "Confirm send? Say Yes/No"),
+                ("nahi", "Listening..."),
+                ("message Amit test", "Confirm send? Say Yes/No"),
+                ("open notepad", "Listening..."),
+                ("exit voice", None),
+            ]
+            stt = _SequenceSTT([s[0] for s in steps])
+
+            async def _feed() -> None:
+                for idx, (_, wait_st) in enumerate(steps, 1):
+                    prev_len = len(overlay.statuses)
+                    for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                        await q.put((c, 16000))
+                    while stt.calls < idx:
+                        await asyncio.sleep(0.01)
+                    if wait_st is not None:
+                        while not (len(overlay.statuses) > prev_len and overlay.statuses[-1][0] == wait_st):
+                            await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                await q.put(None)
+
+            ex_inst = _ConfirmExec()
+            feeder = asyncio.create_task(_feed())
+            with (
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mon_cls.return_value.start.return_value = mon_cls.return_value
+                rc = await _run_voice(
+                    use_overlay=False,
+                    standby=False,
+                    audio_source=_mock_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=ex_inst,  # type: ignore[arg-type]
+                    use_llm=False,
+                    speaker=_SpySpeak(),  # type: ignore[arg-type]
+                )
+            await feeder
+            self.assertEqual(rc, 0)
+            self.assertEqual(ex_inst.opened, ["notepad"])
+            return confirmed, spoken
+
+        confirmed, spoken = asyncio.run(_confirm_voice_scenario())
+        self.assertEqual(confirmed, [("Rahul", "en")])
+        self.assertTrue(any("Sent message to 'Rahul" in s for s in spoken), spoken)
+        self.assertTrue(any("Cancelled" in s for s in spoken), spoken)
 
 
 if __name__ == "__main__":

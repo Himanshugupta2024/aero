@@ -343,7 +343,7 @@ class WindowsExecutor:
             return self._add_contact(intent)
 
         if k == "send_message":
-            return self._send_message(intent)
+            return self._send_message(intent, reply_lang=reply_lang)
 
         if k == "control":
             return self._control(intent.target)
@@ -860,7 +860,7 @@ class WindowsExecutor:
         self._status(f"Saved contact: {saved_key}", "#22c55e")
         return ExecutionResult(True, f"Saved contact '{saved_key}' -> {val} ({store.path})", verified=True, action_taken="add_contact")
 
-    def _send_message(self, intent: Intent) -> ExecutionResult:
+    def _send_message(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         channel = str(intent.args.get("channel") or "whatsapp")
         text = str(intent.args.get("text") or "").strip()
         store = ContactStore()
@@ -881,6 +881,14 @@ class WindowsExecutor:
             self._pulse_here(f"Email -> {intent.target[:16]}", pulse=True)
             return ExecutionResult(True, f"Opened email draft for {addr} (review and send manually)", verified=True, action_taken="send_message")
 
+        def _confirm_prompt(recipient: str) -> str:
+            snippet = (text[:45] + "...") if len(text) > 45 else text
+            if reply_lang == "hi":
+                return f"क्या '{recipient}' को '{snippet}' भेज दूँ? हाँ या नहीं बोलें।"
+            if reply_lang == "hinglish":
+                return f"'{recipient}' ko '{snippet}' bhejoon? Haan ya naa bolein."
+            return f"Send '{snippet}' to '{recipient}'? Say yes to send or no to cancel."
+
         if match:
             contact_name, raw_num = match
             digits = re.sub(r"\D", "", raw_num)
@@ -893,12 +901,12 @@ class WindowsExecutor:
                 self._wait_foreground_change(before_hwnd, before_title, timeout_s=2.5)
                 ax, ay = _foreground_anchor()
                 self._glide_overlay(ax, ay, label=f"WhatsApp -> {contact_name.title()[:14]}")
-                self._status(f"WhatsApp draft -> {contact_name.title()}", "#22c55e")
+                self._status(f"Confirm send -> {contact_name.title()}", "#f59e0b")
                 return ExecutionResult(
                     True,
-                    f"Opened WhatsApp chat for '{contact_name}' with message drafted — review and press Enter to send.",
+                    _confirm_prompt(contact_name),
                     verified=True,
-                    action_taken="send_message",
+                    action_taken="await_send_confirm",
                 )
 
         # Contact missing from local book: open/focus WhatsApp Desktop, search by name, and draft text safely.
@@ -913,7 +921,7 @@ class WindowsExecutor:
         if "whatsapp" in (fg_title or new_title).lower():
             ax, ay = _foreground_anchor()
             self._glide_overlay(ax, ay, label=f"Search WhatsApp: {intent.target[:14]}")
-            # Focus WhatsApp search box -> filter contact name -> select first chat -> type message (wait on Enter).
+            # Focus WhatsApp search box -> filter contact name -> select first chat -> type message (wait on confirm).
             for combo_or_step in ("control+f", "control+a"):
                 if self._press_combo(combo_or_step).ok:
                     time.sleep(0.18)
@@ -927,13 +935,13 @@ class WindowsExecutor:
                 err = self._post_safe(OSEvent("unicode", text=text))
                 if err:
                     return ExecutionResult(False, err, verified=True)
-            self._glide_overlay(ax, ay, label=f"Drafted -> {intent.target[:14]}")
-            self._status(f"WhatsApp chat ready: {intent.target[:18]}", "#22c55e")
+            self._glide_overlay(ax, ay, label=f"Confirm -> {intent.target[:14]}")
+            self._status(f"Confirm send -> {intent.target[:16]}", "#f59e0b")
             return ExecutionResult(
                 True,
-                f"Opened WhatsApp chat for '{intent.target}' and typed draft — review and press Enter (or say 'press enter') to send.",
+                _confirm_prompt(intent.target),
                 verified=True,
-                action_taken="send_message",
+                action_taken="await_send_confirm",
             )
 
         self._pulse_here(f"WhatsApp ({intent.target[:14]})", pulse=True)
@@ -944,6 +952,43 @@ class WindowsExecutor:
             verified=False,
             action_taken="send_message",
         )
+
+    def confirm_whatsapp_send(self, recipient: str = "", *, reply_lang: str = "en") -> ExecutionResult:
+        """Press Enter ONLY after confirming WhatsApp Desktop is the active foreground window."""
+        _, fg_title = _foreground_info()
+        if "whatsapp" not in fg_title.lower():
+            focus_it = Intent(
+                "focus_app",
+                target="WhatsApp",
+                args={"process_names": ["WhatsApp.exe", "WhatsApp.Root.exe"]},
+                raw_text="focus WhatsApp",
+            )
+            self._focus_app(focus_it)
+            time.sleep(0.25)
+            _, fg_title = _foreground_info()
+        if "whatsapp" not in fg_title.lower():
+            self._status("WhatsApp not focused — kept draft", "#f59e0b")
+            if reply_lang == "hi":
+                msg = "व्हाट्सएप सामने नहीं है, इसलिए मैसेज नहीं भेजा।"
+            elif reply_lang == "hinglish":
+                msg = "WhatsApp samne nahi hai, isliye message nahi bheja."
+            else:
+                msg = "WhatsApp is not active — kept draft safely without sending."
+            return ExecutionResult(False, msg, verified=True, action_taken="send_cancelled")
+
+        res = self._press_combo("return")
+        if not res.ok:
+            return res
+        who = recipient or "contact"
+        self._status(f"Sent -> {who[:20]}", "#22c55e")
+        self._pulse_here(f"Sent -> {who[:14]}", pulse=True)
+        if reply_lang == "hi":
+            msg = f"'{who}' को मैसेज भेज दिया है।"
+        elif reply_lang == "hinglish":
+            msg = f"'{who}' ko message bhej diya hai."
+        else:
+            msg = f"Sent message to '{who}'."
+        return ExecutionResult(True, msg, verified=True, action_taken="send_confirmed")
 
     def _control(self, action: str) -> ExecutionResult:
         if action == "wake_voice":
