@@ -2941,6 +2941,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         with (
             mock.patch("local_agent.cli._probe_http", return_value=True),
             mock.patch("local_agent.cli._probe_port", return_value=False),
+            mock.patch("local_agent.cdp_client.probe_cdp", return_value=None),
             mock.patch("local_agent.cli._running_aero_processes", return_value={"whisper-server": 1, "ollama": 1, "llama-server": 0, "python": 2}),
             mock.patch("local_agent.cli._collect_model_availability", return_value={"ollama_installed": ["qwen3.5:2b"], "ollama_loaded": [], "whisper_models": ["ggml-small-q5_1.bin"]}),
             mock.patch("local_agent.cli._memory_headroom", return_value={"ram_free_mb": 5000.0, "ram_total_mb": 16000.0, "commit_free_mb": 4200.0, "commit_total_mb": 20000.0}),
@@ -2952,7 +2953,10 @@ class TestLocalAgentRouter(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertTrue(payload["ok"])
         data = payload["data"]
-        self.assertEqual(data["ports"], {"whisper_8178": True, "ollama_11434": True, "brain_ws_8765": False})
+        self.assertEqual(data["ports"], {"whisper_8178": True, "ollama_11434": True, "brain_ws_8765": False, "cdp_9222": False})
+        self.assertIn("playbooks", data)
+        self.assertIn("pending_approvals", data)
+        self.assertIn("active_timers", data)
         self.assertEqual(data["processes"]["whisper-server"], 1)
         self.assertEqual(data["models"]["ollama_installed"], ["qwen3.5:2b"])
         self.assertEqual(data["vram_headroom"]["vram_free_mb"], 3600)

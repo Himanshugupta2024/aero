@@ -59,6 +59,11 @@ _REPL_HELP = (
     "  /mcp [list|tools|test|call|config|add|remove|serve]  Manage MCP servers\n"
     "  /files [sort|mkdir|move|rename|copy|trash|undo]  Organize local files safely\n"
     "  /memory [list|add|macro|recall|forget|history]  Manage local memory\n"
+    "  /playbook [list|show|run|seed]  Run declarative multi-step playbooks\n"
+    "  /inbox [list|approve|deny]   Review queued Approval Inbox items\n"
+    "  /briefing                    Show concise read-only morning briefing\n"
+    "  /web [status|launch|read|elements|click|fill|open]  Dedicated-profile Chrome CDP\n"
+    "  /dev [status|explain]        Read-only git status and error explainer\n"
     "  /contacts [list|add|alias|resolve]  Manage WhatsApp contacts\n"
     "  /goal <task>                 Run closed-loop multi-step goal\n"
     "  /dry <task>                  Preview deterministic plan without executing\n"
@@ -289,6 +294,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_cfg = mcp_subs.add_parser("config", help="Print sanitized MCP config or aero-local snippet", parents=[common])
     p_m_cfg.add_argument("--client", choices=("aero", "aero-local"), default="aero")
     mcp_subs.add_parser("serve", help="Run aero-local stdio MCP server", parents=[common])
+
+    p_pb = subs.add_parser("playbook", help="List, seed, inspect, or run declarative playbooks", parents=[common])
+    p_pb.add_argument("action", nargs="?", default="list", choices=("list", "show", "run", "seed"))
+    p_pb.add_argument("name", nargs="?", default="", help="Playbook name for show/run")
+    p_pb.add_argument("--var", action="append", default=[], help="Variable substitution key=value")
+
+    p_in = subs.add_parser("inbox", help="Review queued Approval Inbox items", parents=[common])
+    p_in.add_argument("action", nargs="?", default="list", choices=("list", "approve", "deny"))
+    p_in.add_argument("approval_id", nargs="?", default="", help="Approval ID for approve/deny")
+    p_in.add_argument("--all", action="store_true", help="Include approved/denied/expired items")
+
+    p_br = subs.add_parser("briefing", help="Generate concise read-only morning briefing", parents=[common])
+    p_br.add_argument("--lang", choices=("en", "hinglish", "hi"), default="hinglish")
+    p_br.add_argument("--no-save", action="store_true", help="Do not write markdown card to ~/.aero/briefings/")
+    p_br.add_argument("--speak", action="store_true", help="Speak the briefing summary via TTS")
+
+    p_web = subs.add_parser("web", help="Dedicated-profile Chrome CDP actions (UIA/OCR fallback when closed)", parents=[common])
+    p_web.add_argument("action", nargs="?", default="status", choices=("status", "launch", "read", "elements", "click", "fill", "open"))
+    p_web.add_argument("items", nargs="*", help="Target element ID / URL / text")
+    p_web.add_argument("--port", type=int, default=9222)
+    p_web.add_argument("--url-hint", default="")
+
+    p_dev = subs.add_parser("dev", help="Read-only git status and error-explanation copilot", parents=[common])
+    p_dev.add_argument("action", nargs="?", default="status", choices=("status", "explain"))
+    p_dev.add_argument("items", nargs="*", help="Repo path or error text (or use --stdin)")
+    p_dev.add_argument("--repo", default="", help="Optional repo path for git context")
+    p_dev.add_argument("--lang", choices=("en", "hinglish", "hi"), default="hinglish")
+
+    subs.add_parser("tray", help="Launch zero-bloat Win32 System Tray host", parents=[common])
 
     subs.add_parser("doctor", help="Run read-only local health checks", parents=[common])
     subs.add_parser("status", help="Show compact Aero status snapshot", parents=[common])
@@ -1037,12 +1071,20 @@ def _collect_model_availability(home: Path = DEFAULT_HOME_DIR) -> dict[str, Any]
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    from . import cdp_client
+    from .playbooks import load_playbooks
+
     brain = _make_brain(args)
     mem = MemoryStore()
     facts = mem.list_facts(category="fact", limit=500)
     macros = mem.list_facts(category="macro", limit=500)
     contacts = ContactStore().load()
     schedules = ScheduleManager().list_daily_tasks()
+    playbooks_map = load_playbooks()
+    pending_approvals = mem.list_approvals(status="pending", limit=50)
+    active_timers = mem.list_timers()
+    cdp_targets = cdp_client.probe_cdp(timeout_s=0.15)
+    cdp_up = cdp_targets is not None
     _, mic_lbl = resolve_input_device(load_preferred_mic())
     last_u = _last_utterance_info()
     mutex_active = _mutex_held()
@@ -1050,6 +1092,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "whisper_8178": _probe_http(_WHISPER_PROBE_URL),
         "ollama_11434": _probe_http(_OLLAMA_PROBE_URL),
         "brain_ws_8765": _probe_port("127.0.0.1", 8765),
+        "cdp_9222": cdp_up,
     }
     procs = _running_aero_processes()
     models = _collect_model_availability()
@@ -1067,6 +1110,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "mic": mic_lbl,
         "memory_facts": len(facts),
         "macros": len(macros),
+        "playbooks": len(playbooks_map),
+        "pending_approvals": len(pending_approvals),
+        "active_timers": len(active_timers),
+        "cdp_9222": cdp_up,
         "contacts": len(contacts),
         "schedules": len(schedules),
         "last_utterance": last_u,
@@ -1074,7 +1121,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     port_str = (
         f"whisper:8178={'UP' if ports['whisper_8178'] else 'DOWN'} | "
         f"ollama:11434={'UP' if ports['ollama_11434'] else 'DOWN'} | "
-        f"ws:8765={'UP' if ports['brain_ws_8765'] else 'down'}"
+        f"ws:8765={'UP' if ports['brain_ws_8765'] else 'down'} | "
+        f"cdp:9222={'UP' if cdp_up else 'down'}"
     )
     proc_str = ", ".join(f"{k}={v}" for k, v in procs.items())
     ol_inst = ", ".join(models["ollama_installed"]) or "none"
@@ -1102,6 +1150,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"VRAM      : {vram_str}",
             f"Mic       : {mic_lbl}",
             f"Memory    : {len(facts)} facts, {len(macros)} macros",
+            f"AI OS     : {len(playbooks_map)} playbooks, {len(pending_approvals)} pending approvals, {len(active_timers)} timers",
             f"Contacts  : {len(contacts)}",
             f"Schedules : {len(schedules)}",
             f"Last log  : {last_u.get('dt', 'none')} ({last_u.get('status', '-')})",
@@ -1165,7 +1214,7 @@ def _dispatch_slash(line: str, args: argparse.Namespace, router: IntentRouter) -
         return f"history:{rest[0] if rest and rest[0].isdigit() else '10'}"
     if cmd == "goal":
         return ["goal"] + rest
-    if cmd in {"mic", "brain", "mcp", "files", "memory", "contacts", "schedule", "doctor", "status", "logs"}:
+    if cmd in {"mic", "brain", "mcp", "files", "memory", "contacts", "schedule", "playbook", "inbox", "briefing", "web", "dev", "doctor", "status", "logs"}:
         return [cmd] + rest
     return "unknown"
 
@@ -1324,7 +1373,7 @@ def _cmd_files(args: argparse.Namespace) -> int:
             _emit(json_mode=args.json, ok=False, command="files", status="error", data=preview, error=preview.get("message", "File op failed."))
             return 1
         intent = Intent("file_ops", target=act, confirm=True, raw_text=str(preview.get("message") or f"files {act}"))
-        confirm_fn = make_confirm_fn(yes=args.yes, json_mode=args.json)
+        confirm_fn = make_confirm_fn(auto_confirm=args.yes, json_mode=args.json)
         if not confirm_fn(intent):
             _emit(json_mode=args.json, ok=False, command="files", status="cancelled", data=preview, error="Cancelled (confirmation required; pass --yes to approve).")
             return 1
@@ -1334,6 +1383,265 @@ def _cmd_files(args: argparse.Namespace) -> int:
     status = "dry_run" if args.dry_run and ok else ("ok" if ok else "error")
     _emit(json_mode=args.json, ok=ok, command="files", status=status, data=res, error=None if ok else str(res.get("message")), human_text=str(res.get("message") or ""))
     return 0 if ok else 1
+
+
+def _parse_kv_vars(raw_vars: list[str]) -> tuple[bool, dict[str, str] | str]:
+    out: dict[str, str] = {}
+    for pair in raw_vars or []:
+        if "=" not in pair:
+            return False, f"Invalid --var '{pair}' (expected key=value)."
+        k, v = pair.split("=", 1)
+        key = k.strip()
+        if not key:
+            return False, f"Invalid empty variable name in '{pair}'."
+        out[key] = v
+    return True, out
+
+
+def _cmd_playbook(args: argparse.Namespace) -> int:
+    from .playbooks import ensure_starter_playbooks, load_playbooks, run_playbook
+
+    act = args.action or "list"
+    mem = MemoryStore()
+    if act == "seed":
+        created = ensure_starter_playbooks()
+        msg = f"Created starter playbooks: {', '.join(created)}" if created else "All starter playbooks already exist."
+        _emit(json_mode=args.json, ok=True, command="playbook", status="ok", data={"created": created}, human_text=msg)
+        return 0
+    pbs = load_playbooks()
+    if act == "list":
+        rows = [
+            {"name": pb["name"], "description": pb["description"], "triggers": pb["triggers"], "steps": len(pb["steps"]), "requires_confirm": pb["requires_confirm"]}
+            for pb in pbs.values()
+        ]
+        human = "\n".join(
+            f"  {r['name']} ({r['steps']} steps{' | confirm' if r['requires_confirm'] else ''}) — {r['description']}"
+            for r in rows
+        ) if rows else "No playbooks found. Run: aero playbook seed"
+        _emit(json_mode=args.json, ok=True, command="playbook", status="ok", data=rows, human_text=human)
+        return 0
+    name = (args.name or "").strip().lower()
+    pb = pbs.get(name)
+    if not pb:
+        _emit(json_mode=args.json, ok=False, command="playbook", status="not_found", error=f"Playbook '{name}' not found.")
+        return 1
+    if act == "show":
+        _emit(json_mode=args.json, ok=True, command="playbook", status="ok", data=pb, human_text=json.dumps(pb, indent=2, ensure_ascii=False))
+        return 0
+    ok_kv, parsed_vars = _parse_kv_vars(list(getattr(args, "var", []) or []))
+    if not ok_kv or not isinstance(parsed_vars, dict):
+        _emit(json_mode=args.json, ok=False, command="playbook", status="usage_error", error=str(parsed_vars))
+        return 2
+    from aero_core.safety.killswitch import KillSwitch
+    from .executor import WindowsExecutor
+
+    brain = _make_brain(args)
+    ex = WindowsExecutor(
+        overlay=OverlayUI(enabled=False),
+        killswitch=KillSwitch(),
+        brain=brain,
+        memory=mem,
+        confirm_fn=make_confirm_fn(auto_confirm=args.yes, json_mode=args.json),
+        auto_confirm=bool(args.yes),
+    )
+    res = run_playbook(
+        pb,
+        executor=ex,
+        memory=mem,
+        variables=parsed_vars,
+        dry_run=bool(args.dry_run),
+        app_context=get_foreground_title(),
+    )
+    lines = [res["summary"]] + [f"  [{s['step']}] {s['action']} -> {s['status']}: {s['message']}" for s in res.get("steps", [])]
+    _emit(
+        json_mode=args.json,
+        ok=bool(res["ok"]),
+        command="playbook",
+        status=str(res["status"]),
+        data=res,
+        error=None if res["ok"] else str(res["summary"]),
+        human_text="\n".join(lines),
+    )
+    return 0 if res["ok"] else 1
+
+
+def _cmd_inbox(args: argparse.Namespace) -> int:
+    from .playbooks import intent_from_action_dict
+
+    act = args.action or "list"
+    mem = MemoryStore()
+    if act == "list":
+        rows = mem.list_approvals(status="all" if args.all else "pending", include_expired=bool(args.all))
+        human = "\n".join(
+            f"  [{r['id']}] ({r['status']}) {r['source']} — {r['summary']}"
+            for r in rows
+        ) if rows else "Approval Inbox is empty."
+        _emit(json_mode=args.json, ok=True, command="inbox", status="ok", data=rows, human_text=human)
+        return 0
+    aid = (args.approval_id or "").strip()
+    if not aid:
+        _emit(json_mode=args.json, ok=False, command="inbox", status="usage_error", error=f"Usage: aero inbox {act} <approval_id>")
+        return 2
+    if act == "deny":
+        ok_d, item, msg = mem.claim_approval(aid, "denied")
+        _emit(
+            json_mode=args.json,
+            ok=ok_d,
+            command="inbox",
+            status="denied" if ok_d else "error",
+            data=item,
+            error=None if ok_d else msg,
+            human_text=f"Denied approval '{aid}'." if ok_d else None,
+        )
+        return 0 if ok_d else 1
+
+    # approve: single-consume atomic transition before executing.
+    ok_a, item, msg = mem.claim_approval(aid, "approved")
+    if not ok_a or item is None:
+        _emit(json_mode=args.json, ok=False, command="inbox", status="error", error=msg)
+        return 1
+    try:
+        action_dict = json.loads(str(item["action_json"]))
+    except Exception:
+        _emit(json_mode=args.json, ok=False, command="inbox", status="invalid", error=f"Corrupt action payload for '{aid}'.")
+        return 1
+    it = intent_from_action_dict(action_dict)
+    if it is None:
+        _emit(json_mode=args.json, ok=False, command="inbox", status="invalid", error=f"Disallowed action payload for '{aid}'.")
+        return 1
+
+    from aero_core.safety.killswitch import KillSwitch
+    from .executor import WindowsExecutor
+
+    brain = _make_brain(args)
+    ex = WindowsExecutor(
+        overlay=OverlayUI(enabled=False),
+        killswitch=KillSwitch(),
+        brain=brain,
+        memory=mem,
+        confirm_fn=make_confirm_fn(auto_confirm=args.yes, json_mode=args.json),
+        auto_confirm=bool(args.yes),
+    )
+    res = ex.run_one(it)
+    # WhatsApp draft stays draft-only unless interactively confirmed on stderr.
+    extra_msg = ""
+    if res.action_taken == "await_send_confirm":
+        extra_msg = " (Draft kept in WhatsApp — review and send manually.)"
+    _emit(
+        json_mode=args.json,
+        ok=bool(res.ok),
+        command="inbox",
+        status="executed" if res.ok else "exec_failed",
+        data={"approval_id": aid, "result": _result_dict(res)},
+        error=None if res.ok else res.message,
+        human_text=(res.message + extra_msg) if res.ok else None,
+    )
+    return 0 if res.ok else 1
+
+
+def _cmd_briefing(args: argparse.Namespace) -> int:
+    from .briefing import build_briefing
+
+    mem = MemoryStore()
+    data = build_briefing(memory=mem, lang=str(getattr(args, "lang", "hinglish")), save=not bool(getattr(args, "no_save", False)))
+    if getattr(args, "speak", False) and not getattr(args, "no_speak", False) and not args.json:
+        sp = Speaker(enabled=True)
+        sp.start()
+        try:
+            sp.say_sync(data["spoken_summary"], clean=False, lang=data["lang"])
+        finally:
+            sp.stop()
+    human = data["markdown"].rstrip()
+    if data.get("saved_path"):
+        human += f"\n\nSaved: {data['saved_path']}"
+    _emit(json_mode=args.json, ok=True, command="briefing", status="ok", data=data, human_text=human)
+    return 0
+
+
+def _cmd_tray(_args: argparse.Namespace) -> int:
+    from .tray import run_tray
+
+    return run_tray()
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    from . import cdp_client
+
+    act = args.action or "status"
+    port = int(getattr(args, "port", 9222))
+    hint = str(getattr(args, "url_hint", "") or "")
+    items = list(args.items or [])
+    if act == "status":
+        targets = cdp_client.probe_cdp(port=port)
+        up = targets is not None
+        data = {"cdp_up": up, "port": port, "tabs": len(targets or []), "profile": str(cdp_client.DEFAULT_DEBUG_PROFILE_DIR)}
+        human = f"CDP 127.0.0.1:{port}: {'UP (' + str(len(targets or [])) + ' tab(s))' if up else 'CLOSED (fallback: UIA/OCR)'}"
+        _emit(json_mode=args.json, ok=True, command="web", status="ok" if up else "fallback_uia_ocr", data=data, human_text=human)
+        return 0
+    if act == "launch":
+        url = items[0] if items else "about:blank"
+        ok, msg, _ = cdp_client.launch_debug_chrome(url, port=port)
+        _emit(json_mode=args.json, ok=ok, command="web", status="ok" if ok else "error", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "read":
+        res = cdp_client.read_page(url_hint=hint, port=port)
+        human = f"{res.get('title')} ({res.get('url')})\n{res.get('text', '')}" if res.get("ok") else None
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="web", status="ok" if res["ok"] else str(res.get("fallback") or "error"), data=res, error=None if res["ok"] else str(res.get("error")), human_text=human)
+        return 0 if res["ok"] else 1
+    if act == "elements":
+        res = cdp_client.list_elements(url_hint=hint, port=port)
+        els = res.get("elements") or []
+        human = "\n".join(f"  [{e['id']}] <{e['tag']}> {e['label']}" for e in els) if res.get("ok") else None
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="web", status="ok" if res["ok"] else str(res.get("fallback") or "error"), data=res, error=None if res["ok"] else str(res.get("error")), human_text=human)
+        return 0 if res["ok"] else 1
+    if act == "open":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="web", status="usage_error", error="Usage: aero web open <https://url>")
+            return 2
+        res = cdp_client.navigate(items[0], url_hint=hint, port=port)
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="web", status="ok" if res["ok"] else "error", data=res, error=None if res["ok"] else str(res.get("error")), human_text=f"Navigated to {res.get('url')}" if res.get("ok") else None)
+        return 0 if res["ok"] else 1
+    if act == "click":
+        if not items or not items[0].isdigit():
+            _emit(json_mode=args.json, ok=False, command="web", status="usage_error", error="Usage: aero web click <id>")
+            return 2
+        res = cdp_client.click_element(int(items[0]), url_hint=hint, port=port)
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="web", status="ok" if res["ok"] else "blocked", data=res, error=None if res["ok"] else str(res.get("error")), human_text=f"Clicked [{items[0]}] {res.get('label', '')}" if res.get("ok") else None)
+        return 0 if res["ok"] else 1
+    if act == "fill":
+        if len(items) < 2 or not items[0].isdigit():
+            _emit(json_mode=args.json, ok=False, command="web", status="usage_error", error="Usage: aero web fill <id> <text>")
+            return 2
+        res = cdp_client.fill_element(int(items[0]), " ".join(items[1:]), url_hint=hint, port=port)
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="web", status="ok" if res["ok"] else "blocked", data=res, error=None if res["ok"] else str(res.get("error")), human_text=f"Filled [{items[0]}] ({res.get('length', 0)} chars)" if res.get("ok") else None)
+        return 0 if res["ok"] else 1
+    return 2
+
+
+def _cmd_dev(args: argparse.Namespace) -> int:
+    from .dev_copilot import explain_error, inspect_repo
+
+    act = args.action or "status"
+    items = list(args.items or [])
+    if act == "status":
+        repo_p = args.repo or (items[0] if items else "")
+        res = inspect_repo(repo_p or None)
+        if res.get("ok"):
+            lines = [f"Repo   : {res['path']}", f"Branch : {res['branch']} (dirty: {res['dirty_count']})"]
+            if res["recent_commits"]:
+                lines.append("Recent : " + res["recent_commits"][0])
+            human = "\n".join(lines)
+        else:
+            human = None
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="dev", status="ok" if res["ok"] else "error", data=res, error=None if res["ok"] else str(res.get("error")), human_text=human)
+        return 0 if res["ok"] else 1
+    err_txt = _read_text_input(items, use_stdin=args.stdin)
+    if not err_txt:
+        _emit(json_mode=args.json, ok=False, command="dev", status="usage_error", error="Usage: aero dev explain <error text> (or --stdin)")
+        return 2
+    res = explain_error(err_txt, brain=_make_brain(args), repo_path=args.repo or None, lang=str(getattr(args, "lang", "hinglish")))
+    _emit(json_mode=args.json, ok=bool(res["ok"]), command="dev", status="ok" if res["ok"] else "error", data=res, error=None if res["ok"] else str(res.get("error")), human_text=res.get("explanation") if res.get("ok") else None)
+    return 0 if res["ok"] else 1
 
 
 def _dispatch_sync_command(args: argparse.Namespace) -> int:
@@ -1350,6 +1658,18 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_brain(args)
     if cmd == "schedule":
         return _cmd_schedule(args)
+    if cmd == "playbook":
+        return _cmd_playbook(args)
+    if cmd == "inbox":
+        return _cmd_inbox(args)
+    if cmd == "briefing":
+        return _cmd_briefing(args)
+    if cmd == "web":
+        return _cmd_web(args)
+    if cmd == "dev":
+        return _cmd_dev(args)
+    if cmd == "tray":
+        return _cmd_tray(args)
     if cmd == "files":
         return _cmd_files(args)
     if cmd == "mcp":
