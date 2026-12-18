@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from freefall.act.events import OSEvent
-from freefall.act.keys import parse_combo
-from freefall.act.windows import BUTTON_DOWN, BUTTON_UP, WindowsBackend
-from freefall.safety.killswitch import KillSwitch
+from aero_core.act.events import OSEvent
+from aero_core.act.keys import parse_combo
+from aero_core.act.windows import BUTTON_DOWN, BUTTON_UP, WindowsBackend
+from aero_core.safety.killswitch import KillSwitch
 
 from .app_index import AppIndex, ContactStore
 from .brain import AeroBrain, save_env_key
@@ -28,12 +28,17 @@ from .models import ExecutionResult, Intent
 from .overlay import OverlayUI
 from .scheduler import ScheduleManager
 from .screen_find import (
+    capture_screen_frame,
     capture_screen_png,
+    crop_gray_roi,
+    encode_png_from_image,
     find_target_xy,
     frame_mad,
+    get_foreground_rect,
     get_screen_context,
     mean_abs_diff,
     read_screen_text,
+    read_text_from_image,
     uia_act,
 )
 
@@ -281,6 +286,88 @@ _GOAL_SAFE_HOTKEYS = frozenset({
     "right",
 })
 
+def _coreaudio_endpoint_volume(scalar: float | None = None) -> tuple[bool, float]:
+    """Get or set Windows default render endpoint master volume via ctypes CoreAudio COM."""
+    if os.name != "nt":
+        return False, 0.0
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def _guid(s: str) -> _GUID:
+        import uuid as _uuid
+
+        u = _uuid.UUID(s)
+        return _GUID.from_buffer_copy(u.bytes_le)
+
+    def _vcall(ptr: ctypes.c_void_p, index: int, restype, *argtypes):
+        vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+    def _release(ptr: ctypes.c_void_p) -> None:
+        if ptr and ptr.value:
+            try:
+                _vcall(ptr, 2, ctypes.c_uint32)(ptr)
+            except Exception:
+                pass
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+
+    hr_init = int(ole32.CoInitializeEx(None, 0x0))  # COINIT_MULTITHREADED
+    need_uninit = hr_init in (0, 1)
+    enumerator = ctypes.c_void_p()
+    device = ctypes.c_void_p()
+    endpoint = ctypes.c_void_p()
+    try:
+        clsid_enum = _guid("BCDE0395-E52F-467C-8E3D-C4579291692E")
+        iid_enum = _guid("A95664D2-9614-4F35-A746-DE8DB63617E6")
+        iid_vol = _guid("5CDF2C82-841E-4546-9722-0CF74078229A")
+        if int(ole32.CoCreateInstance(ctypes.byref(clsid_enum), None, 23, ctypes.byref(iid_enum), ctypes.byref(enumerator))) < 0:
+            return False, 0.0
+        # IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4): eRender=0, eConsole=0
+        if int(_vcall(enumerator, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(enumerator, 0, 0, ctypes.byref(device))) < 0:
+            return False, 0.0
+        # IMMDevice::Activate (slot 3)
+        if int(_vcall(device, 3, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(device, ctypes.byref(iid_vol), 23, None, ctypes.byref(endpoint))) < 0:
+            return False, 0.0
+        if scalar is not None:
+            lvl = ctypes.c_float(max(0.0, min(1.0, float(scalar))))
+            # IAudioEndpointVolume::SetMasterVolumeLevelScalar (slot 7)
+            hr = int(_vcall(endpoint, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p)(endpoint, lvl, None))
+            return hr >= 0, float(lvl.value)
+        cur = ctypes.c_float(0.0)
+        # IAudioEndpointVolume::GetMasterVolumeLevelScalar (slot 9)
+        hr = int(_vcall(endpoint, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float))(endpoint, ctypes.byref(cur)))
+        return hr >= 0, float(cur.value)
+    except Exception:
+        return False, 0.0
+    finally:
+        _release(endpoint)
+        _release(device)
+        _release(enumerator)
+        if need_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _set_master_volume_scalar(level_0_100: int) -> bool:
+    ok, _ = _coreaudio_endpoint_volume(max(0.0, min(1.0, float(level_0_100) / 100.0)))
+    return ok
+
+
 _GOAL_IRREVERSIBLE_RE = re.compile(
     r"\b(?:send(?:\s+(?:email|message|mail|whatsapp|now))?|pay(?:\s+now)?|payment|buy|purchase|"
     r"place\s+order|checkout|confirm(?:\s+purchase)?|submit|publish|transfer|"
@@ -345,7 +432,6 @@ class WindowsExecutor:
         self.confirm_fn = confirm_fn
         self.auto_confirm = bool(auto_confirm)
         self._app_index: AppIndex | None = None
-        self.freefall_exe = os.path.join(sys.prefix, "Scripts", "freefall.exe")
 
     def _post_safe(self, event: OSEvent) -> str | None:
         """Dispatch one SendInput event, returning an error string if UIPI/OS blocks it."""
@@ -528,7 +614,7 @@ class WindowsExecutor:
             return self._click_here(intent.args.get("button", "left"), int(intent.args.get("count", 1)))
 
         if k == "click_target":
-            return self._click_target(intent)
+            return self._click_target(intent, reply_lang=reply_lang)
 
         if k == "schedule":
             return self._schedule(intent)
@@ -588,6 +674,9 @@ class WindowsExecutor:
 
         if k == "mcp_call":
             return self._mcp_call(intent)
+
+        if k == "file_ops":
+            return self._file_ops(intent)
 
         return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
 
@@ -862,7 +951,7 @@ class WindowsExecutor:
             return self._post_safe(OSEvent("unicode", text=text))
 
         res = self._press_combo("control+v")
-        time.sleep(0.06)
+        time.sleep(0.15)
         if prev_text is not None:
             _write_clipboard_text(prev_text)
         return None if res.ok else res.message
@@ -880,7 +969,7 @@ class WindowsExecutor:
         self._status("Done typing", "#22c55e")
         return ExecutionResult(True, f"Typed {len(text)} chars", verified=True, action_taken="type")
 
-    def _click_target(self, intent: Intent, *, allow_vision_fallback: bool = True) -> ExecutionResult:
+    def _click_target(self, intent: Intent, *, allow_vision_fallback: bool = True, reply_lang: str = "en") -> ExecutionResult:
         self._status(f"Finding: {intent.target[:28]}", "#38bdf8")
         self._pulse_here(f"Finding {intent.target[:16]}", pulse=False)
         button = str(intent.args.get("button", "left"))
@@ -905,7 +994,29 @@ class WindowsExecutor:
             if not allow_vision_fallback:
                 self._status(f"Not visible: {intent.target[:22]}", "#f59e0b")
                 return ExecutionResult(False, f"Target '{intent.target}' not visible on current screen", verified=True)
-            return self._run_vision(intent.raw_text or f"click {intent.target}")
+            # Scroll once and retry deterministic UIA/OCR lookup before escalating to bounded _run_goal.
+            self._scroll(Intent("scroll", target="down", args={"dy": -4, "amount": 4}, raw_text="scroll down"))
+            time.sleep(0.25)
+            if button == "left" and count == 1:
+                u_retry = uia_act(intent.target, action="invoke")
+                if u_retry is not None:
+                    ok_pat, tx, ty, detail = u_retry
+                    self._glide_overlay(tx, ty, label=f"Invoke {intent.target[:16]}")
+                    if ok_pat:
+                        return ExecutionResult(True, f"Invoked '{detail}' via UIA at ({tx},{ty})", verified=True, action_taken="click")
+                    self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
+                    return self._click_at(tx, ty, button, count, detail=f"'{detail}' (uia)")
+            hit = find_target_xy(intent.target)
+            if hit is None:
+                return self._run_goal(
+                    Intent(
+                        "goal_task",
+                        target=f"Find and click '{intent.target}' on the current screen",
+                        args={"max_turns": 6, "context": intent.raw_text or f"click {intent.target}"},
+                        raw_text=intent.raw_text or f"click {intent.target}",
+                    ),
+                    reply_lang=reply_lang,
+                )
         tx, ty, source = hit
         self._status(f"Click {intent.target[:22]}", "#22c55e")
         self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
@@ -1066,7 +1177,11 @@ class WindowsExecutor:
     def _volume(self, action: str, steps: int, level: int | None = None) -> ExecutionResult:
         if action == "set":
             lvl = max(0, min(100, int(50 if level is None else level)))
-            # Floor Windows volume to 0 (50 steps x 2%) then step cleanly up to lvl%.
+            if _set_master_volume_scalar(lvl):
+                self._pulse_here(f"Volume {lvl}%", pulse=True)
+                self._status(f"Volume: {lvl}%", "#22c55e")
+                return ExecutionResult(True, f"Volume set to {lvl}%", verified=True, action_taken="volume")
+            # Fallback only if CoreAudio COM is unavailable.
             err = self._tap_vk(_VK_VOLUME_DOWN, 50)
             if err:
                 return ExecutionResult(False, err, verified=True)
@@ -1374,7 +1489,9 @@ class WindowsExecutor:
         cx, cy = _cursor_pos()
         self._pointer(cx, cy, pulse=True, label="Vision thinking...")
         cmd = [
-            self.freefall_exe,
+            sys.executable,
+            "-m",
+            "aero_core",
             "run",
             "--live",
             "--yes-live",
@@ -1904,15 +2021,25 @@ class WindowsExecutor:
 
             self._status(f"Goal {turn}/{max_turns}: observing...", "#38bdf8")
             fg_uia, ui_labels = get_screen_context(max_labels=14)
-            fg_ocr, ocr_text = read_screen_text(max_chars=2200)
+            roi_rect = get_foreground_rect()
+            snap = capture_screen_frame()
+            if snap is not None:
+                snap_img, snap_ox, snap_oy = snap
+                fg_ocr = fg_uia
+                ocr_text = read_text_from_image(snap_img, off_x=snap_ox, off_y=snap_oy, max_chars=2200)
+                mad_before = crop_gray_roi(snap_img, roi_rect, off_x=snap_ox, off_y=snap_oy)
+                need_png = stuck_count >= 1 or (fg_uia in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)
+                img_png = encode_png_from_image(snap_img, max_width=960) if need_png else None
+            else:
+                fg_ocr, ocr_text = read_screen_text(max_chars=2200)
+                mad_before = frame_mad(roi_rect)
+                need_png = stuck_count >= 1 or ((fg_uia or fg_ocr or "Desktop") in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)
+                img_png = capture_screen_png(max_width=960) if need_png else None
             fg = fg_uia or fg_ocr or "Desktop"
             obs_sig = f"{fg}|{'/'.join(ui_labels[:6])}|{ocr_text[:140]}"
             if prev_obs_sig and obs_sig != prev_obs_sig:
                 stuck_count = 0
             prev_obs_sig = obs_sig
-            mad_before = frame_mad()
-            # Keep normal browser/app turns fast (text + UIA + OCR -> Groq <1s); only attach PNG if stuck or truly blind Desktop.
-            img_png = capture_screen_png(max_width=960) if (stuck_count >= 1 or (fg in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)) else None
 
             parts = [f"Goal: {goal}", f"Turn: {turn}/{max_turns}"]
             if context_hint and turn == 1:
@@ -1993,7 +2120,7 @@ class WindowsExecutor:
             if step_res.ok and act not in {"wait_ms", "remember"} and not self.killswitch.stopped:
                 time.sleep(0.35)
             _, fg_after = _foreground_info()
-            mad_after = frame_mad()
+            mad_after = frame_mad(roi_rect)
             diff_val = mean_abs_diff(mad_before, mad_after) if (mad_before is not None and mad_after is not None) else 0.0
             screen_changed = (fg_after and fg_after != fg) or diff_val >= 1.5
             if not step_res.ok or (
@@ -2019,3 +2146,22 @@ class WindowsExecutor:
             verified=True,
             action_taken="goal_max_turns",
         )
+
+    def _file_ops(self, intent: Intent) -> ExecutionResult:
+        """Execute safe local file/folder organization via file_ops worker."""
+        from .file_ops import execute_file_op
+
+        act = (intent.target or "").strip().lower()
+        res = execute_file_op(
+            act,
+            src=str(intent.args.get("src") or ""),
+            dst=str(intent.args.get("dst") or ""),
+            name=str(intent.args.get("name") or ""),
+            folder=str(intent.args.get("folder") or ""),
+            dry_run=bool(intent.args.get("dry_run", False)),
+            stop_check=lambda: self.killswitch.stopped,
+        )
+        ok = bool(res.get("ok"))
+        msg = str(res.get("message") or f"file_ops:{act}")
+        self._status(msg[:38], "#22c55e" if ok else "#f59e0b")
+        return ExecutionResult(ok, msg, verified=True, action_taken="file_ops")

@@ -3,7 +3,7 @@
   One-line, zero-admin Windows installer for Aero (Voice + Global CLI + MCP Agent).
 .DESCRIPTION
   Works both piped directly from GitHub (`irm ... | iex`) and from a local clone (`.\install.ps1`).
-  Installs Aero into %USERPROFILE%\.freefall\, sets up voice-venv using uv (or python -m venv),
+  Installs Aero into %USERPROFILE%\.aero\, sets up voice-venv using uv (or python -m venv),
   installs pinned dependencies from requirements.txt, and places the global `aero` shim in
   %USERPROFILE%\.local\bin (added to User PATH if missing). Never overwrites your .env,
   brain.json, contacts.json, memory.sqlite, mic.json, or mcp.json.
@@ -30,7 +30,7 @@ if ($env:OS -ne 'Windows_NT') {
 }
 
 $RepoUrl  = 'https://github.com/Himanshugupta2024/aero.git'
-$AeroHome = Join-Path $env:USERPROFILE '.freefall'
+$AeroHome = Join-Path $env:USERPROFILE '.aero'
 $VenvDir  = Join-Path $AeroHome 'voice-venv'
 $VenvPy   = Join-Path $VenvDir 'Scripts\python.exe'
 $LocalBin = Join-Path $env:USERPROFILE '.local\bin'
@@ -38,7 +38,7 @@ $AeroShim = Join-Path $LocalBin 'aero.cmd'
 
 Write-Host '=== Installing Aero ===' -ForegroundColor Cyan
 
-# 1. Verify prerequisite tools (git is needed both for irm|iex bootstrap and upstream freefall package)
+# 1. Verify prerequisite tools (git is used for irm|iex bootstrap)
 $UvCmd  = Get-Command uv -ErrorAction SilentlyContinue
 $GitCmd = Get-Command git -ErrorAction SilentlyContinue
 $PyCmd  = Get-Command python -ErrorAction SilentlyContinue
@@ -71,7 +71,7 @@ if (-not $RepoRoot -or -not (Test-Path (Join-Path $RepoRoot 'local_agent\cli.py'
 }
 
 try {
-  # 3. Copy Aero code into %USERPROFILE%\.freefall (preserve user data files)
+  # 3. Copy Aero code into %USERPROFILE%\.aero (preserve user data files)
   New-Item -ItemType Directory -Path $AeroHome -Force | Out-Null
   $TargetAgent = Join-Path $AeroHome 'local_agent'
   $SourceAgent = Join-Path $RepoRoot 'local_agent'
@@ -88,6 +88,22 @@ try {
     New-Item -ItemType Directory -Path $TargetAgent -Force | Out-Null
     Copy-Item -Path (Join-Path $SourceAgent '*') -Destination $TargetAgent -Recurse -Force
     Get-ChildItem -Path $TargetAgent -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+  }
+
+  $AeroCoreDst = Join-Path $AeroHome 'aero_core'
+  $AeroCoreSrc = Join-Path $RepoRoot 'aero_core'
+  if (Test-Path $AeroCoreSrc) {
+    $SameCore = $false
+    try {
+      $cSrc = (Resolve-Path $AeroCoreSrc).Path.TrimEnd('\').ToLowerInvariant()
+      $cDstObj = Resolve-Path $AeroCoreDst -ErrorAction SilentlyContinue
+      if ($cDstObj) { $SameCore = ($cSrc -eq $cDstObj.Path.TrimEnd('\').ToLowerInvariant()) }
+    } catch { $SameCore = $false }
+    if (-not $SameCore) {
+      New-Item -ItemType Directory -Path $AeroCoreDst -Force | Out-Null
+      Copy-Item -Path (Join-Path $AeroCoreSrc '*') -Destination $AeroCoreDst -Recurse -Force
+      Get-ChildItem -Path $AeroCoreDst -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+    }
   }
 
   $AeroCmdSrc = Join-Path $RepoRoot 'Aero.cmd'
@@ -128,6 +144,10 @@ try {
   if ($LASTEXITCODE -ne 0) {
     throw "Dependency installation failed (exit code $LASTEXITCODE)."
   }
+  $SitePackages = Join-Path $VenvDir 'Lib\site-packages'
+  if (Test-Path $SitePackages) {
+    Set-Content -Path (Join-Path $SitePackages 'aero-home.pth') -Value $AeroHome -Encoding ascii
+  }
 
   # 5. Install global `aero` CLI shim into %USERPROFILE%\.local\bin (zero admin)
   New-Item -ItemType Directory -Path $LocalBin -Force | Out-Null
@@ -141,7 +161,7 @@ try {
       'chcp 65001 >nul'
       'set "PYTHONUTF8=1"'
       'set "PYTHONIOENCODING=utf-8"'
-      '"%USERPROFILE%\.freefall\voice-venv\Scripts\python.exe" "%USERPROFILE%\.freefall\local_agent\cli.py" %*'
+      '"%USERPROFILE%\.aero\voice-venv\Scripts\python.exe" "%USERPROFILE%\.aero\local_agent\cli.py" %*'
       'exit /b %ERRORLEVEL%'
     ) | Set-Content -Path $AeroShim -Encoding ASCII
   }
@@ -214,7 +234,7 @@ if (-not $OllamaCmd) {
 }
 $whisperExe = Join-Path $AeroHome 'whisper.cpp\Release\whisper-server.exe'
 if (-not (Test-Path $whisperExe)) {
-  Write-Host '     - whisper.cpp (optional offline voice): place whisper-server.exe in %USERPROFILE%\.freefall\whisper.cpp\Release\ and a ggml-*.bin model in ...\models\'
+  Write-Host '     - whisper.cpp (optional offline voice): place whisper-server.exe in %USERPROFILE%\.aero\whisper.cpp\Release\ and a ggml-*.bin model in ...\models\'
 }
 Write-Host '  5. Add a free offline MCP tool (needs Node.js/npx):'
 Write-Host '     aero mcp add sequential-thinking -- npx -y @modelcontextprotocol/server-sequential-thinking'

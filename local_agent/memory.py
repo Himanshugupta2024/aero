@@ -72,8 +72,52 @@ class MemoryStore:
                         "outcome TEXT NOT NULL, "
                         "app TEXT NOT NULL DEFAULT '')"
                     )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS timers ("
+                        "timer_id TEXT PRIMARY KEY, "
+                        "fire_at REAL NOT NULL, "
+                        "seconds INTEGER NOT NULL, "
+                        "message TEXT NOT NULL)"
+                    )
             except Exception:
                 pass
+
+    def save_timer(self, timer_id: str, fire_at: float, seconds: int, message: str) -> None:
+        tid = (timer_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        "INSERT INTO timers(timer_id, fire_at, seconds, message) VALUES(?, ?, ?, ?) "
+                        "ON CONFLICT(timer_id) DO UPDATE SET fire_at=excluded.fire_at, seconds=excluded.seconds, message=excluded.message",
+                        (tid, float(fire_at), int(seconds), scrub_secrets((message or "")[:240])),
+                    )
+            except Exception:
+                pass
+
+    def delete_timer(self, timer_id: str) -> None:
+        tid = (timer_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute("DELETE FROM timers WHERE timer_id=?", (tid,))
+            except Exception:
+                pass
+
+    def list_timers(self) -> list[tuple[str, float, int, str]]:
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        "SELECT timer_id, fire_at, seconds, message FROM timers ORDER BY fire_at ASC"
+                    ).fetchall()
+                return [(str(tid), float(fa), int(sec), str(msg)) for tid, fa, sec, msg in rows]
+            except Exception:
+                return []
 
     def remember_fact(self, key: str, value: str, *, category: str = "fact") -> tuple[bool, str]:
         k = _norm_key(key)

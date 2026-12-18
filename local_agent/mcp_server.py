@@ -15,8 +15,8 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP, Image as McpImage
 from mcp.types import ToolAnnotations
 
-from freefall.act.interrupt import UserInputMonitor
-from freefall.safety.killswitch import KillSwitch
+from aero_core.act.interrupt import UserInputMonitor
+from aero_core.safety.killswitch import KillSwitch
 
 from .app_index import AppIndex
 from .brain import scrub_secrets
@@ -45,7 +45,7 @@ _ROUTER: IntentRouter | None = None
 _EXECUTOR: WindowsExecutor | None = None
 _MONITOR: UserInputMonitor | None = None
 
-_MCP_REFUSED_KINDS = frozenset({"send_message", "add_contact", "brain_config", "goal_task", "vision_task", "mcp_call"})
+_MCP_REFUSED_KINDS = frozenset({"send_message", "add_contact", "brain_config", "goal_task", "vision_task", "mcp_call", "file_ops"})
 _MEM_WIPE_KEYS = frozenset({"all", "everything", "sab", "all memory", "memory"})
 # Tight allowlist excluding return, space, control+v, control+w, control+shift+n, cmd+d, cmd+shift+s, option+f4, win+r.
 _MCP_SAFE_HOTKEYS = frozenset(
@@ -170,7 +170,7 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
             im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
 
         buf = io.BytesIO()
-        im.save(buf, format="PNG", optimize=True)
+        im.convert("RGB").save(buf, format="JPEG", quality=75)
         meta = json.dumps(
             {
                 "foreground_hwnd": hwnd,
@@ -178,9 +178,10 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
                 "cursor": [int(pt.x), int(pt.y)],
                 "capture_size": list(im.size),
                 "screen_size": [w, h],
+                "format": "jpeg",
             }
         )
-        return [meta, McpImage(data=buf.getvalue(), format="png")]
+        return [meta, McpImage(data=buf.getvalue(), format="jpeg")]
 
     return _run_guarded(_impl)
 

@@ -362,7 +362,7 @@ def _serve_stdin() -> int:
     hwnd_pill = u32.CreateWindowExW(exstyle, cls_name, "AeroOverlay", _WS_POPUP, pill_x, pill_y, pill_w, pill_h, None, None, hinst, None)
     hwnd_ptr = u32.CreateWindowExW(exstyle, cls_name, "AeroPointer", _WS_POPUP, 0, 0, ptr_w, ptr_h, None, None, hinst, None)
 
-    if os.environ.get("AERO_HUD_VISIBLE_IN_CAPTURE") != "1" and os.environ.get("FREEFALL_HUD_VISIBLE_IN_CAPTURE") != "1":
+    if os.environ.get("AERO_HUD_VISIBLE_IN_CAPTURE") != "1":
         for h in (hwnd_pill, hwnd_ptr):
             try:
                 u32.SetWindowDisplayAffinity(h, _WDA_EXCLUDEFROMCAPTURE)

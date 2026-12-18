@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import io
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -15,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
-DEFAULT_HOME_DIR = Path.home() / ".freefall"
+import httpx
+
+DEFAULT_HOME_DIR = Path.home() / ".aero"
 DEFAULT_ENV_PATH = DEFAULT_HOME_DIR / ".env"
 DEFAULT_CONFIG_PATH = DEFAULT_HOME_DIR / "brain.json"
 
@@ -125,7 +130,7 @@ def save_env_key(
     env_path: Path = DEFAULT_ENV_PATH,
     environ: MutableMapping[str, str] | None = None,
 ) -> tuple[str, Path]:
-    """Persist an API key safely into ~/.freefall/.env and update environ."""
+    """Persist an API key safely into ~/.aero/.env and update environ."""
     var_name = KEY_MAP.get((provider_or_var or "").strip(), "")
     if not var_name:
         var_name = KEY_MAP.get((provider_or_var or "").strip().lower(), "")
@@ -203,6 +208,38 @@ def extract_json_object(raw: str) -> dict[str, Any] | None:
         return None
 
 
+_HTTP_CLIENT: httpx.Client | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_http_client() -> httpx.Client:
+    """Return one shared keep-alive httpx.Client for all AeroBrain cloud/Ollama calls."""
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                follow_redirects=False,
+                headers={"User-Agent": "Aero/1.0"},
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+        return _HTTP_CLIENT
+
+
+def close_http_client() -> None:
+    """Close the shared httpx.Client cleanly at exit or in tests."""
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is not None:
+            try:
+                _HTTP_CLIENT.close()
+            except Exception:
+                pass
+            _HTTP_CLIENT = None
+
+
+atexit.register(close_http_client)
+
+
 def _http_post_raw(
     url: str,
     headers: dict[str, str],
@@ -212,20 +249,20 @@ def _http_post_raw(
     secrets: tuple[str, ...] = (),
 ) -> tuple[int, dict[str, Any] | None, str]:
     hdrs = {"User-Agent": "Aero/1.0", **headers}
-    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore")
-            code = int(getattr(resp, "status", 200))
+        client = _get_http_client()
+        resp = client.post(url, content=body, headers=hdrs, timeout=timeout_s)
+        code = int(resp.status_code)
+        raw = resp.text
+        if code >= 400:
+            msg = scrub_secrets(f"HTTP {code}: {raw[:240] or resp.reason_phrase}", secrets)
+            return code, None, msg
         return code, json.loads(raw), ""
-    except urllib.error.HTTPError as exc:
-        err_body = ""
-        try:
-            err_body = exc.read().decode("utf-8", errors="ignore")[:240]
-        except Exception:
-            pass
-        msg = scrub_secrets(f"HTTP {exc.code}: {err_body or exc.reason}", secrets)
-        return int(exc.code), None, msg
+    except httpx.HTTPStatusError as exc:
+        code = int(exc.response.status_code)
+        err_body = (exc.response.text or "")[:240]
+        msg = scrub_secrets(f"HTTP {code}: {err_body or exc.response.reason_phrase}", secrets)
+        return code, None, msg
     except Exception as exc:
         return 0, None, scrub_secrets(str(exc), secrets)
 
@@ -286,7 +323,29 @@ class AeroBrain:
         self.environ: MutableMapping[str, str] = os.environ if environ is None else environ
         self._fixed_mode = mode if mode in VALID_MODES else None
         self._model_override = (model_override or "").strip() or None
+        self._cooldown_until: dict[str, float] = {}
         load_dotenv(self.env_path, environ=self.environ, override=False)
+
+    def _is_cooled_down(self, provider: str) -> bool:
+        return time.monotonic() < float(self._cooldown_until.get(provider, 0.0))
+
+    def _note_provider_failure(self, provider: str, error: str) -> None:
+        if provider == "ollama":
+            return
+        err = error or ""
+        low = err.lower()
+        if "text-only" in low:
+            return
+        dur = 0.0
+        if "http 401" in low or "http 403" in low or "http 404" in low:
+            dur = 180.0
+        elif "http 429" in low or "quota" in low:
+            dur = 300.0 if "quota" in low else 60.0
+        if dur > 0.0:
+            self._cooldown_until[provider] = time.monotonic() + dur
+
+    def _clear_cooldown(self, provider: str) -> None:
+        self._cooldown_until.pop(provider, None)
 
     def load_config(self) -> dict[str, str]:
         cfg = dict(DEFAULT_CONFIG)
@@ -363,7 +422,12 @@ class AeroBrain:
             return any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter"))
         return bool(self.get_key(mode))
 
-    def provider_chain(self, *, allow_fallback: bool | None = None) -> list[str]:
+    def provider_chain(
+        self,
+        *,
+        allow_fallback: bool | None = None,
+        for_vision: bool = False,
+    ) -> list[str]:
         cfg = self.load_config()
         mode = cfg["mode"]
         if mode == "ollama":
@@ -373,9 +437,20 @@ class AeroBrain:
             base = ["gemini", "groq", "openrouter"]
             order = [pref] + [p for p in base if p != pref] if pref in base else base
             chain = [p for p in order if self.get_key(p)]
+            if for_vision:
+                # Groq chat is text-only; keep vision-capable keyed cloud providers ahead of local Ollama.
+                chain = [p for p in chain if p != "groq"]
             chain.append("ollama")
             return chain
         fb = (mode == "auto") if allow_fallback is None else allow_fallback
+        if for_vision and mode == "groq":
+            vis_chain: list[str] = ["groq"]
+            if allow_fallback is not False:
+                for alt in ("gemini", "openrouter"):
+                    if self.get_key(alt):
+                        vis_chain.append(alt)
+                vis_chain.append("ollama")
+            return vis_chain
         return [mode, "ollama"] if fb else [mode]
 
     def status_summary(self) -> str:
@@ -628,7 +703,10 @@ class AeroBrain:
         """Ask the configured AI brain for a concise natural-language reply with auto-fallback."""
         cfg = self.load_config()
         last_err = "No AI provider available"
-        for prov in self.provider_chain(allow_fallback=allow_fallback):
+        for prov in self.provider_chain(allow_fallback=allow_fallback, for_vision=bool(image_png)):
+            if self._is_cooled_down(prov):
+                last_err = f"{prov} in cooldown"
+                continue
             if prov == "gemini":
                 rep = self._call_gemini(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
@@ -646,7 +724,9 @@ class AeroBrain:
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=max(timeout_s, 20.0)
                 )
             if rep.ok:
+                self._clear_cooldown(prov)
                 return rep
+            self._note_provider_failure(prov, rep.error)
             last_err = rep.error or f"{prov} failed"
         return BrainReply(False, "", error=scrub_secrets(last_err, self._active_secrets()))
 
@@ -665,7 +745,10 @@ class AeroBrain:
         """Request a structured JSON dict from the active brain (falls back to Ollama on error)."""
         cfg = self.load_config()
         last_err = ""
-        for prov in self.provider_chain(allow_fallback=allow_fallback):
+        for prov in self.provider_chain(allow_fallback=allow_fallback, for_vision=bool(image_png)):
+            if self._is_cooled_down(prov):
+                last_err = f"{prov} in cooldown"
+                continue
             if prov == "ollama":
                 if ollama_fn is not None and image_png is None:
                     obj = ollama_fn()
@@ -689,11 +772,13 @@ class AeroBrain:
                     prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, max_tokens=max_tokens, timeout_s=timeout_s
                 )
             if rep.ok:
+                self._clear_cooldown(prov)
                 obj = extract_json_object(rep.text)
                 if isinstance(obj, dict):
                     return obj, f"{rep.provider}:{rep.model}"
                 last_err = f"{prov} returned non-JSON"
             else:
+                self._note_provider_failure(prov, rep.error)
                 last_err = rep.error or f"{prov} failed"
         return None, scrub_secrets(last_err or "No AI provider available", self._active_secrets())
 

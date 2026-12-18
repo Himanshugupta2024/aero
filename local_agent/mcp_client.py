@@ -1,4 +1,4 @@
-"""Lazy stdio MCP client, registry (~/.freefall/mcp.json), tool cache, and safety policy gate."""
+"""Lazy stdio MCP client, registry (~/.aero/mcp.json), tool cache, and safety policy gate."""
 
 from __future__ import annotations
 
@@ -224,7 +224,7 @@ def _read_registry_checked(path: Path | None = None) -> tuple[dict[str, dict[str
 
 
 def load_registry(path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Read ~/.freefall/mcp.json safely (warns to stderr on corruption; never overwrites)."""
+    """Read ~/.aero/mcp.json safely (warns to stderr on corruption; never overwrites)."""
     servers, err = _read_registry_checked(path)
     if err:
         print(f"[MCP warning] {err}", file=sys.stderr)
@@ -232,7 +232,7 @@ def load_registry(path: Path | None = None) -> dict[str, dict[str, Any]]:
 
 
 def save_registry(servers: dict[str, dict[str, Any]], path: Path | None = None) -> Path:
-    """Persist MCP server registry atomically to ~/.freefall/mcp.json."""
+    """Persist MCP server registry atomically to ~/.aero/mcp.json."""
     p = path or DEFAULT_MCP_CONFIG_PATH
     return _atomic_write_json(p, {"mcpServers": servers})
 
@@ -323,7 +323,7 @@ def list_servers(
 
 
 def format_sanitized_config(path: Path | None = None) -> dict[str, Any]:
-    """Return sanitized ~/.freefall/mcp.json snapshot with zero secret values."""
+    """Return sanitized ~/.aero/mcp.json snapshot with zero secret values."""
     servers = load_registry(path)
     clean: dict[str, Any] = {}
     for name in sorted(servers):
@@ -353,7 +353,7 @@ def add_server(
     enabled: bool = True,
     path: Path | None = None,
 ) -> tuple[bool, str]:
-    """Validate and add/update a stdio MCP server in ~/.freefall/mcp.json."""
+    """Validate and add/update a stdio MCP server in ~/.aero/mcp.json."""
     clean_name = (name or "").strip()
     if not _SERVER_NAME_RE.match(clean_name):
         return False, f"Invalid server name '{name}'. Use letters, digits, '-', '_', '.' (max 48)."
@@ -413,7 +413,7 @@ def add_server(
 
 
 def remove_server(name: str, path: Path | None = None) -> tuple[bool, str]:
-    """Remove an MCP server from ~/.freefall/mcp.json without overwriting corrupt config."""
+    """Remove an MCP server from ~/.aero/mcp.json without overwriting corrupt config."""
     clean_name = (name or "").strip()
     servers, err = _read_registry_checked(path)
     if err:

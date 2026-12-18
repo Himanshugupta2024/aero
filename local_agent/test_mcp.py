@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from freefall.safety.killswitch import KillSwitch
+from aero_core.safety.killswitch import KillSwitch
 
 from local_agent import mcp_client, mcp_server
 from local_agent.brain import AeroBrain, DEFAULT_HOME_DIR

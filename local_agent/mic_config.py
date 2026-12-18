@@ -200,7 +200,7 @@ async def mic_chunks_for_device(
     try:
         import sounddevice as sd
     except ImportError as exc:
-        raise RuntimeError("live mic needs the voice extra: pip install 'freefall[voice]'") from exc
+        raise RuntimeError("live mic needs the voice extra: pip install sounddevice") from exc
 
     loop = asyncio.get_running_loop()
     q: asyncio.Queue[bytes] = asyncio.Queue()

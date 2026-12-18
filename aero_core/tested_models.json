@@ -1,0 +1,8 @@
+{
+  "about": "Models that passed the Aero benchmark (item 395). aero_core models marks them 'tested with Aero'. Add an id only after it passes the benchmark.",
+  "updated": "2026-12-15",
+  "models": {
+    "openrouter": [],
+    "vercel": []
+  }
+}

@@ -1,6 +1,7 @@
 # Core Python dependencies for Aero (local Windows voice + CLI + MCP agent)
-# Requires Git on PATH to install the pinned upstream freefall runtime (act, audio, config, safety).
-freefall @ git+https://github.com/walidboulanouar/freefall.git@9f629e494186bab87a19731037c3d03981a15d91
+# Upstream MIT-licensed core runtime is vendored in ./aero_core (no git clone dependency).
+httpx>=0.27
+websockets>=13.0
 mcp>=1.30,<2
 mss>=9.0
 pillow>=10.0

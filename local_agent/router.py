@@ -12,7 +12,7 @@ from collections import deque
 from pathlib import Path
 from urllib.parse import quote_plus
 
-from freefall.act.keys import parse_combo
+from aero_core.act.keys import parse_combo
 
 from .app_index import AppIndex
 from .brain import AeroBrain
@@ -1105,6 +1105,81 @@ def _split_youtube_action_clauses(parts: list[str]) -> list[str]:
     return out
 
 
+def _match_file_ops(text: str) -> Intent | None:
+    """Match safe local file/folder organization commands (sort, mkdir, move, copy, rename, trash, undo)."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
+    if not s:
+        return None
+    low = s.lower()
+
+    if re.match(
+        r"^(?:undo\s+(?:the\s+)?(?:last\s+)?file(?:\s+(?:action|move|sort|change|op))?|"
+        r"pichla\s+file\s+(?:action|move)\s+undo\s+karo)$",
+        low,
+    ):
+        return Intent("file_ops", target="undo", confirm=True, raw_text=s)
+
+    m_sort = re.match(
+        r"^(?:sort|organize|organise|clean\s+up)\s+(?:my\s+|the\s+)?(downloads?|desktop|documents|docs)$|"
+        r"^(downloads?|desktop|documents|docs)\s+(?:sort|organize|organise)\s+(?:karo|kar\s+do)$",
+        low,
+    )
+    if m_sort:
+        fld = (m_sort.group(1) or m_sort.group(2) or "downloads").strip().lower()
+        return Intent("file_ops", target="sort", args={"folder": fld}, confirm=True, raw_text=s)
+
+    # Named mkdir only (bare "new folder" / "create folder" remains Ctrl+Shift+N Explorer hotkey).
+    m_mk = re.match(
+        r"^(?:create|make|new)\s+(?:a\s+)?folder\s+(?:called\s+|named\s+)?(.+?)(?:\s+in\s+(downloads?|desktop|documents|docs))?$",
+        s,
+        re.I,
+    ) or re.match(
+        r"^(?:downloads?|desktop|documents|docs)\s+(?:me|mein)\s+(.+?)\s+folder\s+(?:banao|bana\s+do)$",
+        s,
+        re.I,
+    )
+    if m_mk:
+        if " in " in s.lower() and m_mk.lastindex and m_mk.lastindex >= 2:
+            name = (m_mk.group(1) or "").strip(" '\"`")
+            fld = (m_mk.group(2) or "downloads").strip().lower()
+        else:
+            name = (m_mk.group(1) or "").strip(" '\"`")
+            fld = "downloads"
+            m_in = re.match(r"^(downloads?|desktop|documents|docs)\s+(?:me|mein)\s+", s, re.I)
+            if m_in:
+                fld = m_in.group(1).lower()
+        if name and name.lower() not in {"a", "new", "here"}:
+            return Intent("file_ops", target="mkdir", args={"name": name, "folder": fld}, raw_text=s)
+
+    m_ren = re.match(r"^rename\s+(?:file\s+|folder\s+)?[\"']?(.+?)[\"']?\s+(?:to|as)\s+[\"']?(.+?)[\"']?$", s, re.I)
+    if m_ren:
+        src = m_ren.group(1).strip()
+        new_name = m_ren.group(2).strip()
+        if src and new_name:
+            return Intent("file_ops", target="rename", args={"src": src, "name": new_name}, confirm=True, raw_text=s)
+
+    m_mv = re.match(r"^(move|copy)\s+(?:file\s+|folder\s+)?[\"']?(.+?)[\"']?\s+(?:to|into)\s+[\"']?(.+?)[\"']?$", s, re.I)
+    if m_mv:
+        act = m_mv.group(1).lower()
+        src = m_mv.group(2).strip()
+        dst = m_mv.group(3).strip()
+        if src and dst and not re.search(r"\b(?:mouse|cursor|pointer|recycle\s*bin|trash)\b", f"{src} {dst}", re.I):
+            if not (act == "move" and dst.lower() in {"center", "centre", "left", "right", "top", "bottom"}):
+                return Intent("file_ops", target=act, args={"src": src, "dst": dst}, confirm=True, raw_text=s)
+
+    m_tr = re.match(
+        r"^(?:delete\s+(?:file|folder)|trash(?:\s+file|\s+folder)?|move(?:\s+file|\s+folder)?)\s+[\"']?(.+?)[\"']?(?:\s+to\s+(?:the\s+)?(?:recycle\s*bin|trash))?$",
+        s,
+        re.I,
+    )
+    if m_tr and (low.startswith(("delete file ", "delete folder ", "trash ")) or "recycle" in low or low.endswith(" to trash")):
+        src = m_tr.group(1).strip()
+        if src:
+            return Intent("file_ops", target="trash", args={"src": src}, confirm=True, raw_text=s)
+
+    return None
+
+
 def _match_memory_intent(text: str, memory: MemoryStore) -> Intent | None:
     """Match explicit remember, custom shortcut/macro, recall, or forget commands."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
@@ -1467,6 +1542,9 @@ class IntentRouter:
         mem_it = _match_memory_intent(text, self.memory)
         if mem_it is not None:
             return [mem_it]
+        file_it = _match_file_ops(text)
+        if file_it is not None:
+            return [file_it]
         if is_unclear_transcript(text):
             return []
 
@@ -1752,7 +1830,7 @@ class IntentRouter:
     def _route_single(self, text: str) -> list[Intent]:
         low = text.lower().strip()
 
-        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_find_file):
+        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_file_ops, _match_find_file):
             hit = matcher(text)
             if hit is not None:
                 return [hit]
