@@ -4,14 +4,19 @@ Local-first **Windows voice, terminal CLI, and MCP desktop automation agent** bu
 
 ---
 
-## Easy 1-Command Install (Windows 10/11, Zero Admin)
+## Easy 1-Line Install (Windows 10/11, Zero Admin)
 
-**Prerequisites:**
-- **Git for Windows** (`git` on PATH) — needed for the pinned upstream [`freefall`](https://github.com/walidboulanouar/freefall) runtime
-- **Python 3.11+** or **[`uv`](https://docs.astral.sh/uv/)** (recommended — faster install)
-- *(Optional)* **Ollama** (`ollama pull qwen3.5:2b`) for 100% offline AI fallback
-- *(Optional)* **Node.js (`npx`)** / **`uvx`** for external MCP servers
-- *(Optional)* **whisper.cpp** (`whisper-server.exe` + `ggml-small-q5_1.bin` or `ggml-base.bin`) for 100% offline voice STT
+```powershell
+irm https://raw.githubusercontent.com/Himanshugupta2024/aero/main/install.ps1 | iex
+```
+
+With optional Desktop shortcut, Windows Startup Standby, and local Ollama model:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Himanshugupta2024/aero/main/install.ps1))) -WithDesktopShortcut -WithStartup -PullOllama
+```
+
+Or install from a local clone:
 
 ```powershell
 git clone https://github.com/Himanshugupta2024/aero.git
@@ -19,10 +24,12 @@ cd aero
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Optional installer flags:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithDesktopShortcut -WithStartup -PullOllama
-```
+**Prerequisites:**
+- **Git for Windows** (`git` on PATH) — used to download Aero and the pinned upstream [`freefall`](https://github.com/walidboulanouar/freefall) runtime
+- **Python 3.11+** or **[`uv`](https://docs.astral.sh/uv/)** (recommended — faster install)
+- *(Optional)* **Ollama** (`ollama pull qwen3.5:2b`) for 100% offline AI fallback
+- *(Optional)* **Node.js (`npx`)** / **`uvx`** for external MCP servers
+- *(Optional)* **whisper.cpp** (`whisper-server.exe` + `ggml-small-q5_1.bin` or `ggml-base.bin`) for 100% offline voice STT
 
 What `install.ps1` does (and never overwrites):
 - Installs `local_agent\` + `Aero.cmd` into `%USERPROFILE%\.freefall\` *(keeps any existing `.env`, `brain.json`, `contacts.json`, `memory.sqlite`, `mic.json`, `mcp.json` untouched)*
