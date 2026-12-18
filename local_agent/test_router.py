@@ -1288,6 +1288,17 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertIn("Send (Button)", captured_prompts[0])
             self.assertIn("open notepad -> Opened Notepad", captured_prompts[0])
 
+        # 6) Reject non-English diacritic noise, literal placeholder 'concise', plus capability & Hinglish STT normalization
+        self.assertTrue(is_unclear_transcript("Minä olen vikkiä koko saattui, jopa tosiaan."))
+        self.assertEqual(self.router.route("WhatsApp o pincolo.")[0].kind, "open_app")
+        self.assertEqual(self.router.route("WhatsApp o pincolo.")[0].target, "whatsapp")
+        cap = self.router.route("Which of the things you have to do?")
+        self.assertEqual(len(cap), 1)
+        self.assertEqual(cap[0].kind, "answer")
+        self.assertIn("WhatsApp", cap[0].target)
+        with mock.patch.object(self.router, "_ollama_classify", return_value={"tool": "answer", "arg": "concise", "extra": ""}):
+            self.assertEqual(self.router.route_with_llm("tell me something random"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

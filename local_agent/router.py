@@ -457,6 +457,7 @@ def is_sleep_phrase(text: str) -> bool:
 def normalize_spoken(text: str) -> str:
     s = hindi_to_hinglish(text or "")
     s = " ".join(s.replace("’", "'").split())
+    s = re.sub(r"\b(?:o\s+pin\s*(?:colo|karo)|opin\s*(?:colo|karo))\b", "open karo", s, flags=re.I)
     s = _VERB_COMMA.sub(r"\1 ", s)
     s = s.strip(" .,!?;:")
     s = _POLITE_PREFIX.sub("", s).strip()
@@ -487,10 +488,19 @@ def is_unclear_transcript(text: str) -> bool:
         and not _is_devanagari_char(ch)
         and not unicodedata.name(ch, "").startswith("LATIN")
     )
+    non_ascii_latin = sum(
+        1
+        for ch in raw
+        if ord(ch) > 127
+        and ch.isalpha()
+        and unicodedata.name(ch, "").startswith("LATIN")
+    )
 
     if ascii_letters == 0 and hi_letters == 0:
         return True
     if other_non_latin > 0 and other_non_latin >= (ascii_letters + hi_letters):
+        return True
+    if non_ascii_latin >= 2 and hi_letters == 0:
         return True
 
     cleaned = normalize_spoken(raw)
@@ -878,7 +888,7 @@ class IntentRouter:
             "scroll with up|down; system_info with time|date|battery; "
             "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
             "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; send_message with arg=contact and extra=text. "
-            "For general questions, advice, or short math/explanations, use answer with arg=concise 1-2 sentence reply. "
+            "For questions, greetings, or capability requests, set tool='answer' and write the actual full 1-2 sentence reply text in 'arg' (NEVER output placeholder words like 'concise' or 'reply'). "
             "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
         )
 
@@ -975,6 +985,9 @@ class IntentRouter:
         if tool == "system_info" and arg.lower() in {"time", "date", "battery"}:
             return [Intent("system_info", target=arg.lower(), raw_text=raw_text)]
         if tool == "answer" and arg:
+            low_ans = arg.lower().strip(" .!\"'<>")
+            if low_ans in {"concise", "reply", "answer", "response", "text", "short reply", "helpful reply", "1-2 sentence reply", "none"}:
+                return []
             return [Intent("answer", target=arg[:240], raw_text=raw_text)]
         if tool == "send_message" and arg and extra:
             return [Intent("send_message", target=arg, args={"text": extra, "channel": "whatsapp"}, raw_text=raw_text)]
@@ -1018,6 +1031,18 @@ class IntentRouter:
             if hit is not None:
                 return [hit]
 
+        if re.match(
+            r"^(?:what\s+(?:all\s+)?(?:things\s+)?can\s+you\s+do|which\s+(?:of\s+the\s+)?things\s+(?:can\s+you\s+do|you\s+have\s+to\s+do)|what\s+are\s+your\s+features|kya\s+kya\s+kar\s+sakte\s+ho)$",
+            low,
+        ):
+            return [
+                Intent(
+                    "answer",
+                    target="I can open or close apps, control volume and brightness, click UI buttons, read or explain your screen, summarize or translate clipboard text, open latest downloads or screenshots, calculate math, set timers, and draft WhatsApp messages.",
+                    raw_text=text,
+                )
+            ]
+
         math_ans = _eval_quick_math(text)
         if math_ans is not None:
             return [Intent("answer", target=math_ans, raw_text=text)]
@@ -1047,11 +1072,17 @@ class IntentRouter:
         ):
             m_msg = re.match(pat, text, re.I)
             if m_msg:
+                tgt = m_msg.group(1).strip()
+                msg_body = m_msg.group(2).strip()
+                if tgt.lower() in {"open", "close", "quit", "stop", "start", "launch", "kholo", "band", "chalu", "par", "pe", "app"}:
+                    continue
+                if re.search(r"\b(?:open|close|band|kholo|chalao|chalu)\s*(?:karo|kar\s+do)?$", f"{tgt} {msg_body}", re.I) and ":" not in text and " to " not in f" {low} " and " ko " not in f" {low} ":
+                    continue
                 return [
                     Intent(
                         "send_message",
-                        target=m_msg.group(1).strip(),
-                        args={"text": m_msg.group(2).strip(), "channel": "whatsapp"},
+                        target=tgt,
+                        args={"text": msg_body, "channel": "whatsapp"},
                         raw_text=text,
                     )
                 ]

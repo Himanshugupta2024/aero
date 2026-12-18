@@ -101,8 +101,8 @@ def _probe_http(url: str, timeout: float = 0.8) -> bool:
 
 
 _DEFAULT_WHISPER_PROMPT = (
-    "Aero, Himanshu here. Hey Aero, Himanshu is here. Open Chrome, Notepad, YouTube, WhatsApp, "
-    "brightness 50%, volume 60%, go to sleep, awaz kam karo, niche scroll karo, rahul ko message bhejo."
+    "Aero, Himanshu here. Hey Aero, Himanshu is here. Open Chrome, Close Chrome, Open WhatsApp, Close WhatsApp, "
+    "Notepad, YouTube, brightness 50%, volume 60%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, rahul ko message bhejo."
 )
 
 
@@ -120,11 +120,17 @@ def ensure_local_servers(
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
     prompt = whisper_prompt or os.environ.get("WHISPER_PROMPT") or _DEFAULT_WHISPER_PROMPT
+    try:
+        stt_lang = (load_config().stt_language or "en").strip() or "en"
+    except Exception:
+        stt_lang = "en"
 
     w_ok = _probe_http("http://127.0.0.1:8178/", timeout=0.8)
     if not w_ok:
         w_exe = home / "whisper.cpp" / "Release" / "whisper-server.exe"
-        w_mod = home / "whisper.cpp" / "models" / "ggml-base.bin"
+        models_dir = home / "whisper.cpp" / "models"
+        w_mod_en = models_dir / "ggml-small.en.bin"
+        w_mod = w_mod_en if (stt_lang.startswith("en") and w_mod_en.is_file()) else (models_dir / "ggml-base.bin")
         if w_exe.is_file() and w_mod.is_file():
             with (
                 open(home / "whisper.log", "w", encoding="utf-8", errors="ignore") as out_f,
@@ -137,7 +143,7 @@ def ensure_local_servers(
                         "--port", "8178",
                         "--inference-path", "/v1/audio/transcriptions",
                         "-t", "6",
-                        "-l", "auto",
+                        "-l", stt_lang,
                         "-sns",
                         "--prompt", prompt,
                         "-m", str(w_mod),
