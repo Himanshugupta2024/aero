@@ -49,7 +49,21 @@ _GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 _GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 _SECRET_RE = re.compile(
-    r"(?:AIza[0-9A-Za-z\-_]{18,}|sk-or-v1-[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z]{20,}|sk-[0-9A-Za-z\-_]{18,})"
+    r'(?i)(?:--header(?:=|\s+)(?:"[^"]*"|\'[^\']*\'|[^\s:=]+[:=]\s*\S+|\S+)'
+    r'|X-Goog-Api-Key[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)'
+    r'|Bearer\s+(?:"[^"]*"|\'[^\']*\'|[^\s"\',;)]+))'
+    r'|(?:AIza[0-9A-Za-z\-_]{18,}'
+    r'|sk-or-v1-[0-9A-Za-z\-_]{16,}'
+    r'|gsk_[0-9A-Za-z]{20,}'
+    r'|sk-[0-9A-Za-z\-_]{18,}'
+    r'|ghp_[0-9A-Za-z]{20,}'
+    r'|github_pat_[0-9A-Za-z_]{20,}'
+    r'|gho_[0-9A-Za-z]{20,}'
+    r'|AQ\.[0-9A-Za-z\-_.]{12,}'
+    r'|xox[abprs]-[0-9A-Za-z\-]{10,}'
+    r'|tvly-[0-9A-Za-z\-_]{12,}'
+    r'|fc-[0-9A-Za-z\-_]{12,}'
+    r'|pplx-[0-9A-Za-z\-_]{12,})'
 )
 
 
@@ -116,7 +130,7 @@ def save_env_key(
     if not var_name:
         var_name = KEY_MAP.get((provider_or_var or "").strip().lower(), "")
     if not var_name:
-        raise ValueError(f"Unknown key provider '{provider_or_var}'. Use gemini or openrouter.")
+        raise ValueError(f"Unknown key provider '{provider_or_var}'. Use gemini, groq, openrouter, or openai.")
     clean_val = (value or "").strip().strip("'\"")
     if not clean_val or any(ch.isspace() for ch in clean_val):
         raise ValueError("API key cannot be empty or contain spaces.")
@@ -265,11 +279,13 @@ class AeroBrain:
         config_path: Path | None = None,
         environ: MutableMapping[str, str] | None = None,
         mode: str | None = None,
+        model_override: str | None = None,
     ) -> None:
         self.env_path = env_path or DEFAULT_ENV_PATH
         self.config_path = config_path or DEFAULT_CONFIG_PATH
         self.environ: MutableMapping[str, str] = os.environ if environ is None else environ
         self._fixed_mode = mode if mode in VALID_MODES else None
+        self._model_override = (model_override or "").strip() or None
         load_dotenv(self.env_path, environ=self.environ, override=False)
 
     def load_config(self) -> dict[str, str]:
@@ -287,6 +303,15 @@ class AeroBrain:
             cfg["mode"] = "auto"
         if self._fixed_mode is not None:
             cfg["mode"] = self._fixed_mode
+        if self._model_override is not None:
+            target = cfg["mode"]
+            if target == "auto":
+                pref = cfg.get("cloud_first", "gemini")
+                order = [pref] + [p for p in ("gemini", "groq", "openrouter") if p != pref]
+                target = next((p for p in order if p in ("gemini", "groq", "openrouter") and self.get_key(p)), "ollama")
+            key = f"{target}_model"
+            if key in cfg:
+                cfg[key] = self._model_override
         return cfg
 
     def save_config(self, cfg: dict[str, str]) -> dict[str, str]:
@@ -302,6 +327,7 @@ class AeroBrain:
         m = (mode or "").strip().lower()
         if m not in VALID_MODES:
             raise ValueError(f"Unsupported brain '{mode}'. Choose auto, gemini, groq, openrouter, or ollama.")
+        self._model_override = None
         cfg = self.load_config()
         cfg["mode"] = m
         if m in {"gemini", "openrouter", "groq"}:
@@ -326,6 +352,16 @@ class AeroBrain:
             for v in (self.get_key("gemini"), self.get_key("groq"), self.get_key("openrouter"), self.get_key("openai"))
             if v
         )
+
+    def has_active_cloud_key(self) -> bool:
+        """Return True when active mode uses a cloud provider that has an API key configured."""
+        cfg = self.load_config()
+        mode = cfg["mode"]
+        if mode == "ollama":
+            return False
+        if mode == "auto":
+            return any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter"))
+        return bool(self.get_key(mode))
 
     def provider_chain(self, *, allow_fallback: bool | None = None) -> list[str]:
         cfg = self.load_config()
@@ -540,6 +576,8 @@ class AeroBrain:
         json_mode: bool = False,
         schema: dict[str, Any] | None = None,
         max_tokens: int = 350,
+        num_ctx: int = 2048,
+        keep_alive: str = "5m",
         timeout_s: float = 18.0,
     ) -> BrainReply:
         model = cfg["ollama_model"]
@@ -555,8 +593,13 @@ class AeroBrain:
             "model": model,
             "stream": False,
             "think": False,
+            "keep_alive": keep_alive,
             "messages": msgs,
-            "options": {"temperature": 0.1 if json_mode else 0.2, "num_predict": max_tokens},
+            "options": {
+                "temperature": 0.1 if json_mode else 0.2,
+                "num_predict": max_tokens,
+                "num_ctx": int(num_ctx),
+            },
         }
         if schema is not None:
             payload["format"] = schema
@@ -621,15 +664,17 @@ class AeroBrain:
     ) -> tuple[dict[str, Any] | None, str]:
         """Request a structured JSON dict from the active brain (falls back to Ollama on error)."""
         cfg = self.load_config()
+        last_err = ""
         for prov in self.provider_chain(allow_fallback=allow_fallback):
             if prov == "ollama":
                 if ollama_fn is not None and image_png is None:
                     obj = ollama_fn()
                     if isinstance(obj, dict):
                         return obj, f"ollama:{cfg['ollama_model']}"
+                    last_err = "ollama callback returned non-JSON"
                     continue
                 rep = self._call_ollama(
-                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, schema=schema, max_tokens=max_tokens, timeout_s=max(timeout_s, 18.0)
+                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, schema=schema, max_tokens=max_tokens, timeout_s=max(timeout_s, 35.0)
                 )
             elif prov == "gemini":
                 rep = self._call_gemini(
@@ -647,7 +692,10 @@ class AeroBrain:
                 obj = extract_json_object(rep.text)
                 if isinstance(obj, dict):
                     return obj, f"{rep.provider}:{rep.model}"
-        return None, ""
+                last_err = f"{prov} returned non-JSON"
+            else:
+                last_err = rep.error or f"{prov} failed"
+        return None, scrub_secrets(last_err or "No AI provider available", self._active_secrets())
 
     def transcribe_audio_groq(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 12.0) -> BrainReply:
         """Transcribe English/Hindi/Hinglish PCM16 audio via Groq whisper-large-v3-turbo."""

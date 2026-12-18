@@ -575,10 +575,28 @@ class AppIndex:
             word_matches.sort(key=lambda e: len(e.name))
             return word_matches[0]
 
+        # Space/punctuation-stripped compact matching (e.g. "anti gravity" -> "Antigravity", "what sapp" -> "WhatsApp").
+        q_compact = re.sub(r"[^a-z0-9]", "", q)
+        if len(q_compact) >= 3:
+            compact_map: dict[str, AppEntry] = {}
+            for key, entry in self.entries.items():
+                ck = re.sub(r"[^a-z0-9]", "", key)
+                if ck and ck not in compact_map:
+                    compact_map[ck] = entry
+            if q_compact in compact_map:
+                return compact_map[q_compact]
+
         if len(q) >= 3:
             close = difflib.get_close_matches(q, list(self.entries.keys()), n=1, cutoff=0.72)
             if close:
                 return self.entries[close[0]]
+        if len(q_compact) >= 4:
+            compact_keys = [re.sub(r"[^a-z0-9]", "", k) for k in self.entries]
+            close_c = difflib.get_close_matches(q_compact, [k for k in compact_keys if k], n=1, cutoff=0.78)
+            if close_c:
+                for key, entry in self.entries.items():
+                    if re.sub(r"[^a-z0-9]", "", key) == close_c[0]:
+                        return entry
         return None
 
     def resolve_url(self, raw_query: str) -> str | None:
@@ -700,38 +718,127 @@ class AppIndex:
 
 
 class ContactStore:
-    """Simple local JSON contact book (~/.freefall/contacts.json) for safe messaging."""
+    """Simple local JSON contact book (~/.freefall/contacts.json) with Hinglish alias support."""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or _CONTACTS_PATH
 
-    def load(self) -> dict[str, str]:
+    def load_entries(self) -> dict[str, dict[str, object]]:
+        """Load raw entries normalized to {canonical_name: {'value': str, 'aliases': list[str]}}."""
         if not self.path.is_file():
             return {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {str(k).strip().lower(): str(v).strip() for k, v in data.items() if str(k).strip() and str(v).strip()}
         except Exception:
-            pass
-        return {}
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, dict[str, object]] = {}
+        for raw_k, raw_v in data.items():
+            key = " ".join(str(raw_k).lower().split())
+            if not key:
+                continue
+            if isinstance(raw_v, str):
+                val = raw_v.strip()
+                aliases: list[str] = []
+            elif isinstance(raw_v, dict):
+                val = str(raw_v.get("value") or raw_v.get("phone") or raw_v.get("email") or "").strip()
+                raw_al = raw_v.get("aliases") or []
+                aliases = [
+                    " ".join(str(a).lower().split())
+                    for a in raw_al
+                    if isinstance(a, str) and str(a).strip()
+                ]
+            else:
+                continue
+            if val:
+                out[key] = {"value": val, "aliases": aliases}
+        return out
 
-    def save_contact(self, name: str, value: str) -> str:
-        contacts = self.load()
-        key = " ".join(name.lower().split())
-        contacts[key] = value.strip()
+    def load(self) -> dict[str, str]:
+        return {k: str(v["value"]) for k, v in self.load_entries().items()}
+
+    def _write_entries(self, entries: dict[str, dict[str, object]]) -> None:
+        payload: dict[str, object] = {}
+        for k, meta in entries.items():
+            val = str(meta["value"])
+            aliases = list(meta.get("aliases") or [])
+            payload[k] = {"value": val, "aliases": aliases} if aliases else val
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(contacts, indent=2) + "\n", encoding="utf-8")
+        self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def save_contact(self, name: str, value: str, *, aliases: list[str] | None = None) -> str:
+        entries = self.load_entries()
+        key = " ".join(name.lower().split())
+        existing_aliases = list(entries.get(key, {}).get("aliases") or [])
+        merged = list(existing_aliases)
+        for a in aliases or []:
+            na = " ".join(str(a).lower().split())
+            if na and na != key and na not in merged:
+                merged.append(na)
+        entries[key] = {"value": value.strip(), "aliases": merged}
+        self._write_entries(entries)
         return key
 
+    def add_alias(self, name: str, alias: str) -> tuple[bool, str]:
+        """Attach an alternate Hinglish spelling or nickname alias to an existing contact."""
+        entries = self.load_entries()
+        resolved = self.resolve(name)
+        if resolved is None:
+            return False, f"Contact '{name}' not found."
+        canon = resolved[0]
+        clean_alias = " ".join((alias or "").lower().split())
+        if not clean_alias:
+            return False, "Missing alias."
+        cur = list(entries[canon].get("aliases") or [])
+        if clean_alias != canon and clean_alias not in cur:
+            cur.append(clean_alias)
+            entries[canon]["aliases"] = cur
+            self._write_entries(entries)
+        return True, f"Added alias '{clean_alias}' -> '{canon}'"
+
     def resolve(self, name: str) -> tuple[str, str] | None:
-        contacts = self.load()
-        key = " ".join(name.lower().split())
-        if key in contacts:
-            return key, contacts[key]
-        close = difflib.get_close_matches(key, list(contacts.keys()), n=1, cutoff=0.78)
+        entries = self.load_entries()
+        if not entries:
+            return None
+        key = " ".join((name or "").lower().split())
+        if not key:
+            return None
+        if key in entries:
+            return key, str(entries[key]["value"])
+
+        # Build alias + compact lookup maps (Hinglish spelling variations like "rahl", "rahulbhai").
+        lookup: dict[str, str] = {k: k for k in entries}
+        compact_lookup: dict[str, str] = {}
+        for canon, meta in entries.items():
+            ck = re.sub(r"[^a-z0-9]", "", canon)
+            if ck:
+                compact_lookup.setdefault(ck, canon)
+            for al in meta.get("aliases") or []:
+                al_s = str(al)
+                lookup.setdefault(al_s, canon)
+                ca = re.sub(r"[^a-z0-9]", "", al_s)
+                if ca:
+                    compact_lookup.setdefault(ca, canon)
+
+        if key in lookup:
+            canon = lookup[key]
+            return canon, str(entries[canon]["value"])
+
+        key_compact = re.sub(r"[^a-z0-9]", "", key)
+        if len(key_compact) >= 3 and key_compact in compact_lookup:
+            canon = compact_lookup[key_compact]
+            return canon, str(entries[canon]["value"])
+
+        close = difflib.get_close_matches(key, list(lookup.keys()), n=1, cutoff=0.74)
         if close:
-            return close[0], contacts[close[0]]
+            canon = lookup[close[0]]
+            return canon, str(entries[canon]["value"])
+        if len(key_compact) >= 4:
+            close_c = difflib.get_close_matches(key_compact, list(compact_lookup.keys()), n=1, cutoff=0.78)
+            if close_c:
+                canon = compact_lookup[close_c[0]]
+                return canon, str(entries[canon]["value"])
         return None
 
 

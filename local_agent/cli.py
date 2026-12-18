@@ -1,0 +1,1170 @@
+"""Minimal, zero-bloat global Windows terminal CLI (`aero`) for Aero local agent."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import shlex
+import sys
+import urllib.request
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable
+
+# Allow direct execution (`python cli.py` from any caller CWD via aero.cmd).
+if __package__ in (None, ""):
+    _pkg_root = str(Path(__file__).resolve().parent.parent)
+    if _pkg_root not in sys.path:
+        sys.path.insert(0, _pkg_root)
+    __package__ = "local_agent"
+
+from .app_index import ContactStore
+from .brain import DEFAULT_HOME_DIR, VALID_MODES, AeroBrain, save_env_key, scrub_secrets
+from .memory import MemoryStore
+from .mic_config import (
+    list_input_devices,
+    load_preferred_mic,
+    resolve_input_device,
+    save_preferred_mic,
+)
+from .models import ExecutionResult, Intent
+from .overlay import OverlayUI
+from .router import IntentRouter
+from .runner import (
+    DEFAULT_UTTERANCE_LOG,
+    _run_mic_check,
+    _run_voice,
+    acquire_voice_mutex,
+    ensure_local_servers,
+    log_utterance,
+    release_voice_mutex,
+    startup_shortcut_path,
+)
+from .scheduler import ScheduleManager
+from .screen_find import get_foreground_title
+from .speaker import Speaker
+
+_WHISPER_PROBE_URL = "http://127.0.0.1:8178/"
+_OLLAMA_PROBE_URL = "http://127.0.0.1:11434/api/tags"
+_REPL_HELP = (
+    "Slash commands:\n"
+    "  /help                        Show this help\n"
+    "  /voice                       Start continuous mic mode\n"
+    "  /standby                     Start wake-word Standby mode\n"
+    "  /mic [check|list|use <s>|reset]  Manage microphone input\n"
+    "  /brain [status|use <m> [--model X]]  Inspect/switch AI brain\n"
+    "  /mcp [list|tools|test|call|config|add|remove|serve]  Manage MCP servers\n"
+    "  /memory [list|add|macro|recall|forget|history]  Manage local memory\n"
+    "  /contacts [list|add|alias|resolve]  Manage WhatsApp contacts\n"
+    "  /goal <task>                 Run closed-loop multi-step goal\n"
+    "  /dry <task>                  Preview deterministic plan without executing\n"
+    "  /history [n]                 Show recent command episodes\n"
+    "  /clear                       Clear terminal screen\n"
+    "  /exit                        Quit REPL (bare 'exit'/'quit' also work)\n"
+    "Any other text runs as a natural-language Aero command."
+)
+
+
+def _configure_utf8() -> None:
+    """Keep Hindi/Devanagari safe in Windows CMD (cp437) and PowerShell."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        fn = getattr(stream, "reconfigure", None)
+        if callable(fn):
+            try:
+                fn(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _use_color() -> bool:
+    return bool(getattr(sys.stdout, "isatty", lambda: False)() and not os.environ.get("NO_COLOR"))
+
+
+def _paint(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _use_color() else text
+
+
+def _probe_http(url: str, timeout: float = 0.8) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200)) < 400
+    except Exception:
+        return False
+
+
+def _intent_dict(it: Intent) -> dict[str, Any]:
+    safe_args = {
+        k: ("***" if k.lower() in {"key", "api_key", "token", "secret", "password", "authorization", "header"} else v)
+        for k, v in it.args.items()
+    }
+    return {"kind": it.kind, "target": it.target, "args": safe_args, "confirm": bool(it.confirm)}
+
+
+def _result_dict(res: ExecutionResult) -> dict[str, Any]:
+    return {
+        "ok": bool(res.ok),
+        "message": res.message,
+        "verified": bool(res.verified),
+        "action_taken": res.action_taken,
+    }
+
+
+def _emit(
+    *,
+    json_mode: bool,
+    ok: bool,
+    command: str,
+    status: str,
+    data: Any = None,
+    intents: list[Intent] | None = None,
+    results: list[ExecutionResult] | None = None,
+    error: str | None = None,
+    human_text: str | None = None,
+) -> None:
+    if json_mode:
+        payload = {
+            "ok": bool(ok),
+            "command": command,
+            "status": status,
+            "data": data,
+            "intents": [_intent_dict(i) for i in (intents or [])],
+            "results": [_result_dict(r) for r in (results or [])],
+            "error": error,
+        }
+        print(json.dumps(payload, ensure_ascii=False), file=sys.stdout, flush=True)
+        return
+    if human_text is not None:
+        if human_text:
+            print(human_text, file=sys.stdout, flush=True)
+    elif error and not ok:
+        print(error, file=sys.stderr, flush=True)
+
+
+def make_confirm_fn(
+    *,
+    auto_confirm: bool,
+    json_mode: bool,
+    stdin: Any = None,
+    stderr: Any = None,
+) -> Callable[[Intent], bool]:
+    """Build confirmation callback that prompts ONLY on stderr and fails closed non-interactively."""
+    in_stream = sys.stdin if stdin is None else stdin
+    err_stream = sys.stderr if stderr is None else stderr
+
+    def _confirm(intent: Intent) -> bool:
+        if auto_confirm:
+            return True
+        if json_mode or not getattr(in_stream, "isatty", lambda: False)():
+            print(
+                f"[confirm] Refused non-interactive action '{intent.raw_text or intent.describe()}'. Pass --yes to approve.",
+                file=err_stream,
+                flush=True,
+            )
+            return False
+        print(f"[confirm] Run '{intent.raw_text or intent.describe()}'? [y/N]: ", end="", file=err_stream, flush=True)
+        try:
+            ans = in_stream.readline().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(file=err_stream)
+            return False
+        return ans in {"y", "yes", "haan", "ha"}
+
+    return _confirm
+
+
+def _read_text_input(parts: list[str], *, use_stdin: bool) -> str:
+    if use_stdin or parts == ["-"]:
+        return sys.stdin.read().strip()
+    return " ".join(parts).strip()
+
+
+def _make_brain(args: argparse.Namespace) -> AeroBrain:
+    return AeroBrain(
+        mode=getattr(args, "brain", None) or None,
+        model_override=getattr(args, "model", None) or None,
+    )
+
+
+def _active_model(brain: AeroBrain, explicit: str | None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    return brain.load_config().get("ollama_model", "qwen3.5:2b")
+
+
+def _common_flags(*, suppress_defaults: bool) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(add_help=False)
+    d_bool: Any = argparse.SUPPRESS if suppress_defaults else False
+    d_opt: Any = argparse.SUPPRESS if suppress_defaults else None
+    p.add_argument("--dry-run", action="store_true", default=d_bool, help="Preview plan without executing")
+    p.add_argument("--yes", action="store_true", default=d_bool, help="Auto-approve confirm=True actions (not WhatsApp sends)")
+    p.add_argument("--json", action="store_true", default=d_bool, help="Emit single JSON object on stdout")
+    p.add_argument("--no-overlay", action="store_true", default=d_bool, help="Disable floating overlay")
+    p.add_argument("--no-speak", action="store_true", default=d_bool, help="Disable spoken replies")
+    p.add_argument("--no-llm", action="store_true", default=d_bool, help="Use deterministic router only")
+    p.add_argument("--brain", choices=VALID_MODES, default=d_opt, help="Ephemeral brain mode override")
+    p.add_argument("--model", default=d_opt, help="Ephemeral model override for active provider")
+    p.add_argument("--stdin", action="store_true", default=d_bool, help="Read prompt/command text from stdin")
+    return p
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = _common_flags(suppress_defaults=True)
+    root = argparse.ArgumentParser(
+        prog="aero",
+        description="Aero local Windows AI & voice CLI agent",
+        parents=[_common_flags(suppress_defaults=False)],
+    )
+    subs = root.add_subparsers(dest="command")
+
+    p_ask = subs.add_parser("ask", help="Ask Aero AI a question (no OS actions)", parents=[common])
+    p_ask.add_argument("prompt", nargs="*", help="Question text (or use --stdin / '-')")
+
+    p_run = subs.add_parser("run", help="Route and execute a Windows command", parents=[common])
+    p_run.add_argument("text", nargs="*", help="Command text (or use --stdin / '-')")
+
+    p_goal = subs.add_parser("goal", help="Run a multi-step goal task", parents=[common])
+    p_goal.add_argument("--max-turns", type=int, default=12, help="Turn budget (clamped to 3..15)")
+    p_goal.add_argument("task", nargs="*", help="Goal description (or use --stdin / '-')")
+
+    subs.add_parser("voice", help="Run continuous active voice mode", parents=[common])
+
+    p_standby = subs.add_parser("standby", help="Run wake-word Standby mode", parents=[common])
+    p_standby.add_argument("--startup", action="store_true", help="Exit 0 quietly if already running")
+    p_standby.add_argument("--repl-fallback", action="store_true", help="Open REPL if Standby already running")
+
+    p_mic = subs.add_parser("mic", help="Inspect or select microphone input", parents=[common])
+    p_mic.add_argument("action", nargs="?", default="check", choices=("check", "list", "use", "reset"))
+    p_mic.add_argument("spec", nargs="*", help="Device index or name alias for 'use'")
+
+    p_mem = subs.add_parser("memory", help="Manage persistent local SQLite memory", parents=[common])
+    p_mem.add_argument("action", nargs="?", default="list", choices=("list", "add", "macro", "recall", "forget", "history"))
+    p_mem.add_argument("items", nargs="*", help="Arguments for memory action")
+
+    p_con = subs.add_parser("contacts", help="Manage saved WhatsApp contacts", parents=[common])
+    p_con.add_argument("action", nargs="?", default="list", choices=("list", "add", "alias", "resolve"))
+    p_con.add_argument("items", nargs="*", help="Arguments for contacts action")
+
+    p_brain = subs.add_parser("brain", help="Inspect or configure AI providers", parents=[common])
+    p_brain.add_argument("action", nargs="?", default="status", choices=("status", "use", "key"))
+    p_brain.add_argument("items", nargs="*", help="Mode or provider [key]")
+
+    p_sch = subs.add_parser("schedule", help="Manage daily Aero scheduled tasks", parents=[common])
+    p_sch.add_argument("action", nargs="?", default="list", choices=("list", "daily", "delete"))
+    p_sch.add_argument("items", nargs="*", help="Time & command for 'daily', or name/all for 'delete'")
+
+    p_mcp = subs.add_parser("mcp", help="Manage local MCP server and external MCP clients", parents=[common])
+    mcp_subs = p_mcp.add_subparsers(dest="mcp_action")
+    mcp_subs.add_parser("list", help="List configured MCP servers", parents=[common])
+    p_m_add = mcp_subs.add_parser("add", help="Register an external stdio MCP server", parents=[common])
+    p_m_add.add_argument("name", help="Server name")
+    p_m_add.add_argument("--env", action="append", default=[], help="Env mapping KEY=${VAR}")
+    p_m_add.add_argument("--cwd", default="", help="Working directory")
+    p_m_add.add_argument("--root", action="append", default=[], help="Allowed filesystem root")
+    p_m_add.add_argument("--policy", choices=("mutating", "always", "readonly"), default="mutating")
+    p_m_add.add_argument("--disabled", action="store_true", help="Add server disabled")
+    p_m_add.add_argument("cmd_args", nargs="*", help="Command after '--'")
+    p_m_rm = mcp_subs.add_parser("remove", help="Remove an MCP server", parents=[common])
+    p_m_rm.add_argument("name")
+    p_m_test = mcp_subs.add_parser("test", help="Probe MCP server and refresh tool cache", parents=[common])
+    p_m_test.add_argument("name")
+    p_m_test.add_argument("--timeout", type=float, default=15.0)
+    p_m_tools = mcp_subs.add_parser("tools", help="List cached or refreshed MCP tools", parents=[common])
+    p_m_tools.add_argument("name", nargs="?")
+    p_m_tools.add_argument("--refresh", action="store_true")
+    p_m_tools.add_argument("--timeout", type=float, default=15.0)
+    p_m_call = mcp_subs.add_parser("call", help="Call an external MCP tool", parents=[common])
+    p_m_call.add_argument("server")
+    p_m_call.add_argument("tool")
+    p_m_call.add_argument("json_args", nargs="?", default="{}")
+    p_m_call.add_argument("--timeout", type=float, default=30.0)
+    p_m_cfg = mcp_subs.add_parser("config", help="Print sanitized MCP config or aero-local snippet", parents=[common])
+    p_m_cfg.add_argument("--client", choices=("aero", "aero-local"), default="aero")
+    mcp_subs.add_parser("serve", help="Run aero-local stdio MCP server", parents=[common])
+
+    subs.add_parser("doctor", help="Run read-only local health checks", parents=[common])
+    subs.add_parser("status", help="Show compact Aero status snapshot", parents=[common])
+
+    p_logs = subs.add_parser("logs", help="Tail recent scrubbed logs", parents=[common])
+    p_logs.add_argument("--source", choices=("utterances", "whisper", "ollama", "runs"), default="utterances")
+    p_logs.add_argument("-n", "--lines", type=int, default=20)
+    return root
+
+
+def _cmd_ask(args: argparse.Namespace) -> int:
+    prompt = _read_text_input(args.prompt, use_stdin=args.stdin)
+    if not prompt:
+        _emit(json_mode=args.json, ok=False, command="ask", status="usage_error", error="Missing prompt text.")
+        return 2
+    brain = _make_brain(args)
+    rep = brain.ask_text(prompt)
+    if not rep.ok:
+        err = scrub_secrets(rep.error or "AI backend unreachable.", brain._active_secrets())
+        _emit(json_mode=args.json, ok=False, command="ask", status="backend_offline", error=err)
+        return 3
+    data = {"reply": rep.text, "provider": rep.provider, "model": rep.model}
+    _emit(json_mode=args.json, ok=True, command="ask", status="ok", data=data, human_text=rep.text)
+    return 0
+
+
+async def _execute_intents_cli(
+    text: str,
+    intents: list[Intent],
+    *,
+    router: IntentRouter,
+    command_name: str,
+    dry_run: bool,
+    json_mode: bool,
+    use_overlay: bool,
+    auto_confirm: bool,
+    overlay: OverlayUI | None = None,
+    scheduler: ScheduleManager | None = None,
+    interactive: bool = False,
+    utterance_log: Path | None = None,
+) -> int:
+    src = "dry" if dry_run else ("repl" if interactive else "cli")
+    if not intents:
+        err = f"[Not understood] '{text}'"
+        log_utterance(
+            text, source=src, intents=[], ok=False, status="not_understood",
+            reply_lang=router.last_reply_lang, app=get_foreground_title(),
+            path=utterance_log, brain=router.brain,
+        )
+        _emit(json_mode=json_mode, ok=False, command=command_name, status="not_understood", error=err)
+        return 1
+
+    if dry_run:
+        log_utterance(
+            text, source="dry", intents=intents, ok=True, status="dry_run",
+            reply_lang=router.last_reply_lang, app=get_foreground_title(),
+            path=utterance_log, brain=router.brain,
+        )
+        human = "\n".join(
+            [f"Dry-run plan for {text!r}:"]
+            + [f"  [{i}] {it.describe()}" + (" (confirm required)" if it.confirm else "") for i, it in enumerate(intents, 1)]
+        )
+        _emit(json_mode=json_mode, ok=True, command=command_name, status="dry_run", intents=intents, human_text=human)
+        return 0
+
+    from freefall.act.interrupt import UserInputMonitor
+    from freefall.safety.killswitch import KillSwitch
+    from .executor import WindowsExecutor
+
+    ks = KillSwitch()
+    own_overlay = overlay is None
+    overlay_obj = overlay if overlay is not None else OverlayUI(enabled=use_overlay and not json_mode).start()
+    own_sched = scheduler is None
+    sched_obj = scheduler if scheduler is not None else ScheduleManager()
+    monitor = UserInputMonitor(ks).start()
+    confirm_fn = make_confirm_fn(auto_confirm=auto_confirm, json_mode=json_mode)
+    try:
+        executor = WindowsExecutor(
+            overlay=overlay_obj,
+            killswitch=ks,
+            scheduler=sched_obj,
+            brain=router.brain,
+            memory=router.memory,
+            confirm_fn=confirm_fn,
+            auto_confirm=auto_confirm,
+        )
+        print(f"Plan: {', '.join(i.describe() for i in intents)}", file=sys.stderr, flush=True)
+        results = await asyncio.to_thread(executor.run_all, intents, reply_lang=router.last_reply_lang)
+        # WhatsApp send confirmation is ALWAYS explicit interactive opt-in (never covered by --yes).
+        if any(r.action_taken == "await_send_confirm" for r in results):
+            if not json_mode and getattr(sys.stdin, "isatty", lambda: False)():
+                print("[confirm] Send WhatsApp message now? [y/N]: ", end="", file=sys.stderr, flush=True)
+                try:
+                    ans = sys.stdin.readline().strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    ans = ""
+                if ans in {"y", "yes", "haan", "ha"}:
+                    send_it = next((i for i in intents if i.kind == "send_message"), None)
+                    c_res = await asyncio.to_thread(
+                        executor.confirm_whatsapp_send,
+                        send_it.target if send_it else "",
+                        reply_lang=router.last_reply_lang,
+                    )
+                    results.append(c_res)
+                else:
+                    print("  [OK] Kept draft in WhatsApp (not sent).", file=sys.stderr, flush=True)
+            else:
+                print("  [confirm] Kept draft in WhatsApp (non-interactive; send requires manual confirmation).", file=sys.stderr, flush=True)
+
+        all_ok = bool(results) and all(r.ok for r in results)
+        last_msg = results[-1].message if results else ""
+        fg_now = get_foreground_title()
+        if results:
+            router.remember(text, last_msg, app=fg_now)
+        log_utterance(
+            text, source=src, intents=intents, ok=all_ok,
+            status="ok" if all_ok else "exec_failed", message=last_msg,
+            reply_lang=router.last_reply_lang, app=fg_now,
+            path=utterance_log, brain=router.brain,
+        )
+        human = "\n".join(f"  [{'OK' if r.ok else 'FAIL'}] {r.message}" for r in results)
+        _emit(
+            json_mode=json_mode,
+            ok=all_ok,
+            command=command_name,
+            status="ok" if all_ok else "exec_failed",
+            intents=intents,
+            results=results,
+            error=None if all_ok else last_msg,
+            human_text=human,
+        )
+        if own_overlay and overlay_obj.enabled:
+            await asyncio.sleep(0.5)
+        return 0 if all_ok else 1
+    except KeyboardInterrupt:
+        ks.trigger("Ctrl+C")
+        raise
+    finally:
+        monitor.stop()
+        if own_sched:
+            sched_obj.clear_timers()
+        if own_overlay:
+            overlay_obj.stop()
+        elif overlay_obj.enabled:
+            overlay_obj.show_status("Aero Ready", "#38bdf8")
+
+
+async def _run_text_cli(
+    text: str,
+    *,
+    router: IntentRouter,
+    dry_run: bool,
+    json_mode: bool,
+    use_overlay: bool,
+    use_llm: bool,
+    auto_confirm: bool,
+    model_override: str | None = None,
+    overlay: OverlayUI | None = None,
+    scheduler: ScheduleManager | None = None,
+    interactive: bool = False,
+) -> int:
+    if dry_run or not use_llm:
+        intents = router.route(text)
+    else:
+        model = _active_model(router.brain, model_override)
+        intents = await asyncio.to_thread(router.route_with_llm, text, model=model)
+    return await _execute_intents_cli(
+        text, intents, router=router, command_name="run", dry_run=dry_run,
+        json_mode=json_mode, use_overlay=use_overlay, auto_confirm=auto_confirm,
+        overlay=overlay, scheduler=scheduler, interactive=interactive,
+    )
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    text = _read_text_input(args.text, use_stdin=args.stdin)
+    if not text:
+        _emit(json_mode=args.json, ok=False, command="run", status="usage_error", error="Missing command text.")
+        return 2
+    router = IntentRouter(brain=_make_brain(args))
+    return asyncio.run(
+        _run_text_cli(
+            text,
+            router=router,
+            dry_run=args.dry_run,
+            json_mode=args.json,
+            use_overlay=not args.no_overlay and not args.json,
+            use_llm=not args.no_llm,
+            auto_confirm=args.yes,
+            model_override=args.model,
+        )
+    )
+
+
+def _cmd_goal(args: argparse.Namespace) -> int:
+    task = _read_text_input(args.task, use_stdin=args.stdin)
+    if not task:
+        _emit(json_mode=args.json, ok=False, command="goal", status="usage_error", error="Missing goal task.")
+        return 2
+    max_turns = max(3, min(15, int(args.max_turns)))
+    router = IntentRouter(brain=_make_brain(args))
+    it = Intent("goal_task", target=task, args={"max_turns": max_turns}, raw_text=task)
+    return asyncio.run(
+        _execute_intents_cli(
+            task, [it], router=router, command_name="goal", dry_run=args.dry_run,
+            json_mode=args.json, use_overlay=not args.no_overlay and not args.json,
+            auto_confirm=args.yes,
+        )
+    )
+
+
+def _cmd_voice(args: argparse.Namespace, *, standby: bool) -> int:
+    mutex_h = acquire_voice_mutex()
+    if mutex_h is None:
+        if standby and getattr(args, "startup", False):
+            print("[Aero] Standby already running; skipping duplicate startup.", file=sys.stderr, flush=True)
+            return 0
+        if standby and getattr(args, "repl_fallback", False):
+            print("[Aero] Standby already running; opening interactive REPL.", file=sys.stderr, flush=True)
+            return asyncio.run(_run_slash_repl(args))
+        print("[Aero] Another Aero voice/standby listener is already active.", file=sys.stderr, flush=True)
+        return 1
+    try:
+        ensure_local_servers()
+        router = IntentRouter(brain=_make_brain(args))
+        return asyncio.run(
+            _run_voice(
+                use_overlay=not args.no_overlay and not args.json,
+                use_tts=not args.no_speak and not args.json,
+                standby=standby,
+                router=router,
+                use_llm=not args.no_llm,
+            )
+        )
+    finally:
+        release_voice_mutex(mutex_h)
+
+
+def _mutex_held() -> bool:
+    h = acquire_voice_mutex()
+    if h is None:
+        return True
+    release_voice_mutex(h)
+    return False
+
+
+def _cmd_mic(args: argparse.Namespace) -> int:
+    act = args.action
+    if act == "list":
+        devs = list_input_devices()
+        cur_idx, cur_lbl = resolve_input_device(load_preferred_mic())
+        data = {"active": cur_lbl, "active_index": cur_idx, "devices": devs}
+        lines = [f"Active: {cur_lbl}"]
+        for d in devs:
+            mark = " *" if cur_idx == d["index"] else ""
+            lines.append(f"  IN[{d['index']}] ({d['host']}) {d['name']}{mark}")
+        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data=data, human_text="\n".join(lines))
+        return 0
+    if act == "use":
+        spec = " ".join(args.spec).strip()
+        if not spec:
+            _emit(json_mode=args.json, ok=False, command="mic", status="usage_error", error="Usage: aero mic use <index|alias>")
+            return 2
+        save_preferred_mic(spec)
+        idx, lbl = resolve_input_device(spec)
+        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data={"index": idx, "label": lbl}, human_text=f"Saved mic: {lbl}")
+        return 0
+    if act == "reset":
+        save_preferred_mic("")
+        idx, lbl = resolve_input_device("")
+        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data={"index": idx, "label": lbl}, human_text=f"Mic reset to default: {lbl}")
+        return 0
+    if _mutex_held():
+        print("[Mic] Warning: Standby listener holds the voice mutex and may be using the microphone.", file=sys.stderr, flush=True)
+    if args.json:
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _run_mic_check()
+        _emit(json_mode=True, ok=True, command="mic", status="ok", data={"report": buf.getvalue().strip()})
+    else:
+        _run_mic_check()
+    return 0
+
+
+def _cmd_memory(args: argparse.Namespace) -> int:
+    mem = MemoryStore()
+    act = args.action
+    items = args.items
+    if act == "list":
+        rows = [{"key": k, "value": v, "category": c} for k, v, c in mem.list_facts(limit=50)]
+        human = "\n".join(f"  [{r['category']}] {r['key']}: {r['value']}" for r in rows) if rows else f"No memory saved ({mem.path})."
+        _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=rows, human_text=human)
+        return 0
+    if act == "history":
+        limit = int(items[0]) if items and items[0].isdigit() else 10
+        eps = [{"command": c, "outcome": o, "app": a} for c, o, a in mem.recent_episodes(limit=limit)]
+        human = "\n".join(f"  {e['command']} -> {e['outcome']}" for e in eps) if eps else "No history yet."
+        _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=eps, human_text=human)
+        return 0
+    if act == "add":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory add <key> <value>")
+            return 2
+        ok, msg = mem.remember_fact(items[0], " ".join(items[1:]))
+        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "refused", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "macro":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory macro <trigger> <cmd>")
+            return 2
+        ok, msg = mem.save_macro(items[0], " ".join(items[1:]))
+        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "refused", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "recall":
+        q = " ".join(items).strip()
+        hit = mem.recall_fact(q)
+        if not hit:
+            _emit(json_mode=args.json, ok=False, command="memory", status="not_found", error=f"No memory matching '{q}'.")
+            return 1
+        data = {"key": hit[0], "value": hit[1], "category": hit[2]}
+        _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=data, human_text=f"[{hit[2]}] {hit[0]}: {hit[1]}")
+        return 0
+    if act == "forget":
+        target = " ".join(items).strip()
+        if not target:
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory forget <target|all>")
+            return 2
+        ok, msg = mem.forget(target)
+        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "not_found", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    return 2
+
+
+def _cmd_contacts(args: argparse.Namespace) -> int:
+    store = ContactStore()
+    act = args.action
+    items = args.items
+    if act == "list":
+        saved = store.load()
+        human = "\n".join(f"  {k}: {v}" for k, v in saved.items()) if saved else f"No contacts saved ({store.path})."
+        _emit(json_mode=args.json, ok=True, command="contacts", status="ok", data=saved, human_text=human)
+        return 0
+    if act == "add":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="contacts", status="usage_error", error="Usage: aero contacts add <name> <phone>")
+            return 2
+        msg = store.save_contact(items[0], items[1])
+        _emit(json_mode=args.json, ok=True, command="contacts", status="ok", data={"message": msg}, human_text=msg)
+        return 0
+    if act == "alias":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="contacts", status="usage_error", error="Usage: aero contacts alias <name> <alias>")
+            return 2
+        ok, msg = store.add_alias(items[0], " ".join(items[1:]))
+        _emit(json_mode=args.json, ok=ok, command="contacts", status="ok" if ok else "error", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "resolve":
+        q = " ".join(items).strip()
+        hit = store.resolve(q)
+        if not hit:
+            _emit(json_mode=args.json, ok=False, command="contacts", status="not_found", error=f"No contact matching '{q}'.")
+            return 1
+        _emit(json_mode=args.json, ok=True, command="contacts", status="ok", data={"name": hit[0], "value": hit[1]}, human_text=f"{hit[0]}: {hit[1]}")
+        return 0
+    return 2
+
+
+def _cmd_brain(args: argparse.Namespace) -> int:
+    brain = _make_brain(args)
+    act = args.action
+    items = args.items
+    if act == "status":
+        cfg = brain.load_config()
+        data = {
+            "summary": brain.status_summary(),
+            "mode": cfg["mode"],
+            "cloud_first": cfg.get("cloud_first"),
+            "chain": brain.provider_chain(),
+            "keys_set": {p: bool(brain.get_key(p)) for p in ("gemini", "groq", "openrouter", "openai")},
+        }
+        _emit(json_mode=args.json, ok=True, command="brain", status="ok", data=data, human_text=brain.status_summary())
+        return 0
+    if act == "use":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error=f"Usage: aero brain use <{'|'.join(VALID_MODES)}> [--model M]")
+            return 2
+        try:
+            brain.set_mode(items[0], model=args.model)
+        except ValueError as exc:
+            _emit(json_mode=args.json, ok=False, command="brain", status="error", error=str(exc))
+            return 1
+        msg = f"Brain updated: {brain.status_summary()}"
+        _emit(json_mode=args.json, ok=True, command="brain", status="ok", data={"summary": brain.status_summary()}, human_text=msg)
+        return 0
+    if act == "key":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error="Usage: aero brain key <gemini|groq|openrouter|openai>")
+            return 2
+        prov = items[0]
+        if len(items) >= 2:
+            val = items[1]
+        elif getattr(sys.stdin, "isatty", lambda: False)():
+            val = getpass.getpass(f"Enter API key for {prov}: ").strip()
+        else:
+            val = sys.stdin.readline().strip()
+        try:
+            var_name, env_path = save_env_key(prov, val, env_path=brain.env_path, environ=brain.environ)
+        except ValueError as exc:
+            _emit(json_mode=args.json, ok=False, command="brain", status="error", error=str(exc))
+            return 1
+        msg = f"Saved {var_name} ({len(val)} chars) to {env_path.name}."
+        _emit(json_mode=args.json, ok=True, command="brain", status="ok", data={"var": var_name, "length": len(val)}, human_text=msg)
+        return 0
+    return 2
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    sched = ScheduleManager()
+    confirm_fn = make_confirm_fn(auto_confirm=args.yes, json_mode=args.json)
+    act = args.action
+    items = args.items
+    if act == "list":
+        tasks = sched.list_daily_tasks()
+        human = "\n".join(f"  {t}" for t in tasks) if tasks else "No Aero scheduled tasks."
+        _emit(json_mode=args.json, ok=True, command="schedule", status="ok", data=tasks, human_text=human)
+        return 0
+    if act == "daily":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="schedule", status="usage_error", error="Usage: aero schedule daily <HH:MM|9am> <cmd>")
+            return 2
+        time_s, cmd_s = items[0], " ".join(items[1:])
+        if not confirm_fn(Intent("schedule", target="daily", args={"time": time_s, "cmd": cmd_s}, confirm=True, raw_text=f"schedule daily {time_s} {cmd_s}")):
+            _emit(json_mode=args.json, ok=False, command="schedule", status="cancelled", error="Cancelled.")
+            return 1
+        ok, msg = sched.create_daily_task(time_s, cmd_s)
+        _emit(json_mode=args.json, ok=ok, command="schedule", status="ok" if ok else "error", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "delete":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="schedule", status="usage_error", error="Usage: aero schedule delete <name|all>")
+            return 2
+        target = " ".join(items)
+        if not confirm_fn(Intent("schedule", target="delete", args={"name": target}, confirm=True, raw_text=f"schedule delete {target}")):
+            _emit(json_mode=args.json, ok=False, command="schedule", status="cancelled", error="Cancelled.")
+            return 1
+        ok, msg = sched.delete_daily_task(target)
+        _emit(json_mode=args.json, ok=ok, command="schedule", status="ok" if ok else "error", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    return 2
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    act = args.mcp_action or "list"
+    if act == "serve":
+        from .mcp_server import main as mcp_main
+        return mcp_main()
+    if act == "config":
+        if getattr(args, "client", "aero") == "aero-local":
+            from .mcp_server import mcp_config_snippet
+            cfg = mcp_config_snippet()
+        else:
+            from .mcp_client import format_sanitized_config
+            cfg = format_sanitized_config()
+        _emit(json_mode=args.json, ok=True, command="mcp", status="ok", data=cfg, human_text=json.dumps(cfg, indent=2, ensure_ascii=False))
+        return 0
+
+    from .mcp_client import (
+        add_server,
+        call_tool,
+        list_servers,
+        list_tools,
+        remove_server,
+        test_server,
+    )
+
+    if act == "list":
+        servers = list_servers()
+        lines = [
+            f"  {s['name']} [{'on' if s.get('enabled') else 'off'}] policy={s.get('confirm_policy')} tools={s.get('cached_tool_count', 0)} runtime={'ok' if s.get('runtime_found') else 'missing'}"
+            for s in servers
+        ]
+        human = "\n".join(lines) if lines else "No external MCP servers configured."
+        _emit(json_mode=args.json, ok=True, command="mcp", status="ok", data=servers, human_text=human)
+        return 0
+    if act == "add":
+        raw_cmd = list(args.cmd_args)
+        if raw_cmd and raw_cmd[0] == "--":
+            raw_cmd = raw_cmd[1:]
+        if not raw_cmd:
+            _emit(json_mode=args.json, ok=False, command="mcp", status="usage_error", error="Usage: aero mcp add <name> [opts] -- <command> [args...]")
+            return 2
+        env_refs: dict[str, str] = {}
+        for pair in args.env:
+            if "=" not in pair:
+                _emit(json_mode=args.json, ok=False, command="mcp", status="usage_error", error=f"Invalid --env '{pair}' (expected KEY=${{VAR}}).")
+                return 2
+            k, v = pair.split("=", 1)
+            env_refs[k.strip()] = v.strip()
+        ok, msg = add_server(
+            args.name,
+            raw_cmd[0],
+            tuple(raw_cmd[1:]),
+            env_refs=env_refs or None,
+            cwd=args.cwd,
+            allowed_roots=tuple(args.root),
+            confirm_policy=args.policy,
+            enabled=not args.disabled,
+        )
+        _emit(json_mode=args.json, ok=ok, command="mcp", status="ok" if ok else "error", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "remove":
+        ok, msg = remove_server(args.name)
+        _emit(json_mode=args.json, ok=ok, command="mcp", status="ok" if ok else "not_found", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "test":
+        res = test_server(args.name, timeout_s=args.timeout)
+        ok = bool(res.get("ok"))
+        human = f"{args.name}: ok ({res.get('tool_count', 0)} tools)" if ok else None
+        _emit(json_mode=args.json, ok=ok, command="mcp", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or "Test failed."), human_text=human)
+        return 0 if ok else 1
+    if act == "tools":
+        res = list_tools(args.name, refresh=args.refresh, timeout_s=args.timeout)
+        ok = bool(res.get("ok", True))
+        tools_map = res.get("tools", res) if isinstance(res, dict) else {}
+        lines: list[str] = []
+        if isinstance(tools_map, dict):
+            for srv, tlist in tools_map.items():
+                if isinstance(tlist, list):
+                    for t in tlist:
+                        tname = t.get("name", "?") if isinstance(t, dict) else str(t)
+                        lines.append(f"  {srv}.{tname}")
+        human = "\n".join(lines) if lines else "No cached MCP tools."
+        _emit(json_mode=args.json, ok=ok, command="mcp", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or "Failed."), human_text=human)
+        return 0 if ok else 1
+    if act == "call":
+        try:
+            call_args = json.loads(args.json_args or "{}")
+            if not isinstance(call_args, dict):
+                raise ValueError("json_args must be a JSON object")
+        except Exception as exc:
+            _emit(json_mode=args.json, ok=False, command="mcp", status="usage_error", error=f"Invalid JSON args: {exc}")
+            return 2
+        caller_mode = "cli_yes" if args.yes else "cli_interactive"
+        res = call_tool(args.server, args.tool, call_args, caller_mode=caller_mode, approved=bool(args.yes), timeout_s=args.timeout)
+        if res.get("confirm_required") and not args.yes:
+            confirm_fn = make_confirm_fn(auto_confirm=False, json_mode=args.json)
+            if confirm_fn(Intent("mcp_call", target=f"{args.server}:{args.tool}", args=call_args, confirm=True, raw_text=f"mcp call {args.server} {args.tool}")):
+                res = call_tool(args.server, args.tool, call_args, caller_mode="cli_yes", approved=True, timeout_s=args.timeout)
+        ok = bool(res.get("ok"))
+        txt = str(res.get("text") or "")
+        err = None if ok else str(res.get("error") or res.get("reason") or "MCP call failed.")
+        _emit(json_mode=args.json, ok=ok, command="mcp", status="ok" if ok else "error", data=res, error=err, human_text=txt if ok else None)
+        return 0 if ok else 1
+    return 2
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    brain = _make_brain(args)
+    cfg = brain.load_config()
+    whisper_ok = _probe_http(_WHISPER_PROBE_URL)
+    ollama_ok = _probe_http(_OLLAMA_PROBE_URL)
+    freefall_exe = Path(sys.prefix) / "Scripts" / "freefall.exe"
+    _, mic_lbl = resolve_input_device(load_preferred_mic())
+    mutex_active = _mutex_held()
+    startup_lnk = startup_shortcut_path().is_file()
+    cloud_active = brain.has_active_cloud_key()
+    # Exit 3 only if Whisper :8178 is offline OR active ollama-only mode has :11434 down.
+    critical_down = (not whisper_ok) or (cfg["mode"] == "ollama" and not ollama_ok)
+    warnings: list[str] = []
+    if not ollama_ok and cfg["mode"] == "auto":
+        warnings.append("Ollama :11434 offline (using cloud fallback)." if cloud_active else "Ollama :11434 offline and no cloud key set.")
+    data = {
+        "whisper_ok": whisper_ok,
+        "ollama_ok": ollama_ok,
+        "freefall_exe": freefall_exe.is_file(),
+        "brain_mode": cfg["mode"],
+        "brain_summary": brain.status_summary(),
+        "cloud_key_active": cloud_active,
+        "keys_set": {p: bool(brain.get_key(p)) for p in ("gemini", "groq", "openrouter", "openai")},
+        "mic": mic_lbl,
+        "standby_running": mutex_active,
+        "startup_shortcut": startup_lnk,
+        "warnings": warnings,
+    }
+    lines = [
+        f"Whisper :8178     : {'OK' if whisper_ok else 'OFFLINE'}",
+        f"Ollama  :11434    : {'OK' if ollama_ok else 'OFFLINE'}",
+        f"freefall.exe      : {'OK' if freefall_exe.is_file() else 'MISSING'}",
+        f"Brain             : {brain.status_summary()}",
+        f"Preferred mic     : {mic_lbl}",
+        f"Standby listener  : {'running' if mutex_active else 'stopped'}",
+        f"Startup shortcut  : {'installed' if startup_lnk else 'absent'}",
+    ]
+    lines.extend(f"WARN: {w}" for w in warnings)
+    _emit(
+        json_mode=args.json,
+        ok=not critical_down,
+        command="doctor",
+        status="ok" if not critical_down else "backend_offline",
+        data=data,
+        error="Critical local backend offline." if critical_down else None,
+        human_text="\n".join(lines),
+    )
+    return 3 if critical_down else 0
+
+
+def _last_utterance_info(path: Path = DEFAULT_UTTERANCE_LOG) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    try:
+        dq: deque[str] = deque(maxlen=1)
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            dq.extend(f)
+        if dq:
+            rec = json.loads(dq[0])
+            return {"dt": str(rec.get("dt") or ""), "status": str(rec.get("status") or "")}
+    except Exception:
+        pass
+    return {}
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    brain = _make_brain(args)
+    mem = MemoryStore()
+    facts = mem.list_facts(category="fact", limit=500)
+    macros = mem.list_facts(category="macro", limit=500)
+    contacts = ContactStore().load()
+    schedules = ScheduleManager().list_daily_tasks()
+    _, mic_lbl = resolve_input_device(load_preferred_mic())
+    last_u = _last_utterance_info()
+    mutex_active = _mutex_held()
+    data = {
+        "brain": brain.status_summary(),
+        "chain": brain.provider_chain(),
+        "standby_running": mutex_active,
+        "mic": mic_lbl,
+        "memory_facts": len(facts),
+        "macros": len(macros),
+        "contacts": len(contacts),
+        "schedules": len(schedules),
+        "last_utterance": last_u,
+    }
+    human = "\n".join(
+        [
+            f"Brain     : {brain.status_summary()}",
+            f"Standby   : {'running' if mutex_active else 'stopped'}",
+            f"Mic       : {mic_lbl}",
+            f"Memory    : {len(facts)} facts, {len(macros)} macros",
+            f"Contacts  : {len(contacts)}",
+            f"Schedules : {len(schedules)}",
+            f"Last log  : {last_u.get('dt', 'none')} ({last_u.get('status', '-')})",
+        ]
+    )
+    _emit(json_mode=args.json, ok=True, command="status", status="ok", data=data, human_text=human)
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    n = max(1, min(500, int(args.lines)))
+    src = args.source
+    target: Path | None
+    if src == "utterances":
+        target = DEFAULT_UTTERANCE_LOG
+    elif src == "whisper":
+        target = DEFAULT_HOME_DIR / "whisper.err.log"
+    elif src == "ollama":
+        target = DEFAULT_HOME_DIR / "ollama.err.log"
+    else:
+        runs_dir = DEFAULT_HOME_DIR / "runs"
+        files = sorted(runs_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if runs_dir.is_dir() else []
+        target = files[0] if files else None
+    if target is None or not target.is_file():
+        _emit(json_mode=args.json, ok=False, command="logs", status="not_found", error=f"No log file found for '{src}'.")
+        return 1
+    brain = _make_brain(args)
+    secrets = brain._active_secrets()
+    dq: deque[str] = deque(maxlen=n)
+    with open(target, "r", encoding="utf-8", errors="ignore") as f:
+        dq.extend(line.rstrip("\r\n") for line in f)
+    lines = [scrub_secrets(ln, secrets) for ln in dq]
+    _emit(json_mode=args.json, ok=True, command="logs", status="ok", data={"source": src, "path": str(target), "lines": lines}, human_text="\n".join(lines))
+    return 0
+
+
+def _dispatch_slash(line: str, args: argparse.Namespace, router: IntentRouter) -> str | list[str]:
+    """Parse a slash command in REPL into argv list, or return sentinel ('help'|'clear'|'exit'|'voice'|'standby'|'dry:<t>'|'history:<n>')."""
+    body = line[1:].strip()
+    if not body:
+        return "help"
+    try:
+        toks = shlex.split(body, posix=True)
+    except ValueError:
+        toks = body.split()
+    cmd = toks[0].lower()
+    rest = toks[1:]
+    if cmd in {"help", "h", "?"}:
+        return "help"
+    if cmd in {"exit", "quit", "q"}:
+        return "exit"
+    if cmd == "clear":
+        return "clear"
+    if cmd == "voice":
+        return "voice"
+    if cmd == "standby":
+        return "standby"
+    if cmd == "dry":
+        return f"dry:{' '.join(rest)}"
+    if cmd == "history":
+        return f"history:{rest[0] if rest and rest[0].isdigit() else '10'}"
+    if cmd == "goal":
+        return ["goal"] + rest
+    if cmd in {"mic", "brain", "mcp", "memory", "contacts", "schedule", "doctor", "status", "logs"}:
+        return [cmd] + rest
+    return "unknown"
+
+
+async def _run_slash_repl(args: argparse.Namespace) -> int:
+    brain = _make_brain(args)
+    router = IntentRouter(brain=brain)
+    use_overlay = not args.no_overlay
+    use_tts = not args.no_speak
+    repl_overlay = OverlayUI(enabled=use_overlay).start()
+    repl_speaker = Speaker(enabled=use_tts)
+
+    def _on_rem(msg: str) -> None:
+        print(f"\n[Reminder] {msg}\nAero> ", end="", file=sys.stdout, flush=True)
+        repl_overlay.show_status(f"Reminder: {msg[:28]}", "#f59e0b")
+        if repl_speaker.enabled:
+            repl_speaker.say_sync(f"Reminder: {msg}", clean=False)
+
+    repl_scheduler = ScheduleManager(on_reminder=_on_rem)
+    print(_paint(f"\nAero CLI Ready ({router.brain.status_summary()}).", "1;36"), flush=True)
+    print("Type /help for slash commands, or any natural-language task. /exit to quit.\n", flush=True)
+    try:
+        while True:
+            try:
+                line = (await asyncio.to_thread(input, "Aero> ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if not line:
+                continue
+            if line.lower() in {"exit", "quit"}:
+                return 0
+            try:
+                if line.startswith("/"):
+                    action = _dispatch_slash(line, args, router)
+                    if action == "exit":
+                        return 0
+                    if action == "help":
+                        print(_REPL_HELP, flush=True)
+                        continue
+                    if action == "clear":
+                        os.system("cls" if os.name == "nt" else "clear")
+                        continue
+                    if action == "voice":
+                        h = acquire_voice_mutex()
+                        if h is None:
+                            print("[Aero] Another voice/standby listener is active.", file=sys.stderr, flush=True)
+                        else:
+                            try:
+                                await _run_voice(use_overlay=use_overlay, standby=False, router=router, use_tts=use_tts, overlay=repl_overlay, scheduler=repl_scheduler)
+                            finally:
+                                release_voice_mutex(h)
+                            repl_scheduler.on_reminder = _on_rem
+                        continue
+                    if action == "standby":
+                        h = acquire_voice_mutex()
+                        if h is None:
+                            print("[Aero] Standby listener is already active.", file=sys.stderr, flush=True)
+                        else:
+                            try:
+                                await _run_voice(use_overlay=use_overlay, standby=True, router=router, use_tts=use_tts, overlay=repl_overlay, scheduler=repl_scheduler)
+                            finally:
+                                release_voice_mutex(h)
+                            repl_scheduler.on_reminder = _on_rem
+                        continue
+                    if action == "unknown":
+                        print(f"Unknown slash command '{line.split()[0]}'. Try /help.", file=sys.stderr, flush=True)
+                        continue
+                    if isinstance(action, str) and action.startswith("dry:"):
+                        task = action[4:].strip()
+                        await _run_text_cli(task, router=router, dry_run=True, json_mode=False, use_overlay=False, use_llm=False, auto_confirm=False, interactive=True)
+                        continue
+                    if isinstance(action, str) and action.startswith("history:"):
+                        n = int(action.split(":", 1)[1])
+                        eps = router.memory.recent_episodes(limit=n)
+                        print("\n".join(f"  {c} -> {o}" for c, o, _ in eps) if eps else "No history yet.", flush=True)
+                        continue
+                    if isinstance(action, list):
+                        if action[0] == "goal":
+                            task = " ".join(action[1:]).strip()
+                            if not task:
+                                print("Usage: /goal <task>", file=sys.stderr, flush=True)
+                                continue
+                            it = Intent("goal_task", target=task, args={"max_turns": 12}, raw_text=task)
+                            await _execute_intents_cli(task, [it], router=router, command_name="goal", dry_run=False, json_mode=False, use_overlay=use_overlay, auto_confirm=args.yes, overlay=repl_overlay, scheduler=repl_scheduler, interactive=True)
+                        else:
+                            # Run subcommand synchronously off the event loop so mcp_client anyio.run() is safe.
+                            sub_args = build_parser().parse_args(action)
+                            if args.brain and not sub_args.brain:
+                                sub_args.brain = args.brain
+                            if args.model and not sub_args.model:
+                                sub_args.model = args.model
+                            if args.yes and not sub_args.yes:
+                                sub_args.yes = True
+                            await asyncio.to_thread(_dispatch_sync_command, sub_args)
+                        continue
+
+                await _run_text_cli(
+                    line,
+                    router=router,
+                    dry_run=args.dry_run,
+                    json_mode=False,
+                    use_overlay=use_overlay,
+                    use_llm=not args.no_llm,
+                    auto_confirm=args.yes,
+                    model_override=args.model,
+                    overlay=repl_overlay,
+                    scheduler=repl_scheduler,
+                    interactive=True,
+                )
+            except SystemExit:
+                pass
+            except KeyboardInterrupt:
+                print("\n[Cancelled]", file=sys.stderr, flush=True)
+    finally:
+        repl_scheduler.clear_timers()
+        repl_speaker.stop()
+        repl_overlay.stop()
+
+
+def _dispatch_sync_command(args: argparse.Namespace) -> int:
+    cmd = args.command
+    if cmd == "ask":
+        return _cmd_ask(args)
+    if cmd == "mic":
+        return _cmd_mic(args)
+    if cmd == "memory":
+        return _cmd_memory(args)
+    if cmd == "contacts":
+        return _cmd_contacts(args)
+    if cmd == "brain":
+        return _cmd_brain(args)
+    if cmd == "schedule":
+        return _cmd_schedule(args)
+    if cmd == "mcp":
+        return _cmd_mcp(args)
+    if cmd == "doctor":
+        return _cmd_doctor(args)
+    if cmd == "status":
+        return _cmd_status(args)
+    if cmd == "logs":
+        return _cmd_logs(args)
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_utf8()
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    cmd = args.command
+    try:
+        if cmd is None:
+            return asyncio.run(_run_slash_repl(args))
+        if cmd == "run":
+            return _cmd_run(args)
+        if cmd == "goal":
+            return _cmd_goal(args)
+        if cmd == "voice":
+            return _cmd_voice(args, standby=False)
+        if cmd == "standby":
+            return _cmd_voice(args, standby=True)
+        return _dispatch_sync_command(args)
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr, flush=True)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

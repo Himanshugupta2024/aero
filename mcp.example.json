@@ -1,0 +1,31 @@
+{
+  "servers": {
+    "sequential-thinking": {
+      "enabled": true,
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+      "env_refs": {},
+      "cwd": "",
+      "allowed_roots": [],
+      "confirm_policy": "mutating"
+    },
+    "filesystem": {
+      "enabled": false,
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\YOUR_NAME\\Downloads"],
+      "env_refs": {},
+      "cwd": "",
+      "allowed_roots": ["C:\\Users\\YOUR_NAME\\Downloads"],
+      "confirm_policy": "mutating"
+    },
+    "fetch": {
+      "enabled": false,
+      "command": "uvx",
+      "args": ["mcp-server-fetch"],
+      "env_refs": {},
+      "cwd": "",
+      "allowed_roots": [],
+      "confirm_policy": "mutating"
+    }
+  }
+}

@@ -9,10 +9,15 @@ contacts.json
 control-*.json
 acting.lock
 tasks.sqlite*
+memory.sqlite*
+brain.json
+mic.json
+mcp.json
+mcp_cache.json
 Freefall.cmd
 .env
 .env.*
-brain.json
+!.env.example
 *.bin
 *.log
 *.jsonl

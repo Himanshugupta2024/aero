@@ -9,6 +9,7 @@ import inspect
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -18,6 +19,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+# Allow direct invocation (e.g., Windows Task Scheduler without cmd /c wrapper).
+if __package__ in (None, ""):
+    _pkg_root = str(Path(__file__).resolve().parent.parent)
+    if _pkg_root not in sys.path:
+        sys.path.insert(0, _pkg_root)
+    __package__ = "local_agent"
+
 from freefall.act.interrupt import UserInputMonitor
 from freefall.audio.sources import mic_chunks
 from freefall.audio.stt import LocalWhisper
@@ -26,8 +34,9 @@ from freefall.audio.vad import EnergyVAD, rms_dbfs
 from freefall.config import load_config
 from freefall.safety.killswitch import KillSwitch
 
-from .brain import AeroBrain
+from .brain import AeroBrain, DEFAULT_HOME_DIR, scrub_secrets
 from .executor import WindowsExecutor
+from .mic_config import list_input_devices, load_preferred_mic, mic_chunks_for_device, resolve_input_device, save_preferred_mic
 from .models import Intent
 from .overlay import OverlayUI
 from .router import (
@@ -45,7 +54,65 @@ from .speaker import Speaker, format_speech_text
 
 _WHISPER_BASE_URL = "http://127.0.0.1:8178/v1"
 _OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
+DEFAULT_UTTERANCE_LOG = DEFAULT_HOME_DIR / "utterances.jsonl"
 _MIN_AUDIO_S = 0.35
+
+_SECRET_CMD_MASK_RE = re.compile(
+    r"\b((?:set|save|add)\s+(?:(?:api\s+)?key\s+(?:for\s+)?)?(?:gemini|groq|openrouter|openai)(?:\s+key)?)\s+\S+",
+    re.I,
+)
+
+
+def _scrub_log_text(text: str, *, brain: AeroBrain | None = None) -> str:
+    secrets = brain._active_secrets() if brain is not None else []
+    masked = _SECRET_CMD_MASK_RE.sub(r"\1 ***", text or "")
+    return scrub_secrets(masked, secrets)
+
+
+def log_utterance(
+    text: str,
+    *,
+    source: str,
+    intents: list[Intent] | None = None,
+    ok: bool,
+    status: str,
+    message: str = "",
+    reply_lang: str = "",
+    app: str = "",
+    path: Path | None = None,
+    brain: AeroBrain | None = None,
+) -> None:
+    """Append one scrubbed utterance + routing + outcome record to JSONL for offline regression tests."""
+    clean_text = " ".join((text or "").split()).strip()
+    if not clean_text:
+        return
+    target_path = path if path is not None else DEFAULT_UTTERANCE_LOG
+    routed = [
+        {
+            "kind": it.kind,
+            "target": _scrub_log_text(it.target, brain=brain)[:120],
+            "confirm": bool(it.confirm),
+        }
+        for it in (intents or [])
+    ]
+    rec = {
+        "ts": round(time.time(), 3),
+        "dt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": source,
+        "utterance": _scrub_log_text(clean_text, brain=brain)[:300],
+        "reply_lang": reply_lang or detect_reply_language(clean_text),
+        "routed": routed,
+        "ok": bool(ok),
+        "status": status,
+        "app": " ".join((app or "").split())[:80],
+        "message": _scrub_log_text(" ".join((message or "").split()), brain=brain)[:200],
+    }
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(target_path, "a", encoding="utf-8", errors="ignore") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 # Tuned for quiet laptop/headset mics (~ -60 dBFS ambient), rejecting <90ms clicks and allowing long multi-step voice requests up to 25s.
 _VAD_MIN_DB = -53.0
@@ -154,7 +221,7 @@ def ensure_local_servers(
                         "--host", "127.0.0.1",
                         "--port", "8178",
                         "--inference-path", "/v1/audio/transcriptions",
-                        "-t", "6",
+                        "-t", "4",
                         "-l", stt_lang or "auto",
                         "-sns",
                         "--prompt", prompt,
@@ -244,13 +311,23 @@ def warm_ollama_async(
     *,
     generate_url: str = _OLLAMA_GENERATE_URL,
     model: str = "qwen3.5:2b",
+    brain: AeroBrain | None = None,
 ) -> None:
-    """Preload the local Ollama fallback model non-blocking so voice fallback stays fast."""
+    """Preload the local Ollama fallback model non-blocking only when no cloud key is active."""
     if os.environ.get("AERO_NO_WARMUP") == "1" or os.environ.get("FREEFALL_NO_WARMUP") == "1":
+        return
+    if brain is not None and brain.has_active_cloud_key():
         return
 
     def _preload() -> None:
-        body = json.dumps({"model": model, "prompt": "", "keep_alive": "30m"}).encode("utf-8")
+        body = json.dumps(
+            {
+                "model": model,
+                "prompt": "",
+                "keep_alive": "5m",
+                "options": {"num_ctx": 2048},
+            }
+        ).encode("utf-8")
         req = urllib.request.Request(generate_url, data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=25.0) as resp:
@@ -295,19 +372,9 @@ def reset_vad(vad: EnergyVAD, *, baseline_noise_db: float | None = None) -> None
 
 
 def _active_input_device_label() -> str:
-    """Return active OS default input device label via sounddevice without raising."""
-    try:
-        import sounddevice as sd
-
-        dev = sd.query_devices(kind="input")
-        if isinstance(dev, dict) and dev.get("name"):
-            idx = dev.get("index")
-            if idx is None and sd.default.device:
-                idx = sd.default.device[0]
-            return f"IN[{idx}] {dev['name']}"
-    except Exception as exc:
-        return f"default input unavailable ({exc})"
-    return "unknown input device"
+    """Return active or preferred input device label without raising."""
+    _, lbl = resolve_input_device(load_preferred_mic())
+    return lbl
 
 
 def _drain_chunk_queue(chunk_q: asyncio.Queue[tuple[str, Any]]) -> tuple[bool, BaseException | None]:
@@ -336,17 +403,20 @@ def _not_understood_hint(text: str) -> str:
 
 
 def _run_mic_check() -> None:
-    """Capture 0.8s PCM via sounddevice.RawInputStream and report level vs VAD threshold."""
+    """Capture 0.8s PCM on the active/preferred mic and report level vs VAD threshold."""
     rate = 16000
     duration_s = 0.8
     frames = int(rate * duration_s)
-    mic_label = _active_input_device_label()
+    mic_idx, mic_label = resolve_input_device(load_preferred_mic())
     thresh_db = vad_threshold_db(make_voice_vad(rate=rate))
+    devs = list_input_devices()
+    if devs:
+        print("[Mic] Available inputs: " + " | ".join(f"[{d['index']}] {d['name']}" for d in devs[:6]), flush=True)
     print(f"[Mic] Sampling {duration_s:.1f}s on {mic_label}...", flush=True)
     try:
         import sounddevice as sd
 
-        with sd.RawInputStream(samplerate=rate, channels=1, dtype="int16") as stream:
+        with sd.RawInputStream(device=mic_idx, samplerate=rate, channels=1, dtype="int16") as stream:
             data, _ = stream.read(frames)
         pcm = bytes(data)
     except Exception as exc:
@@ -376,18 +446,42 @@ async def _run_text(
     overlay: OverlayUI | None = None,
     scheduler: ScheduleManager | None = None,
     interactive: bool = False,
+    utterance_log: Path | None = None,
 ) -> int:
     router = router or IntentRouter()
+    src = "dry" if dry_run else ("repl" if interactive else "text")
     if dry_run or not use_llm:
         intents = router.route(text)
     else:
         intents = await asyncio.to_thread(router.route_with_llm, text)
     if not intents:
         print(_not_understood_hint(text))
+        log_utterance(
+            text,
+            source=src,
+            intents=[],
+            ok=False,
+            status="not_understood",
+            reply_lang=router.last_reply_lang,
+            app=get_foreground_title(),
+            path=utterance_log,
+            brain=router.brain,
+        )
         return 1
     if dry_run:
         print(f"Dry-run plan for {text!r}:")
         _print_plan(intents)
+        log_utterance(
+            text,
+            source="dry",
+            intents=intents,
+            ok=True,
+            status="dry_run",
+            reply_lang=router.last_reply_lang,
+            app=get_foreground_title(),
+            path=utterance_log,
+            brain=router.brain,
+        )
         return 0
 
     ks = KillSwitch()
@@ -425,8 +519,23 @@ async def _run_text(
                 print(f"  [{'OK' if c_res.ok else 'FAIL'}] {c_res.message}")
             else:
                 print("  [OK] Kept draft in WhatsApp (not sent).")
+        fg_now = get_foreground_title()
+        all_ok = all(r.ok for r in results) if results else False
+        last_msg = results[-1].message if results else ""
         if results:
-            router.remember(text, results[-1].message, app=get_foreground_title())
+            router.remember(text, last_msg, app=fg_now)
+        log_utterance(
+            text,
+            source=src,
+            intents=intents,
+            ok=all_ok,
+            status="ok" if all_ok else "exec_failed",
+            message=last_msg,
+            reply_lang=router.last_reply_lang,
+            app=fg_now,
+            path=utterance_log,
+            brain=router.brain,
+        )
         if own_overlay and overlay_obj.enabled:
             await asyncio.sleep(0.75)
         return 0 if all(r.ok for r in results) else 1
@@ -483,6 +592,7 @@ async def _run_voice(
     overlay: OverlayUI | None = None,
     scheduler: ScheduleManager | None = None,
     interactive: bool = False,
+    utterance_log: Path | None = None,
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
@@ -529,7 +639,7 @@ async def _run_voice(
     if speaker_obj.enabled:
         speaker_obj.start()
     if audio_source is None:
-        warm_ollama_async()
+        warm_ollama_async(brain=router.brain)
 
     def _wake_loop() -> None:
         try:
@@ -620,7 +730,11 @@ async def _run_voice(
     idle_txt, idle_col = _idle_status()
     overlay.show_status(idle_txt, idle_col)
 
-    stream = audio_source if audio_source is not None else mic_chunks(rate=16000)
+    if audio_source is not None:
+        stream = audio_source
+    else:
+        _init_mic_idx, _init_mic_lbl = resolve_input_device(load_preferred_mic())
+        stream = mic_chunks_for_device(device=_init_mic_idx, rate=16000)
     discard_audio = False
     baseline_noise_db = vad.noise_db
     stream_eof = False
@@ -699,6 +813,30 @@ async def _run_voice(
                 return "error"
 
             text = clean_transcript(raw)
+            voice_src = "standby" if standby else "voice"
+
+            def _log_v(
+                status: str,
+                *,
+                intents: list[Intent] | None = None,
+                ok: bool = True,
+                msg: str = "",
+                lang: str = "",
+                app_title: str = "",
+            ) -> None:
+                log_utterance(
+                    text,
+                    source=voice_src,
+                    intents=intents,
+                    ok=ok,
+                    status=status,
+                    message=msg,
+                    reply_lang=lang,
+                    app=app_title,
+                    path=utterance_log,
+                    brain=router.brain,
+                )
+
             if pending_send is not None and time.monotonic() > float(pending_send.get("expires", 0.0)):
                 pending_send = None
 
@@ -714,7 +852,16 @@ async def _run_voice(
                     else:
                         c_res = (await asyncio.to_thread(executor.run_all, [Intent("hotkey", target="return", raw_text=text)]))[0]
                     print(f"  -> {c_res.message}", flush=True)
-                    router.remember(text, c_res.message)
+                    fg_now = get_foreground_title()
+                    router.remember(text, c_res.message, app=fg_now)
+                    _log_v(
+                        "confirmed_send" if c_res.ok else "confirm_send_failed",
+                        intents=[Intent("confirm_send", target=cur["target"], raw_text=text)],
+                        ok=c_res.ok,
+                        msg=c_res.message,
+                        lang=cur["lang"],
+                        app_title=fg_now,
+                    )
                     await _say_reply(c_res.message, lang=cur["lang"])
                     rearm_listening = True
                     return "ok"
@@ -729,7 +876,16 @@ async def _run_voice(
                     else:
                         c_msg = "Cancelled. Draft kept in WhatsApp."
                     print(f"  -> {c_msg}", flush=True)
-                    router.remember(text, c_msg)
+                    fg_now = get_foreground_title()
+                    router.remember(text, c_msg, app=fg_now)
+                    _log_v(
+                        "cancelled_send",
+                        intents=[Intent("cancel_send", target=cur["target"], raw_text=text)],
+                        ok=True,
+                        msg=c_msg,
+                        lang=cur["lang"],
+                        app_title=fg_now,
+                    )
                     await _say_reply(c_msg, lang=cur["lang"])
                     rearm_listening = True
                     return "ok"
@@ -786,18 +942,21 @@ async def _run_voice(
                     if reply_lang == "hi"
                     else ("Ab standby par ja raha hoon, wapas bulane ke liye Aero, Himanshu here bolein." if reply_lang == "hinglish" else "Going to sleep. Say Aero, Himanshu here to wake me.")
                 )
+                _log_v("sleep", intents=[Intent("control", target="sleep_voice", raw_text=text)], ok=True, msg=slp_msg, lang=reply_lang)
                 await _say_reply(slp_msg, lang=reply_lang)
                 rearm_listening = True
                 return "sleep"
 
             if is_stop(text):
                 print("[Stop] Cancelled.", flush=True)
+                _log_v("stop", intents=[], ok=True, lang=reply_lang)
                 rearm_listening = True
                 return "stop"
 
             if is_unclear_transcript(text):
                 print(f"[Unclear] Heard '{text}' — please repeat in English/Hinglish/Hindi", flush=True)
                 overlay.show_status("Unclear — repeat please", "#f59e0b")
+                _log_v("unclear", intents=[], ok=False, lang=reply_lang, app_title=get_foreground_title())
                 await _say_reply("Didn't catch that. Please repeat.", lang="en")
                 rearm_listening = True
                 return "unclear"
@@ -806,6 +965,7 @@ async def _run_voice(
             if not intents:
                 print(_not_understood_hint(text), flush=True)
                 overlay.show_status("Not understood — try open/play/ask", "#f59e0b")
+                _log_v("not_understood", intents=[], ok=False, lang=reply_lang, app_title=get_foreground_title())
                 if len(text.split()) >= 2:
                     nu_msg = (
                         "समझ नहीं आया, कृपया दोबारा बोलें।"
@@ -819,6 +979,7 @@ async def _run_voice(
             if any(i.confirm for i in intents):
                 print(f"[Confirm required] Run '{text}' from Aero> prompt to confirm [y/N].", flush=True)
                 overlay.show_status("Confirm needed at Aero> prompt", "#f59e0b")
+                _log_v("confirm_blocked", intents=intents, ok=False, lang=reply_lang, app_title=get_foreground_title())
                 conf_msg = (
                     "कृपया टर्मिनल में कन्फर्म करें।"
                     if reply_lang == "hi"
@@ -844,10 +1005,18 @@ async def _run_voice(
                     speaker_obj.start()
             if standby and active and any(r.action_taken == "sleep_voice" for r in results) and not ks.stopped:
                 _enter_standby_state()
+                _log_v("sleep", intents=intents, ok=True, msg="Going to sleep.", lang=reply_lang)
                 await _say_reply("Going to sleep. Say Aero, Himanshu here to wake me.")
                 rearm_listening = True
                 return "sleep"
             if any(r.action_taken in {"exit_voice", "sleep_voice"} for r in results) or ks.stopped:
+                _log_v(
+                    "stopped" if ks.stopped else "exit",
+                    intents=intents,
+                    ok=not ks.stopped,
+                    msg=ks.reason if ks.stopped else "Voice paused.",
+                    lang=reply_lang,
+                )
                 if standby and ks.stopped and ks.reason != "Ctrl+C":
                     _enter_standby_state()
                     print("\n[Safety] Stopped active mode — back in Standby.", flush=True)
@@ -868,9 +1037,22 @@ async def _run_voice(
                         "expires": time.monotonic() + 25.0,
                         "lang": reply_lang,
                     }
-                router.remember(text, chosen.message, app=get_foreground_title())
+                fg_now = get_foreground_title()
+                all_ok = all(r.ok for r in results)
+                router.remember(text, chosen.message, app=fg_now)
+                _log_v(
+                    "ok" if all_ok else "exec_failed",
+                    intents=intents,
+                    ok=all_ok,
+                    msg=chosen.message,
+                    lang=reply_lang,
+                    app_title=fg_now,
+                )
                 if chosen.action_taken != "tts_off":
                     await _say_reply(chosen.message, lang=reply_lang)
+                if any(r.action_taken == "mic_changed" for r in results):
+                    rearm_listening = False
+                    return "mic_changed"
             rearm_listening = True
             return "ok"
         finally:
@@ -947,6 +1129,24 @@ async def _run_voice(
                     if status == "exit":
                         exit_requested = True
                         break
+                    if status == "mic_changed" and audio_source is None:
+                        pump_task.cancel()
+                        await asyncio.gather(pump_task, return_exceptions=True)
+                        if hasattr(stream, "aclose"):
+                            try:
+                                await stream.aclose()
+                            except Exception:
+                                pass
+                        _drain_chunk_queue(chunk_q)
+                        stream_err = None
+                        stream_eof = False
+                        reset_vad(vad, baseline_noise_db=vad.noise_db)
+                        new_idx, new_lbl = resolve_input_device(load_preferred_mic())
+                        stream = mic_chunks_for_device(device=new_idx, rate=16000)
+                        pump_task = asyncio.create_task(_pump_audio(), name="aero-mic-pump")
+                        print(f"[Mic] Switched live input -> {new_lbl}", flush=True)
+                        overlay.show_status(f"Mic: {new_lbl[:28]}", "#22c55e")
+                        break
                     if stream_err is not None:
                         raise stream_err
                     if stream_eof:
@@ -987,7 +1187,7 @@ async def _run_voice(
 
 async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
     router = IntentRouter()
-    warm_ollama_async()
+    warm_ollama_async(brain=router.brain)
     repl_overlay = OverlayUI(enabled=use_overlay).start()
     repl_speaker = Speaker(enabled=use_tts)
 
@@ -1046,6 +1246,19 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
                 continue
             if low == "mic":
                 await asyncio.to_thread(_run_mic_check)
+                continue
+            if low in {"mics", "mic list"}:
+                devs = list_input_devices()
+                cur_idx, cur_lbl = resolve_input_device(load_preferred_mic())
+                print(f"  Active: {cur_lbl}")
+                for d in devs:
+                    mark = " *" if cur_idx == d["index"] else ""
+                    print(f"  IN[{d['index']}] ({d['host']}) {d['name']}{mark}")
+                print("  Switch: 'use earbud mic', 'use laptop mic', 'use mic <index>', or 'use default mic'")
+                continue
+            if low == "mic reset":
+                save_preferred_mic("")
+                print(f"  Mic reset to OS default: {_active_input_device_label()}")
                 continue
             if low in {"ai", "brain"}:
                 print(f"  {router.brain.status_summary()}")
