@@ -1,0 +1,8 @@
+# Core Python dependencies for Aero local Windows agent
+# Note: requires the upstream freefall runtime package (act, audio, config, safety).
+httpx>=0.27
+mcp>=1.0
+mss>=9.0
+pillow>=10.0
+pywin32>=306
+sounddevice>=0.4

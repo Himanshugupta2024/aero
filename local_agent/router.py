@@ -1,0 +1,1169 @@
+"""Intent Router worker: fast rule/fuzzy classifier with compound step splitting."""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+import urllib.request
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from freefall.act.keys import parse_combo
+
+from .app_index import AppIndex
+from .models import Intent
+
+_POLITE_PREFIX = re.compile(
+    r"^(?:please\s+|(?:hey|hi|hello)\s+aero[,\s]+|aero[,\s]+|jarvis[,\s]+|"
+    r"ok(?:ay)?[,\s]+|can you\s+|could you\s+|would you\s+|will you\s+|just\s+|kindly\s+|"
+    r"zara\s+|kripya\s+|bhai\s+|yaar\s+|ek\s+kaam\s+karo[,\s]+)+",
+    re.I,
+)
+_VERB_COMMA = re.compile(
+    r"\b(open|launch|start|close|quit|play|pause|type|write|likho|message|whatsapp|email)\s*,\s*",
+    re.I,
+)
+_TRAILING_PLEASE = re.compile(r"\s+(?:please|now)[.!?,]*$", re.I)
+_WHISPER_TAG_ONLY = re.compile(r"^\s*(?:\[[^\]]+\]|\([^)]+\)|\*[^*]+\*|[♪♫\s.,!?;:\-–—]+)\s*$")
+_DEVANAGARI_WORD_RE = re.compile(r"[\u0900-\u097f]+")
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९।", "0123456789.")
+
+# Minimal Devanagari Hindi command/app normalization -> Hinglish/English router vocabulary.
+_HINDI_WORD_MAP: dict[str, str] = {
+    "नोटपैड": "notepad",
+    "नोटपड": "notepad",
+    "क्रोम": "chrome",
+    "गूगल": "google",
+    "यूट्यूब": "youtube",
+    "व्हाट्सएप": "whatsapp",
+    "वाट्सएप": "whatsapp",
+    "वॉट्सऐप": "whatsapp",
+    "ब्रेव": "brave",
+    "एज": "edge",
+    "कैलकुलेटर": "calculator",
+    "सेटिंग्स": "settings",
+    "सेटिंग": "settings",
+    "फाइल": "file",
+    "फाइल्स": "files",
+    "मैनेजर": "manager",
+    "टर्मिनल": "terminal",
+    "जीमेल": "gmail",
+    "खोलो": "kholo",
+    "खोल": "khol",
+    "खोलिए": "kholo",
+    "चलाओ": "chalao",
+    "चला": "chala",
+    "चलाएं": "chalao",
+    "बंद": "band",
+    "करो": "karo",
+    "करें": "karo",
+    "कीजिए": "karo",
+    "कर": "kar",
+    "दो": "do",
+    "दीजिए": "do",
+    "लिखो": "likho",
+    "टाइप": "type",
+    "भेजो": "bhejo",
+    "भेज": "bhejo",
+    "भेजें": "bhejo",
+    "मैसेज": "message",
+    "संदेश": "message",
+    "क्लिक": "click",
+    "दबाओ": "press",
+    "दबाएं": "press",
+    "स्क्रॉल": "scroll",
+    "रोको": "pause",
+    "रोक": "pause",
+    "पॉज़": "pause",
+    "पॉज": "pause",
+    "अगला": "next",
+    "अगले": "next",
+    "पिछला": "prev",
+    "पिछले": "prev",
+    "गाना": "song",
+    "संगीत": "music",
+    "वीडियो": "video",
+    "टैब": "tab",
+    "नया": "new",
+    "नए": "new",
+    "पेज": "page",
+    "रीलोड": "reload",
+    "रिफ्रेश": "refresh",
+    "आवाज़": "awaz",
+    "आवाज": "awaz",
+    "वॉल्यूम": "volume",
+    "साउंड": "volume",
+    "ध्वनि": "volume",
+    "रोशनी": "brightness",
+    "ब्राइटनेस": "brightness",
+    "तेज़": "badhao",
+    "तेज": "badhao",
+    "बढ़ाओ": "badhao",
+    "बढ़ा": "badhao",
+    "ज़्यादा": "badhao",
+    "ज्यादा": "badhao",
+    "कम": "kam",
+    "घटाओ": "kam",
+    "धीमा": "kam",
+    "धीमी": "kam",
+    "म्यूट": "mute",
+    "चुप": "mute",
+    "ऊपर": "upar",
+    "नीचे": "niche",
+    "वापस": "back",
+    "पीछे": "back",
+    "सर्च": "search",
+    "खोजो": "search",
+    "ढूंढो": "search",
+    "लॉक": "lock",
+    "स्क्रीन": "screen",
+    "बटन": "button",
+    "फुल": "full",
+    "पूरा": "full",
+    "आधा": "half",
+    "को": "ko",
+    "पर": "par",
+    "पे": "par",
+    "में": "in",
+    "से": "from",
+    "और": "aur",
+    "फिर": "phir",
+    "कि": "that",
+    "कृपया": "please",
+    "ज़रा": "zara",
+    "जरा": "zara",
+    "भाई": "bhai",
+    "यार": "yaar",
+    "प्रतिशत": "%",
+    "परसेंट": "%",
+    "बोलना": "bolna",
+    "शुरू": "shuru",
+    "सुनना": "sunna",
+}
+
+
+def _is_devanagari_char(ch: str) -> bool:
+    return "\u0900" <= ch <= "\u097f"
+
+
+def hindi_to_hinglish(text: str) -> str:
+    """Convert Devanagari digits and recognized Hindi command/app words into Hinglish tokens."""
+    if not text:
+        return ""
+    s = text.translate(_DEVANAGARI_DIGITS)
+    if not _DEVANAGARI_WORD_RE.search(s):
+        return s
+
+    def _repl(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return _HINDI_WORD_MAP.get(word, word)
+
+    return _DEVANAGARI_WORD_RE.sub(_repl, s)
+
+# Short Whisper silence hallucinations should not trigger unintended UI clicks.
+_NOISE_HALLUCINATIONS = {
+    "thank you",
+    "thanks",
+    "thanks a lot",
+    "thanks for watching",
+    "thank you for watching",
+    "you're welcome",
+    "you",
+    "bye",
+    "bye bye",
+    "bye-bye",
+    "goodbye",
+    "see you",
+    "see you next time",
+    "subscribe",
+    "like and subscribe",
+    "ok",
+    "okay",
+    "hmm",
+    "mm",
+    "mmm",
+    "mhm",
+    "uh",
+    "uhh",
+    "um",
+    "umm",
+    "ah",
+    "eh",
+    "huh",
+    "shh",
+    "subtitles by",
+    "blank_audio",
+    "silence",
+    "music",
+    "applause",
+    "laughter",
+    "inaudible",
+    "foreign",
+    "thank you",
+    "thank you very much",
+    "thank you so much",
+    "thanks very much",
+    "thank you for your time",
+    "thanks for watching",
+    "thank you for watching",
+}
+
+_VOWELS = frozenset("aeiouy")
+_KNOWN_SHORT_ACRONYMS = frozenset(
+    {
+        "wt",
+        "cmd",
+        "vlc",
+        "ms",
+        "vs",
+        "pc",
+        "tv",
+        "pdf",
+        "obs",
+        "ctrl",
+        "esc",
+        "alt",
+        "fn",
+        "xy",
+        "ok",
+        "id",
+        "os",
+        "ui",
+        "ai",
+        "3d",
+        "7z",
+    }
+)
+_FILLER_NOISE_PHRASES = frozenset(
+    {
+        "uh huh",
+        "mm hmm",
+        "la la",
+        "la la la",
+        "blah",
+        "blah blah",
+        "ha ha",
+        "haha",
+        "hehe",
+        "pff",
+        "pfft",
+        "brr",
+        "brrr",
+        "grr",
+        "grrr",
+        "tss",
+        "psst",
+        "hmph",
+        "oh",
+        "eh",
+        "ah",
+        "uh",
+        "um",
+        "yeah",
+        "yea",
+        "yep",
+        "nope",
+        "yes",
+        "no",
+        "well",
+        "so",
+        "the",
+        "and",
+        "it",
+        "is",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "of",
+        "hey",
+        "hi",
+        "hello",
+        "right",
+        "wait",
+        "what",
+        "who",
+        "why",
+        "how",
+    }
+)
+
+_WORD_NUMS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+
+_STEP_VERBS = (
+    r"open|launch|start|close|quit|switch|focus|type|write|likho|search|youtube|google|"
+    r"press|play|go\s+to|scroll|volume|brightness|mute|unmute|click|(?:double|right)[\s-]+click|"
+    r"check|set|adjust|fill|enter|remind|schedule|wait|pause|resume|next|prev|previous"
+)
+_CHAIN_SPLIT_RE = re.compile(
+    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir)\s+|\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS})\b))",
+    re.I,
+)
+
+_EXIT_VOICE_RE = re.compile(
+    r"^(?:exit|quit|close|stop)\s+(?:voice|listening|aero|agent)$|^stop listening$|"
+    r"^(?:voice|listening|sunna)\s+(?:band\s+karo|band\s+kar\s+do|rok\s+do)$",
+    re.I,
+)
+
+_VISION_COMMAND_RE = re.compile(
+    r"^(?:"
+    r"vision(?:\s+task)?[:,\s]+\S|"
+    r"screen[:,\s]+\S|"
+    r"drag\s+\S|"
+    r"hover\s+\S|"
+    r"look\s+at\s+\S|"
+    r"read\s+(?:(?:the|my)\s+)?screen\b|"
+    r"what(?:'s|\s+is)\s+on\s+(?:(?:the|my)\s+)?screen\b|"
+    r"find\s+.+?\s+on\s+(?:(?:the|my)\s+)?screen\b"
+    r")",
+    re.I,
+)
+
+_HOTKEY_MAP: list[tuple[re.Pattern[str], str, bool]] = [
+    (re.compile(r"^(?:next|switch)\s+tab$", re.I), "control+tab", False),
+    (re.compile(r"^(?:prev|previous)\s+tab$", re.I), "control+shift+tab", False),
+    (re.compile(r"^(?:open\s+)?(?:a\s+)?new\s+tab$", re.I), "control+t", False),
+    (re.compile(r"^close\s+(?:(?:this|the|current|active)\s+)*tab$", re.I), "control+w", False),
+    (re.compile(r"^reopen\s+(?:closed\s+|last\s+)?tab$", re.I), "control+shift+t", False),
+    (re.compile(r"^(?:open\s+)?(?:a\s+)?new\s+window$", re.I), "control+n", False),
+    (re.compile(r"^(?:open\s+)?(?:new\s+)?incognito(?:\s+window)?$", re.I), "control+shift+n", False),
+    (re.compile(r"^(?:open\s+)?(?:browser\s+)downloads$", re.I), "control+j", False),
+    (re.compile(r"^(?:open\s+)?history$", re.I), "control+h", False),
+    (re.compile(r"^(?:focus\s+)?address\s+bar$", re.I), "control+l", False),
+    (re.compile(r"^(?:fullscreen|full\s+screen|exit\s+fullscreen)$", re.I), "f11", False),
+    (re.compile(r"^(?:reload|refresh)(?:\s+(?:the|this)\s+page)?$", re.I), "control+r", False),
+    (re.compile(r"^go\s+back$", re.I), "option+left", False),
+    (re.compile(r"^go\s+forward$", re.I), "option+right", False),
+    (re.compile(r"^zoom\s+in$", re.I), "control+=", False),
+    (re.compile(r"^zoom\s+out$", re.I), "control+-", False),
+    (re.compile(r"^reset\s+zoom$", re.I), "control+0", False),
+    (re.compile(r"^(?:select\s+all)$", re.I), "control+a", False),
+    (re.compile(r"^(?:copy|copy\s+that)$", re.I), "control+c", False),
+    (re.compile(r"^(?:paste|paste\s+it|paste\s+that)$", re.I), "control+v", False),
+    (re.compile(r"^(?:cut)$", re.I), "control+x", False),
+    (re.compile(r"^(?:undo)$", re.I), "control+z", False),
+    (re.compile(r"^(?:redo)$", re.I), "control+y", False),
+    (re.compile(r"^(?:save|save\s+file)$", re.I), "control+s", False),
+    (re.compile(r"^(?:find|search\s+page)$", re.I), "control+f", False),
+    (re.compile(r"^(?:switch|change)\s+(?:window|app)$", re.I), "option+tab", False),
+    (re.compile(r"^(?:prev|previous)\s+(?:window|app)$", re.I), "option+shift+tab", False),
+    (re.compile(r"^(?:task\s+view|show\s+all\s+windows|all\s+windows)$", re.I), "cmd+tab", False),
+    (re.compile(r"^(?:minimize|minimise)(?:\s+(?:this\s+|the\s+)?window)?$", re.I), "cmd+down", False),
+    (re.compile(r"^(?:maximize|maximise)(?:\s+(?:this\s+|the\s+)?window)?$", re.I), "cmd+up", False),
+    (re.compile(r"^(?:show\s+desktop|minimize\s+all)$", re.I), "cmd+d", False),
+    (re.compile(r"^(?:(?:take\s+(?:a\s+)?|grab\s+(?:a\s+)?)?(?:screenshot|screen\s+shot|capture(?:\s+(?:this|screen|desktop))?)|snip(?:\s+screen)?|ss)$", re.I), "cmd+shift+s", False),
+    (re.compile(r"^(?:emoji|emoji\s+panel|open\s+emoji)$", re.I), "cmd+.", False),
+    (re.compile(r"^(?:open\s+)?start(?:\s+menu)?$", re.I), "cmd", False),
+    (re.compile(r"^close\s+(?:this(?:\s+(?:window|app))?|the\s+(?:window|app)|window|app|active\s+window)$", re.I), "option+f4", True),
+]
+
+_SAFE_LLM_HOTKEYS = frozenset(
+    {
+        "control+t", "control+w", "control+shift+t", "control+n", "control+r",
+        "control+c", "control+v", "control+x", "control+z", "control+y",
+        "control+s", "control+f", "control+l", "control+a",
+        "control+tab", "control+shift+tab", "option+tab", "option+left", "option+right",
+        "cmd+d", "cmd+down", "cmd+up", "cmd+shift+s", "cmd", "f11", "return", "escape",
+    }
+)
+
+
+def normalize_spoken(text: str) -> str:
+    s = hindi_to_hinglish(text or "")
+    s = " ".join(s.replace("’", "'").split())
+    s = _VERB_COMMA.sub(r"\1 ", s)
+    s = s.strip(" .,!?;:")
+    s = _POLITE_PREFIX.sub("", s).strip()
+    s = _TRAILING_PLEASE.sub("", s).strip(" .,!?;:")
+    return s
+
+
+def is_noise_hallucination(text: str) -> bool:
+    if not text or _WHISPER_TAG_ONLY.match(text):
+        return True
+    low = normalize_spoken(text).lower()
+    return not low or len(low) < 2 or low in _NOISE_HALLUCINATIONS
+
+
+def is_unclear_transcript(text: str) -> bool:
+    """True when transcript lacks English/Hindi command characters or looks like noise."""
+    raw = (text or "").strip()
+    if not raw or _WHISPER_TAG_ONLY.match(raw):
+        return True
+
+    ascii_letters = sum(1 for ch in raw if "a" <= ch.lower() <= "z")
+    hi_letters = sum(1 for ch in raw if _is_devanagari_char(ch) and ch.isalpha())
+    other_non_latin = sum(
+        1
+        for ch in raw
+        if ord(ch) > 127
+        and ch.isalpha()
+        and not _is_devanagari_char(ch)
+        and not unicodedata.name(ch, "").startswith("LATIN")
+    )
+
+    if ascii_letters == 0 and hi_letters == 0:
+        return True
+    if other_non_latin > 0 and other_non_latin >= (ascii_letters + hi_letters):
+        return True
+
+    cleaned = normalize_spoken(raw)
+    if not cleaned or len(cleaned) < 2:
+        return True
+
+    low = cleaned.lower()
+    if low in _NOISE_HALLUCINATIONS or low in _FILLER_NOISE_PHRASES:
+        return True
+
+    alpha_words = re.findall(r"[a-z\u0900-\u097f]+", low)
+    alnum_tokens = re.findall(r"[a-z0-9\u0900-\u097f]+", low)
+    if not alpha_words or not alnum_tokens:
+        return True
+
+    ascii_words = [w for w in alpha_words if w.isascii()]
+    if ascii_words and hi_letters == 0:
+        if all(len(w) == 1 for w in ascii_words):
+            return True
+        if all(len(w) >= 3 and len(set(w)) == 1 for w in ascii_words):
+            return True
+        if all(not any(v in w for v in _VOWELS) and w not in _KNOWN_SHORT_ACRONYMS for w in ascii_words):
+            return True
+
+    return False
+
+
+class IntentRouter:
+    """Routes voice/text commands into deterministic OS actions or Aero vision fallback."""
+
+    def __init__(self, app_index: AppIndex | None = None) -> None:
+        self.app_index = app_index or AppIndex()
+
+    def route(self, text: str) -> list[Intent]:
+        if is_unclear_transcript(text):
+            return []
+        cleaned = normalize_spoken(text)
+        if not cleaned or is_unclear_transcript(cleaned):
+            return []
+
+        if _EXIT_VOICE_RE.match(cleaned):
+            return [Intent("control", target="exit_voice", raw_text=cleaned)]
+
+        if cleaned.lower() in {"shutdown", "shut down", "shutdown pc", "turn off computer"}:
+            return [Intent("control", target="shutdown", confirm=True, raw_text=cleaned)]
+        if cleaned.lower() in {"restart", "restart pc", "reboot", "reboot pc"}:
+            return [Intent("control", target="restart", confirm=True, raw_text=cleaned)]
+        if cleaned.lower() in {"lock screen", "lock pc", "lock computer", "lock windows", "screen lock karo", "pc lock karo"}:
+            return [Intent("control", target="lock", raw_text=cleaned)]
+        if cleaned.lower() in {"mute voice", "mute assistant", "silent mode", "stop speaking", "bolna band karo", "chup ho jao"}:
+            return [Intent("control", target="tts_off", raw_text=cleaned)]
+        if cleaned.lower() in {"unmute voice", "unmute assistant", "speak replies", "assistant voice on", "bolna shuru karo", "awaz shuru karo"}:
+            return [Intent("control", target="tts_on", raw_text=cleaned)]
+
+        # Split compound "open X and type Y" / "open, BLC and play my movie" safely.
+        parts = self._split_compound(cleaned)
+        if len(parts) > 1:
+            sub_lists: list[list[Intent]] = []
+            for part in parts:
+                sub = self._route_single(part)
+                if not sub or any(i.kind == "vision_task" for i in sub):
+                    return self._vision_or_empty(cleaned)
+                sub_lists.append(sub)
+
+            if len(sub_lists) == 2 and len(sub_lists[0]) == 1 and len(sub_lists[1]) == 1:
+                first, second = sub_lists[0][0], sub_lists[1][0]
+                launch_target = str(first.args.get("launch_target") or "")
+                if (
+                    first.kind == "open_app"
+                    and second.kind == "open_url"
+                    and (
+                        self.app_index.canonical_browser(first.target)
+                        or self.app_index.canonical_browser(launch_target)
+                    )
+                ):
+                    browser_exe = (
+                        self.app_index.resolve_browser_exe(launch_target)
+                        or self.app_index.resolve_browser_exe(first.target)
+                    )
+                    merged_args = dict(second.args)
+                    merged_args["browser"] = first.target
+                    merged_args["browser_exe"] = browser_exe
+                    return [Intent("open_url", target=second.target, args=merged_args, raw_text=cleaned)]
+
+                if first.kind == "open_app" and "vlc" in first.target.lower() and second.kind == "play_media":
+                    return [second]
+
+                if first.kind == "open_folder" and second.kind == "play_media":
+                    folder_media = self.app_index.resolve_media(parts[1].removeprefix("play ").strip(), folder=first.target)
+                    if folder_media:
+                        second = Intent(
+                            "play_media",
+                            target=folder_media,
+                            args={"player_exe": self.app_index.resolve_vlc_exe(), "label": Path(folder_media).name},
+                            raw_text=parts[1],
+                        )
+                    return [first, Intent("wait_ms", args={"ms": 400}, raw_text=parts[0]), second]
+
+            intents: list[Intent] = []
+            for idx, sub in enumerate(sub_lists):
+                intents.extend(sub)
+                if idx < len(sub_lists) - 1 and any(i.kind in {"open_app", "open_url", "open_folder"} for i in sub):
+                    intents.append(Intent("wait_ms", args={"ms": 1100}, raw_text=parts[idx]))
+            return intents
+
+        return self._route_single(cleaned)
+
+    def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
+        """Try fast deterministic routing first; fall back to bounded text-only Ollama JSON classification."""
+        intents = self.route(text)
+        if intents or is_unclear_transcript(text):
+            return intents
+        cleaned = normalize_spoken(text)
+        if len(cleaned.split()) < 2:
+            return []
+        picked = self._ollama_classify(cleaned, llm_url=llm_url, model=model)
+        if not picked:
+            return []
+        return self._resolve_llm_pick(picked, raw_text=cleaned)
+
+    def _ollama_classify(self, text: str, *, llm_url: str, model: str) -> dict | None:
+        system_msg = (
+            "The user may speak English, Hindi (Devanagari), or Hinglish (e.g. 'brightness badhao', 'awaz kam karo', 'rahul ko message bhejo'). "
+            "Return EITHER ONE JSON object {\"tool\":...,\"arg\":...,\"extra\":...} OR multi-step {\"steps\":[{\"tool\":...,\"arg\":...,\"extra\":...}]} (max 4 steps). "
+            "Allowed tools ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
+            "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
+            "type_text, send_message, system_info, answer, lock, none. "
+            "Use media_key with arg=play_pause|next|prev|stop. "
+            "Use volume with arg=up|down|mute or an integer string like '60'. "
+            "Use brightness with arg=up|down or an integer string like '50'. "
+            "Use scroll with arg=up|down. Use system_info with arg=time|date|battery. "
+            "Use hotkey with arg in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+shift+s,option+tab,f11}. "
+            "Use type_text with arg=literal_text. Use click_target with arg=button/text label on screen. "
+            "Use fill_field with arg=field_label and extra=text_to_enter. "
+            "Use send_message with arg=contact_name and extra=message_text. "
+            "For general questions or casual conversation, use answer with arg=concise 1-2 sentence reply. "
+            "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
+        )
+        body = json.dumps(
+            {
+                "model": model,
+                "messages": [{"role": "system", "content": system_msg}, {"role": "user", "content": text}],
+                "stream": False,
+                "think": False,
+                "format": "json",
+                "keep_alive": "30m",
+                "options": {"temperature": 0.1, "num_predict": 180},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(llm_url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw = data.get("message", {}).get("content", "")
+            obj = json.loads(raw) if isinstance(raw, str) else raw
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+    def _resolve_llm_pick(self, picked: dict, *, raw_text: str) -> list[Intent]:
+        steps = picked.get("steps")
+        if isinstance(steps, list) and steps:
+            out: list[Intent] = []
+            for item in steps[:4]:
+                if not isinstance(item, dict):
+                    continue
+                sub = self._resolve_single_llm_pick(item, raw_text=raw_text)
+                if not sub:
+                    return []
+                out.extend(sub)
+                if any(s.kind in {"open_app", "open_url", "open_folder"} for s in sub):
+                    out.append(Intent("wait_ms", args={"ms": 1100}, raw_text=raw_text))
+            if out and out[-1].kind == "wait_ms":
+                out.pop()
+            return out
+        return self._resolve_single_llm_pick(picked, raw_text=raw_text)
+
+    def _resolve_single_llm_pick(self, picked: dict, *, raw_text: str) -> list[Intent]:
+        tool = str(picked.get("tool") or "").strip().lower()
+        arg = str(picked.get("arg") or "").strip()
+        extra = str(picked.get("extra") or "").strip()
+        if not tool or tool == "none":
+            return []
+        if tool == "open_app" and arg:
+            return self._route_single(f"open {arg}")
+        if tool == "close_app" and arg:
+            return self._route_single(f"close {arg}")
+        if tool == "focus_app" and arg:
+            return self._route_single(f"switch to {arg}")
+        if tool == "open_folder" and arg:
+            folder = self.app_index.resolve_folder(arg)
+            return [Intent("open_folder", target=folder, raw_text=raw_text)] if folder else []
+        if tool == "play_media" and arg:
+            return self._route_single(f"play {arg}")
+        if tool == "open_url" and arg:
+            url = self.app_index.resolve_url(arg)
+            return [Intent("open_url", target=url, args={"label": arg}, raw_text=raw_text)] if url else []
+        if tool == "youtube_search" and arg:
+            return self._route_single(f"youtube {arg}")
+        if tool == "google_search" and arg:
+            return self._route_single(f"search {arg}")
+        if tool == "media_key" and arg in {"play_pause", "next", "prev", "stop"}:
+            return [Intent("media_key", target=arg, raw_text=raw_text)]
+        if tool == "volume":
+            m_pct = re.match(r"^(\d{1,3})\s*%?$", arg)
+            if m_pct:
+                return [Intent("volume", target="set", args={"level": max(0, min(100, int(m_pct.group(1))))}, raw_text=raw_text)]
+            if arg.lower() in {"up", "down", "mute"}:
+                a = arg.lower()
+                return [Intent("volume", target=a, args={"steps": 4} if a != "mute" else {}, raw_text=raw_text)]
+        if tool == "brightness":
+            m_pct = re.match(r"^(\d{1,3})\s*%?$", arg)
+            if m_pct:
+                return [Intent("brightness", target="set", args={"level": max(0, min(100, int(m_pct.group(1))))}, raw_text=raw_text)]
+            if arg.lower() in {"up", "down"}:
+                return [Intent("brightness", target=arg.lower(), raw_text=raw_text)]
+        if tool == "click_target" and arg:
+            return [Intent("click_target", target=arg, args={"button": "left", "count": 1}, raw_text=raw_text)]
+        if tool == "fill_field" and arg and extra:
+            return [Intent("fill_field", target=arg, args={"text": extra}, raw_text=raw_text)]
+        if tool == "scroll" and arg.lower() in {"up", "down"}:
+            return [Intent("scroll", args={"dy": 4 if arg.lower() == "up" else -4}, raw_text=raw_text)]
+        if tool == "hotkey" and arg.lower() in _SAFE_LLM_HOTKEYS:
+            return [Intent("hotkey", target=arg.lower(), raw_text=raw_text)]
+        if tool == "type_text" and arg:
+            return [Intent("type_text", target=arg, raw_text=raw_text)]
+        if tool == "system_info" and arg.lower() in {"time", "date", "battery"}:
+            return [Intent("system_info", target=arg.lower(), raw_text=raw_text)]
+        if tool == "answer" and arg:
+            return [Intent("answer", target=arg[:240], raw_text=raw_text)]
+        if tool == "send_message" and arg and extra:
+            return [Intent("send_message", target=arg, args={"text": extra, "channel": "whatsapp"}, raw_text=raw_text)]
+        if tool == "lock":
+            return [Intent("control", target="lock", raw_text=raw_text)]
+        return []
+
+    def _vision_or_empty(self, text: str) -> list[Intent]:
+        low = text.lower().strip()
+        if not _VISION_COMMAND_RE.match(low):
+            return []
+        target = re.sub(r"^vision(?:\s+task)?[:,\s]+", "", text, flags=re.I).strip() if re.match(r"^vision\b", low) else text
+        if not target:
+            return []
+        return [Intent("vision_task", target=target, raw_text=text)]
+
+    def _split_compound(self, text: str) -> list[str]:
+        parts = [p.strip(" ,") for p in _CHAIN_SPLIT_RE.split(text) if p and p.strip(" ,")]
+        if len(parts) <= 1 or len(parts) > 5:
+            return [text]
+        return parts
+
+    def _route_single(self, text: str) -> list[Intent]:
+        low = text.lower().strip()
+
+        # Add contact: "add contact rahul 919876543210"
+        m_contact = re.match(r"^(?:add|save)\s+contact\s+([a-z][a-z0-9 ]{0,24}?)\s+([+\d().\-\s@a-zA-Z0-9_]+)$", text, re.I)
+        if m_contact:
+            return [
+                Intent(
+                    "add_contact",
+                    target=m_contact.group(1).strip(),
+                    args={"value": m_contact.group(2).strip()},
+                    raw_text=text,
+                )
+            ]
+
+        # Messaging: WhatsApp / Email (English + Hinglish patterns)
+        _NAME_CLS = r"[a-z\u0900-\u097f][a-z0-9\u0900-\u097f ]{0,24}?"
+        _SHORT_NAME_CLS = r"[a-z\u0900-\u097f][a-z0-9\u0900-\u097f]{1,20}"
+        for pat in (
+            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b)\s+(.+)$",
+            rf"^(?:whatsapp|message|msg|text|dm)\s+({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b|\bko\b)\s+(.+)$",
+            rf"^(?:whatsapp\s+par\s+)?({_NAME_CLS})\s+ko\s+(?:message|whatsapp|msg)\s+(?:karo|kar\s+do|bhejo|bhej\s+do|likho|send\s+karo)(?:\s+(?:that|ki|:|-))?\s+(.+)$",
+            rf"^(?:whatsapp\s+par\s+)?({_NAME_CLS})\s+ko\s+(.+?)\s+(?:bhejo|bhej\s+do|message\s+karo|whatsapp\s+karo)$",
+            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+({_SHORT_NAME_CLS})\s+(.+)$",
+            rf"^(?:whatsapp|message)\s+({_SHORT_NAME_CLS})\s+(.+)$",
+        ):
+            m_msg = re.match(pat, text, re.I)
+            if m_msg:
+                return [
+                    Intent(
+                        "send_message",
+                        target=m_msg.group(1).strip(),
+                        args={"text": m_msg.group(2).strip(), "channel": "whatsapp"},
+                        raw_text=text,
+                    )
+                ]
+
+        m_mail = re.match(r"^(?:email|mail)\s+([a-z0-9@._-]+)\s*(?::|-|\bthat\b)?\s+(.+)$", text, re.I)
+        if m_mail:
+            return [
+                Intent(
+                    "send_message",
+                    target=m_mail.group(1).strip(),
+                    args={"text": m_mail.group(2).strip(), "channel": "email"},
+                    raw_text=text,
+                )
+            ]
+
+        # UIA field fill: "fill email with a@b.com" / "enter hello in the search box" / "type hi into note"
+        m_fill = re.match(
+            r"^(?:fill(?:\s+in)?\s+(?:the\s+)?(.+?)\s+(?:with|to|=)\s+(.+)|"
+            r"set\s+(?:the\s+)?(.+?(?:field|box|input|search|email|name|subject|url|bar))\s+(?:to|with|=)\s+(.+))$",
+            text,
+            re.I,
+        )
+        if m_fill:
+            fld = (m_fill.group(1) or m_fill.group(3) or "").strip()
+            val = (m_fill.group(2) or m_fill.group(4) or "").strip().strip("'\"")
+            if fld and val:
+                return [Intent("fill_field", target=fld, args={"text": val}, raw_text=text)]
+
+        m_enter = re.match(
+            r"^(?:enter|type|write|put)\s+(.+?)\s+(?:into(?:\s+the)?|in\s+the)\s+(.+)$",
+            text,
+            re.I,
+        )
+        if m_enter and len(m_enter.group(2).strip().split()) <= 5:
+            val = m_enter.group(1).strip().strip("'\"")
+            fld = m_enter.group(2).strip()
+            if fld and val:
+                return [Intent("fill_field", target=fld, args={"text": val}, raw_text=text)]
+
+        # Timers, reminders, and Windows Task Scheduler
+        m_timer = re.match(
+            r"^(?:remind\s+me\s+in|set\s+(?:a\s+)?timer(?:\s+for)?)\s+(\d{1,4})\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)(?:\s+(?:to|for|that|:|-))?\s*(.*)$",
+            text,
+            re.I,
+        )
+        if not m_timer:
+            m_timer_hi = re.match(
+                r"^(\d{1,4})\s*(seconds?|minutes?|mins?|hours?)\s+baad\s+(?:yaad\s+dilana|remind\s+karna)\s*(.*)$",
+                text,
+                re.I,
+            )
+            m_timer = m_timer_hi
+        if m_timer:
+            n = int(m_timer.group(1))
+            unit = m_timer.group(2).lower()
+            mult = 3600 if unit.startswith(("hour", "hr")) else (60 if unit.startswith("min") else 1)
+            msg = (m_timer.group(3) or "Timer finished").strip()
+            return [Intent("schedule", target="timer", args={"seconds": n * mult, "message": msg}, raw_text=text)]
+
+        m_sched = re.match(
+            r"^(?:schedule\s+daily(?:\s+at)?|every\s+day\s+at)\s+(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\s+(?:to\s+)?(.+)$",
+            text,
+            re.I,
+        )
+        if m_sched:
+            return [
+                Intent(
+                    "schedule",
+                    target="daily",
+                    args={"time": m_sched.group(1).strip(), "task": m_sched.group(2).strip()},
+                    raw_text=text,
+                )
+            ]
+        if low in {"list reminders", "show reminders", "my reminders", "list timers", "list schedules", "show schedules", "my schedules"}:
+            return [Intent("schedule", target="list", raw_text=text)]
+        if low in {"clear reminders", "cancel reminders", "cancel all timers"}:
+            return [Intent("schedule", target="clear_timers", raw_text=text)]
+        m_del_sched = re.match(r"^(?:delete|remove|cancel)\s+schedule\s+(.+)$", text, re.I)
+        if m_del_sched:
+            return [Intent("schedule", target="delete", args={"name": m_del_sched.group(1).strip()}, confirm=True, raw_text=text)]
+
+        # Wait step inside multi-step chains: "wait 2 seconds"
+        m_wait = re.match(r"^wait\s+(\d{1,3})\s*(seconds?|secs?|ms)?$", low)
+        if m_wait:
+            val = int(m_wait.group(1))
+            unit = m_wait.group(2) or "s"
+            ms = val if unit == "ms" else val * 1000
+            return [Intent("wait_ms", args={"ms": max(100, min(15000, ms))}, raw_text=text)]
+
+        # System info queries (time / date / battery — instant 0ms local read)
+        if re.match(r"^(?:what\s+time(?:\s+is\s+it)?|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+(?:the\s+)?time|current\s+time|time|kitna\s+baja(?:\s+hai)?|time\s+kya\s+hua(?:\s+hai)?)$", low):
+            return [Intent("system_info", target="time", raw_text=text)]
+        if re.match(r"^(?:what(?:'s|\s+is)\s+(?:today'?s\s+|the\s+)?date|today'?s\s+date|date\s+today|date|aaj\s+ki\s+(?:date|tarikh)(?:\s+kya\s+hai)?)$", low):
+            return [Intent("system_info", target="date", raw_text=text)]
+        if re.match(r"^(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?battery(?:\s+(?:level|percent(?:age)?|status))?|(?:check|show)\s+battery(?:\s+(?:level|status))?|battery(?:\s+(?:level|status|percentage|kitni\s+hai))?)$", low):
+            return [Intent("system_info", target="battery", raw_text=text)]
+
+        # Media playback & brightness controls
+        if low in {
+            "pause", "pause video", "pause music", "pause media",
+            "resume", "resume video", "resume music", "play pause",
+            "pause karo", "video roko", "gaana roko", "music roko", "song roko",
+        }:
+            return [Intent("media_key", target="play_pause", raw_text=text)]
+        if low in {"next song", "next track", "next video", "next music", "agla song", "agla video", "next song chalao"}:
+            return [Intent("media_key", target="next", raw_text=text)]
+        if low in {"previous song", "prev song", "previous track", "previous video", "prev track", "prev song chalao"}:
+            return [Intent("media_key", target="prev", raw_text=text)]
+        if low in {"stop media", "stop music", "stop video"}:
+            return [Intent("media_key", target="stop", raw_text=text)]
+        m_bset = re.match(
+            r"^(?:set|adjust|change|make|put|keep)?\s*(?:the\s+|screen\s+)?brightness(?:\s+level)?\s*(?:to|at|on|par|=)?\s*(\d{1,3})\s*(?:%|percent|per\s+cent)?(?:\s*(?:kar\s+do|karo|rakh\s+do))?$",
+            low,
+        )
+        if m_bset:
+            return [Intent("brightness", target="set", args={"level": max(0, min(100, int(m_bset.group(1))))}, raw_text=text)]
+        if re.match(r"^(?:(?:set|make)\s+)?(?:full|max(?:imum)?)\s+brightness$|^brightness\s+(?:to\s+|at\s+|par\s+)?(?:full|max(?:imum)?)(?:\s*(?:kar\s+do|karo))?$", low):
+            return [Intent("brightness", target="set", args={"level": 100}, raw_text=text)]
+        if re.match(r"^(?:(?:set|make)\s+)?(?:min(?:imum)?|low(?:est)?)\s+brightness$|^brightness\s+(?:to\s+|at\s+|par\s+)?(?:min(?:imum)?|lowest)(?:\s*(?:kar\s+do|karo))?$", low):
+            return [Intent("brightness", target="set", args={"level": 10}, raw_text=text)]
+        if re.match(r"^(?:(?:set|make)\s+)?half\s+brightness$|^brightness\s+(?:to\s+|at\s+|par\s+)?half(?:\s*(?:kar\s+do|karo))?$", low):
+            return [Intent("brightness", target="set", args={"level": 50}, raw_text=text)]
+        if re.match(
+            r"^(?:brightness\s+up|increase\s+(?:the\s+)?brightness|raise\s+(?:the\s+)?brightness|brighter|"
+            r"brightness\s+(?:badhao|up\s+karo|zyada\s+karo|karo\s+up))$",
+            low,
+        ):
+            return [Intent("brightness", target="up", raw_text=text)]
+        if re.match(
+            r"^(?:brightness\s+down|decrease\s+(?:the\s+)?brightness|lower\s+(?:the\s+)?brightness|dimmer|"
+            r"brightness\s+(?:kam\s+karo|kam\s+kar\s+do|down\s+karo))$",
+            low,
+        ):
+            return [Intent("brightness", target="down", raw_text=text)]
+
+        # Switch / focus running application window
+        m_focus = re.match(r"^(?:switch\s+to|focus(?:\s+on)?|bring\s+to\s+front)\s+(.+)$", text, re.I)
+        if m_focus:
+            app = self.app_index.resolve_app(m_focus.group(1).strip())
+            if app:
+                procs = self.app_index.resolve_process_names(app)
+                if procs:
+                    return [Intent("focus_app", target=app.name, args={"process_names": procs}, raw_text=text)]
+
+        # Volume controls
+        m_vset = re.match(
+            r"^(?:set|adjust|change|make|put|keep)?\s*(?:the\s+|system\s+)?(?:volume|sound|audio|awaz)(?:\s+level)?\s*(?:to|at|on|par|=)?\s*(\d{1,3})\s*(?:%|percent|per\s+cent)?(?:\s*(?:kar\s+do|karo|rakh\s+do))?$",
+            low,
+        )
+        if m_vset:
+            return [Intent("volume", target="set", args={"level": max(0, min(100, int(m_vset.group(1))))}, raw_text=text)]
+        if low in {
+            "mute", "unmute", "mute audio", "mute sound", "mute volume", "toggle mute",
+            "turn off sound", "sound off", "awaz mute karo", "awaz band karo",
+            "volume mute karo", "volume band karo", "sound band karo", "mute kar do",
+        }:
+            return [Intent("volume", target="mute", raw_text=text)]
+        if re.match(
+            r"^(?:volume\s+up|increase\s+(?:the\s+)?volume|raise\s+(?:the\s+)?volume|"
+            r"turn\s+up\s+(?:the\s+)?volume|sound\s+up|louder|"
+            r"(?:awaz|volume|sound)\s+(?:badhao|badha\s+do|up\s+karo|zyada\s+karo))$",
+            low,
+        ):
+            return [Intent("volume", target="up", args={"steps": 4}, raw_text=text)]
+        if re.match(
+            r"^(?:volume\s+down|decrease\s+(?:the\s+)?volume|lower\s+(?:the\s+)?volume|"
+            r"reduce\s+(?:the\s+)?volume|turn\s+down\s+(?:the\s+)?volume|sound\s+down|quieter|"
+            r"(?:awaz|volume|sound)\s+(?:kam\s+karo|kam\s+kar\s+do|down\s+karo))$",
+            low,
+        ):
+            return [Intent("volume", target="down", args={"steps": 4}, raw_text=text)]
+
+        # Scroll (English & Hinglish)
+        m = re.match(
+            r"^scroll\s+(up|down)(?:\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten))?$",
+            low,
+        )
+        if m:
+            raw_n = m.group(2)
+            notches = _WORD_NUMS[raw_n] if raw_n in _WORD_NUMS else (int(raw_n) if raw_n else 4)
+            dy = -notches if m.group(1) == "down" else notches
+            return [Intent("scroll", args={"dy": dy}, raw_text=text)]
+        if re.match(r"^(?:niche|neeche|down)\s+scroll(?:\s+(?:karo|kar\s+do))?$|^scroll\s+(?:niche|neeche|down)\s+(?:karo|kar\s+do)$", low):
+            return [Intent("scroll", args={"dy": -4}, raw_text=text)]
+        if re.match(r"^(?:upar|oopar|up)\s+scroll(?:\s+(?:karo|kar\s+do))?$|^scroll\s+(?:upar|oopar|up)\s+(?:karo|kar\s+do)$", low):
+            return [Intent("scroll", args={"dy": 4}, raw_text=text)]
+        if low in {"page down", "scroll down a page"}:
+            return [Intent("scroll", args={"dy": -10}, raw_text=text)]
+        if low in {"page up", "scroll up a page"}:
+            return [Intent("scroll", args={"dy": 10}, raw_text=text)]
+
+        # Common Hinglish browser/navigation shortcuts (must run before generic band karo / kholo)
+        if low in {"new tab kholo", "naya tab kholo", "new tab open karo"}:
+            return [Intent("hotkey", target="control+t", raw_text=text)]
+        if low in {"tab band karo", "this tab band karo", "yeh tab band karo"}:
+            return [Intent("hotkey", target="control+w", raw_text=text)]
+        if low in {"next tab par jao", "agla tab kholo"}:
+            return [Intent("hotkey", target="control+tab", raw_text=text)]
+        if low in {"back jao", "piche jao", "wapas jao"}:
+            return [Intent("hotkey", target="option+left", raw_text=text)]
+        if low in {"refresh karo", "reload karo", "page reload karo", "page refresh karo"}:
+            return [Intent("hotkey", target="control+r", raw_text=text)]
+        if low in {"copy karo", "copy kar lo"}:
+            return [Intent("hotkey", target="control+c", raw_text=text)]
+        if low in {"paste karo", "paste kar do"}:
+            return [Intent("hotkey", target="control+v", raw_text=text)]
+        if low in {"screenshot lo", "screenshot le lo"}:
+            return [Intent("hotkey", target="cmd+shift+s", raw_text=text)]
+
+        # Hotkeys table
+        for pattern, combo, confirm in _HOTKEY_MAP:
+            if pattern.match(text):
+                return [Intent("hotkey", target=combo, confirm=confirm, raw_text=text)]
+
+        # Explicit "press <key>" or Hinglish "<key> press karo" (translate Windows key names cleanly)
+        m = re.match(r"^(?:press\s+(?:the\s+)?(.+?)(?:\s+keys?)?|(.+?)\s+press\s+(?:karo|kar\s+do))$", text, re.I)
+        if m:
+            raw_combo = (m.group(1) or m.group(2) or "").strip().lower()
+            for pat, repl in (
+                (r"\bpage\s+up\b", "pageup"),
+                (r"\bpage\s+down\b", "pagedown"),
+                (r"\barrow\s+left\b", "left"),
+                (r"\barrow\s+right\b", "right"),
+                (r"\barrow\s+up\b", "up"),
+                (r"\barrow\s+down\b", "down"),
+                (r"\bwindows\b", "cmd"),
+                (r"\bwin\b", "cmd"),
+                (r"\bctrl\b", "control"),
+                (r"\balt\b", "option"),
+                (r"\benter\b", "return"),
+                (r"\besc\b", "escape"),
+            ):
+                raw_combo = re.sub(pat, repl, raw_combo)
+            keys = parse_combo("+".join(raw_combo.replace("+", " ").split()))
+            if keys:
+                return [Intent("hotkey", target="+".join(keys), raw_text=text)]
+
+        # Close/quit an app gracefully (must precede bare resolve_app so "close chrome" never opens Chrome)
+        close_target = None
+        m_close = re.match(r"^(?:close|quit|exit|kill|stop)\s+(?:the\s+)?(.+?)(?:\s+app)?$", text, re.I)
+        if m_close:
+            close_target = m_close.group(1).strip()
+        else:
+            m_close_hi = re.match(r"^(.+?)\s+(?:band\s+karo|close\s+karo)$", text, re.I)
+            if m_close_hi:
+                close_target = m_close_hi.group(1).strip()
+        if close_target:
+            app = self.app_index.resolve_app(close_target)
+            if app:
+                procs = self.app_index.resolve_process_names(app)
+                if procs:
+                    return [Intent("close_app", target=app.name, args={"process_names": procs}, raw_text=text)]
+            return []
+
+        # Direct mouse move / glide commands (smoothly moves real cursor + pointer ring)
+        m = re.match(
+            r"^move(?:\s+(?:the\s+)?(?:mouse|cursor|pointer))?(?:\s+to)?(?:\s+the)?\s+"
+            r"(center|centre|left|right|top|bottom)$",
+            low,
+        )
+        if m:
+            return [Intent("move", target=m.group(1).replace("centre", "center"), raw_text=text)]
+
+        m = re.match(r"^move(?:\s+(?:the\s+)?(?:mouse|cursor|pointer))?(?:\s+to)?\s+(\d{1,4})[\s,]+(\d{1,4})$", low)
+        if m:
+            return [Intent("move", target="xy", args={"x": int(m.group(1)), "y": int(m.group(2))}, raw_text=text)]
+
+        # Direct mouse actions at current cursor or local UIA/OCR target
+        m = re.match(r"^(?:(left|double|right)[\s-]+)?click(?:\s+(?:here|now))?$", low)
+        if m:
+            kind = m.group(1) or "left"
+            return [
+                Intent(
+                    "click",
+                    args={"button": "right" if kind == "right" else "left", "count": 2 if kind == "double" else 1},
+                    raw_text=text,
+                )
+            ]
+
+        m_ct = re.match(
+            r"^(?:(left|double|right)[\s-]+)?click(?:\s+(?:on|at))?\s+(.+)$",
+            text,
+            re.I,
+        )
+        if not m_ct:
+            m_ct_hi = re.match(
+                r"^(.+?)\s+(?:par|pe)\s+(?:(left|double|right)[\s-]+)?click(?:\s+(?:karo|kar\s+do))?$",
+                text,
+                re.I,
+            )
+            if m_ct_hi:
+                kind = (m_ct_hi.group(2) or "left").lower()
+                target = m_ct_hi.group(1).strip().strip("'\"")
+                if target:
+                    return [
+                        Intent(
+                            "click_target",
+                            target=target,
+                            args={"button": "right" if kind == "right" else "left", "count": 2 if kind == "double" else 1},
+                            raw_text=text,
+                        )
+                    ]
+        if m_ct:
+            kind = (m_ct.group(1) or "left").lower()
+            target = m_ct.group(2).strip().strip("'\"")
+            if target and target.lower() not in {"here", "now"}:
+                return [
+                    Intent(
+                        "click_target",
+                        target=target,
+                        args={"button": "right" if kind == "right" else "left", "count": 2 if kind == "double" else 1},
+                        raw_text=text,
+                    )
+                ]
+
+        # Direct dictation: "type hello world" / "write ..." / "likho ..."
+        m = re.match(r"^(?:type|write|likho)\s+(.+)$", text, re.I)
+        if m:
+            payload = m.group(1).strip()
+            if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {"'", '"'}:
+                payload = payload[1:-1]
+            return [Intent("type_text", target=payload, raw_text=text)]
+
+        # Hinglish open/launch suffixes first so "youtube chala do" / "google kholo" open the site rather than searching for "kholo".
+        m_hi = re.match(
+            r"^(.+?)\s+(?:kholo|khol\s+do|chalao|chala\s+do|open\s+karo|start\s+karo|launch\s+karo)$",
+            text,
+            re.I,
+        )
+        if m_hi:
+            hi_target = m_hi.group(1).strip()
+            url = self.app_index.resolve_url(hi_target)
+            if url:
+                return [Intent("open_url", target=url, args={"label": hi_target}, raw_text=text)]
+            app = self.app_index.resolve_app(hi_target)
+            if app:
+                return [
+                    Intent(
+                        "open_app",
+                        target=app.name,
+                        args={"launch_target": app.launch_target, "source": app.source},
+                        raw_text=text,
+                    )
+                ]
+
+        # Direct website shortcut or domain URL before YouTube/Google prefix search rules
+        # (so "youtube music" / "google maps" open directly rather than running a search).
+        direct_url = self.app_index.resolve_url(text)
+        if direct_url:
+            return [Intent("open_url", target=direct_url, args={"label": text}, raw_text=text)]
+
+        # YouTube / Google search (English & Hinglish)
+        m = re.match(r"^(?:search\s+(?:on\s+)?youtube(?:\s+for)?|youtube(?:\s+search)?)\s+(.+)$", text, re.I)
+        if not m:
+            m = re.match(r"^(?:search|play|find)\s+(.+?)\s+on\s+youtube$", text, re.I)
+        if not m:
+            m = re.match(r"^youtube\s+(?:par|pe)\s+(.+?)\s+(?:chalao|chala\s+do|search\s+karo|play\s+karo)$", text, re.I)
+        if m:
+            query = m.group(1).strip()
+            url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+            return [Intent("open_url", target=url, args={"label": f"YouTube: {query}"}, raw_text=text)]
+
+        m = re.match(r"^(?:play|search)\s+(.+?)\s+on\s+spotify$", text, re.I)
+        if m:
+            q = m.group(1).strip()
+            return [Intent("open_url", target=f"spotify:search:{quote_plus(q)}", args={"label": f"Spotify: {q}"}, raw_text=text)]
+
+        m = re.match(r"^play\s+(.+)$", text, re.I)
+        if m:
+            play_target = m.group(1).strip()
+            local_media = self.app_index.resolve_media(play_target)
+            if local_media:
+                return [
+                    Intent(
+                        "play_media",
+                        target=local_media,
+                        args={"player_exe": self.app_index.resolve_vlc_exe(), "label": Path(local_media).name},
+                        raw_text=text,
+                    )
+                ]
+            yt_url = self.app_index.resolve_url(play_target)
+            if yt_url in {"https://music.youtube.com", "https://www.youtube.com"}:
+                return [Intent("open_url", target=yt_url, args={"label": play_target}, raw_text=text)]
+            url = f"https://www.youtube.com/results?search_query={quote_plus(play_target)}"
+            return [Intent("open_url", target=url, args={"label": f"YouTube: {play_target}"}, raw_text=text)]
+
+        m = re.match(
+            r"^(?:search(?:\s+(?:on\s+)?google)?(?:\s+for)?|google(?:\s+search)?(?:\s+for)?)\s+(.+)$",
+            text,
+            re.I,
+        )
+        if not m:
+            m = re.match(r"^(?:google\s+(?:par|pe)\s+)?(.+?)\s+(?:search\s+karo|search\s+kar\s+do)$", text, re.I)
+        if m:
+            query = m.group(1).strip()
+            url = f"https://www.google.com/search?q={quote_plus(query)}"
+            return [Intent("open_url", target=url, args={"label": f"Google: {query}"}, raw_text=text)]
+
+        # "go to <site|app>"
+        m = re.match(r"^go\s+to\s+(.+)$", text, re.I)
+        if m:
+            gt = m.group(1).strip()
+            url = self.app_index.resolve_url(gt)
+            if url:
+                return [Intent("open_url", target=url, args={"label": gt}, raw_text=text)]
+            app = self.app_index.resolve_app(gt)
+            if app:
+                procs = self.app_index.resolve_process_names(app)
+                if procs:
+                    return [Intent("focus_app", target=app.name, args={"process_names": procs}, raw_text=text)]
+
+        # Open Folder / URL / App (English & Hinglish prefix variations)
+        target_name = None
+        m = re.match(r"^(?:open(?:\s+up)?|launch|start(?:\s+up)?|run|bring\s+up|pull\s+up|kholo|chalao)\s+(.+)$", text, re.I)
+        if m:
+            target_name = m.group(1).strip()
+
+        if target_name:
+            folder = self.app_index.resolve_folder(target_name)
+            if folder:
+                return [Intent("open_folder", target=folder, raw_text=text)]
+            url = self.app_index.resolve_url(target_name)
+            if url:
+                return [Intent("open_url", target=url, args={"label": target_name}, raw_text=text)]
+
+            app = self.app_index.resolve_app(target_name)
+            if app:
+                return [
+                    Intent(
+                        "open_app",
+                        target=app.name,
+                        args={"launch_target": app.launch_target, "source": app.source},
+                        raw_text=text,
+                    )
+                ]
+
+        # Explicit visual/screen commands take priority over bare <=3-word fuzzy app matching.
+        if low in {"vision", "screen", "vision task"}:
+            return []
+        if _VISION_COMMAND_RE.match(low):
+            return self._vision_or_empty(text)
+
+        # Never treat negative/destructive verb phrases as bare app-open shortcuts.
+        first_word = low.split()[0] if low.split() else ""
+        if first_word in {"close", "quit", "exit", "kill", "stop", "delete", "remove", "uninstall", "disable", "block"}:
+            return []
+
+        # Even bare single app/site name ("notepad", "nodepad", "chrome", "youtube")
+        if len(text.split()) <= 3:
+            direct_app = self.app_index.resolve_app(text)
+            if direct_app:
+                return [
+                    Intent(
+                        "open_app",
+                        target=direct_app.name,
+                        args={"launch_target": direct_app.launch_target, "source": direct_app.source},
+                        raw_text=text,
+                    )
+                ]
+            direct_url = self.app_index.resolve_url(text)
+            if direct_url:
+                return [Intent("open_url", target=direct_url, args={"label": text}, raw_text=text)]
+
+        return self._vision_or_empty(text)
