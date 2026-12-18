@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import math
 import os
 import struct
@@ -1440,6 +1441,106 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertTrue(res.ok)
         st_mock.assert_not_called()
         self.assertIn("'Akash'", res.message)
+
+    def test_chrome_profile_and_hinglish_karke_multistep_chains(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ls = Path(tmp) / "Local State"
+            ls.write_text(
+                json.dumps(
+                    {
+                        "profile": {
+                            "info_cache": {
+                                "Default": {"name": "Your Chrome", "gaia_name": "Himanshu Gupta", "shortcut_name": "Himanshu (Your Chrome)"},
+                                "Profile 1": {"name": "Himanshu", "gaia_name": "Himanshu Gupta", "shortcut_name": "Himanshu"},
+                                "Profile 16": {"name": "Ravan", "gaia_name": "Ravan", "shortcut_name": "Ravan"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_chrome = str(Path(tmp) / "chrome.exe")
+            Path(fake_chrome).write_bytes(b"")
+
+            idx = AppIndex()
+            self.assertEqual(idx.resolve_chrome_profile("himanshu", local_state_path=ls), ("Profile 1", "Himanshu"))
+            self.assertEqual(idx.resolve_chrome_profile("himansu", local_state_path=ls), ("Profile 1", "Himanshu"))
+            self.assertEqual(idx.resolve_chrome_profile("ravan", local_state_path=ls), ("Profile 16", "Ravan"))
+
+            with (
+                mock.patch.object(self.index, "_chrome_local_state", return_value=ls),
+                mock.patch.object(self.index, "resolve_browser_exe", return_value=fake_chrome),
+            ):
+                for phrase in (
+                    "crome open kar ke himanshu profile khol kar youtube par video chalo",
+                    "chrome open karke himanshu profile kholkar youtube par video chalao",
+                    "क्रोम ओपन करके हिमांशु प्रोफाइल खोलकर यूट्यूब पर वीडियो चलाओ",
+                ):
+                    intents = self.router.route(phrase)
+                    self.assertEqual(len(intents), 1, phrase)
+                    self.assertEqual(intents[0].kind, "open_url", phrase)
+                    self.assertEqual(intents[0].target, "https://www.youtube.com", phrase)
+                    self.assertEqual(intents[0].args.get("profile_dir"), "Profile 1", phrase)
+                    self.assertEqual(intents[0].args.get("profile_name"), "Himanshu", phrase)
+                    self.assertEqual(intents[0].args.get("browser_exe"), fake_chrome, phrase)
+
+                # Specific query in Himanshu profile searches YouTube directly in that profile
+                q_int = self.router.route("crome open kar ke himanshu profile khol kar youtube par lofi song chalao")
+                self.assertEqual(len(q_int), 1)
+                self.assertEqual(q_int[0].kind, "open_url")
+                self.assertIn("search_query=lofi+song", q_int[0].target)
+                self.assertEqual(q_int[0].args.get("profile_dir"), "Profile 1")
+
+                # Chrome + profile alone
+                p_only = self.router.route("chrome me himanshu profile kholo")
+                self.assertEqual(len(p_only), 1)
+                self.assertEqual(p_only[0].kind, "open_app")
+                self.assertEqual(p_only[0].args.get("profile_dir"), "Profile 1")
+
+                # Executor passes --profile-directory flag cleanly to chrome.exe
+                ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+                with mock.patch("subprocess.Popen") as popen_mock, mock.patch("time.sleep"):
+                    u_res = ex.run_one(q_int[0], reply_lang="hinglish")
+                self.assertTrue(u_res.ok)
+                popen_mock.assert_called_once_with([fake_chrome, "--profile-directory=Profile 1", q_int[0].target])
+                self.assertIn("Himanshu", u_res.message)
+
+                # Chrome + profile with "Browser," comma wording from voice STT
+                p_voice = self.router.route("Open Chrome Browser, Himanshu Profile.")
+                self.assertEqual(len(p_voice), 1)
+                self.assertEqual(p_voice[0].kind, "open_app")
+                self.assertEqual(p_voice[0].args.get("profile_dir"), "Profile 1")
+                self.assertEqual(p_voice[0].args.get("profile_name"), "Himanshu")
+
+                # Non-profile edge cases must remain unaffected
+                self.assertEqual(self.router.route("chrome band kar do")[0].kind, "close_app")
+                np = self.router.route("notepad open karke hello likho")
+                self.assertEqual([i.kind for i in np], ["open_app", "wait_ms", "type_text"])
+
+        # Devanagari chat preserves natural Hindi words ('से' is not mangled into 'from') when routed to LLM
+        seen_prompts: list[str] = []
+        r_hi = IntentRouter(self.index, brain=self.brain)
+
+        def _cap_hi(prompt, **kwargs):
+            seen_prompts.append(prompt)
+            return {"tool": "answer", "arg": "हाँ, बिल्कुल! बताइए क्या मदद करूँ?", "extra": ""}, "groq:qwen/qwen3.8-27b"
+
+        with mock.patch.object(self.brain, "ask_json", side_effect=_cap_hi):
+            hi_res = r_hi.route_with_llm("क्या तुम मेरे से बात कर सकते हो अभी?")
+        self.assertEqual(len(hi_res), 1)
+        self.assertEqual(hi_res[0].kind, "answer")
+        self.assertIn("क्या तुम मेरे से बात कर सकते हो अभी", seen_prompts[0])
+        self.assertNotIn("mere from", seen_prompts[0])
+
+        # Also reject filler acknowledgments cleanly & handle answer placed in 'extra' when 'arg' is empty
+        self.assertTrue(is_noise_hallucination("All right."))
+        with mock.patch.object(
+            self.brain,
+            "ask_json",
+            return_value=({"tool": "answer", "arg": "", "extra": "जी हाँ, मैं आपसे बात कर सकता हूँ।"}, "groq:qwen/qwen3.8-27b"),
+        ):
+            hi_extra = r_hi.route_with_llm("क्या तुम मुझसे बात करोगे?")
+        self.assertEqual((hi_extra[0].kind, hi_extra[0].target), ("answer", "जी हाँ, मैं आपसे बात कर सकता हूँ।"))
 
 
 if __name__ == "__main__":
