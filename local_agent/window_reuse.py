@@ -1,0 +1,183 @@
+"""Smart Windows app and browser tab reuse (single-instance focus/un-minimize).
+
+Adapted from AryaBandhu/jiwa (MIT License):
+- https://github.com/AryaBandhu/jiwa/blob/main/app/desktop-state.js
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+from ctypes import wintypes
+from typing import Any
+from urllib.parse import urlparse
+
+_SW_RESTORE = 9
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+_SHARED_HOSTS = frozenset({"applicationframehost.exe", "explorer.exe"})
+
+# Single-instance/shared-host app title patterns (checked against window title when host is shared).
+_APP_TITLE_PATTERNS: dict[str, str] = {
+    "calculator": r"^(?:calculator|कैलकुलेटर)$",
+    "calc": r"^(?:calculator|कैलकुलेटर)$",
+    "settings": r"^settings$",
+    "camera": r"^camera$",
+    "whatsapp": r"whatsapp",
+    "teams": r"teams",
+    "notepad": r"notepad",
+}
+
+_SITE_TAB_PATTERNS: dict[str, str] = {
+    "www.youtube.com": r"\s[-–—]\syoutube$|^youtube$",
+    "youtube.com": r"\s[-–—]\syoutube$|^youtube$",
+    "www.google.com": r"\s[-–—]\sgoogle search$|^google$",
+    "google.com": r"\s[-–—]\sgoogle search$|^google$",
+}
+
+_BROWSER_PROCS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"})
+_TAB_SUFFIX_RE = re.compile(r"\s[-–—]\s(?:google chrome|microsoft(?:\s+edge)?|brave|mozilla firefox)$", re.I)
+
+_APP_PROC_MAP: dict[str, frozenset[str]] = {
+    "notepad": frozenset({"notepad.exe"}),
+    "calculator": frozenset({"applicationframehost.exe", "calculatorapp.exe", "win32calc.exe"}),
+    "calc": frozenset({"applicationframehost.exe", "calculatorapp.exe", "win32calc.exe"}),
+    "settings": frozenset({"applicationframehost.exe", "systemsettings.exe"}),
+    "camera": frozenset({"applicationframehost.exe", "windowscamera.exe"}),
+    "whatsapp": frozenset({"whatsapp.exe", "whatsapp.root.exe", "applicationframehost.exe"}),
+    "teams": frozenset({"ms-teams.exe", "teams.exe", "applicationframehost.exe"}),
+    "spotify": frozenset({"spotify.exe"}),
+    "vscode": frozenset({"code.exe"}),
+    "vs code": frozenset({"code.exe"}),
+    "google chrome": frozenset({"chrome.exe"}),
+    "chrome": frozenset({"chrome.exe"}),
+    "edge": frozenset({"msedge.exe"}),
+    "microsoft edge": frozenset({"msedge.exe"}),
+    "brave": frozenset({"brave.exe"}),
+}
+
+
+def _proc_name_for_pid(pid: int) -> str:
+    if os.name != "nt" or pid <= 0:
+        return ""
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        return ""
+    finally:
+        k32.CloseHandle(h)
+    return ""
+
+
+def list_visible_windows() -> list[dict[str, Any]]:
+    """Enumerate visible top-level windows front-to-back with process name and minimized state."""
+    if os.name != "nt":
+        return []
+    u32 = ctypes.windll.user32
+    out: list[dict[str, Any]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _lp):
+        if not u32.IsWindowVisible(hwnd):
+            return True
+        length = u32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        u32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title or title in {"AeroOverlay", "AeroPointer", "AeroNumbers", "Program Manager"}:
+            return True
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        proc = _proc_name_for_pid(int(pid.value))
+        out.append(
+            {
+                "hwnd": int(hwnd),
+                "title": title,
+                "proc": proc,
+                "minimized": bool(u32.IsIconic(hwnd)),
+            }
+        )
+        return True
+
+    try:
+        u32.EnumWindows(_cb, 0)
+    except Exception:
+        return []
+    return out
+
+
+def find_existing_app_window(
+    app_name: str,
+    *,
+    windows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Return an existing window dict for a known single-instance/shared-host app, or None."""
+    key = " ".join((app_name or "").lower().split()).strip()
+    procs = _APP_PROC_MAP.get(key)
+    if not procs:
+        return None
+    title_pat = _APP_TITLE_PATTERNS.get(key, "")
+    title_re = re.compile(title_pat, re.I) if title_pat else None
+    wlist = list_visible_windows() if windows is None else windows
+    for w in wlist:
+        proc = str(w.get("proc") or "").lower()
+        title = str(w.get("title") or "").strip()
+        if proc not in procs:
+            continue
+        if proc in _SHARED_HOSTS:
+            if title_re and title_re.search(title):
+                return w
+            continue
+        return w
+    return None
+
+
+def find_matching_browser_tab(
+    url: str,
+    *,
+    browser_procs: set[str] | frozenset[str] | None = None,
+    windows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Return a visible browser window whose active tab matches YouTube/Google home/tab title."""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return None
+    pat = _SITE_TAB_PATTERNS.get(host)
+    if not pat:
+        return None
+    site_re = re.compile(pat, re.I)
+    allowed = {p.lower() for p in (browser_procs or _BROWSER_PROCS)}
+    wlist = list_visible_windows() if windows is None else windows
+    for w in wlist:
+        proc = str(w.get("proc") or "").lower()
+        if proc not in allowed:
+            continue
+        tab = _TAB_SUFFIX_RE.sub("", str(w.get("title") or "")).strip()
+        if tab and site_re.search(tab):
+            return w
+    return None
+
+
+def focus_and_restore(hwnd: int) -> bool:
+    """Restore a minimized window and bring it to foreground safely."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        u32 = ctypes.windll.user32
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, _SW_RESTORE)
+        u32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False

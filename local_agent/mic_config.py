@@ -109,15 +109,27 @@ def list_input_devices(*, devices: list[dict[str, Any]] | None = None) -> list[d
 
     by_key: dict[str, dict[str, Any]] = {}
     for d in filtered:
-        name_low = d["name"].lower()
-        # Collapse truncated MME names (e.g. 'Microphone Array (Intel® Smart ') with full DirectSound/WASAPI names.
-        key = re.sub(r"\s*\([^)]*$", "", name_low).strip() if name_low.endswith(" ") else name_low.split("(")[0].strip()
-        if not key:
-            key = name_low
+        name_low = " ".join(d["name"].lower().split())
+        # Collapse truncated MME names (e.g. 'Microphone Array (Intel® Smart ') with matching full names,
+        # while keeping distinct headsets like 'Headset (realme Buds Air7)' vs 'Headset (M423SP)' separate.
+        is_trunc = "(" in name_low and ")" not in name_low
+        matched_key: str | None = None
+        if name_low in by_key:
+            matched_key = name_low
+        else:
+            for existing_key in by_key:
+                ex_trunc = "(" in existing_key and ")" not in existing_key
+                if is_trunc and existing_key.startswith(name_low):
+                    matched_key = existing_key
+                    break
+                if ex_trunc and name_low.startswith(existing_key):
+                    matched_key = existing_key
+                    break
         prio = _HOST_PRIORITY.get(str(d.get("host") or "").lower(), 0)
-        cur = by_key.get(key)
-        if cur is None or prio > _HOST_PRIORITY.get(str(cur.get("host") or "").lower(), 0):
-            by_key[key] = d
+        if matched_key is None:
+            by_key[name_low] = d
+        elif prio > _HOST_PRIORITY.get(str(by_key[matched_key].get("host") or "").lower(), 0):
+            by_key[matched_key] = d
     return sorted(by_key.values(), key=lambda x: int(x["index"]))
 
 

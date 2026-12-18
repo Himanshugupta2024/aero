@@ -20,11 +20,22 @@ from typing import Any, Callable, MutableMapping
 
 import httpx
 
+from . import resources
+
 DEFAULT_HOME_DIR = Path.home() / ".aero"
 DEFAULT_ENV_PATH = DEFAULT_HOME_DIR / ".env"
 DEFAULT_CONFIG_PATH = DEFAULT_HOME_DIR / "brain.json"
 
 VALID_MODES = ("auto", "ollama", "gemini", "openrouter", "groq")
+TASK_PROVIDER_ORDER: dict[str, tuple[str, ...]] = {
+    "simple": ("groq", "gemini", "openrouter", "ollama"),
+    "summarize": ("groq", "gemini", "openrouter", "ollama"),
+    "coding": ("gemini", "groq", "openrouter", "ollama"),
+    "reasoning": ("gemini", "openrouter", "groq", "ollama"),
+    "vision": ("gemini", "openrouter", "ollama"),  # Groq chat is text-only
+    "json": ("groq", "gemini", "openrouter", "ollama"),
+    "general": ("gemini", "groq", "openrouter", "ollama"),
+}
 KEY_MAP = {
     "gemini": "GEMINI_API_KEY",
     "google": "GEMINI_API_KEY",
@@ -79,6 +90,8 @@ class BrainReply:
     provider: str = ""
     model: str = ""
     error: str = ""
+    last_task_type: str = ""
+    last_model_used: str = ""
 
 
 def parse_dotenv(text: str) -> dict[str, str]:
@@ -422,28 +435,44 @@ class AeroBrain:
             return any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter"))
         return bool(self.get_key(mode))
 
-    def provider_chain(
+    def _force_local(self) -> bool:
+        return (self.environ.get("AERO_FORCE_LOCAL") or "").strip().lower() in {"1", "true", "yes"}
+
+    def _provider_order(
         self,
+        task_type: str = "general",
         *,
         allow_fallback: bool | None = None,
         for_vision: bool = False,
     ) -> list[str]:
+        norm_task = (task_type or "general").strip().lower()
+        if norm_task not in TASK_PROVIDER_ORDER:
+            norm_task = "general"
+        vision = for_vision or norm_task == "vision"
         cfg = self.load_config()
         mode = cfg["mode"]
         if mode == "ollama":
             return ["ollama"]
         if mode == "auto":
+            if norm_task != "general":
+                policy = TASK_PROVIDER_ORDER[norm_task]
+                chain = [p for p in policy if p == "ollama" or self.get_key(p)]
+                if vision:
+                    chain = [p for p in chain if p != "groq"]
+                if "ollama" not in chain:
+                    chain.append("ollama")
+                return chain
             pref = cfg.get("cloud_first", "gemini")
-            base = ["gemini", "groq", "openrouter"]
+            base = list(TASK_PROVIDER_ORDER["general"][:3])
             order = [pref] + [p for p in base if p != pref] if pref in base else base
             chain = [p for p in order if self.get_key(p)]
-            if for_vision:
+            if vision:
                 # Groq chat is text-only; keep vision-capable keyed cloud providers ahead of local Ollama.
                 chain = [p for p in chain if p != "groq"]
             chain.append("ollama")
             return chain
         fb = (mode == "auto") if allow_fallback is None else allow_fallback
-        if for_vision and mode == "groq":
+        if vision and mode == "groq":
             vis_chain: list[str] = ["groq"]
             if allow_fallback is not False:
                 for alt in ("gemini", "openrouter"):
@@ -452,6 +481,15 @@ class AeroBrain:
                 vis_chain.append("ollama")
             return vis_chain
         return [mode, "ollama"] if fb else [mode]
+
+    def provider_chain(
+        self,
+        *,
+        allow_fallback: bool | None = None,
+        for_vision: bool = False,
+        task_type: str = "general",
+    ) -> list[str]:
+        return self._provider_order(task_type=task_type, allow_fallback=allow_fallback, for_vision=for_vision)
 
     def status_summary(self) -> str:
         cfg = self.load_config()
@@ -699,11 +737,15 @@ class AeroBrain:
         timeout_s: float = 15.0,
         max_tokens: int = 420,
         allow_fallback: bool | None = None,
+        task_type: str = "general",
     ) -> BrainReply:
         """Ask the configured AI brain for a concise natural-language reply with auto-fallback."""
+        norm_task = (task_type or "general").strip().lower()
+        if norm_task not in TASK_PROVIDER_ORDER:
+            norm_task = "general"
         cfg = self.load_config()
         last_err = "No AI provider available"
-        for prov in self.provider_chain(allow_fallback=allow_fallback, for_vision=bool(image_png)):
+        for prov in self._provider_order(task_type=norm_task, allow_fallback=allow_fallback, for_vision=bool(image_png)):
             if self._is_cooled_down(prov):
                 last_err = f"{prov} in cooldown"
                 continue
@@ -720,15 +762,44 @@ class AeroBrain:
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
                 )
             else:
+                if cfg["mode"] != "ollama" and not self._force_local():
+                    can_run, reason = resources.can_run_local_llm()
+                    if not can_run:
+                        last_err = f"ollama skipped ({reason}); set AERO_FORCE_LOCAL=1 to override"
+                        continue
                 rep = self._call_ollama(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=max(timeout_s, 20.0)
                 )
             if rep.ok:
                 self._clear_cooldown(prov)
+                rep.last_task_type = norm_task
+                rep.last_model_used = f"{rep.provider}:{rep.model}" if (rep.provider and rep.model) else rep.model
                 return rep
             self._note_provider_failure(prov, rep.error)
             last_err = rep.error or f"{prov} failed"
-        return BrainReply(False, "", error=scrub_secrets(last_err, self._active_secrets()))
+        return BrainReply(False, "", error=scrub_secrets(last_err, self._active_secrets()), last_task_type=norm_task)
+
+    def ask(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        image_png: bytes | None = None,
+        timeout_s: float = 15.0,
+        max_tokens: int = 420,
+        allow_fallback: bool | None = None,
+        task_type: str = "general",
+    ) -> BrainReply:
+        """Alias for ask_text with task-type routing."""
+        return self.ask_text(
+            prompt,
+            system=system,
+            image_png=image_png,
+            timeout_s=timeout_s,
+            max_tokens=max_tokens,
+            allow_fallback=allow_fallback,
+            task_type=task_type,
+        )
 
     def ask_json(
         self,
@@ -741,15 +812,24 @@ class AeroBrain:
         timeout_s: float = 14.0,
         allow_fallback: bool | None = None,
         ollama_fn: Callable[[], dict[str, Any] | None] | None = None,
+        task_type: str = "general",
     ) -> tuple[dict[str, Any] | None, str]:
         """Request a structured JSON dict from the active brain (falls back to Ollama on error)."""
+        norm_task = (task_type or "general").strip().lower()
+        if norm_task not in TASK_PROVIDER_ORDER:
+            norm_task = "general"
         cfg = self.load_config()
         last_err = ""
-        for prov in self.provider_chain(allow_fallback=allow_fallback, for_vision=bool(image_png)):
+        for prov in self._provider_order(task_type=norm_task, allow_fallback=allow_fallback, for_vision=bool(image_png)):
             if self._is_cooled_down(prov):
                 last_err = f"{prov} in cooldown"
                 continue
             if prov == "ollama":
+                if cfg["mode"] != "ollama" and not self._force_local():
+                    can_run, reason = resources.can_run_local_llm()
+                    if not can_run:
+                        last_err = f"ollama skipped ({reason}); set AERO_FORCE_LOCAL=1 to override"
+                        continue
                 if ollama_fn is not None and image_png is None:
                     obj = ollama_fn()
                     if isinstance(obj, dict):

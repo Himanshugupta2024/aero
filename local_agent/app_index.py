@@ -238,6 +238,83 @@ _MEDIA_EXTENSIONS = frozenset({".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", 
 _GENERIC_MEDIA_TERMS = frozenset(
     {"movie", "my movie", "this movie", "latest movie", "my video", "this video", "latest video"}
 )
+_SEASON_PHONETIC_RE = re.compile(
+    r"\b(?:season|seizan|sezon|sizan|sizen|seezon|seasen|seison|sizon|seeson|szon|szn)\s*0?(\d{1,2})\b",
+    re.I,
+)
+_SHORT_SEASON_RE = re.compile(r"\bs0?(\d{1,2})(?:e\d{1,3})?\b", re.I)
+_FOLDER_STOP_WORDS = frozenset(
+    {"the", "a", "an", "my", "this", "in", "on", "at", "of", "to", "for", "and", "or", "folder", "folders", "directory", "dir", "go", "open", "into", "from"}
+)
+_SKIP_SUBDIRS = frozenset({"node_modules", "__pycache__", ".git", ".venv", "venv", "$recycle.bin", "system volume information"})
+
+
+def normalize_media_or_folder_text(text: str) -> str:
+    """Normalize dots/hyphens/brackets/Whisper season variants (e.g. 'Seizan 3' -> 's03') for fuzzy matching."""
+    s = (text or "").lower()
+    s = _SEASON_PHONETIC_RE.sub(lambda m: f" s{int(m.group(1)):02d} ", s)
+    s = _SHORT_SEASON_RE.sub(lambda m: f" s{int(m.group(1)):02d} ", s)
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+
+def extract_season_tag(text: str) -> str | None:
+    """Extract normalized season tag like 's03' from 'Seizan 3', 'Season 3', or 'S03E01'."""
+    s = (text or "").lower()
+    m = _SEASON_PHONETIC_RE.search(s) or _SHORT_SEASON_RE.search(s)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return f"s{n:02d}" if 1 <= n <= 50 else None
+
+
+def _score_token_against_pool(qt: str, pool: list[str]) -> float:
+    if qt in pool:
+        return 1.0
+    if len(qt) < 3:
+        return 0.0
+    best = 0.0
+    for ct in pool:
+        if len(ct) >= 4 and len(qt) >= 4 and (ct.startswith(qt) or qt.startswith(ct)):
+            best = max(best, 0.85)
+        elif len(ct) >= 4 and len(qt) >= 4:
+            ratio = difflib.SequenceMatcher(None, qt, ct).ratio()
+            if ratio >= 0.80:
+                best = max(best, ratio)
+    return best
+
+
+def _score_folder_match(query: str, folder_name: str) -> float:
+    """Score how well a folder name (or 'parent child') matches a spoken query."""
+    q_season = extract_season_tag(query)
+    f_season = extract_season_tag(folder_name)
+    if q_season and f_season and q_season != f_season:
+        return 0.0
+
+    q_norm = normalize_media_or_folder_text(query)
+    f_norm = normalize_media_or_folder_text(folder_name)
+    if not q_norm or not f_norm:
+        return 0.0
+    if q_norm == f_norm:
+        return 2.0
+
+    q_tokens = [t for t in q_norm.split() if t not in _FOLDER_STOP_WORDS and (len(t) >= 2 or t.isdigit())]
+    f_tokens = [t for t in f_norm.split() if t not in _FOLDER_STOP_WORDS and len(t) >= 2]
+    if not q_tokens or not f_tokens:
+        return 0.0
+    # When user explicitly asks for a season, require matching season marker in folder.
+    if q_season and f_season != q_season:
+        return 0.0
+
+    scores = [_score_token_against_pool(qt, f_tokens) for qt in q_tokens]
+    coverage = sum(scores) / len(q_tokens)
+    if coverage < 0.78:
+        return 0.0
+    # Single-token queries must match cleanly (avoid spurious partial hits on long release names).
+    if len(q_tokens) == 1 and scores[0] < 0.86:
+        return 0.0
+    # Prefer direct shorter names on ties and reward exact season match.
+    bonus = 0.25 if (q_season and f_season == q_season) else 0.0
+    return coverage + bonus - min(0.05, len(f_tokens) * 0.002)
 
 _VLC_PATHS = (
     Path(r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
@@ -704,10 +781,65 @@ class AppIndex:
         }
         return {k: v for k, v in candidates.items() if v.is_dir()}
 
-    def resolve_folder(self, raw_query: str) -> str | None:
+    def _folder_search_roots(self, base_dirs: list[Path | str] | None = None) -> list[tuple[Path, float]]:
+        """Return deduplicated (root_dir, priority_bonus) search roots for subfolder matching."""
+        home = Path.home()
+        raw_roots: list[tuple[Path, float]] = []
+        for bd in base_dirs or []:
+            p = Path(bd)
+            if p.is_dir():
+                raw_roots.append((p, 0.15))
+        for p in (
+            Path(r"E:\Downloads\Video"),
+            Path(r"E:\Downloads"),
+            home / "Videos",
+            home / "Downloads",
+            home / "Documents",
+            home / "Desktop",
+            home / "Music",
+        ):
+            if p.is_dir():
+                raw_roots.append((p, 0.0))
+        seen: set[str] = set()
+        out: list[tuple[Path, float]] = []
+        for p, bonus in raw_roots:
+            try:
+                key = str(p.resolve()).lower()
+            except OSError:
+                key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                out.append((p, bonus))
+        return out
+
+    def explorer_dir_from_title(self, window_title: str) -> str | None:
+        """Extract an existing directory path from a Windows File Explorer window title."""
+        t = (window_title or "").strip()
+        m = re.match(r"^(.+?)\s+[-–—]\s+File Explorer$", t)
+        if not m:
+            return None
+        prefix = m.group(1).strip()
+        if not prefix:
+            return None
+        if ":" in prefix or prefix.startswith("\\\\"):
+            p = Path(prefix)
+            return str(p) if p.is_dir() else None
+        named = self._named_folders()
+        q = _norm(prefix)
+        hit = named.get(q)
+        return str(hit) if hit is not None else None
+
+    def resolve_folder(
+        self,
+        raw_query: str,
+        *,
+        search_subdirs: bool = True,
+        base_dirs: list[Path | str] | None = None,
+        include_default_roots: bool = True,
+    ) -> str | None:
         raw = (raw_query or "").strip().strip('"').strip("'")
-        raw = re.sub(r"^(?:this|the|my)\s+folder\s+", "", raw, flags=re.I).strip()
-        raw = re.sub(r"\s+folder$", "", raw, flags=re.I).strip()
+        raw = re.sub(r"^(?:this|the|my)\s+folders?\s+", "", raw, flags=re.I).strip()
+        raw = re.sub(r"\s+folders?$", "", raw, flags=re.I).strip()
         if not raw:
             return None
         p = Path(raw)
@@ -716,15 +848,64 @@ class AppIndex:
         named = self._named_folders()
         q = _norm(raw)
         q = re.sub(r"^(?:the|my)\s+", "", q).strip()
-        if q in named:
+        if q in named and include_default_roots:
             return str(named[q])
-        return None
+        if not search_subdirs:
+            return None
+
+        if include_default_roots:
+            roots = self._folder_search_roots(base_dirs)
+        else:
+            roots = [(Path(d), 0.15) for d in (base_dirs or []) if Path(d).is_dir()]
+
+        best_score = 0.0
+        best_path: Path | None = None
+        scanned = 0
+        max_dirs = 400
+        for root, bonus in roots:
+            queue: list[tuple[Path, int, str]] = [(root, 0, "")]
+            while queue and scanned < max_dirs:
+                cur, depth, parent_label = queue.pop(0)
+                if depth >= 2:
+                    continue
+                try:
+                    children = sorted(cur.iterdir(), key=lambda x: x.name.lower())
+                except OSError:
+                    continue
+                for item in children:
+                    if scanned >= max_dirs:
+                        break
+                    try:
+                        if not item.is_dir() or item.is_symlink():
+                            continue
+                    except OSError:
+                        continue
+                    name_low = item.name.lower()
+                    if name_low.startswith((".", "$")) or name_low in _SKIP_SUBDIRS:
+                        continue
+                    scanned += 1
+                    direct_score = _score_folder_match(raw, item.name)
+                    combined_score = _score_folder_match(raw, f"{parent_label} {item.name}") if parent_label else 0.0
+                    # Prefer direct folder match when tied, otherwise allow parent+child match (e.g. "Demon School/Season 3").
+                    score = max(direct_score, combined_score - 0.01)
+                    if score > 0.0:
+                        total = score + bonus - (depth * 0.02)
+                        if total > best_score:
+                            best_score = total
+                            best_path = item
+                    if depth + 1 < 2:
+                        next_label = f"{parent_label} {item.name}".strip()
+                        queue.append((item, depth + 1, next_label))
+        return str(best_path) if best_path is not None else None
 
     def resolve_media(self, raw_query: str, *, folder: str | None = None) -> str | None:
-        q = _norm(re.sub(r"^(?:this|the|my)\s+(?:movie|video|song|file)\s+", "", raw_query or "", flags=re.I))
-        q_clean = re.sub(r"^(?:the|my|this)\s+", "", _norm(raw_query or "")).strip()
+        q = normalize_media_or_folder_text(
+            re.sub(r"^(?:this|the|my)\s+(?:movie|video|song|file)\s+", "", raw_query or "", flags=re.I)
+        )
+        q_clean = re.sub(r"^(?:the|my|this)\s+", "", normalize_media_or_folder_text(raw_query or "")).strip()
         if not q and not q_clean:
             return None
+        q_season = extract_season_tag(raw_query or "")
 
         roots: list[Path] = []
         if folder and Path(folder).is_dir():
@@ -760,16 +941,19 @@ class AppIndex:
             files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
             return str(files[0])
 
-        query_tokens = [t for t in _norm(q).split() if len(t) >= 2]
+        query_tokens = [t for t in q.split() if len(t) >= 2]
         if not query_tokens:
             return None
         best_file: Path | None = None
         best_score = 0.0
         for f in files:
-            stem_norm = _norm(f.stem)
+            f_season = extract_season_tag(f.stem)
+            if q_season and f_season and q_season != f_season:
+                continue
+            stem_norm = normalize_media_or_folder_text(f.stem)
             hits = sum(1 for t in query_tokens if t in stem_norm)
             token_ratio = hits / len(query_tokens)
-            seq_ratio = difflib.SequenceMatcher(None, _norm(q), stem_norm).ratio()
+            seq_ratio = difflib.SequenceMatcher(None, q, stem_norm).ratio()
             score = max(token_ratio, seq_ratio)
             if token_ratio == 1.0:
                 score = 1.0 + min(0.5, len(query_tokens) * 0.1)

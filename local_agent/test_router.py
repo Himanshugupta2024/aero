@@ -3185,6 +3185,249 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertGreaterEqual(cancels, 1)
         self.assertTrue(any("Confirm" in s for s in spoken), spoken)
 
+    def test_folder_navigation_and_season_phonetic_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Video"
+            demon_s03 = root / "Welcome to Demon School Iruma-kun S03 1080p HEVC 10bit WEB-DL Multi Audio ESub"
+            demon_s03.mkdir(parents=True)
+            other_show = root / "Berlin.and.the.Lady.with.an.Ermine.S01.1080p.WEB-DL"
+            other_show.mkdir(parents=True)
+            # Also test nested parent/child show layout: Show/Season 3
+            nested_parent = root / "Attack On Titan"
+            nested_s03 = nested_parent / "Season 3"
+            nested_s03.mkdir(parents=True)
+            nested_s01 = nested_parent / "Season 1"
+            nested_s01.mkdir(parents=True)
+
+            idx = AppIndex()
+            mem = MemoryStore(path=Path(td) / "mem.sqlite")
+            router = IntentRouter(app_index=idx, brain=self.brain, memory=mem)
+
+            with (
+                mock.patch.object(idx, "_folder_search_roots", return_value=[(root, 0.0)]),
+                mock.patch("local_agent.router.get_foreground_title", return_value=f"{root} - File Explorer"),
+            ):
+                # Exact real-world Whisper bug: "Go to demon school, open Seizan 3 folder,"
+                r1 = router.route("Go to demon school, open Seizan 3 folder,")
+                self.assertEqual(len(r1), 1, r1)
+                self.assertEqual(r1[0].kind, "open_folder")
+                self.assertEqual(Path(r1[0].target), demon_s03)
+
+                # Standard English and Hinglish variants
+                r2 = router.route("open demon school season 3 folder")
+                self.assertEqual([(i.kind, Path(i.target)) for i in r2], [("open_folder", demon_s03)])
+
+                r3 = router.route("demon school s03 folder kholo")
+                self.assertEqual([(i.kind, Path(i.target)) for i in r3], [("open_folder", demon_s03)])
+
+                # Dot-separated release folder names (e.g. Berlin.and.the.Lady...)
+                r_dot = router.route("open berlin folder")
+                self.assertEqual([(i.kind, Path(i.target)) for i in r_dot], [("open_folder", other_show)])
+
+                # Nested parent -> child layout ("go to X, open season 3 folder")
+                r4 = router.route("Go to attack on titan, open Seizan 3 folder")
+                self.assertEqual([(i.kind, Path(i.target)) for i in r4], [("open_folder", nested_s03)])
+
+                # Season mismatch guard: must NOT open S03 when user asks for Season 2
+                r_miss = router.route("Go to demon school, open Seizan 2 folder")
+                self.assertEqual(r_miss, [])
+
+                # Non-existent folder must fail cleanly
+                r_bad = router.route("open quantum banana xyzzy folder")
+                self.assertEqual(r_bad, [])
+
+                # LLM emitting 2 sequential open_folder steps collapses cleanly
+                llm_plan = {
+                    "steps": [
+                        {"action": "open_folder", "params": {"folder": "demon school"}},
+                        {"action": "open_folder", "params": {"folder": "Seizan 3"}},
+                    ]
+                }
+                with mock.patch.object(self.brain, "ask_json", return_value=(llm_plan, "mock")):
+                    r_llm = router.route_with_llm("Go to demon school, open Seizan 3 folder,")
+                self.assertEqual([(i.kind, Path(i.target)) for i in r_llm], [("open_folder", demon_s03)])
+
+                # Bare "<name> folder" (e.g. "Video folder.")
+                r_bare = router.route("Video folder.")
+                self.assertEqual(len(r_bare), 1)
+                self.assertEqual(r_bare[0].kind, "open_folder")
+
+                # Destructive/edit phrases must NOT trigger bare folder open
+                self.assertNotEqual(router.route("create test folder")[0].kind if router.route("create test folder") else "", "open_folder")
+
+            # Explorer title parser handles both path titles and named folder titles
+            self.assertEqual(idx.explorer_dir_from_title(f"{root} - File Explorer"), str(root))
+            self.assertIsNone(idx.explorer_dir_from_title("Google Chrome"))
+
+    def test_primary_speech_noise_gate_and_idle_auto_sleep(self) -> None:
+        from local_agent.runner import is_likely_primary_speech
+
+        # Close-mic speech passes normal gate; quiet distant noise and short spikes are rejected.
+        ok_close, _ = is_likely_primary_speech(_tone_pcm16(0.45, dbfs=-46.0), 16000, noise_db=-60.0, noise_mode="normal")
+        self.assertTrue(ok_close)
+        ok_far, why_far = is_likely_primary_speech(_tone_pcm16(0.45, dbfs=-53.0), 16000, noise_db=-60.0, noise_mode="normal")
+        self.assertFalse(ok_far, why_far)
+        ok_blip, why_blip = is_likely_primary_speech(_silence_pcm16(0.35) + _tone_pcm16(0.05, dbfs=-40.0) + _silence_pcm16(0.2), 16000, noise_db=-60.0, noise_mode="normal")
+        self.assertFalse(ok_blip, why_blip)
+        # Strict mode rejects steady flat room hum even at -45 dBFS.
+        ok_hum, why_hum = is_likely_primary_speech(_tone_pcm16(0.45, dbfs=-45.0), 16000, noise_db=-60.0, noise_mode="strict")
+        self.assertFalse(ok_hum, why_hum)
+
+        # Idle auto-sleep in standby returns Aero to wake-word mode after idle_sleep_s.
+        async def _idle_sleep_flow():
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _Exec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents, reply_lang="en"):
+                    return [ExecutionResult(True, "ok", verified=True)]
+
+            async def _stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            stt = _SequenceSTT(["Aero, Himanshu here"])
+
+            async def _feed() -> None:
+                for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                    await q.put((c, 16000))
+                while stt.calls < 1:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.18)
+                for c in _chunk_pcm(_silence_pcm16(0.06)):
+                    await q.put((c, 16000))
+                await asyncio.sleep(0.05)
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feed())
+            with (
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mon_cls.return_value.start.return_value = mon_cls.return_value
+                rc = await _run_voice(
+                    use_overlay=False,
+                    standby=True,
+                    audio_source=_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_Exec(),  # type: ignore[arg-type]
+                    use_llm=False,
+                    idle_sleep_s=0.10,
+                )
+            await feeder
+            return rc, [s[0] for s in overlay.statuses]
+
+        rc, statuses = asyncio.run(_idle_sleep_flow())
+        self.assertEqual(rc, 0)
+        self.assertEqual(statuses[-1], "Standby: Aero, Himanshu here")
+
+    def test_contextual_followup_prompt_and_graceful_sleep(self) -> None:
+        from local_agent.router import build_followup_prompt, is_followup_decline
+
+        # Meaningful tasks get same-language follow-up questions; quick tweaks stay quiet.
+        self.assertIn("file chalani", build_followup_prompt("open_folder", "hinglish") or "")
+        self.assertIn("और काम", build_followup_prompt("open_app", "hi") or "")
+        self.assertIn("anything else", (build_followup_prompt("mcp_call", "en") or "").lower())
+        for quiet_act in ("volume", "brightness", "scroll", "media_key", "hotkey", "tts_off", "await_send_confirm"):
+            self.assertIsNone(build_followup_prompt(quiet_act, "en"), quiet_act)
+        self.assertIsNone(build_followup_prompt("open_app", "en", ok=False))
+
+        # Decline phrases match pure "no / nothing / bas" only (never hijack real commands).
+        for yes_decl in ("no", "nothing else", "that's all", "nahi", "bas itna hi", "नहीं", "बस"):
+            self.assertTrue(is_followup_decline(yes_decl), yes_decl)
+        for not_decl in ("no open chrome", "nahi chrome kholo", "open notepad", "bas volume up"):
+            self.assertFalse(is_followup_decline(not_decl), not_decl)
+
+        async def _followup_flow():
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            spoken: list[str] = []
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _Exec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents, reply_lang="en"):
+                    return [ExecutionResult(True, "Opened folder Video", verified=True, action_taken="open_folder")]
+
+            class _Spk:
+                enabled = True
+
+                def start(self) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+                def cancel(self) -> None:
+                    pass
+
+                def say_sync(self, text: str, clean: bool = True, lang: str = "auto") -> bool:
+                    spoken.append(text)
+                    return True
+
+            async def _stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            steps = [
+                ("Aero, Himanshu here", "Listening..."),
+                ("open video folder", "Listening..."),
+                ("bas itna hi", "Standby: Aero, Himanshu here"),
+            ]
+            stt = _SequenceSTT([s[0] for s in steps])
+
+            async def _feed() -> None:
+                for idx, (_, wait_st) in enumerate(steps, 1):
+                    prev_len = len(overlay.statuses)
+                    for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                        await q.put((c, 16000))
+                    while stt.calls < idx:
+                        await asyncio.sleep(0.01)
+                    while not (len(overlay.statuses) > prev_len and overlay.statuses[-1][0] == wait_st):
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feed())
+            with (
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mon_cls.return_value.start.return_value = mon_cls.return_value
+                rc = await _run_voice(
+                    use_overlay=False,
+                    standby=True,
+                    audio_source=_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_Exec(),  # type: ignore[arg-type]
+                    use_llm=False,
+                    speaker=_Spk(),  # type: ignore[arg-type]
+                )
+            await feeder
+            return rc, spoken, overlay.statuses[-1][0]
+
+        rc, spoken, final_status = asyncio.run(_followup_flow())
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("anything else" in s.lower() or "open a file" in s.lower() for s in spoken), spoken)
+        self.assertEqual(final_status, "Standby: Aero, Himanshu here")
+
 
 if __name__ == "__main__":
     unittest.main()

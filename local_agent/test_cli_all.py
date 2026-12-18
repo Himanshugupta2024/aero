@@ -1,0 +1,1083 @@
+"""Automated offline coverage for all Aero CLI subcommands and health_ptt.py."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import io
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from local_agent import cli
+from local_agent import health_ptt
+from local_agent import mcp_client
+from local_agent.app_index import ContactStore
+from local_agent.brain import AeroBrain, BrainReply
+from local_agent.memory import MemoryStore
+from local_agent.router import IntentRouter
+
+_TRACKED_HOME_FILES = frozenset(
+    {
+        "brain.json",
+        "memory.sqlite",
+        "contacts.json",
+        "utterances.jsonl",
+        "mcp.json",
+        "mcp_cache.json",
+        "mic.json",
+        "file_undo.json",
+        "briefing.json",
+        "clipboard.sqlite",
+    }
+)
+
+
+def _snapshot_real_home() -> dict[str, tuple[int, int]]:
+    home = Path.home() / ".aero"
+    if not home.is_dir():
+        return {}
+    return {
+        p.name: (p.stat().st_mtime_ns, p.stat().st_size)
+        for p in home.iterdir()
+        if p.is_file() and p.name in _TRACKED_HOME_FILES
+    }
+
+
+def _extract_subcommands(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class _FakeHomeGuardMixin:
+    def setUp(self) -> None:
+        self._home_before = _snapshot_real_home()
+
+    def tearDown(self) -> None:
+        home_after = _snapshot_real_home()
+        self.assertEqual(  # type: ignore[attr-defined]
+            self._home_before,
+            home_after,
+            msg="Tests must never create or mutate real ~/.aero files!",
+        )
+
+
+class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
+    def test_all_subcommands_help_and_minimum_coverage(self) -> None:
+        parser = cli.build_parser()
+        subs = _extract_subcommands(parser)
+        self.assertGreaterEqual(
+            len(subs),
+            20,
+            msg=f"Expected >= 20 CLI subcommands, found {len(subs)}: {sorted(subs)}",
+        )
+        for name in sorted(subs):
+            with self.subTest(subcommand=name):
+                rc, out, err = _run_cli([name, "--help"])
+                self.assertEqual(rc, 0, msg=f"'{name} --help' exited {rc}, stderr={err!r}")
+                self.assertIn("usage:", (out + err).lower())
+                self.assertIn(name, (out + err).lower())
+
+        mcp_subs = _extract_subcommands(subs["mcp"])
+        self.assertGreaterEqual(len(mcp_subs), 6)
+        for mname in sorted(mcp_subs):
+            with self.subTest(mcp_subcommand=mname):
+                rc, out, err = _run_cli(["mcp", mname, "--help"])
+                self.assertEqual(rc, 0, msg=f"'mcp {mname} --help' exited {rc}, stderr={err!r}")
+                self.assertIn("usage:", (out + err).lower())
+
+    def test_smoke_every_registered_subcommand(self) -> None:
+        subs = _extract_subcommands(cli.build_parser())
+        tested: set[str] = set()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem_path = root / "mem.sqlite"
+            con_path = root / "contacts.json"
+            cfg_path = root / "brain.json"
+            env_path = root / ".env"
+            utt_path = root / "utterances.jsonl"
+
+            def _make_iso_mem() -> MemoryStore:
+                return MemoryStore(path=mem_path)
+
+            def _make_iso_con() -> ContactStore:
+                return ContactStore(path=con_path)
+
+            def _make_iso_brain() -> AeroBrain:
+                return AeroBrain(env_path=env_path, config_path=cfg_path, environ={}, mode="ollama")
+
+            fake_brain = mock.Mock()
+            fake_brain.ask_text.return_value = BrainReply(ok=True, text="pong", provider="ollama", model="qwen3.5:2b")
+            fake_brain._active_secrets.return_value = ()
+
+            # 1. ask
+            with mock.patch.object(cli, "_make_brain", return_value=fake_brain):
+                rc, out, err = _run_cli(["ask", "ping", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["data"]["reply"], "pong")
+            rc_u, out_u, _ = _run_cli(["ask", "--json"])
+            self.assertEqual(rc_u, 2)
+            self.assertEqual(json.loads(out_u)["status"], "usage_error")
+            tested.add("ask")
+
+            # 2. run (--dry-run)
+            iso_router = IntentRouter(brain=_make_iso_brain(), memory=_make_iso_mem())
+            with (
+                mock.patch.object(cli, "IntentRouter", return_value=iso_router),
+                mock.patch.object(cli, "DEFAULT_UTTERANCE_LOG", utt_path),
+                mock.patch.object(cli, "log_utterance"),
+                mock.patch.object(cli, "get_foreground_title", return_value="PowerShell"),
+            ):
+                rc, out, err = _run_cli(["run", "open notepad", "--dry-run", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["status"], "dry_run")
+            tested.add("run")
+
+            # 3. goal (--dry-run)
+            with (
+                mock.patch.object(cli, "IntentRouter", return_value=iso_router),
+                mock.patch.object(cli, "DEFAULT_UTTERANCE_LOG", utt_path),
+                mock.patch.object(cli, "log_utterance"),
+                mock.patch.object(cli, "get_foreground_title", return_value="PowerShell"),
+            ):
+                rc, out, err = _run_cli(["goal", "draft weekly summary", "--max-turns", "99", "--dry-run", "--json"])
+            self.assertEqual(rc, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["status"], "dry_run")
+            self.assertEqual(payload["intents"][0]["kind"], "goal_task")
+            self.assertEqual(payload["intents"][0]["args"]["max_turns"], 15)
+            tested.add("goal")
+
+            # 4. voice (mocked mutex + voice loop)
+            async def _fake_voice(**_kwargs) -> int:
+                return 0
+
+            with (
+                mock.patch.object(cli, "acquire_voice_mutex", return_value=123),
+                mock.patch.object(cli, "release_voice_mutex") as m_rel,
+                mock.patch.object(cli, "ensure_local_servers") as m_srv,
+                mock.patch.object(cli, "IntentRouter", return_value=iso_router),
+                mock.patch.object(cli, "_run_voice", side_effect=_fake_voice) as m_voice,
+            ):
+                rc, _, err = _run_cli(["voice", "--no-overlay", "--no-speak"])
+            self.assertEqual(rc, 0, err)
+            m_srv.assert_called_once()
+            self.assertFalse(m_voice.call_args.kwargs["standby"])
+            m_rel.assert_called_once_with(123)
+            tested.add("voice")
+
+            # 5. standby (--startup when mutex already held)
+            with (
+                mock.patch.object(cli, "acquire_voice_mutex", return_value=None),
+                mock.patch.object(cli, "_run_voice") as m_voice_sb,
+            ):
+                rc, _, _ = _run_cli(["standby", "--startup"])
+            self.assertEqual(rc, 0)
+            m_voice_sb.assert_not_called()
+            tested.add("standby")
+
+            # 6. mic
+            fake_devs = [{"index": 1, "name": "Test Mic", "host": "MME", "rate": 16000, "channels": 1}]
+            saved_mic: list[str] = []
+            with (
+                mock.patch.object(cli, "list_input_devices", return_value=fake_devs),
+                mock.patch.object(cli, "load_preferred_mic", return_value=""),
+                mock.patch.object(cli, "resolve_input_device", return_value=(1, "IN[1] Test Mic")),
+                mock.patch.object(cli, "save_preferred_mic", side_effect=saved_mic.append),
+                mock.patch.object(cli, "_mutex_held", return_value=False),
+            ):
+                rc, out, err = _run_cli(["mic", "list", "--json"])
+                rc_r, out_r, err_r = _run_cli(["mic", "reset", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(json.loads(out)["data"]["devices"]), 1)
+            self.assertEqual(rc_r, 0, err_r)
+            self.assertEqual(saved_mic, [""])
+            tested.add("mic")
+
+            # 7. memory (temp sqlite)
+            with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
+                rc1, _, err1 = _run_cli(["memory", "add", "city", "Bengaluru", "--json"])
+                rc2, out2, _ = _run_cli(["memory", "list", "--json"])
+                rc3, out3, _ = _run_cli(["memory", "recall", "city", "--json"])
+                rc4, out4, _ = _run_cli(["memory", "history", "5", "--json"])
+                rc5, _, _ = _run_cli(["memory", "forget", "city", "--json"])
+            self.assertEqual((rc1, rc2, rc3, rc4, rc5), (0, 0, 0, 0, 0), err1)
+            self.assertEqual(json.loads(out2)["data"][0]["key"], "city")
+            self.assertEqual(json.loads(out3)["data"]["value"], "Bengaluru")
+            self.assertIsInstance(json.loads(out4)["data"], list)
+            tested.add("memory")
+
+            # 8. contacts (temp json)
+            with mock.patch.object(cli, "ContactStore", side_effect=_make_iso_con):
+                rc1, _, err1 = _run_cli(["contacts", "add", "rahul", "+919999999999", "--json"])
+                rc2, _, _ = _run_cli(["contacts", "alias", "rahul", "rahl", "--json"])
+                rc3, out3, _ = _run_cli(["contacts", "list", "--json"])
+                rc4, out4, _ = _run_cli(["contacts", "resolve", "rahl", "--json"])
+            self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0), err1)
+            self.assertIn("rahul", json.loads(out3)["data"])
+            self.assertEqual(json.loads(out4)["data"]["name"], "rahul")
+            tested.add("contacts")
+
+            # 9. brain (temp config/env)
+            with mock.patch.object(cli, "_make_brain", side_effect=lambda _a: _make_iso_brain()):
+                rc1, out1, err1 = _run_cli(["brain", "status", "--json"])
+                rc2, out2, err2 = _run_cli(["brain", "use", "ollama", "--json"])
+            self.assertEqual(rc1, 0, err1)
+            self.assertEqual(json.loads(out1)["data"]["mode"], "ollama")
+            self.assertEqual(rc2, 0, err2)
+            self.assertTrue(json.loads(out2)["ok"])
+            tested.add("brain")
+
+            # 10. schedule (mocked ScheduleManager; non-interactive daily refuses)
+            fake_sched = mock.Mock()
+            fake_sched.list_daily_tasks.return_value = ["Aero_Morning (09:00)"]
+            with mock.patch.object(cli, "ScheduleManager", return_value=fake_sched):
+                rc1, out1, err1 = _run_cli(["schedule", "list", "--json"])
+                rc2, out2, _ = _run_cli(["schedule", "daily", "09:00", "open notepad", "--json"])
+            self.assertEqual(rc1, 0, err1)
+            self.assertEqual(len(json.loads(out1)["data"]), 1)
+            self.assertEqual(rc2, 1)
+            self.assertEqual(json.loads(out2)["status"], "cancelled")
+            fake_sched.create_daily_task.assert_not_called()
+            tested.add("schedule")
+
+            # 11. files (--dry-run + mocked execute_file_op)
+            with mock.patch("local_agent.file_ops.execute_file_op", return_value={"ok": True, "message": "Would sort 0 files"}) as m_fop:
+                rc1, out1, err1 = _run_cli(["files", "sort", "--dry-run", "--json"])
+                rc2, out2, err2 = _run_cli(["files", "mkdir", "demo", "--dry-run", "--json"])
+            self.assertEqual((rc1, rc2), (0, 0), err1 + err2)
+            self.assertEqual(json.loads(out1)["status"], "dry_run")
+            self.assertEqual(json.loads(out2)["status"], "dry_run")
+            self.assertTrue(all(c.kwargs["dry_run"] is True for c in m_fop.call_args_list))
+            tested.add("files")
+
+            # 12. mcp (all nested actions mocked)
+            with (
+                mock.patch("local_agent.mcp_client.list_servers", return_value=[]),
+                mock.patch("local_agent.mcp_client.list_tools", return_value={"ok": True, "tools": {}}),
+                mock.patch("local_agent.mcp_client.format_sanitized_config", return_value={"mcpServers": {}}),
+                mock.patch("local_agent.mcp_client.add_server", return_value=(True, "added")),
+                mock.patch("local_agent.mcp_client.remove_server", return_value=(True, "removed")),
+                mock.patch("local_agent.mcp_client.test_server", return_value={"ok": True, "tool_count": 2}),
+                mock.patch("local_agent.mcp_client.call_tool", return_value={"ok": True, "text": "ok"}),
+                mock.patch("local_agent.mcp_server.mcp_config_snippet", return_value={"mcpServers": {"aero-local": {}}}),
+                mock.patch("local_agent.mcp_server.main", return_value=0) as m_serve,
+                mock.patch(
+                    "local_agent.health_ptt.check_mcp_health",
+                    return_value={"ok": True, "total": 1, "healthy": 1, "degraded": 0, "disabled": 0, "errors": 0, "servers": [], "checked_ts": 1.0},
+                ) as m_health,
+            ):
+                self.assertEqual(_run_cli(["mcp", "list", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "tools", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "config", "--client", "aero", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "config", "--client", "aero-local", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "add", "demo", "--", "python", "-V", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "test", "demo", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "call", "demo", "ping", "{}", "--yes", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "remove", "demo", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["mcp", "serve"])[0], 0)
+                rc_h, out_h, err_h = _run_cli(["mcp", "health", "--json"])
+                self.assertEqual(rc_h, 0, err_h)
+                self.assertEqual(json.loads(out_h)["data"]["healthy"], 1)
+                self.assertFalse(m_health.call_args.kwargs["live_probe"])
+                m_serve.assert_called_once()
+            tested.add("mcp")
+
+            # 13. playbook
+            sample_pb = {
+                "name": "coding_mode",
+                "description": "Open tools",
+                "triggers": ["coding mode"],
+                "requires_confirm": False,
+                "steps": [{"action": "system_info", "params": {"metric": "time"}}],
+            }
+            with (
+                mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem),
+                mock.patch("local_agent.playbooks.load_playbooks", return_value={"coding_mode": sample_pb}),
+                mock.patch("local_agent.playbooks.ensure_starter_playbooks", return_value=["coding_mode"]),
+                mock.patch("local_agent.playbooks.run_playbook", return_value={"ok": True, "status": "dry_run", "summary": "preview", "steps": []}),
+            ):
+                self.assertEqual(_run_cli(["playbook", "list", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["playbook", "seed", "--json"])[0], 0)
+                self.assertEqual(_run_cli(["playbook", "show", "coding_mode", "--json"])[0], 0)
+                rc_pb, out_pb, err_pb = _run_cli(["playbook", "run", "coding_mode", "--dry-run", "--json"])
+                self.assertEqual(rc_pb, 0, err_pb)
+                self.assertEqual(json.loads(out_pb)["status"], "dry_run")
+            tested.add("playbook")
+
+            # 14. inbox (temp sqlite)
+            iso_mem = _make_iso_mem()
+            ok_q, aid = iso_mem.queue_approval(
+                "test_source",
+                json.dumps({"action": "system_info", "params": {}}),
+                "test action",
+            )
+            self.assertTrue(ok_q, aid)
+            with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
+                rc_l, out_l, err_l = _run_cli(["inbox", "list", "--json"])
+                rc_d, out_d, err_d = _run_cli(["inbox", "deny", aid, "--json"])
+            self.assertEqual((rc_l, rc_d), (0, 0), err_l + err_d)
+            self.assertEqual(len(json.loads(out_l)["data"]), 1)
+            self.assertEqual(json.loads(out_d)["status"], "denied")
+            tested.add("inbox")
+
+            # 15. briefing (--no-save + mocked build_briefing)
+            fake_brief = {
+                "lang": "hinglish",
+                "markdown": "# Morning Briefing\nAll good.",
+                "spoken_summary": "All good.",
+                "saved_path": "",
+            }
+            with (
+                mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem),
+                mock.patch("local_agent.briefing.build_briefing", return_value=fake_brief) as m_br,
+            ):
+                rc, out, err = _run_cli(["briefing", "--no-save", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(m_br.call_args.kwargs["save"])
+            self.assertIn("Morning Briefing", json.loads(out)["data"]["markdown"])
+            tested.add("briefing")
+
+            # 16. web (mocked CDP probe)
+            with mock.patch("local_agent.cdp_client.probe_cdp", return_value=None):
+                rc1, out1, err1 = _run_cli(["web", "status", "--json"])
+                rc2, _, _ = _run_cli(["web", "open", "--json"])
+            self.assertEqual(rc1, 0, err1)
+            self.assertEqual(json.loads(out1)["status"], "fallback_uia_ocr")
+            self.assertEqual(rc2, 2)
+            tested.add("web")
+
+            # 17. dev (mocked inspect_repo & explain_error)
+            with (
+                mock.patch.object(cli, "_make_brain", return_value=fake_brain),
+                mock.patch(
+                    "local_agent.dev_copilot.inspect_repo",
+                    return_value={"ok": True, "path": str(root), "branch": "main", "dirty_count": 0, "recent_commits": ["abc init"]},
+                ),
+                mock.patch(
+                    "local_agent.dev_copilot.explain_error",
+                    return_value={"ok": True, "explanation": "Root cause: bad input."},
+                ),
+            ):
+                rc1, out1, err1 = _run_cli(["dev", "status", "--json"])
+                rc2, out2, err2 = _run_cli(["dev", "explain", "ValueError: bad", "--json"])
+            self.assertEqual((rc1, rc2), (0, 0), err1 + err2)
+            self.assertEqual(json.loads(out1)["data"]["branch"], "main")
+            self.assertIn("Root cause", json.loads(out2)["data"]["explanation"])
+            tested.add("dev")
+
+            # 18. tray (mocked run_tray)
+            with mock.patch("local_agent.tray.run_tray", return_value=0) as m_tray:
+                rc, _, _ = _run_cli(["tray"])
+            self.assertEqual(rc, 0)
+            m_tray.assert_called_once()
+            tested.add("tray")
+
+            # 19. doctor
+            with (
+                mock.patch.object(cli, "_make_brain", side_effect=lambda _a: _make_iso_brain()),
+                mock.patch.object(cli, "_probe_http", return_value=True),
+                mock.patch.object(cli, "_mutex_held", return_value=False),
+                mock.patch.object(cli, "resolve_input_device", return_value=(None, "default")),
+                mock.patch.object(cli, "startup_shortcut_path", return_value=root / "missing.lnk"),
+            ):
+                rc, out, err = _run_cli(["doctor", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)["ok"])
+            tested.add("doctor")
+
+            # 20. status
+            fake_mcp_health = {"ok": True, "total": 2, "healthy": 1, "degraded": 1, "disabled": 0, "errors": 0, "servers": [], "checked_ts": 1.0}
+            with (
+                mock.patch.object(cli, "_make_brain", side_effect=lambda _a: _make_iso_brain()),
+                mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem),
+                mock.patch.object(cli, "ContactStore", side_effect=_make_iso_con),
+                mock.patch.object(cli, "ScheduleManager", return_value=fake_sched),
+                mock.patch("local_agent.playbooks.load_playbooks", return_value={}),
+                mock.patch("local_agent.cdp_client.probe_cdp", return_value=None),
+                mock.patch("local_agent.resources.format_resource_summary", return_value="RAM: 4096/16384 MB free"),
+                mock.patch("local_agent.health_ptt.check_mcp_health", return_value=fake_mcp_health) as m_st_h,
+                mock.patch.object(cli, "load_preferred_mic", return_value=""),
+                mock.patch.object(cli, "resolve_input_device", return_value=(None, "default")),
+                mock.patch.object(cli, "_last_utterance_info", return_value={"dt": "2026-01-01", "status": "ok"}),
+                mock.patch.object(cli, "_mutex_held", return_value=False),
+                mock.patch.object(cli, "_probe_http", return_value=False),
+                mock.patch.object(cli, "_probe_port", return_value=False),
+                mock.patch.object(cli, "_running_aero_processes", return_value={"python": 1}),
+                mock.patch.object(cli, "_collect_model_availability", return_value={"ollama_installed": [], "ollama_loaded": [], "whisper_models": []}),
+                mock.patch.object(cli, "_memory_headroom", return_value={"ram_free_mb": 4096.0, "ram_total_mb": 16384.0, "commit_free_mb": 4096.0, "commit_total_mb": 18000.0}),
+                mock.patch.object(cli, "_vram_headroom", return_value={}),
+            ):
+                rc, out, err = _run_cli(["status", "--json"])
+            self.assertEqual(rc, 0, err)
+            st_data = json.loads(out)["data"]
+            self.assertTrue(json.loads(out)["ok"])
+            self.assertEqual(st_data["mic"], "default")
+            self.assertIn("RAM: 4096/16384", st_data["resources"])
+            self.assertEqual(st_data["mcp_health"]["degraded"], 1)
+            self.assertFalse(m_st_h.call_args.kwargs["live_probe"])
+            tested.add("status")
+
+            # 22. resources (mocked snapshot + unload)
+            from local_agent.resources import ResourceSnapshot
+
+            fake_snap = ResourceSnapshot(16384, 4096, 75.0, 2048, 4096, 3000, 1.0)
+            with (
+                mock.patch("local_agent.resources.get_resource_snapshot", return_value=fake_snap),
+                mock.patch("local_agent.resources.format_resource_summary", return_value="RAM: 4096/16384 MB free"),
+                mock.patch("local_agent.resources.unload_ollama", return_value=True) as m_un,
+                mock.patch.object(cli, "_make_brain", side_effect=lambda _a: _make_iso_brain()),
+            ):
+                rc1, out1, err1 = _run_cli(["resources", "--json"])
+                rc2, out2, err2 = _run_cli(["resources", "--unload", "--model", "qwen3.5:2b", "--json"])
+            self.assertEqual((rc1, rc2), (0, 0), err1 + err2)
+            self.assertEqual(json.loads(out1)["data"]["ram_avail_mb"], 4096)
+            self.assertTrue(json.loads(out2)["data"]["unloaded"])
+            m_un.assert_called_once_with(model="qwen3.5:2b")
+            tested.add("resources")
+
+            # 23. audit (temp sqlite)
+            iso_mem.log_audit(source="test", action="open_app", target="notepad", ok=True, duration_ms=12, detail="ok Bearer HiddenAudTok123")
+            with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
+                rc_a, out_a, err_a = _run_cli(["audit", "--limit", "5", "--action", "open_app", "--permission", "reversible", "--json"])
+            self.assertEqual(rc_a, 0, err_a)
+            self.assertEqual(len(json.loads(out_a)["data"]), 1)
+            self.assertNotIn("HiddenAudTok123", out_a)
+            tested.add("audit")
+
+            # 24. project (temp sqlite)
+            with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
+                rc1, _, err1 = _run_cli(["project", "save", "aero", "--summary", "local assistant", "--next-step", "wire cli", "--decision", "stdlib", "--json"])
+                rc2, out2, _ = _run_cli(["project", "show", "aero", "--json"])
+                rc3, out3, _ = _run_cli(["project", "list", "--json"])
+                rc4, _, _ = _run_cli(["project", "delete", "aero", "--json"])
+            self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0), err1)
+            self.assertEqual(json.loads(out2)["data"]["next_step"], "wire cli")
+            self.assertEqual(len(json.loads(out3)["data"]), 1)
+            tested.add("project")
+
+            # 25. search (mocked universal_search)
+            with (
+                mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem),
+                mock.patch("local_agent.planner.universal_search", return_value=[{"source": "memory", "kind": "fact", "title": "city", "path": "", "snippet": "Bengaluru", "ts": 1.0}]),
+            ):
+                rc_s, out_s, err_s = _run_cli(["search", "city", "--limit", "5", "--json"])
+                rc_su, _, _ = _run_cli(["search", "--json"])
+            self.assertEqual(rc_s, 0, err_s)
+            self.assertEqual(json.loads(out_s)["data"][0]["title"], "city")
+            self.assertEqual(rc_su, 2)
+            tested.add("search")
+
+            # 26. plan (dry-run + non-interactive sensitive queues to temp Approval Inbox)
+            from local_agent.planner import Subtask, TaskPlan
+
+            fake_plan = TaskPlan(
+                plan_id="p_test",
+                goal="message rahul hi",
+                project="comms",
+                steps=[Subtask(id="s1", title="Send message", action="send_message", params={"to": "rahul", "text": "hi"})],
+            )
+            fake_ex = mock.Mock()
+            with (
+                mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem),
+                mock.patch("local_agent.planner.create_plan", return_value=fake_plan),
+                mock.patch("local_agent.executor.WindowsExecutor", return_value=fake_ex),
+            ):
+                rc_pd, out_pd, err_pd = _run_cli(["plan", "message rahul hi", "--dry-run", "--no-llm", "--json"])
+                rc_pa, out_pa, _ = _run_cli(["plan", "message rahul hi", "--project", "comms", "--no-llm", "--json"])
+            self.assertEqual(rc_pd, 0, err_pd)
+            self.assertEqual(json.loads(out_pd)["status"], "dry_run")
+            self.assertEqual(rc_pa, 1)
+            self.assertEqual(json.loads(out_pa)["status"], "awaiting_approval")
+            fake_ex.run_one.assert_not_called()
+            self.assertGreaterEqual(len(iso_mem.list_approvals(status="pending")), 1)
+            tested.add("plan")
+
+            # 27. news (mocked RSS + briefing)
+            fake_news = {
+                "ok": True,
+                "query": "ai",
+                "lang": "en",
+                "items": [{"title": "AI update", "source": "Test", "url": "https://example.com", "published": "2026-12-18"}],
+                "error": "",
+            }
+            with (
+                mock.patch("local_agent.news_research.fetch_google_news", return_value=fake_news) as m_fn,
+                mock.patch("local_agent.news_research.briefing_news", return_value={**fake_news, "summary": "Top summary"}) as m_bn,
+                mock.patch("local_agent.news_research.format_news", return_value="AI update — Test"),
+            ):
+                rc1, out1, err1 = _run_cli(["news", "ai", "--lang", "en", "--limit", "3", "--json"])
+                rc2, out2, err2 = _run_cli(["news", "ai", "--summarize", "--no-llm", "--json"])
+            self.assertEqual((rc1, rc2), (0, 0), err1 + err2)
+            self.assertEqual(m_fn.call_args.kwargs["max_items"], 3)
+            m_bn.assert_called_once()
+            self.assertEqual(json.loads(out1)["data"]["items"][0]["title"], "AI update")
+            self.assertEqual(json.loads(out2)["data"]["summary"], "Top summary")
+            tested.add("news")
+
+            # 28. research (mocked deep_research)
+            with mock.patch(
+                "local_agent.news_research.deep_research",
+                return_value={"ok": True, "topic": "rag", "report": "# RAG\nCited [1].", "report_path": ""},
+            ) as m_dr:
+                rc1, out1, err1 = _run_cli(["research", "rag", "--lang", "hinglish", "--no-llm", "--json"])
+                rc2, _, _ = _run_cli(["research", "--json"])
+            self.assertEqual(rc1, 0, err1)
+            self.assertIsNone(m_dr.call_args.kwargs["save_dir"])
+            self.assertIn("RAG", json.loads(out1)["data"]["report"])
+            self.assertEqual(rc2, 2)
+            tested.add("research")
+
+            # 29. yt (mocked summarize_youtube)
+            with mock.patch(
+                "local_agent.news_research.summarize_youtube",
+                return_value={"ok": True, "video_id": "dQw4w9WgXcQ", "summary": "Key takeaways."},
+            ) as m_yt:
+                rc1, out1, err1 = _run_cli(["yt", "https://youtu.be/dQw4w9WgXcQ", "--lang", "en", "--no-llm", "--json"])
+                rc2, _, _ = _run_cli(["yt", "--json"])
+            self.assertEqual(rc1, 0, err1)
+            m_yt.assert_called_once()
+            self.assertEqual(json.loads(out1)["data"]["summary"], "Key takeaways.")
+            self.assertEqual(rc2, 2)
+            tested.add("yt")
+
+            # 30. clips (temp clipboard.sqlite)
+            from local_agent.clipboard_history import ClipboardHistory
+
+            clip_db = root / "clipboard.sqlite"
+            with mock.patch("local_agent.clipboard_history.ClipboardHistory", side_effect=lambda: ClipboardHistory(path=clip_db)):
+                rc1, _, err1 = _run_cli(["clips", "save", "hello aero clipboard", "--json"])
+                rc2, out2, _ = _run_cli(["clips", "list", "--json"])
+                rc3, out3, _ = _run_cli(["clips", "search", "aero", "--json"])
+                rc4, out4, _ = _run_cli(["clips", "clear", "--json"])
+                rc5, out5, _ = _run_cli(["clips", "clear", "--yes", "--json"])
+            self.assertEqual((rc1, rc2, rc3, rc4, rc5), (0, 0, 0, 1, 0), err1)
+            self.assertEqual(len(json.loads(out2)["data"]), 1)
+            self.assertEqual(len(json.loads(out3)["data"]), 1)
+            self.assertEqual(json.loads(out4)["status"], "cancelled")
+            self.assertEqual(json.loads(out5)["data"]["deleted"], 1)
+            tested.add("clips")
+
+            # 31. office (mocked office_studio)
+            sample_csv = root / "data.csv"
+            with (
+                mock.patch("local_agent.office_studio.csv_to_xlsx", return_value={"ok": True, "path": str(root / "data.xlsx"), "rows": 2, "cols": 2}),
+                mock.patch("local_agent.office_studio.read_table_summary", return_value={"ok": True, "headers": ["a", "b"], "row_count": 2}),
+                mock.patch("local_agent.office_studio.read_document_text", return_value={"ok": True, "text": "doc body"}),
+                mock.patch("local_agent.office_studio.summarize_document", return_value={"ok": True, "summary": "short"}),
+            ):
+                rc1, _, err1 = _run_cli(["office", "to-xlsx", str(sample_csv), "--no-summary", "--json"])
+                rc2, out2, _ = _run_cli(["office", "summary", str(sample_csv), "--json"])
+                rc3, out3, _ = _run_cli(["office", "read", str(sample_csv), "--json"])
+                rc4, out4, _ = _run_cli(["office", "summarize", str(sample_csv), "--no-llm", "--json"])
+            self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0), err1)
+            self.assertEqual(json.loads(out2)["data"]["row_count"], 2)
+            self.assertEqual(json.loads(out3)["data"]["text"], "doc body")
+            self.assertEqual(json.loads(out4)["data"]["summary"], "short")
+            tested.add("office")
+
+            # 21. logs (temp jsonl + secret scrubbing)
+            utt_path.write_text(
+                '{"text": "hi Bearer SuperSecretLogToken123", "status": "ok"}\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(cli, "DEFAULT_UTTERANCE_LOG", utt_path),
+                mock.patch.object(cli, "_make_brain", return_value=fake_brain),
+            ):
+                rc, out, err = _run_cli(["logs", "--source", "utterances", "-n", "5", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("SuperSecretLogToken123", out)
+            self.assertIn("***", out)
+            with mock.patch.object(cli, "DEFAULT_UTTERANCE_LOG", root / "nope.jsonl"):
+                rc_miss, _, _ = _run_cli(["logs", "--source", "utterances", "--json"])
+            self.assertEqual(rc_miss, 1)
+            tested.add("logs")
+
+        self.assertEqual(
+            tested,
+            set(subs),
+            msg=f"Untested CLI subcommands: {sorted(set(subs) - tested)}",
+        )
+
+
+class TestMcpHealthMonitor(_FakeHomeGuardMixin, unittest.TestCase):
+    def test_empty_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "mcp.json"
+            cache = Path(td) / "mcp_cache.json"
+            with mock.patch.object(mcp_client, "test_server") as m_test:
+                rep = health_ptt.check_mcp_health(config_path=cfg, cache_path=cache)
+            m_test.assert_not_called()
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["total"], 0)
+        self.assertEqual(rep["servers"], [])
+        formatted = health_ptt.format_mcp_health(rep)
+        self.assertIn("No MCP servers configured.", formatted)
+
+    def test_static_health_statuses_no_spawn_and_no_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_dir = root / "allowed"
+            valid_dir.mkdir()
+            missing_dir = root / "gone"
+            fake_exe = root / "fake_server.exe"
+            fake_exe.write_bytes(b"")
+
+            secret_env = "TOP_SECRET_ENV_VALUE_987654321"
+            secret_tok = "Bearer SuperSecretCmdToken987654321"
+            registry = {
+                "mcpServers": {
+                    "ok-srv": {
+                        "command": str(fake_exe),
+                        "args": ["--header", secret_tok],
+                        "env": {"API_KEY": secret_env},
+                        "enabled": True,
+                        "allowed_roots": [str(valid_dir)],
+                        "confirm_policy": "readonly",
+                    },
+                    "no-cache-srv": {
+                        "command": "mock-rt-present",
+                        "args": [],
+                        "env": {},
+                        "enabled": True,
+                        "allowed_roots": [],
+                        "confirm_policy": "mutating",
+                    },
+                    "bad-root-srv": {
+                        "command": "mock-rt-present",
+                        "args": [],
+                        "env": {},
+                        "enabled": True,
+                        "allowed_roots": [str(missing_dir)],
+                        "confirm_policy": "always",
+                    },
+                    "off-srv": {
+                        "command": "does-not-exist-xyz",
+                        "args": [],
+                        "env": {"SECRET": secret_env},
+                        "enabled": False,
+                        "allowed_roots": [],
+                        "confirm_policy": "mutating",
+                    },
+                    "missing-rt-srv": {
+                        "command": f"missing-bin-{secret_tok}",
+                        "args": [],
+                        "env": {"TOKEN": secret_env},
+                        "enabled": True,
+                        "allowed_roots": [],
+                        "confirm_policy": "mutating",
+                    },
+                }
+            }
+            cache_obj = {
+                "ok-srv": [{"name": "search"}, {"name": "fetch"}],
+                "bad-root-srv": [{"name": "read"}],
+            }
+            cfg = root / "mcp.json"
+            cache = root / "mcp_cache.json"
+            cfg.write_text(json.dumps(registry), encoding="utf-8")
+            cache.write_text(json.dumps(cache_obj), encoding="utf-8")
+
+            def _fake_which(name: str) -> str | None:
+                return "C:\\bin\\mock-rt-present.exe" if name.startswith("mock-rt-present") else None
+
+            with (
+                mock.patch.object(shutil, "which", side_effect=_fake_which),
+                mock.patch.object(mcp_client, "test_server") as m_test,
+            ):
+                rep = health_ptt.check_mcp_health(config_path=cfg, cache_path=cache, live_probe=False)
+            m_test.assert_not_called()
+
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["total"], 5)
+        self.assertEqual(rep["healthy"], 1)
+        self.assertEqual(rep["degraded"], 2)
+        self.assertEqual(rep["disabled"], 1)
+        self.assertEqual(rep["errors"], 1)
+        self.assertIsInstance(rep["checked_ts"], float)
+
+        by_name = {s["name"]: s for s in rep["servers"]}
+        self.assertEqual(by_name["ok-srv"]["status"], "healthy")
+        self.assertEqual(by_name["ok-srv"]["cached_tools"], 2)
+        self.assertTrue(by_name["ok-srv"]["allowed_roots_ok"])
+        self.assertIsNone(by_name["ok-srv"]["live_ok"])
+        self.assertEqual(by_name["no-cache-srv"]["status"], "degraded")
+        self.assertEqual(by_name["bad-root-srv"]["status"], "degraded")
+        self.assertFalse(by_name["bad-root-srv"]["allowed_roots_ok"])
+        self.assertEqual(by_name["off-srv"]["status"], "disabled")
+        self.assertEqual(by_name["missing-rt-srv"]["status"], "missing_runtime")
+        self.assertIsNone(by_name["missing-rt-srv"]["live_ok"])
+
+        rendered_json = json.dumps(rep)
+        rendered_txt = health_ptt.format_mcp_health(rep)
+        for blob in (rendered_json, rendered_txt):
+            self.assertNotIn(secret_env, blob)
+            self.assertNotIn("SuperSecretCmdToken987654321", blob)
+        self.assertIn("MCP Health: 5 total", rendered_txt)
+        self.assertIn("ok-srv", rendered_txt)
+        self.assertIn("missing_runtime", rendered_txt)
+
+    def test_live_probe_mocked_and_bounded_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "mcp.json"
+            cache = root / "mcp_cache.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "good": {"command": "mock-rt", "enabled": True},
+                            "bad": {"command": "mock-rt", "enabled": True},
+                            "boom": {"command": "mock-rt", "enabled": True},
+                            "off": {"command": "mock-rt", "enabled": False},
+                            "miss": {"command": "no-such-bin", "enabled": True},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache.write_text("{}", encoding="utf-8")
+
+            def _fake_which(name: str) -> str | None:
+                return "C:\\bin\\mock-rt.exe" if name.startswith("mock-rt") else None
+
+            def _fake_test(name: str, *, timeout_s: float, path=None, cache_path=None):
+                self.assertEqual(timeout_s, 3.5)
+                self.assertEqual(path, cfg)
+                self.assertEqual(cache_path, cache)
+                if name == "good":
+                    return {"ok": True, "tool_count": 3, "tools": [], "error": ""}
+                if name == "bad":
+                    return {"ok": False, "tool_count": 0, "tools": [], "error": "fail Bearer HideMeLiveSecret123"}
+                raise TimeoutError("timed out")
+
+            with (
+                mock.patch.object(shutil, "which", side_effect=_fake_which),
+                mock.patch.object(mcp_client, "test_server", side_effect=_fake_test) as m_test,
+            ):
+                rep = health_ptt.check_mcp_health(
+                    config_path=cfg,
+                    cache_path=cache,
+                    live_probe=True,
+                    timeout_s=3.5,
+                )
+
+        probed = [c.args[0] for c in m_test.call_args_list]
+        self.assertEqual(probed, ["bad", "boom", "good"])
+        by_name = {s["name"]: s for s in rep["servers"]}
+        self.assertEqual(by_name["good"]["status"], "healthy")
+        self.assertTrue(by_name["good"]["live_ok"])
+        self.assertEqual(by_name["good"]["cached_tools"], 3)
+        self.assertEqual(by_name["bad"]["status"], "error")
+        self.assertFalse(by_name["bad"]["live_ok"])
+        self.assertNotIn("HideMeLiveSecret123", by_name["bad"]["issue"])
+        self.assertEqual(by_name["boom"]["status"], "error")
+        self.assertIn("timed out", by_name["boom"]["issue"])
+        self.assertEqual(by_name["off"]["status"], "disabled")
+        self.assertIsNone(by_name["off"]["live_ok"])
+        self.assertEqual(by_name["miss"]["status"], "missing_runtime")
+        self.assertFalse(by_name["miss"]["live_ok"])
+
+
+class _FakeWin32User32:
+    def __init__(self, *, register_ok: bool = True, immediate_quit: bool = False) -> None:
+        self.register_ok = register_ok
+        self.immediate_quit = immediate_quit
+        self.register_calls: list[tuple] = []
+        self.unregister_calls: list[tuple] = []
+        self.posted: list[tuple] = []
+        self._queue: list[tuple[int, int, int]] = []
+        self._cv = threading.Condition()
+
+    def push_message(self, message: int, wparam: int = 0, ret: int = 1) -> None:
+        with self._cv:
+            self._queue.append((message, wparam, ret))
+            self._cv.notify_all()
+
+    def PeekMessageW(self, _msg_ptr, _hwnd, _fmin, _fmax, _remove) -> int:
+        return 0
+
+    def RegisterHotKey(self, hwnd, hotkey_id, mods, vk) -> int:
+        self.register_calls.append((hwnd, hotkey_id, mods, vk))
+        return 1 if self.register_ok else 0
+
+    def UnregisterHotKey(self, hwnd, hotkey_id) -> int:
+        self.unregister_calls.append((hwnd, hotkey_id))
+        return 1
+
+    def GetMessageW(self, msg_ptr, _hwnd, _fmin, _fmax) -> int:
+        if self.immediate_quit:
+            return 0
+        with self._cv:
+            while not self._queue:
+                self._cv.wait(timeout=0.5)
+            message, wparam, ret = self._queue.pop(0)
+        msg_ptr._obj.message = message
+        msg_ptr._obj.wParam = wparam
+        return ret
+
+    def PostThreadMessageW(self, tid, message, wparam, lparam) -> int:
+        self.posted.append((tid, message, wparam, lparam))
+        if message == health_ptt.WM_QUIT:
+            self.push_message(health_ptt.WM_QUIT, 0, 0)
+        return 1
+
+
+class _FakeWin32Kernel32:
+    def __init__(self, *, tid: int = 4242) -> None:
+        self.tid = tid
+
+    def GetCurrentThreadId(self) -> int:
+        return self.tid
+
+
+def _fake_windll_factory(user32: _FakeWin32User32, kernel32: _FakeWin32Kernel32):
+    calls: list[tuple[str, bool]] = []
+
+    def _loader(name: str, use_last_error: bool = False):
+        calls.append((name, use_last_error))
+        return user32 if name == "user32" else kernel32
+
+    _loader.calls = calls  # type: ignore[attr-defined]
+    return _loader
+
+
+class TestGlobalPushToTalk(_FakeHomeGuardMixin, unittest.TestCase):
+    def test_non_windows_fallback(self) -> None:
+        ptt = health_ptt.GlobalPushToTalk(lambda: None)
+        with mock.patch.object(os, "name", "posix"):
+            ok, msg = ptt.start()
+        self.assertFalse(ok)
+        self.assertIn("Windows", msg)
+        self.assertFalse(ptt.is_running)
+        self.assertTrue(ptt.stop())
+
+    def test_hotkey_already_in_use_fails_cleanly(self) -> None:
+        user32 = _FakeWin32User32(register_ok=False)
+        kernel32 = _FakeWin32Kernel32()
+        loader = _fake_windll_factory(user32, kernel32)
+        ptt = health_ptt.GlobalPushToTalk(lambda: None)
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", side_effect=loader, create=True),
+            mock.patch.object(ctypes, "get_last_error", return_value=1409, create=True),
+        ):
+            ok, msg = ptt.start()
+        self.assertFalse(ok)
+        self.assertIn("1409", msg)
+        self.assertIn("already in use", msg)
+        self.assertEqual(loader.calls, [("user32", True), ("kernel32", True)])
+        self.assertFalse(ptt.is_running)
+        self.assertEqual(user32.unregister_calls, [])
+        self.assertTrue(ptt.stop())
+
+    def test_lifecycle_trigger_exception_safety_and_clean_stop(self) -> None:
+        user32 = _FakeWin32User32(register_ok=True)
+        kernel32 = _FakeWin32Kernel32(tid=7777)
+        loader = _fake_windll_factory(user32, kernel32)
+        events: list[str] = []
+        triggered = threading.Event()
+
+        def _on_press() -> None:
+            events.append("press")
+            triggered.set()
+            if len(events) == 1:
+                raise RuntimeError("callback boom")
+
+        ptt = health_ptt.GlobalPushToTalk(_on_press)
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", side_effect=loader, create=True),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            ok, msg = ptt.start()
+            self.assertTrue(ok, msg)
+            self.assertTrue(ptt.is_running)
+            # Idempotent second start
+            ok2, _ = ptt.start()
+            self.assertTrue(ok2)
+            # Verify default Ctrl+Alt+Space + MOD_NOREPEAT + VK_SPACE
+            self.assertEqual(
+                user32.register_calls,
+                [(None, health_ptt.DEFAULT_HOTKEY_ID, health_ptt.MOD_CONTROL | health_ptt.MOD_ALT | health_ptt.MOD_NOREPEAT, health_ptt.VK_SPACE)],
+            )
+            # First press raises inside callback, pump stays alive
+            user32.push_message(health_ptt.WM_HOTKEY, health_ptt.DEFAULT_HOTKEY_ID, 1)
+            self.assertTrue(triggered.wait(timeout=1.5))
+            triggered.clear()
+            # Second press still fires
+            user32.push_message(health_ptt.WM_HOTKEY, health_ptt.DEFAULT_HOTKEY_ID, 1)
+            self.assertTrue(triggered.wait(timeout=1.5))
+            self.assertEqual(len(events), 2)
+            # Clean stop via WM_QUIT
+            self.assertTrue(ptt.stop(timeout_s=1.5))
+            self.assertFalse(ptt.is_running)
+            # Idempotent second stop
+            self.assertTrue(ptt.stop(timeout_s=0.5))
+
+        self.assertEqual(user32.posted, [(7777, health_ptt.WM_QUIT, 0, 0)])
+        self.assertEqual(user32.unregister_calls, [(None, health_ptt.DEFAULT_HOTKEY_ID)])
+
+    def test_immediate_quit_does_not_race_start_result(self) -> None:
+        user32 = _FakeWin32User32(register_ok=True, immediate_quit=True)
+        kernel32 = _FakeWin32Kernel32(tid=8888)
+        loader = _fake_windll_factory(user32, kernel32)
+        ptt = health_ptt.GlobalPushToTalk(lambda: None)
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", side_effect=loader, create=True),
+        ):
+            ok, msg = ptt.start()
+            stopped = ptt.stop(timeout_s=1.0)
+        self.assertTrue(ok, msg)
+        self.assertTrue(stopped)
+
+
+class TestStandbyPttWake(_FakeHomeGuardMixin, unittest.TestCase):
+    def test_standby_ptt_wake_activates_without_wake_phrase(self) -> None:
+        import asyncio
+        import math
+        import struct
+        from aero_core.safety.killswitch import KillSwitch
+        from local_agent import runner
+        from local_agent.models import ExecutionResult, Intent
+
+        def _tone(dur_s: float, dbfs: float = -20.0, rate: int = 16000) -> bytes:
+            n = int(rate * dur_s)
+            amp = min(32767.0, (10.0 ** (dbfs / 20.0)) * 32768.0 * math.sqrt(2.0))
+            return struct.pack(f"<{n}h", *[int(amp * math.sin(2.0 * math.pi * 440.0 * i / rate)) for i in range(n)])
+
+        def _chunks(pcm: bytes, rate: int = 16000, ms: int = 30) -> list[bytes]:
+            step = rate * ms // 1000 * 2
+            return [pcm[i : i + step] for i in range(0, len(pcm), step) if pcm[i : i + step]]
+
+        captured: dict[str, object] = {}
+
+        class _FakePtt:
+            def __init__(self, on_trigger, **_kwargs) -> None:
+                self.label = "Ctrl+Alt+Space"
+                self._cb = on_trigger
+                self.started = False
+                self.stopped = False
+                captured["inst"] = self
+
+            def start(self) -> tuple[bool, str]:
+                self.started = True
+                return True, "ok"
+
+            def stop(self, timeout_s: float = 2.0) -> bool:
+                self.stopped = True
+                return True
+
+        class _FakeOverlay:
+            def __init__(self) -> None:
+                self.enabled = False
+                self.statuses: list[tuple[str, str]] = []
+
+            def show_status(self, text: str, color: str = "#38bdf8") -> None:
+                self.statuses.append((text, color))
+
+            def stop(self) -> None:
+                pass
+
+        class _FakeSpeaker:
+            enabled = False
+
+            def start(self) -> None:
+                pass
+
+            def cancel(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        transcribe_calls: list[dict[str, object]] = []
+
+        class _FakeSTT:
+            async def transcribe(self, _pcm: bytes, _rate: int, *, local_only: bool = False) -> str:
+                transcribe_calls.append({"local_only": local_only})
+                return "open notepad"
+
+        async def _fake_mic_gen(device=None, rate: int = 16000):
+            # Trigger PTT while Standby is asleep, let event loop process ptt_wake, then emit speech + silence.
+            await asyncio.sleep(0.02)
+            inst = captured["inst"]
+            inst._cb()  # type: ignore[attr-defined]
+            await asyncio.sleep(0.05)
+            for c in _chunks(_tone(0.6), rate=rate):
+                yield c, rate
+            for c in _chunks(b"\x00\x00" * int(rate * 0.7), rate=rate):
+                yield c, rate
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem = MemoryStore(path=root / "mem.sqlite")
+            brain = AeroBrain(env_path=root / ".env", config_path=root / "brain.json", environ={}, mode="ollama")
+            router = IntentRouter(brain=brain, memory=mem)
+            router.route = lambda _t: [Intent("open_app", target="notepad", raw_text="open notepad")]  # type: ignore[method-assign]
+            overlay = _FakeOverlay()
+            ex = mock.Mock()
+            ex.killswitch = KillSwitch()
+            ex.overlay = overlay
+            ex.scheduler = None
+            ex.run_all.return_value = [ExecutionResult(True, "Opened Notepad", action_taken="open_app")]
+
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"AERO_PTT": "1", "AERO_FOLLOWUP": "0"}),
+                mock.patch("local_agent.health_ptt.GlobalPushToTalk", _FakePtt),
+                mock.patch.object(runner, "mic_chunks_for_device", side_effect=_fake_mic_gen),
+                mock.patch.object(runner, "warm_ollama_async"),
+                mock.patch.object(runner, "get_foreground_title", return_value="PowerShell"),
+                mock.patch.object(runner, "_active_input_device_label", return_value="Test Mic"),
+                mock.patch.object(runner, "resolve_input_device", return_value=(1, "Test Mic")),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = asyncio.run(
+                    runner._run_voice(
+                        use_overlay=False,
+                        standby=True,
+                        audio_source=None,
+                        stt=_FakeSTT(),
+                        router=router,
+                        executor=ex,
+                        use_llm=False,
+                        use_tts=False,
+                        speaker=_FakeSpeaker(),
+                        utterance_log=root / "utt.jsonl",
+                    )
+                )
+
+        inst = captured["inst"]
+        self.assertEqual(rc, 0)
+        self.assertTrue(inst.started)  # type: ignore[attr-defined]
+        self.assertTrue(inst.stopped)  # type: ignore[attr-defined]
+        stdout = out.getvalue()
+        self.assertIn("Push-to-Talk: Ctrl+Alt+Space", stdout)
+        self.assertIn("[PTT] Activated (Ctrl+Alt+Space)", stdout)
+        self.assertIn(("Active — Push-to-Talk", "#22c55e"), overlay.statuses)
+        self.assertEqual(transcribe_calls, [{"local_only": False}])
+        ex.run_all.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

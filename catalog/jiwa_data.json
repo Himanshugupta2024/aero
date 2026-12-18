@@ -1,0 +1,243 @@
+{
+  "_meta": {
+    "source": "https://github.com/AryaBandhu/jiwa",
+    "license": "MIT",
+    "notes": "Curated Indic phrases, wake command aliases, Windows app IDs, and key aliases for Aero."
+  },
+  "phrases": {
+    "en": {
+      "down": "Scroll down",
+      "up": "Scroll up",
+      "calculator": "Open calculator",
+      "browser": "Open browser",
+      "listening": "Listening",
+      "working": "Working",
+      "done": "Done"
+    },
+    "hi": {
+      "down": [
+        "नीचे स्क्रॉल करो",
+        "नीचे स्क्रॉल करें",
+        "नीचे स्क्रोल करो"
+      ],
+      "up": [
+        "ऊपर स्क्रॉल करो",
+        "ऊपर स्क्रॉल करें",
+        "ऊपर स्क्रोल करो"
+      ],
+      "calculator": [
+        "कैलकुलेटर खोलो",
+        "कैलकुलेटर खोलें",
+        "कैलकुलेटर खोल दो"
+      ],
+      "browser": [
+        "ब्राउज़र खोलो",
+        "ब्राउजर खोलो",
+        "ब्राउज़र खोलें"
+      ],
+      "listening": "सुन रहा हूँ",
+      "working": "काम जारी है",
+      "done": "हो गया"
+    },
+    "bn": {
+      "down": [
+        "নিচে স্ক্রল করো",
+        "নিচে স্ক্রল করুন"
+      ],
+      "up": [
+        "উপরে স্ক্রল করো",
+        "উপরে স্ক্রল করুন"
+      ],
+      "calculator": [
+        "ক্যালকুলেটর খোলো",
+        "ক্যালকুলেটর খুলুন"
+      ],
+      "browser": [
+        "ব্রাউজার খোলো",
+        "ব্রাউজার খুলুন"
+      ],
+      "listening": "শুনছি",
+      "working": "কাজ চলছে",
+      "done": "হয়েছে"
+    },
+    "mr": {
+      "down": "खाली स्क्रोल करा",
+      "up": "वर स्क्रोल करा",
+      "calculator": "कॅल्क्युलेटर उघडा",
+      "browser": "ब्राउझर उघडा",
+      "listening": "ऐकत आहे",
+      "working": "काम चालू आहे",
+      "done": "पूर्ण झाले"
+    },
+    "ta": {
+      "down": [
+        "கீழே உருட்டு",
+        "கீழே ஸ்க்ரோல் செய்"
+      ],
+      "up": [
+        "மேலே உருட்டு",
+        "மேலே ஸ்க்ரோல் செய்"
+      ],
+      "calculator": "கணிப்பானைத் திற",
+      "browser": "உலாவியைத் திற",
+      "listening": "கேட்கிறேன்",
+      "working": "செயல்படுகிறது",
+      "done": "முடிந்தது"
+    },
+    "te": {
+      "down": "కిందికి స్క్రోల్ చేయి",
+      "up": "పైకి స్క్రోల్ చేయి",
+      "calculator": "కాలిక్యులేటర్ తెరువు",
+      "browser": "బ్రౌజర్ తెరువు",
+      "listening": "వింటున్నాను",
+      "working": "పని జరుగుతోంది",
+      "done": "పూర్తయింది"
+    },
+    "gu": {
+      "down": "નીચે સ્ક્રોલ કરો",
+      "up": "ઉપર સ્ક્રોલ કરો",
+      "calculator": "કેલ્ક્યુલેટર ખોલો",
+      "browser": "બ્રાઉઝર ખોલો",
+      "listening": "સાંભળું છું",
+      "working": "કામ ચાલુ છે",
+      "done": "થઈ ગયું"
+    },
+    "pa": {
+      "down": "ਹੇਠਾਂ ਸਕ੍ਰੋਲ ਕਰੋ",
+      "up": "ਉੱਪਰ ਸਕ੍ਰੋਲ ਕਰੋ",
+      "calculator": "ਕੈਲਕੁਲੇਟਰ ਖੋਲ੍ਹੋ",
+      "browser": "ਬ੍ਰਾਊਜ਼ਰ ਖੋਲ੍ਹੋ",
+      "listening": "ਸੁਣ ਰਿਹਾ ਹਾਂ",
+      "working": "ਕੰਮ ਜਾਰੀ ਹੈ",
+      "done": "ਹੋ ਗਿਆ"
+    },
+    "ur": {
+      "down": [
+        "نیچے اسکرول کرو",
+        "نیچے سکرول کریں"
+      ],
+      "up": [
+        "اوپر اسکرول کرو",
+        "اوپر سکرول کریں"
+      ],
+      "calculator": "کیلکولیٹر کھولو",
+      "browser": "براؤزر کھولو",
+      "listening": "سن رہا ہوں",
+      "working": "کام جاری ہے",
+      "done": "مکمل"
+    }
+  },
+  "wake_commands": {
+    "open notepad": [
+      "open notepad",
+      "notepad kholo"
+    ],
+    "open calculator": [
+      "open calculator",
+      "calculator kholo",
+      "calculator khol do"
+    ],
+    "open youtube": [
+      "open youtube",
+      "youtube kholo",
+      "youtube khol do"
+    ],
+    "youtube search": [
+      "youtube search",
+      "search youtube",
+      "youtube search karo",
+      "youtube search kar do"
+    ],
+    "open chrome": [
+      "open chrome",
+      "chrome kholo"
+    ],
+    "scroll down": [
+      "scroll down",
+      "neeche karo"
+    ],
+    "scroll up": [
+      "scroll up",
+      "upar karo"
+    ],
+    "show numbers": [
+      "show numbers",
+      "numbers dikhao"
+    ],
+    "help": [
+      "what can you do",
+      "help",
+      "tum kya kar sakte ho"
+    ],
+    "sleep": [
+      "go to sleep",
+      "sleep mode"
+    ],
+    "stop": [
+      "stop",
+      "stop listening",
+      "ruko"
+    ]
+  },
+  "windows_apps": {
+    "edge": {
+      "paths": [
+        "Microsoft/Edge/Application/msedge.exe"
+      ],
+      "label": "Microsoft Edge"
+    },
+    "word": {
+      "paths": [
+        "Microsoft Office/root/Office16/WINWORD.EXE",
+        "Microsoft Office/Office16/WINWORD.EXE"
+      ],
+      "label": "Word"
+    },
+    "excel": {
+      "paths": [
+        "Microsoft Office/root/Office16/EXCEL.EXE",
+        "Microsoft Office/Office16/EXCEL.EXE"
+      ],
+      "label": "Excel"
+    },
+    "vscode": {
+      "paths": [
+        "Microsoft VS Code/Code.exe",
+        "Programs/Microsoft VS Code/Code.exe"
+      ],
+      "label": "VS Code"
+    },
+    "whatsapp": {
+      "aumid": "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+      "label": "WhatsApp"
+    },
+    "teams": {
+      "aumid": "MSTeams_8wekyb3d8bbwe!MSTeams",
+      "label": "Teams"
+    }
+  },
+  "app_aliases": {
+    "default browser": "browser",
+    "web browser": "browser",
+    "microsoft edge": "edge",
+    "microsoft word": "word",
+    "microsoft excel": "excel",
+    "microsoft teams": "teams",
+    "visual studio code": "vscode",
+    "file explorer": "explorer",
+    "system settings": "settings",
+    "apple music": "spotify"
+  },
+  "key_aliases": {
+    "ctl": "ctrl",
+    "cr": "return",
+    "bs": "backspace",
+    "spacebar": "space",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
+    "prior": "pageup",
+    "forwardslash": "/",
+    "leftbracket": "[",
+    "rightbracket": "]"
+  }
+}

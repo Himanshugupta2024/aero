@@ -16,9 +16,10 @@ from aero_core.act.keys import parse_combo
 
 from .app_index import AppIndex
 from .brain import AeroBrain
+from .hinglish import apply_jiwa_phrase_aliases
 from .memory import MemoryStore
 from .models import Intent
-from .screen_find import get_screen_context
+from .screen_find import get_foreground_title, get_screen_context
 
 _POLITE_PREFIX = re.compile(
     r"^(?:please\s+|(?:hey|hi|hello)\s+aero[,\s]+|aero[,\s]+(?!band\s+(?:karo?|kar\s+do)\b|exit\b|quit\b|close\b|stop\b)|jarvis[,\s]+|"
@@ -210,6 +211,32 @@ _HINDI_WORD_MAP: dict[str, str] = {
     "मदद": "help",
     "नहीं": "nahi",
     "हाँ": "haan",
+    "ब्राउज़र": "browser",
+    "ब्राउजर": "browser",
+    "फ़ाइल": "file",
+    "फोल्डर": "folder",
+    "विंडो": "window",
+    "ऐप": "app",
+    "लिंक": "link",
+    "ईमेल": "email",
+    "टास्क": "task",
+    "माउस": "mouse",
+    "कीबोर्ड": "keyboard",
+    "अपलोड": "upload",
+    "चैनल": "channel",
+    "ऑप्शन": "option",
+    "बॉक्स": "box",
+    "एरर": "error",
+    "इंटरनेट": "internet",
+    "वेबसाइट": "website",
+    "अकाउंट": "account",
+    "डेस्कटॉप": "desktop",
+    "राइट": "right",
+    "लेफ्ट": "left",
+    "डबल": "double",
+    "मिनिमाइज़": "minimize",
+    "मिनिमाइज": "minimize",
+    "स्क्रोल": "scroll",
 }
 
 _STRONG_HINGLISH_RE = re.compile(
@@ -590,6 +617,72 @@ _CONFIRM_NO_RE = re.compile(
     r"नहीं|ना|मत\s+भेजो|रहने\s+दो|रुक\s+जाओ|कैंसल)$",
     re.I,
 )
+_FOLLOWUP_NO_RE = re.compile(
+    r"^(?:no(?:\s+(?:thanks|thank\s+you|that'?s\s+all))?|nope|nah|nothing(?:\s+else)?|"
+    r"that'?s\s+(?:all|it)|that\s+is\s+(?:all|it)|all\s+good|i'?m\s+(?:good|done)|done|"
+    r"no\s+more(?:\s+tasks?)?|not\s+now|maybe\s+later|"
+    r"nahi|nahin|na|naa|bas(?:\s+itna(?:\s+hi)?)?|kuch\s+nahi|aur\s+kuch\s+nahi|koi\s+kaam\s+nahi|"
+    r"theek\s+hai\s+bas|thik\s+hai\s+bas|shukriya\s+bas|rehne\s+do|chhod\s+do|"
+    r"नहीं|ना|बस(?:\s+इतना(?:\s+ही)?)?|कुछ\s+नहीं|और\s+कुछ\s+नहीं|कोई\s+काम\s+नहीं|ठीक\s+है\s+बस|धन्यवाद\s+बस)$",
+    re.I,
+)
+_FOLLOWUP_ACTIONS = frozenset(
+    {
+        "open_folder",
+        "open_app",
+        "open_url",
+        "mcp_call",
+        "goal_task",
+        "find_file",
+        "screen_qa",
+        "clipboard_ai",
+        "file_ops",
+        "confirmed_send",
+        "briefing",
+        "playbook",
+    }
+)
+
+
+def is_followup_decline(text: str) -> bool:
+    """Return True when the user answers a follow-up prompt with a pure 'no / nothing else / bas'."""
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:-")
+    return bool(raw and _FOLLOWUP_NO_RE.match(raw))
+
+
+def build_followup_prompt(
+    action_taken: str,
+    reply_lang: str = "en",
+    *,
+    ok: bool = True,
+) -> str | None:
+    """Return a concise context-aware follow-up question after meaningful tasks, or None to stay quiet."""
+    if not ok or action_taken not in _FOLLOWUP_ACTIONS:
+        return None
+    lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+    if action_taken == "open_folder":
+        return {
+            "hi": "क्या इसमें से कोई फ़ाइल चलानी है या आगे कोई और काम है?",
+            "hinglish": "Kya isme se koi file chalani hai ya aage koi aur kaam hai?",
+            "en": "Want to open a file inside or do anything else next?",
+        }[lang]
+    if action_taken == "mcp_call":
+        return {
+            "hi": "क्या इस पर और जानकारी चाहिए या कोई और काम है?",
+            "hinglish": "Is par aur jaankari chahiye ya koi aur kaam hai?",
+            "en": "Need more details on this or anything else next?",
+        }[lang]
+    if action_taken in {"screen_qa", "clipboard_ai", "find_file", "briefing"}:
+        return {
+            "hi": "क्या आगे कुछ और करना है?",
+            "hinglish": "Aage kuch aur karna hai?",
+            "en": "Anything else you'd like me to do?",
+        }[lang]
+    return {
+        "hi": "आगे कोई और काम है?",
+        "hinglish": "Aage koi aur kaam hai?",
+        "en": "Anything else I should do next?",
+    }[lang]
 
 
 def match_send_confirmation(text: str) -> str | None:
@@ -613,6 +706,7 @@ def normalize_spoken(text: str) -> str:
     s = s.strip(" .,!?;:")
     s = _POLITE_PREFIX.sub("", s).strip()
     s = _TRAILING_PLEASE.sub("", s).strip(" .,!?;:")
+    s = apply_jiwa_phrase_aliases(s)
     return s
 
 
@@ -1124,6 +1218,140 @@ def _split_youtube_action_clauses(parts: list[str]) -> list[str]:
     return out
 
 
+_NUM_WORD_MAP: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+    "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+}
+
+
+def _parse_badge_number(raw: str) -> int | None:
+    s = " ".join((raw or "").lower().replace("-", " ").split())
+    if s.isdigit():
+        n = int(s)
+        return n if 1 <= n <= 48 else None
+    if s in _NUM_WORD_MAP:
+        return _NUM_WORD_MAP[s]
+    parts = s.split()
+    if len(parts) == 2 and parts[0] in {"twenty", "thirty", "forty"} and parts[1] in _NUM_WORD_MAP:
+        n = _NUM_WORD_MAP[parts[0]] + _NUM_WORD_MAP[parts[1]]
+        return n if 1 <= n <= 48 else None
+    return None
+
+
+def _match_ui_numbers(text: str) -> Intent | None:
+    """Match 'show numbers' / 'numbers dikhao' / 'hide numbers' / 'click 3' / '3 pe click karo'."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not s:
+        return None
+    low = s.lower()
+    if re.match(r"^(?:show\s+(?:the\s+)?numbers|numbers?\s+dikhao|number\s+dikha\s+do|नंबर\s+दिखाओ|नम्बर्स?\s+दिखाओ)$", low):
+        return Intent("ui_numbers", target="show", raw_text=s)
+    if re.match(r"^(?:hide\s+(?:the\s+)?numbers|clear\s+numbers|numbers?\s+hatao|number\s+hata\s+do|नंबर\s+हटाओ)$", low):
+        return Intent("ui_numbers", target="hide", raw_text=s)
+    m_c = re.match(r"^click\s+(?:number\s+|badge\s+)?(\d{1,2}|[a-z]+(?:[\s-][a-z]+)?)$", low)
+    if m_c:
+        num = _parse_badge_number(m_c.group(1))
+        if num is not None:
+            return Intent("ui_numbers", target="click", args={"num": num}, raw_text=s)
+    m_hi = re.match(r"^(\d{1,2})\s+(?:pe|par|number\s+pe|number\s+par)\s+click(?:\s+karo|\s+kar\s+do)?$", low)
+    if m_hi:
+        num = _parse_badge_number(m_hi.group(1))
+        if num is not None:
+            return Intent("ui_numbers", target="click", args={"num": num}, raw_text=s)
+    return None
+
+
+def _match_office_ops(text: str) -> Intent | None:
+    """Match Office & PDF creation/read/merge commands."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not s:
+        return None
+    low = s.lower()
+
+    m_pptx = re.match(
+        r"^(?:create|make|build|generate)\s+(?:a\s+)?(?:ppt|pptx|powerpoint|presentation|slides?|deck)(?:\s+(?:on|about|for|titled|called)\s+(.+))?$",
+        s,
+        re.I,
+    ) or re.match(r"^(.+?)\s+(?:ka|ki|par|pe)\s+(?:ppt|presentation|slides?)\s+(?:banao|bana\s+do)$", s, re.I)
+    if m_pptx:
+        topic = (m_pptx.group(1) or "Presentation").strip(" '\"`")
+        return Intent("office_ops", target="pptx", args={"title": topic}, raw_text=s)
+
+    m_docx = re.match(
+        r"^(?:create|make|write|generate)\s+(?:a\s+)?(?:word\s+doc(?:ument)?|docx?|document)(?:\s+(?:on|about|for|titled|called)\s+(.+))?$",
+        s,
+        re.I,
+    )
+    if m_docx:
+        topic = (m_docx.group(1) or "Document").strip(" '\"`")
+        return Intent("office_ops", target="docx", args={"title": topic}, raw_text=s)
+
+    m_xlsx = re.match(
+        r"^(?:create|make|build|generate)\s+(?:an?\s+)?(?:excel(?:\s+(?:sheet|file|workbook|tracker))?|xlsx|spreadsheet)(?:\s+(?:on|about|for|titled|called)\s+(.+))?$",
+        s,
+        re.I,
+    )
+    if m_xlsx:
+        topic = (m_xlsx.group(1) or "Tracker").strip(" '\"`")
+        return Intent("office_ops", target="xlsx", args={"title": topic}, raw_text=s)
+
+    m_pr = re.match(r"^(?:read|summarize|extract)\s+(?:the\s+)?pdf\s+(.+)$", s, re.I)
+    if m_pr:
+        p = m_pr.group(1).strip(" '\"`")
+        if p:
+            return Intent("office_ops", target="pdf_read", args={"path": p}, raw_text=s)
+
+    m_pm = re.match(r"^merge\s+pdfs?\s+(.+?)\s+(?:and|with|,)\s+(.+)$", low)
+    if m_pm:
+        a = m_pm.group(1).strip(" '\"`")
+        b = m_pm.group(2).strip(" '\"`")
+        if a and b:
+            return Intent("office_ops", target="pdf_merge", args={"paths": [a, b]}, confirm=True, raw_text=s)
+    return None
+
+
+def _match_news(text: str) -> Intent | None:
+    """Match live news requests (English, Hinglish, Hindi/Whisper typos) -> built-in Google News RSS."""
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not raw:
+        return None
+    low = raw.lower()
+    lang = detect_reply_language(raw)
+
+    # Devanagari news variants including Whisper typos (निवज / नूज / न्यूज / न्यूज़ / समाचार / खबर)
+    if re.search(r"(?:न्यूज़|न्यूज|निवज|नूज|समाचार|खबर|खबरें|खबरे|ताजा\s+खबर|ताज़ा\s+खबर)", raw):
+        if not re.search(r"\b(?:open|chrome|youtube|website|app)\b", low):
+            topic = ""
+            m_t = re.search(r"(?:के\s+बारे\s+में|पर|की|का|के)\s+(.+?)\s+(?:न्यूज़|न्यूज|निवज|नूज|समाचार|खबर)", raw)
+            if m_t:
+                cand = m_t.group(1).strip()
+                if cand and cand not in {"आज", "ताजा", "ताज़ा", "अभी", "लेटेस्ट", "मुझे", "मेरेको"}:
+                    topic = cand
+            return Intent("news", target=topic, args={"lang": "hi", "limit": 5}, confirm=False, raw_text=raw)
+
+    # Strip leading polite Hindi/English filler before checking Latin news phrasing.
+    s = re.sub(r"^(?:(?:please|tell me|show me|give me|read|what(?:'s| is| are)|mujhe|mereko|zara|bhai)\s+)+", "", low).strip()
+    s = re.sub(r"\s+(?:batao|bata do|sunao|dikhao|padho|kya hai|kya chal raha hai|please)$", "", s).strip()
+
+    if re.match(
+        r"^(?:(?:the|today(?:'s)?|todays|aaj\s+k[iae]|latest|top|breaking|taja|taaza|current|india(?:'s)?)\s+)*(?:news|headlines|samachar|khabar|khabrein|nooj|newz)(?:\s+(?:today|aaj|now|in\s+hindi|hindi\s+mein|hindi\s+me))?$",
+        s,
+    ):
+        q_lang = "hi" if re.search(r"\b(?:in\s+hindi|hindi\s+mein|hindi\s+me)\b", low) else lang
+        return Intent("news", target="", args={"lang": q_lang, "limit": 5}, confirm=False, raw_text=raw)
+
+    m_topic = re.match(
+        r"^(?:(?:the|today(?:'s)?|latest|top|breaking|taja|taaza)\s+)*(?:news|headlines|samachar|khabar)\s+(?:on|about|for|of|regarding|par)\s+(.+)$",
+        s,
+    ) or re.match(r"^([a-z0-9][a-z0-9 '&.\-]{1,40})\s+(?:news|headlines|samachar)$", s)
+    if m_topic:
+        topic = m_topic.group(1).strip()
+        if topic and topic not in {"today", "aaj", "latest", "top", "breaking", "my", "the", "india", "hindi"}:
+            return Intent("news", target=topic, args={"lang": lang, "limit": 5}, confirm=False, raw_text=raw)
+    return None
+
+
 def _match_file_ops(text: str) -> Intent | None:
     """Match safe local file/folder organization commands (sort, mkdir, move, copy, rename, trash, undo)."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
@@ -1384,6 +1612,10 @@ class IntentRouter:
             for idx, part in enumerate(parts):
                 sub = self._route_single(part)
                 if not sub or any(i.kind == "vision_task" for i in sub):
+                    if len(parts) == 2:
+                        folder_chain = self._resolve_folder_chain(parts[0], parts[1], raw_text=cleaned)
+                        if folder_chain:
+                            return folder_chain
                     if sub_lists:
                         tail = ", ".join(parts[idx:])
                         if _ORDINAL_CLICK_GOAL_RE.search(tail) or re.search(r"\b(?:click|scroll)\b", tail, re.I):
@@ -1395,6 +1627,17 @@ class IntentRouter:
                 first, second = sub_lists[0][0], sub_lists[1][0]
                 if first.kind == "open_app" and "vlc" in first.target.lower() and second.kind == "play_media":
                     return [second]
+                if first.kind == "open_folder" and second.kind == "open_folder":
+                    try:
+                        p1, p2 = Path(first.target).resolve(), Path(second.target).resolve()
+                        if p2 == p1 or p2.is_relative_to(p1):
+                            return [second]
+                    except OSError:
+                        pass
+                    if re.match(r"^(?:go\s+to|navigate\s+to)\b", parts[0], re.I):
+                        folder_chain = self._resolve_folder_chain(parts[0], parts[1], raw_text=cleaned)
+                        if folder_chain:
+                            return folder_chain
                 if first.kind == "open_folder" and second.kind == "play_media":
                     folder_media = self.app_index.resolve_media(parts[1].removeprefix("play ").strip(), folder=first.target)
                     if folder_media:
@@ -1415,6 +1658,70 @@ class IntentRouter:
             return intents
 
         return self._route_single(cleaned)
+
+    def _explorer_base_dirs(self) -> list[str]:
+        try:
+            title = get_foreground_title()
+        except Exception:
+            return []
+        hit = self.app_index.explorer_dir_from_title(title)
+        return [hit] if hit else []
+
+    def _strip_folder_nav_clause(self, clause: str) -> str:
+        s = (clause or "").strip(" ,.!?;:")
+        s = re.sub(
+            r"^(?:go\s+to|open(?:\s+up)?|launch|enter|navigate\s+to|switch\s+to|kholo|khol(?:\s+do)?|jao)\s+",
+            "",
+            s,
+            flags=re.I,
+        ).strip()
+        s = re.sub(
+            r"\s+(?:kholo|khol(?:\s+do)?|open(?:\s+karo?)?|me|mein\s+jao|jao|par\s+jao)$",
+            "",
+            s,
+            flags=re.I,
+        ).strip()
+        s = re.sub(r"\s+folders?$", "", s, flags=re.I).strip()
+        return s
+
+    def _resolve_folder_chain(self, part_a: str, part_b: str, *, raw_text: str) -> list[Intent]:
+        """Resolve 2-part folder navigation like 'Go to demon school, open Seizan 3 folder'."""
+        joined_low = f"{part_a} {part_b}".lower()
+        if not (
+            re.search(r"\bfolders?\b", joined_low)
+            or re.match(r"^(?:go\s+to|open|enter|navigate\s+to)\b", part_a.strip(), re.I)
+        ):
+            return []
+        # Never hijack obvious multi-app or browser/UI commands.
+        if re.search(r"\b(?:chrome|brave|edge|firefox|notepad|whatsapp|youtube|profile|click|scroll|type|message|play)\b", joined_low):
+            return []
+        clean_a = self._strip_folder_nav_clause(part_a)
+        clean_b = self._strip_folder_nav_clause(part_b)
+        if not clean_a or not clean_b:
+            return []
+        base_dirs = self._explorer_base_dirs()
+
+        # Case 1: parent directory exists and child is a real subfolder inside it.
+        dir_a = self.app_index.resolve_folder(clean_a, search_subdirs=True, base_dirs=base_dirs)
+        if dir_a:
+            child = self.app_index.resolve_folder(
+                clean_b,
+                search_subdirs=True,
+                base_dirs=[dir_a],
+                include_default_roots=False,
+            )
+            if child:
+                try:
+                    if Path(child).resolve().is_relative_to(Path(dir_a).resolve()):
+                        return [Intent("open_folder", target=child, raw_text=raw_text)]
+                except OSError:
+                    pass
+
+        # Case 2: combined phrase names one folder (e.g. 'Welcome to Demon School ... S03').
+        combined = self.app_index.resolve_folder(f"{clean_a} {clean_b}", search_subdirs=True, base_dirs=base_dirs)
+        if combined:
+            return [Intent("open_folder", target=combined, raw_text=raw_text)]
+        return []
 
     def _is_browser_open(self, intent: Intent) -> str | None:
         if intent.kind != "open_app":
@@ -1561,6 +1868,15 @@ class IntentRouter:
         mem_it = _match_memory_intent(text, self.memory)
         if mem_it is not None:
             return [mem_it]
+        office_it = _match_office_ops(text)
+        if office_it is not None:
+            return [office_it]
+        ui_num_it = _match_ui_numbers(text)
+        if ui_num_it is not None:
+            return [ui_num_it]
+        news_it = _match_news(text)
+        if news_it is not None:
+            return [news_it]
         file_it = _match_file_ops(text)
         if file_it is not None:
             return [file_it]
@@ -1626,7 +1942,8 @@ class IntentRouter:
             if compact_tool_prompt(max_chars=1000):
                 mcp_line = (
                     " Use mcp_call ONLY for listed cached MCP tools with "
-                    'params={"server":"<server>","tool":"<tool>","args":{...}}.'
+                    'params={"server":"<server>","tool":"<tool>","args":{...}}. '
+                    "When calling mcp_call, emit ONLY the mcp_call step(s) — NEVER emit a guessed 'answer' step before the tool runs."
                 )
         except Exception:
             mcp_line = ""
@@ -1647,6 +1964,7 @@ class IntentRouter:
             "click_target with params={\"label\":\"<visible UI label>\"}; fill_field with params={\"field\":\"...\",\"text\":\"...\"}; "
             "send_message with params={\"to\":\"<person or phone>\",\"text\":\"<message body>\"} (NEVER output placeholder 'contact'). "
             "For Chrome profiles, use open_app with params={\"app\":\"chrome\",\"profile\":\"Himanshu\"}. "
+            "For navigating to a folder or season subfolder (e.g. 'go to demon school, open season 3 folder'), emit ONE open_folder step with the combined name (params={\"folder\":\"demon school season 3\"}). "
             "For multi-step Hinglish ('chrome open karke himanshu profile kholkar youtube par pehle video par click karo'), emit ordered steps."
             f"{mcp_line} "
             f"{lang_rule} (NEVER output placeholder words like 'concise' or 'reply'.) "
@@ -1687,9 +2005,27 @@ class IntentRouter:
     def _resolve_llm_pick(self, picked: dict, *, raw_text: str) -> list[Intent]:
         steps = picked.get("steps")
         if isinstance(steps, list) and steps:
+            if (
+                len(steps) == 2
+                and all(isinstance(s, dict) and str(s.get("tool") or "").strip().lower() == "open_folder" for s in steps)
+            ):
+                arg_a = str(steps[0].get("arg") or "").strip()
+                arg_b = str(steps[1].get("arg") or "").strip()
+                if arg_a and arg_b:
+                    chained = self._resolve_folder_chain(f"open {arg_a}", f"open {arg_b} folder", raw_text=raw_text)
+                    if chained:
+                        return chained
             out_lists: list[list[Intent]] = []
+            # Never allow a guessed LLM answer anywhere in a plan that calls an external MCP tool.
+            has_mcp = any(
+                isinstance(s, dict) and str(s.get("tool") or "").strip().lower() == "mcp_call"
+                for s in steps[:10]
+            )
             for item in steps[:10]:
                 if not isinstance(item, dict):
+                    continue
+                t_name = str(item.get("tool") or "").strip().lower()
+                if has_mcp and t_name == "answer":
                     continue
                 sub = self._resolve_single_llm_pick(item, raw_text=raw_text)
                 if not sub:
@@ -1722,7 +2058,7 @@ class IntentRouter:
         if tool == "focus_app" and arg:
             return self._route_single(f"switch to {arg}")
         if tool == "open_folder" and arg:
-            folder = self.app_index.resolve_folder(arg)
+            folder = self.app_index.resolve_folder(arg, search_subdirs=True, base_dirs=self._explorer_base_dirs())
             return [Intent("open_folder", target=folder, raw_text=raw_text)] if folder else []
         if tool == "play_media" and arg:
             return self._route_single(f"play {arg}")
@@ -1849,7 +2185,7 @@ class IntentRouter:
     def _route_single(self, text: str) -> list[Intent]:
         low = text.lower().strip()
 
-        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_file_ops, _match_find_file):
+        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_office_ops, _match_ui_numbers, _match_news, _match_file_ops, _match_find_file):
             hit = matcher(text)
             if hit is not None:
                 return [hit]
@@ -2294,10 +2630,17 @@ class IntentRouter:
         )
         if m_hi:
             hi_target = m_hi.group(1).strip()
-            hi_folder_q = re.sub(r"\s+folder$", "", hi_target, flags=re.I).strip()
-            folder = self.app_index.resolve_folder(hi_folder_q)
+            explicit_folder = bool(re.search(r"\bfolders?$", hi_target, re.I))
+            hi_folder_q = re.sub(r"\s+folders?$", "", hi_target, flags=re.I).strip()
+            folder = self.app_index.resolve_folder(
+                hi_folder_q,
+                search_subdirs=explicit_folder,
+                base_dirs=self._explorer_base_dirs() if explicit_folder else None,
+            )
             if folder:
                 return [Intent("open_folder", target=folder, raw_text=text)]
+            if explicit_folder:
+                return []
             url = self.app_index.resolve_url(hi_target)
             if url:
                 return [Intent("open_url", target=url, args={"label": hi_target}, raw_text=text)]
@@ -2378,7 +2721,7 @@ class IntentRouter:
             url = f"https://www.google.com/search?q={quote_plus(query)}"
             return [Intent("open_url", target=url, args={"label": f"Google: {query}"}, raw_text=text)]
 
-        # "go to <site|app>"
+        # "go to <site|app|folder>"
         m = re.match(r"^go\s+to\s+(.+)$", text, re.I)
         if m:
             gt = m.group(1).strip()
@@ -2390,6 +2733,9 @@ class IntentRouter:
                 procs = self.app_index.resolve_process_names(app)
                 if procs:
                     return [Intent("focus_app", target=app.name, args={"process_names": procs}, raw_text=text)]
+            folder = self.app_index.resolve_folder(gt, search_subdirs=True, base_dirs=self._explorer_base_dirs())
+            if folder:
+                return [Intent("open_folder", target=folder, raw_text=text)]
 
         # Open Folder / URL / App (English & Hinglish prefix variations)
         target_name = None
@@ -2398,9 +2744,16 @@ class IntentRouter:
             target_name = m.group(1).strip()
 
         if target_name:
-            folder = self.app_index.resolve_folder(target_name)
+            explicit_folder = bool(re.search(r"\bfolders?$", target_name, re.I))
+            folder = self.app_index.resolve_folder(
+                target_name,
+                search_subdirs=explicit_folder,
+                base_dirs=self._explorer_base_dirs() if explicit_folder else None,
+            )
             if folder:
                 return [Intent("open_folder", target=folder, raw_text=text)]
+            if explicit_folder:
+                return []
             url = self.app_index.resolve_url(target_name)
             if url:
                 return [Intent("open_url", target=url, args={"label": target_name}, raw_text=text)]
@@ -2426,6 +2779,13 @@ class IntentRouter:
                             raw_text=text,
                         )
                     ]
+                sub_folder = self.app_index.resolve_folder(
+                    target_name,
+                    search_subdirs=True,
+                    base_dirs=self._explorer_base_dirs(),
+                )
+                if sub_folder:
+                    return [Intent("open_folder", target=sub_folder, raw_text=text)]
 
         # Explicit visual/screen commands take priority over bare <=3-word fuzzy app matching.
         if low in {"vision", "screen", "vision task"}:
@@ -2437,6 +2797,21 @@ class IntentRouter:
         first_word = low.split()[0] if low.split() else ""
         if first_word in {"close", "quit", "exit", "egjut", "egjit", "egzit", "ekjit", "kill", "stop", "delete", "remove", "uninstall", "disable", "block"} or re.match(r"^ek\s*j[iu]t\b", low):
             return []
+
+        # Bare "<name> folder" shortcut (e.g. "Video folder.", "Demon School Season 3 folder")
+        m_bare_folder = re.match(
+            r"^(?!create\b|new\b|make\b|delete\b|trash\b|rename\b|move\b|copy\b|close\b|sort\b|organize\b|organise\b)(.+?)\s+folders?$",
+            text,
+            re.I,
+        )
+        if m_bare_folder and len(text.split()) <= 6:
+            bf_hit = self.app_index.resolve_folder(
+                m_bare_folder.group(1).strip(),
+                search_subdirs=True,
+                base_dirs=self._explorer_base_dirs(),
+            )
+            if bf_hit:
+                return [Intent("open_folder", target=bf_hit, raw_text=text)]
 
         # Even bare single app/site name ("notepad", "nodepad", "chrome", "youtube")
         if len(text.split()) <= 3:

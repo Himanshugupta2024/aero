@@ -818,6 +818,53 @@ def get_screen_context(*, max_labels: int = 14, timeout_s: float = 1.2) -> tuple
     return fg_title, labels
 
 
+def list_numbered_uia_targets(*, max_items: int = 48, timeout_s: float = 1.5) -> tuple[int, list[dict[str, Any]]]:
+    """Enumerate visible interactive UIA controls on the foreground window with numbered IDs (1..max_items)."""
+    cap = max(1, min(48, int(max_items or 48)))
+    try:
+        fg = int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        fg = 0
+    if not fg:
+        return 0, []
+    lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
+    interactive = _INVOKE_TYPES | _VALUE_TYPES
+    raw_items: list[dict[str, Any]] = []
+    seen_pts: list[tuple[int, int]] = []
+    for line in lines:
+        parts = line.split("|", 7)
+        if len(parts) != 8:
+            continue
+        try:
+            cx, cy, w, h = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
+        except ValueError:
+            continue
+        if w <= 4 or h <= 4:
+            continue
+        ct = parts[6].strip()
+        if ct not in interactive:
+            continue
+        if any(abs(cx - px) < 18 and abs(cy - py) < 18 for px, py in seen_pts):
+            continue
+        seen_pts.append((cx, cy))
+        name = _WS_RE.sub(" ", parts[7]).strip()[:60]
+        raw_items.append(
+            {
+                "x": cx,
+                "y": cy,
+                "left": cx - (w // 2),
+                "top": cy - (h // 2),
+                "w": w,
+                "h": h,
+                "type": ct,
+                "name": name,
+            }
+        )
+    raw_items.sort(key=lambda d: (d["top"] // 16, d["left"]))
+    numbered = [{**item, "num": idx} for idx, item in enumerate(raw_items[:cap], start=1)]
+    return fg, numbered
+
+
 def capture_screen_png(*, max_width: int = 1024) -> bytes | None:
     """Capture downscaled PNG bytes of the primary screen for optional multimodal vision QA."""
     import io

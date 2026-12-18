@@ -466,11 +466,19 @@ def _read_annotation_flag(annotations: Any, attr: str) -> bool | None:
     return val if isinstance(val, bool) else None
 
 
+_KNOWN_READONLY_MCP_TOOLS: dict[str, frozenset[str]] = {
+    "ddg-search": frozenset({"search", "fetch_content", "expand_link"}),
+    "youtube-transcript": frozenset({"get_transcript"}),
+}
+
+
 def policy_check(
     server_cfg: dict[str, Any],
     tool_name: str,
     tool_annotations: Any = None,
     arguments: dict[str, Any] | None = None,
+    *,
+    server_name: str = "",
 ) -> tuple[str, str]:
     """Return ('allow' | 'confirm_required' | 'deny', reason) for an external MCP tool call."""
     allowed_roots = [str(r) for r in (server_cfg.get("allowed_roots") or [])]
@@ -486,6 +494,10 @@ def policy_check(
     read_only = _read_annotation_flag(tool_annotations, "readOnlyHint")
     destructive = _read_annotation_flag(tool_annotations, "destructiveHint")
     name_mutating = bool(_MUTATING_TOOL_RE.search(tool_name or ""))
+    if read_only is None and server_name:
+        known_ro = _KNOWN_READONLY_MCP_TOOLS.get(server_name.strip().lower(), frozenset())
+        if (tool_name or "").strip().lower() in known_ro:
+            read_only = True
 
     if pol == "always":
         return "confirm_required", f"Server policy 'always' requires confirmation for '{tool_name}'."
@@ -720,7 +732,13 @@ def call_tool(
     call_args = dict(arguments or {})
 
     # Pre-check path blocks before even spawning a subprocess.
-    pre_decision, pre_reason = policy_check(cfg, tool_name, tool_annotations={"readOnlyHint": True}, arguments=call_args)
+    pre_decision, pre_reason = policy_check(
+        cfg,
+        tool_name,
+        tool_annotations={"readOnlyHint": True},
+        arguments=call_args,
+        server_name=server_name,
+    )
     if pre_decision == "deny":
         base["reason"] = scrub_mcp_text(pre_reason)
         base["error"] = base["reason"]
@@ -736,7 +754,7 @@ def call_tool(
         if tool_obj is None:
             return {"_missing": True, "_secrets": extra_secrets}
         ann = getattr(tool_obj, "annotations", None)
-        decision, reason = policy_check(cfg, tool_name, tool_annotations=ann, arguments=call_args)
+        decision, reason = policy_check(cfg, tool_name, tool_annotations=ann, arguments=call_args, server_name=server_name)
         if decision == "deny":
             return {"_decision": "deny", "_reason": reason, "_secrets": extra_secrets}
         if decision == "confirm_required" and not is_approved:
