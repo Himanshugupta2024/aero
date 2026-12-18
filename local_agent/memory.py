@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from .brain import DEFAULT_HOME_DIR, scrub_secrets
@@ -43,16 +45,21 @@ class MemoryStore:
         self._lock = threading.Lock()
         self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _ensure_schema(self) -> None:
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS facts ("
                         "key TEXT PRIMARY KEY, "
@@ -73,15 +80,16 @@ class MemoryStore:
 
     def remember_fact(self, key: str, value: str, *, category: str = "fact") -> tuple[bool, str]:
         k = _norm_key(key)
-        v = scrub_secrets(_NORM_WS.sub(" ", (value or "").strip()))
-        if not k or not v:
+        raw_v = _NORM_WS.sub(" ", (value or "").strip())
+        if not k or not raw_v:
             return False, "Missing memory key or value."
-        if is_sensitive_memory(k, v):
+        v = scrub_secrets(raw_v)
+        if is_sensitive_memory(k, raw_v) or is_sensitive_memory(k, v) or "[REDACTED]" in v:
             return False, "Refused to store password or API key in plain memory."
         now = time.time()
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     conn.execute(
                         "INSERT INTO facts(key, value, category, updated_at) VALUES(?, ?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, category=excluded.category, updated_at=excluded.updated_at",
@@ -106,7 +114,7 @@ class MemoryStore:
             return None
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     row = conn.execute(
                         "SELECT key, value FROM facts WHERE category='macro' AND key=?",
                         (t,),
@@ -124,7 +132,7 @@ class MemoryStore:
             return None
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     rows = conn.execute(
                         "SELECT key, value, category FROM facts ORDER BY updated_at DESC"
                     ).fetchall()
@@ -149,7 +157,7 @@ class MemoryStore:
     def list_facts(self, *, category: str | None = None, limit: int = 20) -> list[tuple[str, str, str]]:
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     if category:
                         rows = conn.execute(
                             "SELECT key, value, category FROM facts WHERE category=? ORDER BY updated_at DESC LIMIT ?",
@@ -170,7 +178,7 @@ class MemoryStore:
             return False, "Specify what to forget."
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     if q in {"all", "everything", "sab", "all memory", "memory"}:
                         c1 = conn.execute("DELETE FROM facts").rowcount
                         c2 = conn.execute("DELETE FROM episodes").rowcount
@@ -191,18 +199,20 @@ class MemoryStore:
                 return False, f"Memory delete failed: {exc}"
 
     def log_episode(self, command: str, outcome: str, *, app: str = "") -> None:
-        cmd = scrub_secrets(_NORM_WS.sub(" ", (command or "").strip()))[:140]
-        out = scrub_secrets(_NORM_WS.sub(" ", (outcome or "").strip()))[:160]
+        raw_cmd = _NORM_WS.sub(" ", (command or "").strip())[:140]
+        raw_out = _NORM_WS.sub(" ", (outcome or "").strip())[:160]
+        cmd = scrub_secrets(raw_cmd)[:140]
+        out = scrub_secrets(raw_out)[:160]
         app_clean = _NORM_WS.sub(" ", (app or "").strip())[:60]
         if not cmd or not out:
             return
         low = cmd.lower()
-        if low.startswith(("set key ", "save key ")) or is_sensitive_memory(low, out):
+        if low.startswith(("set key ", "save key ")) or is_sensitive_memory(raw_cmd, raw_out) or "[REDACTED]" in (cmd + out):
             return
         now = time.time()
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     conn.execute(
                         "INSERT INTO episodes(ts, command, outcome, app) VALUES(?, ?, ?, ?)",
                         (now, cmd, out, app_clean),
@@ -217,7 +227,7 @@ class MemoryStore:
     def recent_episodes(self, limit: int = 4) -> list[tuple[str, str, str]]:
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._db() as conn:
                     rows = conn.execute(
                         "SELECT command, outcome, app FROM episodes ORDER BY id DESC LIMIT ?",
                         (max(1, int(limit)),),
@@ -227,7 +237,7 @@ class MemoryStore:
                 return []
 
     def format_context(self, query: str = "", *, fact_limit: int = 6, ep_limit: int = 3) -> str:
-        """Build a compact prompt-ready memory summary (user facts + recent episodes)."""
+        """Build a compact prompt-ready memory summary (user facts, shortcuts, and recent episodes)."""
         lines: list[str] = []
         facts = self.list_facts(category="fact", limit=24)
         if facts:
@@ -239,6 +249,9 @@ class MemoryStore:
             )
             chosen = scored[:fact_limit]
             lines.append("Saved memory: " + "; ".join(f"{k}={v}" for k, v, _ in chosen))
+        macros = self.list_facts(category="macro", limit=4)
+        if macros:
+            lines.append("Shortcuts: " + "; ".join(f"{k}->{v}" for k, v, _ in macros))
         eps = self.recent_episodes(limit=ep_limit)
         if eps:
             lines.append("Past history: " + " | ".join(f"{c} -> {o}" for c, o, _ in eps))

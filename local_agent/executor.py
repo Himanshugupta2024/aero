@@ -11,6 +11,7 @@ import time
 import webbrowser
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from freefall.act.events import OSEvent
@@ -18,12 +19,21 @@ from freefall.act.keys import parse_combo
 from freefall.act.windows import BUTTON_DOWN, BUTTON_UP, WindowsBackend
 from freefall.safety.killswitch import KillSwitch
 
-from .app_index import ContactStore
+from .app_index import AppIndex, ContactStore
 from .brain import AeroBrain, save_env_key
+from .memory import MemoryStore
 from .models import ExecutionResult, Intent
 from .overlay import OverlayUI
 from .scheduler import ScheduleManager
-from .screen_find import capture_screen_png, find_target_xy, read_screen_text, uia_act
+from .screen_find import (
+    capture_screen_png,
+    find_target_xy,
+    frame_mad,
+    get_screen_context,
+    mean_abs_diff,
+    read_screen_text,
+    uia_act,
+)
 
 _VK_VOLUME_MUTE = 0xAD
 _VK_VOLUME_DOWN = 0xAE
@@ -137,6 +147,80 @@ _EXT_ALIASES: dict[str, set[str]] = {
 }
 _TEMP_FILE_SUFFIXES = frozenset({".tmp", ".crdownload", ".part", ".partial", ".ini", ".lnk"})
 
+_GOAL_SAFE_HOTKEYS = frozenset({
+    "control+t",
+    "control+w",
+    "control+l",
+    "control+a",
+    "control+c",
+    "control+v",
+    "control+z",
+    "control+s",
+    "control+f",
+    "control+r",
+    "control+k",
+    "cmd+d",
+    "cmd+down",
+    "cmd+up",
+    "cmd+left",
+    "cmd+right",
+    "cmd+shift+s",
+    "control+shift+n",
+    "option+tab",
+    "f11",
+    "return",
+    "escape",
+    "space",
+    "tab",
+    "f",
+    "pagedown",
+    "pageup",
+    "home",
+    "end",
+    "up",
+    "down",
+    "left",
+    "right",
+})
+
+_GOAL_IRREVERSIBLE_RE = re.compile(
+    r"\b(send\s+(?:email|message|mail|whatsapp)|pay\s+now|place\s+order|checkout|confirm\s+purchase|"
+    r"delete\s+(?:account|file|forever)|permanent\s+delete|shutdown|restart\s+pc|format\s+drive)\b",
+    re.I,
+)
+
+
+def _goal_system_prompt(reply_lang: str = "en") -> str:
+    lang_note = (
+        " Write final done/ask_user/fail text in Hindi (Devanagari)."
+        if reply_lang == "hi"
+        else (" Write final done/ask_user/fail text in natural Hinglish." if reply_lang == "hinglish" else "")
+    )
+    return (
+        "You are Aero's closed-loop Windows UI autonomous agent. Each turn you observe the active window, "
+        "UIA elements, visible screen OCR text, and recent turn history, then choose ONE single next step toward Goal. "
+        "Output strict JSON ONLY with keys: "
+        '{"thought":"short reason","action":"<action>","target":"","text":"","profile":"","direction":"down","ms":900,"requires_confirmation":false}. '
+        "Allowed actions: "
+        "open_app (target=app name, optional profile=Chrome profile name); "
+        "open_url (target=full URL, optional profile=Chrome profile name); "
+        "click_target (target=exact visible button/link/tab/video title copied verbatim from UIA elements or OCR); "
+        "fill_field (target=visible input box label, text=string to type); "
+        "type_text (text=string to type into focused input); "
+        "hotkey (target=return|control+l|space|tab|pagedown|escape|f11|control+f|control+t|control+w|control+r|down|up); "
+        "scroll (direction=down|up|left|right); "
+        "wait_ms (ms=300..2500); "
+        "clipboard_ai (target=summarize|grammar|translate|reply, text=language); "
+        "screen_qa (text=question about current screen); "
+        "remember (target=short key, text=value to save to persistent memory); "
+        "done (text=concise 1-sentence verified outcome once goal is visibly complete); "
+        "ask_user (text=question when login/OTP/payment/send/delete approval is required); "
+        "fail (text=concise reason if impossible after alternatives). "
+        "Never repeat the exact same failed or no-op action twice; instead scroll, pick a different visible label, or use open_url. "
+        "Set requires_confirmation=true (or use ask_user) before any irreversible send, delete, purchase, or payment."
+        f"{lang_note}"
+    )
+
 
 class WindowsExecutor:
     """Executes structured Intents reliably on Windows using the Win32 backend."""
@@ -147,12 +231,15 @@ class WindowsExecutor:
         killswitch: KillSwitch | None = None,
         scheduler: ScheduleManager | None = None,
         brain: AeroBrain | None = None,
+        memory: MemoryStore | None = None,
     ) -> None:
         self.backend = WindowsBackend()
         self.overlay = overlay
         self.killswitch = killswitch or KillSwitch()
         self.scheduler = scheduler or ScheduleManager()
         self.brain = brain or AeroBrain()
+        self.memory = memory or MemoryStore()
+        self._app_index: AppIndex | None = None
         self.freefall_exe = os.path.join(sys.prefix, "Scripts", "freefall.exe")
 
     def _post_safe(self, event: OSEvent) -> str | None:
@@ -308,15 +395,7 @@ class WindowsExecutor:
             return self._fill_field(intent)
 
         if k == "scroll":
-            dy = int(intent.args.get("dy", -4))
-            cx, cy = _cursor_pos()
-            dir_lbl = "Scrolling up" if dy > 0 else "Scrolling down"
-            self._pointer(cx, cy, pulse=True, label=dir_lbl)
-            self._status(dir_lbl, "#38bdf8")
-            err = self._post_safe(OSEvent("scroll", cx, cy, dx=0, dy=dy))
-            if err:
-                return ExecutionResult(False, err, verified=True)
-            return ExecutionResult(True, f"Scrolled dy={dy}", verified=True, action_taken="scroll")
+            return self._scroll(intent)
 
         if k == "click":
             return self._click_here(intent.args.get("button", "left"), int(intent.args.get("count", 1)))
@@ -370,6 +449,12 @@ class WindowsExecutor:
 
         if k == "brain_config":
             return self._brain_config(intent)
+
+        if k == "memory":
+            return self._memory_op(intent, reply_lang=reply_lang)
+
+        if k == "goal_task":
+            return self._run_goal(intent, reply_lang=reply_lang)
 
         return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
 
@@ -604,6 +689,21 @@ class WindowsExecutor:
         self._status(f"Pressed {combo}", "#22c55e")
         return ExecutionResult(True, f"Pressed {combo}", verified=True, action_taken="hotkey")
 
+    def _scroll(self, intent: Intent) -> ExecutionResult:
+        if "dy" in intent.args:
+            dy = int(intent.args.get("dy", -4))
+        else:
+            amt = abs(int(intent.args.get("amount", 4)))
+            dy = amt if intent.target == "up" else -amt
+        cx, cy = _cursor_pos()
+        dir_lbl = "Scrolling up" if dy > 0 else "Scrolling down"
+        self._pointer(cx, cy, pulse=True, label=dir_lbl)
+        self._status(dir_lbl, "#38bdf8")
+        err = self._post_safe(OSEvent("scroll", cx, cy, dx=0, dy=dy))
+        if err:
+            return ExecutionResult(False, err, verified=True)
+        return ExecutionResult(True, f"Scrolled dy={dy}", verified=True, action_taken="scroll")
+
     def _click_at(self, cx: int, cy: int, button: str, count: int, *, detail: str = "") -> ExecutionResult:
         if button not in BUTTON_DOWN or button not in BUTTON_UP:
             return ExecutionResult(False, f"Unsupported mouse button: {button}", verified=True)
@@ -647,7 +747,7 @@ class WindowsExecutor:
         self._status("Done typing", "#22c55e")
         return ExecutionResult(True, f"Typed {len(text)} chars", verified=True, action_taken="type")
 
-    def _click_target(self, intent: Intent) -> ExecutionResult:
+    def _click_target(self, intent: Intent, *, allow_vision_fallback: bool = True) -> ExecutionResult:
         self._status(f"Finding: {intent.target[:28]}", "#38bdf8")
         self._pulse_here(f"Finding {intent.target[:16]}", pulse=False)
         button = str(intent.args.get("button", "left"))
@@ -669,6 +769,9 @@ class WindowsExecutor:
 
         hit = find_target_xy(intent.target)
         if hit is None:
+            if not allow_vision_fallback:
+                self._status(f"Not visible: {intent.target[:22]}", "#f59e0b")
+                return ExecutionResult(False, f"Target '{intent.target}' not visible on current screen", verified=True)
             return self._run_vision(intent.raw_text or f"click {intent.target}")
         tx, ty, source = hit
         self._status(f"Click {intent.target[:22]}", "#22c55e")
@@ -1033,7 +1136,7 @@ class WindowsExecutor:
             "--yes-live",
             "--no-confirm",
             "--max-turns",
-            "4",
+            "12",
             "--text",
             task,
         ]
@@ -1296,3 +1399,321 @@ class WindowsExecutor:
             self._status(f"Brain: {mode}", "#22c55e")
             return ExecutionResult(True, msg, verified=True, action_taken="brain_config")
         return ExecutionResult(False, f"Unknown brain config action: {act}", verified=True)
+
+    def _memory_op(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Read, store, list, or delete persistent user facts and voice shortcuts."""
+        act = intent.target
+        if act == "set":
+            key = str(intent.args.get("key") or "").strip()
+            val = str(intent.args.get("value") or "").strip()
+            ok, msg = self.memory.remember_fact(key, val)
+            self._status(f"Memory: {key[:24]}" if ok else "Memory refused", "#22c55e" if ok else "#ef4444")
+            return ExecutionResult(ok, msg, verified=True, action_taken="memory")
+
+        if act == "macro":
+            trig = str(intent.args.get("trigger") or "").strip()
+            acts = str(intent.args.get("actions") or "").strip()
+            ok, msg = self.memory.save_macro(trig, acts)
+            self._status(f"Shortcut: {trig[:20]}" if ok else "Shortcut failed", "#22c55e" if ok else "#ef4444")
+            return ExecutionResult(ok, msg, verified=True, action_taken="memory")
+
+        if act == "get":
+            q = str(intent.args.get("key") or "").strip()
+            hit = self.memory.recall_fact(q)
+            if hit is None:
+                if reply_lang == "hi":
+                    msg = f"मुझे '{q}' के बारे में कुछ याद नहीं है।"
+                elif reply_lang == "hinglish":
+                    msg = f"Mujhe '{q}' ke baare mein kuch yaad nahi hai."
+                else:
+                    msg = f"I don't have anything saved in memory for '{q}'."
+                self._status("Not in memory", "#f59e0b")
+                return ExecutionResult(False, msg, verified=True, action_taken="memory")
+            k, v, cat = hit
+            if cat == "macro":
+                msg = f"Shortcut '{k}' runs: {v}"
+            elif reply_lang == "hi":
+                msg = f"आपका {k} {v} है।"
+            elif reply_lang == "hinglish":
+                msg = f"Aapka {k} {v} hai."
+            else:
+                msg = f"Your {k} is {v}."
+            self._status(f"Recalled {k[:22]}", "#22c55e")
+            return ExecutionResult(True, msg, verified=True, action_taken="memory")
+
+        if act == "list":
+            facts = self.memory.list_facts(limit=15)
+            if not facts:
+                msg = "Memory is currently empty."
+            else:
+                parts = [f"{k} -> {v}" if cat == "macro" else f"{k}: {v}" for k, v, cat in facts[:8]]
+                extra = f" (+{len(facts) - 8} more)" if len(facts) > 8 else ""
+                msg = "Saved memory: " + "; ".join(parts) + extra
+            self._status("Listed memory", "#38bdf8")
+            return ExecutionResult(True, msg, verified=True, action_taken="memory")
+
+        if act == "forget":
+            target = str(intent.args.get("key") or "").strip()
+            ok, msg = self.memory.forget(target)
+            self._status(msg[:32], "#22c55e" if ok else "#f59e0b")
+            return ExecutionResult(ok, msg, verified=True, action_taken="memory")
+
+        return ExecutionResult(False, f"Unknown memory action: {act}", verified=True)
+
+    def _goal_resolve_app(self, app_name: str, profile_hint: str = "") -> Intent | None:
+        if self._app_index is None:
+            self._app_index = AppIndex()
+        entry = self._app_index.resolve_app(app_name)
+        args: dict[str, Any] = {}
+        target_label = app_name
+        if entry is not None:
+            target_label = entry.name or app_name
+            args = {
+                "launch_target": entry.launch_target,
+                "source": entry.source,
+                "process_names": self._app_index.resolve_process_names(entry),
+            }
+        else:
+            args = {"launch_target": app_name, "source": "goal"}
+        if profile_hint and ("chrome" in app_name.lower() or "chrome" in target_label.lower()):
+            prof = self._app_index.resolve_chrome_profile(profile_hint)
+            if prof is not None:
+                p_dir, p_name = prof
+                args["profile_dir"] = p_dir
+                args["profile_name"] = p_name
+                if entry is not None and entry.launch_target.lower().endswith(".exe"):
+                    args["browser_exe"] = entry.launch_target
+        if entry is None and " " in app_name.strip():
+            return None
+        return Intent("open_app", target=target_label, args=args, raw_text=f"open {app_name}")
+
+    def _goal_exec_step(
+        self,
+        step: dict[str, Any],
+        parent_intent: Intent,
+        *,
+        reply_lang: str = "en",
+    ) -> tuple[str, ExecutionResult]:
+        act = str(step.get("action") or "").strip().lower()
+        target = str(step.get("target") or "").strip()
+        text = str(step.get("text") or "").strip()
+        profile = str(step.get("profile") or "").strip()
+        if step.get("requires_confirmation") or (
+            act not in {"ask_user", "done", "fail"}
+            and _GOAL_IRREVERSIBLE_RE.search(f"{act} {target} {text}")
+        ):
+            return (
+                "ask_user",
+                ExecutionResult(
+                    False,
+                    f"Paused before risky step ({act}): {target or text}. Please review and do it manually.",
+                    verified=True,
+                    action_taken="goal_confirm",
+                ),
+            )
+
+        if act == "done":
+            return ("done", ExecutionResult(True, text or target or f"Completed: {parent_intent.target}", verified=True, action_taken="goal_done"))
+        if act == "ask_user":
+            return ("ask_user", ExecutionResult(False, text or target or "Need your input to continue.", verified=True, action_taken="goal_ask"))
+        if act == "fail":
+            return ("fail", ExecutionResult(False, text or target or "Could not complete goal.", verified=True, action_taken="goal_fail"))
+
+        if act == "open_app" and target:
+            app_intent = self._goal_resolve_app(target, profile_hint=profile)
+            if app_intent is None:
+                return ("step", ExecutionResult(False, f"Could not resolve app '{target}'", verified=True))
+            return ("step", self.run_one(app_intent, reply_lang=reply_lang))
+
+        if act == "open_url" and target:
+            url = target
+            if not re.match(r"^[a-z]+://", url, re.I):
+                if " " in url or "." not in url:
+                    return ("step", ExecutionResult(False, f"Invalid URL target '{url}'", verified=True))
+                url = f"https://{url}"
+            u_args: dict[str, Any] = {"label": url[:40]}
+            if profile:
+                if self._app_index is None:
+                    self._app_index = AppIndex()
+                prof = self._app_index.resolve_chrome_profile(profile)
+                if prof is not None:
+                    chrome_entry = self._app_index.resolve_app("chrome")
+                    u_args["profile_dir"], u_args["profile_name"] = prof
+                    u_args["browser"] = "Chrome"
+                    if chrome_entry is not None and chrome_entry.launch_target.lower().endswith(".exe"):
+                        u_args["browser_exe"] = chrome_entry.launch_target
+            return ("step", self.run_one(Intent("open_url", target=url, args=u_args, raw_text=url), reply_lang=reply_lang))
+
+        if act == "click_target" and target:
+            res = self._click_target(Intent("click_target", target=target, raw_text=target), allow_vision_fallback=False)
+            return ("step", res)
+
+        if act == "fill_field" and target:
+            return ("step", self._fill_field(Intent("fill_field", target=target, args={"text": text}, raw_text=target)))
+
+        if act == "type_text" and text:
+            return ("step", self.run_one(Intent("type_text", target=text, raw_text=text), reply_lang=reply_lang))
+
+        if act == "hotkey" and target:
+            combo = target.lower().replace(" ", "")
+            if combo not in _GOAL_SAFE_HOTKEYS:
+                return ("step", ExecutionResult(False, f"Hotkey '{target}' is not allowed in autonomous goal mode", verified=True))
+            return ("step", self.run_one(Intent("hotkey", target=combo, raw_text=combo), reply_lang=reply_lang))
+
+        if act == "scroll":
+            direction = str(step.get("direction") or target or "down").strip().lower()
+            if direction not in {"up", "down", "left", "right"}:
+                direction = "down"
+            dy_val = 5 if direction == "up" else (-5 if direction == "down" else 0)
+            return ("step", self.run_one(Intent("scroll", target=direction, args={"dy": dy_val, "amount": 5}, raw_text=f"scroll {direction}"), reply_lang=reply_lang))
+
+        if act == "wait_ms":
+            try:
+                ms = max(250, min(2500, int(step.get("ms") or 900)))
+            except (TypeError, ValueError):
+                ms = 900
+            return ("step", self.run_one(Intent("wait_ms", target=str(ms), args={"ms": ms}), reply_lang=reply_lang))
+
+        if act == "clipboard_ai":
+            sub = target.lower() if target.lower() in {"summarize", "grammar", "translate", "reply"} else "summarize"
+            return ("step", self.run_one(Intent("clipboard_ai", target=sub, args={"lang": text or "english", "paste": False}), reply_lang=reply_lang))
+
+        if act == "screen_qa":
+            return ("step", self.run_one(Intent("screen_qa", target="question", args={"prompt": text or target or parent_intent.target}), reply_lang=reply_lang))
+
+        if act == "remember" and target and text:
+            return ("step", self._memory_op(Intent("memory", target="set", args={"key": target, "value": text}), reply_lang=reply_lang))
+
+        return ("step", ExecutionResult(False, f"Unsupported or incomplete goal action: {act}", verified=True))
+
+    def _run_goal(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Closed-loop Observe -> Plan -> Safety Check -> Act -> Verify execution for long tasks."""
+        goal = (intent.target or intent.raw_text or "").strip()
+        if not goal:
+            return ExecutionResult(False, "Empty goal task", verified=True)
+        try:
+            max_turns = max(3, min(15, int(intent.args.get("max_turns") or 12)))
+        except (TypeError, ValueError):
+            max_turns = 12
+        context_hint = str(intent.args.get("context") or "").strip()[:240]
+        mem_ctx = self.memory.format_context(query=goal, fact_limit=5, ep_limit=2)
+
+        history: list[str] = []
+        last_sig = ""
+        prev_obs_sig = ""
+        repeat_count = 0
+        stuck_count = 0
+        actions_taken = 0
+
+        for turn in range(1, max_turns + 1):
+            if self.killswitch.stopped:
+                self._status("Goal stopped (Esc x2)", "#ef4444")
+                return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
+
+            self._status(f"Goal {turn}/{max_turns}: observing...", "#38bdf8")
+            fg_uia, ui_labels = get_screen_context(max_labels=14)
+            fg_ocr, ocr_text = read_screen_text(max_chars=2200)
+            fg = fg_uia or fg_ocr or "Desktop"
+            obs_sig = f"{fg}|{'/'.join(ui_labels[:6])}|{ocr_text[:140]}"
+            if prev_obs_sig and obs_sig != prev_obs_sig:
+                stuck_count = 0
+            prev_obs_sig = obs_sig
+            mad_before = frame_mad()
+            img_png = capture_screen_png(max_width=960) if ((not ui_labels and len(ocr_text) < 40) or stuck_count >= 1) else None
+
+            parts = [f"Goal: {goal}", f"Turn: {turn}/{max_turns}"]
+            if context_hint and turn == 1:
+                parts.append(f"Prior steps context: {context_hint}")
+            if mem_ctx:
+                parts.append(mem_ctx)
+            parts.append(f"Foreground window: {fg}")
+            parts.append("UIA elements: " + (", ".join(ui_labels) if ui_labels else "(none)"))
+            parts.append(f"Visible screen text:\n{ocr_text or '(no OCR text)'}")
+            if history:
+                parts.append("Recent turns:\n" + "\n".join(history[-5:]))
+            if repeat_count >= 1 or stuck_count >= 2:
+                parts.append(
+                    f"Stuck warning: previous action '{last_sig}' made little/no progress. "
+                    "Do NOT repeat it — try scrolling, picking a different visible UIA/OCR label, or using open_url."
+                )
+            prompt = "\n".join(parts)
+
+            self._status(f"Goal {turn}/{max_turns}: thinking...", "#a855f7")
+            parsed, provider_used = self.brain.ask_json(
+                prompt,
+                system=_goal_system_prompt(reply_lang),
+                image_png=img_png,
+                max_tokens=500,
+                timeout_s=16.0,
+            )
+            if not isinstance(parsed, dict) or not parsed.get("action"):
+                self._status("Goal planner unavailable", "#ef4444")
+                return ExecutionResult(
+                    False,
+                    f"Goal planner failed ({provider_used}). Make sure Groq, OpenRouter, Gemini, or Ollama is running.",
+                    verified=True,
+                )
+
+            act = str(parsed.get("action") or "").strip().lower()
+            sig = f"{act}:{parsed.get('target', '')}:{str(parsed.get('text', ''))[:32]}:{parsed.get('direction', '')}".lower()
+            if sig == last_sig:
+                repeat_count += 1
+                if repeat_count >= 3:
+                    self._status("Goal stuck (repeating)", "#f59e0b")
+                    return ExecutionResult(
+                        False,
+                        f"Stopped after repeating '{act}' {repeat_count} times without progress.",
+                        verified=True,
+                        action_taken="goal_stuck",
+                    )
+            else:
+                last_sig = sig
+                repeat_count = 0
+
+            if self.killswitch.stopped:
+                self._status("Goal stopped (Esc x2)", "#ef4444")
+                return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
+
+            self._status(f"Goal {turn}/{max_turns}: {act}...", "#38bdf8")
+            status_kind, step_res = self._goal_exec_step(parsed, intent, reply_lang=reply_lang)
+            if status_kind == "done":
+                self._pulse_here("Goal done", pulse=True)
+                self._status(step_res.message[:36], "#22c55e")
+                return step_res
+            if status_kind == "ask_user":
+                self._status("Needs confirmation", "#f59e0b")
+                return step_res
+            if status_kind == "fail":
+                self._status("Goal could not finish", "#ef4444")
+                return step_res
+
+            actions_taken += 1
+            if step_res.ok and act not in {"wait_ms", "remember"} and not self.killswitch.stopped:
+                time.sleep(0.35)
+            _, fg_after = _foreground_info()
+            mad_after = frame_mad()
+            diff_val = mean_abs_diff(mad_before, mad_after) if (mad_before is not None and mad_after is not None) else 0.0
+            screen_changed = (fg_after and fg_after != fg) or diff_val >= 1.5
+            if not step_res.ok or (
+                mad_before is not None
+                and mad_after is not None
+                and not screen_changed
+                and act in {"click_target", "hotkey", "scroll", "fill_field", "type_text"}
+            ):
+                stuck_count += 1
+            elif screen_changed:
+                stuck_count = max(0, stuck_count - 1)
+
+            outcome_tag = "ok" if step_res.ok else "fail"
+            history.append(
+                f"Turn {turn}: {act}({parsed.get('target') or parsed.get('text') or parsed.get('direction') or ''}) "
+                f"-> {outcome_tag}: {step_res.message[:90]} (changed={screen_changed})"
+            )
+
+        self._status("Goal turn limit reached", "#f59e0b")
+        return ExecutionResult(
+            False,
+            f"Reached max {max_turns} turns after {actions_taken} step(s) on '{goal}'. Last step: {history[-1] if history else 'none'}",
+            verified=True,
+            action_taken="goal_max_turns",
+        )

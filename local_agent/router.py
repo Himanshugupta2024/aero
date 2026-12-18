@@ -412,6 +412,9 @@ _PLACEHOLDER_CONTACTS = frozenset(
         "par",
         "pe",
         "app",
+        "to",
+        "for",
+        "across",
     }
 )
 
@@ -856,6 +859,13 @@ def _match_find_file(text: str) -> Intent | None:
         ext = m_kw.group(2).lower()
         return Intent("find_file", target=f"{kw}.{ext}", args={"folder": "all", "ext": ext, "keywords": kw}, raw_text=s)
     return None
+
+
+_ORDINAL_CLICK_GOAL_RE = re.compile(
+    r"\b(?:first|second|third|1st|2nd|3rd|pehla|pehle|pehli|dusra|dusri|teesra)\s+"
+    r"(?:trending|video|song|track|result|link|post|item|reel|short|mail|email)\b",
+    re.I,
+)
 
 
 def _match_memory_intent(text: str, memory: MemoryStore) -> Intent | None:
@@ -1417,8 +1427,8 @@ class IntentRouter:
             rf"^(?:whatsapp|message|msg|text|dm)\s+{_CONTACT_FILLER}({_NAME_CLS})\s*(?::|-|\bthat\b|\bsaying\b|\bko\b)\s+(.+)$",
             rf"^({_NAME_CLS})\s+ko\s+(?:message|whatsapp|msg)\s+(?:karo|kar\s+do|bhejo|bhej\s+do|likho|send\s+karo)(?:\s+(?:that|ki|:|-))?\s+(.+)$",
             rf"^({_NAME_CLS})\s+ko\s+(.+?)\s+(?:bhejo|bhej\s+do|message\s+karo|whatsapp\s+karo)$",
-            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+{_CONTACT_FILLER}({_SHORT_NAME_CLS})[,:\s]+(.+)$",
-            rf"^(?:whatsapp|message)\s+{_CONTACT_FILLER}({_SHORT_NAME_CLS})[,:\s]+(.+)$",
+            rf"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?message\s+(?:to|across|for)|message\s+(?:to|across)|whatsapp\s+to)\s+{_CONTACT_FILLER}({_SHORT_NAME_CLS})[.,:\s]+(.+)$",
+            rf"^(?:whatsapp|message)\s+{_CONTACT_FILLER}({_SHORT_NAME_CLS})[.,:\s]+(.+)$",
         ):
             m_msg = re.match(pat, text, re.I)
             if m_msg:
@@ -1735,7 +1745,7 @@ class IntentRouter:
             if m_ct_hi:
                 kind = (m_ct_hi.group(2) or "left").lower()
                 target = m_ct_hi.group(1).strip().strip("'\"")
-                if target:
+                if target and not _ORDINAL_CLICK_GOAL_RE.search(target):
                     return [
                         Intent(
                             "click_target",
@@ -1747,7 +1757,7 @@ class IntentRouter:
         if m_ct:
             kind = (m_ct.group(1) or "left").lower()
             target = m_ct.group(2).strip().strip("'\"")
-            if target and target.lower() not in {"here", "now"}:
+            if target and target.lower() not in {"here", "now"} and not _ORDINAL_CLICK_GOAL_RE.search(target):
                 return [
                     Intent(
                         "click_target",
@@ -1761,9 +1771,17 @@ class IntentRouter:
         m = re.match(r"^(?:type|write|likho)\s+(.+)$", text, re.I)
         if m:
             payload = m.group(1).strip()
-            if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {"'", '"'}:
-                payload = payload[1:-1]
-            return [Intent("type_text", target=payload, raw_text=text)]
+            quoted = len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {"'", '"'}
+            if not quoted and text.lower().startswith("write ") and re.match(
+                r"^(?:a|an|me\s+a|me\s+an)\s+(?:prompt|paragraph|essay|story|poem|code|script|email|letter|summary|caption)\b",
+                payload,
+                re.I,
+            ):
+                payload = ""
+            if payload:
+                if quoted:
+                    payload = payload[1:-1]
+                return [Intent("type_text", target=payload, raw_text=text)]
 
         m_hi_type = re.match(r"^(.+?)\s+(?:likho|likh\s+do|type\s+karo|type\s+kar\s+do)$", text, re.I)
         if m_hi_type:
