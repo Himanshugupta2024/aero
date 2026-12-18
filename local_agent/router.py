@@ -16,6 +16,7 @@ from freefall.act.keys import parse_combo
 
 from .app_index import AppIndex
 from .brain import AeroBrain
+from .memory import MemoryStore
 from .models import Intent
 from .screen_find import get_screen_context
 
@@ -546,6 +547,33 @@ def is_sleep_phrase(text: str) -> bool:
     return bool(s and _SLEEP_VOICE_RE.match(s))
 
 
+_CONFIRM_YES_RE = re.compile(
+    r"^(?:yes|yeah|yep|yup|ok|okay|sure|confirm|send(?:\s+it|\s+now)?|go\s+ahead|do\s+it|"
+    r"yes\s+send(?:\s+it)?|ok\s+send(?:\s+it)?|"
+    r"haan|ha|han|hanji|haanji|ji(?:\s+haan)?|bilkul|bhejo|bhej\s+do|kar\s+do|theek\s+hai|thik\s+hai|"
+    r"haan\s+bhej\s+do|हाँ(?:\s+भेज\s+दो)?|हां(?:\s+भेज\s+दो)?|जी(?:\s+हाँ)?|बिल्कुल|भेजो|भेज\s+दो|कर\s+दो|ठीक\s+है)$",
+    re.I,
+)
+_CONFIRM_NO_RE = re.compile(
+    r"^(?:no|nope|nah|cancel(?:\s+it)?|stop|abort|don'?t|do\s+not(?:\s+send)?|never\s*mind|skip|"
+    r"nahi|na|naa|mat\s+bhejo|mat\s+karo|rehne\s+do|rehna\s+do|cancel\s+karo|band\s+karo|"
+    r"नहीं|ना|मत\s+भेजो|रहने\s+दो|रुक\s+जाओ|कैंसल)$",
+    re.I,
+)
+
+
+def match_send_confirmation(text: str) -> str | None:
+    """Classify a pending-send confirmation reply as 'yes', 'no', or None (unrelated)."""
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:-")
+    if not raw:
+        return None
+    if _CONFIRM_NO_RE.match(raw):
+        return "no"
+    if _CONFIRM_YES_RE.match(raw):
+        return "yes"
+    return None
+
+
 def normalize_spoken(text: str) -> str:
     s = hindi_to_hinglish(text or "")
     s = " ".join(s.replace("’", "'").split())
@@ -830,22 +858,107 @@ def _match_find_file(text: str) -> Intent | None:
     return None
 
 
+def _match_memory_intent(text: str, memory: MemoryStore) -> Intent | None:
+    """Match explicit remember, custom shortcut/macro, recall, or forget commands."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
+    if not s:
+        return None
+    low = s.lower()
+
+    if low in {
+        "what do you remember",
+        "show memory",
+        "list memory",
+        "my memory",
+        "show saved memory",
+        "tumhe kya yaad hai",
+        "kya kya yaad hai",
+        "meri memory dikhao",
+    }:
+        return Intent("memory", target="list", raw_text=s)
+
+    if re.match(r"^(?:clear|wipe|reset)\s+(?:all\s+)?(?:my\s+)?memory$|^sab\s+memory\s+bhool\s+jao$", low):
+        return Intent("memory", target="forget", args={"key": "all"}, confirm=True, raw_text=s)
+
+    m_fgt = re.match(r"^(?:forget|delete\s+memory|remove\s+memory|bhool\s+jao)\s+(?:that\s+)?(?:my\s+)?(.+)$", s, re.I)
+    if m_fgt:
+        return Intent("memory", target="forget", args={"key": m_fgt.group(1).strip()}, raw_text=s)
+
+    m_mac = re.match(
+        r"^(?:(?:save|add|create)\s+)?(?:shortcut|macro)\s+[\"']?(.+?)[\"']?\s*(?:=|->|:|\bmeans\b|\bdoes\b)\s*(.+)$",
+        s,
+        re.I,
+    ) or re.match(
+        r"^(?:when|whenever)\s+i\s+say\s+[\"']?(.+?)[\"']?\s*(?:,|\bthen\b|->|:|\brun\b|\bdo\b)\s+(.+)$",
+        s,
+        re.I,
+    )
+    if m_mac:
+        trig = m_mac.group(1).strip().strip("'\"")
+        acts = m_mac.group(2).strip()
+        if trig and acts:
+            return Intent("memory", target="macro", args={"trigger": trig, "actions": acts}, raw_text=s)
+
+    m_rem = re.match(
+        r"^(?:remember(?:\s+that)?|save\s+(?:to|in)\s+memory(?:\s+that)?|yaad\s+rakh(?:na|o)(?:\s+ki)?)\s+(.+?)\s+(?:is|=|:)\s+(.+)$",
+        s,
+        re.I,
+    ) or re.match(
+        r"^(?:yaad\s+rakh(?:na|o)(?:\s+ki)?)\s+(?:mera|meri|mere|my)?\s*([a-z0-9 _-]{2,32}?)\s+(.+?)\s+hai$",
+        s,
+        re.I,
+    )
+    if m_rem:
+        k = m_rem.group(1).strip()
+        v = m_rem.group(2).strip()
+        if k and v:
+            return Intent("memory", target="set", args={"key": k, "value": v}, raw_text=s)
+
+    m_rec_exp = re.match(
+        r"^(?:do\s+you\s+remember|recall|from\s+memory|what\s+did\s+i\s+(?:tell|ask)\s+you\s+about)\s+(?:my\s+)?(.+)$",
+        s,
+        re.I,
+    )
+    if m_rec_exp:
+        return Intent("memory", target="get", args={"key": m_rec_exp.group(1).strip()}, raw_text=s)
+
+    m_rec_my = re.match(
+        r"^(?:what(?:'s|\s+is)|tell\s+me)\s+(?:my|the)\s+([a-z0-9 _-]{2,40})$|"
+        r"^(?:mera|meri|mere)\s+([a-z0-9 _-]{2,40})\s+kya\s+hai$",
+        low,
+    )
+    if m_rec_my:
+        q_key = (m_rec_my.group(1) or m_rec_my.group(2) or "").strip()
+        if q_key and q_key not in {"time", "date", "battery", "battery level", "current time", "today date"}:
+            if memory.recall_fact(q_key) is not None:
+                return Intent("memory", target="get", args={"key": q_key}, raw_text=s)
+
+    return None
+
+
 class IntentRouter:
     """Routes voice/text commands into deterministic OS actions, multi-brain AI tools, or vision fallback."""
 
-    def __init__(self, app_index: AppIndex | None = None, brain: AeroBrain | None = None) -> None:
+    def __init__(
+        self,
+        app_index: AppIndex | None = None,
+        brain: AeroBrain | None = None,
+        memory: MemoryStore | None = None,
+    ) -> None:
         self.app_index = app_index or AppIndex()
         self.brain = brain or AeroBrain()
-        self._history: deque[tuple[str, str]] = deque(maxlen=3)
+        self.memory = memory or MemoryStore()
+        self._history: deque[tuple[str, str]] = deque(maxlen=4)
         self.last_reply_lang: str = "en"
 
-    def remember(self, user_text: str, outcome: str) -> None:
-        u = " ".join((user_text or "").split())[:100]
-        o = " ".join((outcome or "").split())[:120]
+    def remember(self, user_text: str, outcome: str, *, app: str = "") -> None:
+        u = " ".join((user_text or "").split())[:120]
+        o = " ".join((outcome or "").split())[:140]
         if u and not u.lower().startswith(("set key ", "save key ")):
             self._history.append((u, o))
+            self.memory.log_episode(u, o, app=app)
 
-    def _build_llm_context(self) -> str:
+    def _build_llm_context(self, query: str = "") -> str:
         parts: list[str] = []
         try:
             fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
@@ -855,12 +968,15 @@ class IntentRouter:
                 parts.append("Visible controls: " + ", ".join(labels[:10]))
         except Exception:
             pass
+        mem_ctx = self.memory.format_context(query, fact_limit=5, ep_limit=3)
+        if mem_ctx:
+            parts.append(mem_ctx)
         if self._history:
             hist = " | ".join(f"{u} -> {o}" for u, o in self._history)
-            parts.append(f"Recent turns: {hist[:220]}")
+            parts.append(f"Session turns: {hist[:220]}")
         return "\n".join(parts)
 
-    def route(self, text: str) -> list[Intent]:
+    def route(self, text: str, *, _macro_depth: int = 0) -> list[Intent]:
         self.last_reply_lang = detect_reply_language(text)
         woke, trailing_cmd = match_wake_phrase(text)
         if woke:
@@ -872,11 +988,28 @@ class IntentRouter:
         if brain_cfg is not None:
             return [brain_cfg]
 
+        mem_it = _match_memory_intent(text, self.memory)
+        if mem_it is not None:
+            return [mem_it]
+
         if is_unclear_transcript(text):
             return []
         cleaned = normalize_spoken(text)
         if not cleaned or is_unclear_transcript(cleaned):
             return []
+
+        # Custom voice shortcut/macro expansion (guarded against recursive cycles)
+        if _macro_depth == 0:
+            macro_hit = self.memory.resolve_macro(cleaned)
+            if macro_hit is not None:
+                return self.route(macro_hit[1], _macro_depth=1)
+
+        # Explicit closed-loop long-task prefix ("goal ...", "auto ...", "step by step ...", "long task ...")
+        m_goal = re.match(r"^(?:goal|auto|long\s+task|step\s+by\s+step)[:,\s]+(.+)$", cleaned, re.I)
+        if m_goal:
+            g = m_goal.group(1).strip()
+            if g:
+                return [Intent("goal_task", target=g, args={"max_turns": 12}, raw_text=cleaned)]
 
         if _SLEEP_VOICE_RE.match(cleaned) and cleaned.lower() not in {"stop listening"} and "band" not in cleaned.lower() and "rok" not in cleaned.lower():
             return [Intent("control", target="sleep_voice", raw_text=cleaned)]
@@ -995,24 +1128,51 @@ class IntentRouter:
         )
 
     def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
-        """Try fast deterministic routing first; fall back to context-aware Groq/Gemini/OpenRouter/Ollama AI brain."""
+        """Try fast deterministic routing first, then hybrid prefix+goal chaining, then AI planner."""
         intents = self.route(text)
         if intents or is_unclear_transcript(text):
             return intents
         cleaned = normalize_spoken(text)
         if len(cleaned.split()) < 2:
             return []
+
+        # Hybrid partial chain: if leading clauses are deterministic (e.g. Chrome + profile + YouTube)
+        # and trailing clauses require live screen observation/interaction, execute prefix then GoalAgent!
+        parts = self._split_compound(cleaned)
+        if len(parts) > 1:
+            prefix_subs: list[list[Intent]] = []
+            split_idx = 0
+            for idx, part in enumerate(parts):
+                sub = self._route_single(part)
+                if not sub or any(i.kind == "vision_task" for i in sub):
+                    break
+                prefix_subs.append(sub)
+                split_idx = idx + 1
+            if prefix_subs and split_idx < len(parts):
+                merged = self._merge_browser_steps(prefix_subs)
+                hybrid_out: list[Intent] = []
+                for idx, sub in enumerate(merged):
+                    hybrid_out.extend(sub)
+                    if any(i.kind in {"open_app", "open_url", "open_folder"} for i in sub):
+                        hybrid_out.append(Intent("wait_ms", args={"ms": 1400}, raw_text=cleaned))
+                tail_goal = ", ".join(parts[split_idx:])
+                hybrid_out.append(
+                    Intent("goal_task", target=tail_goal, args={"max_turns": 12, "context": cleaned}, raw_text=cleaned)
+                )
+                return hybrid_out
+
         raw_clean = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:")
         raw_clean = _POLITE_PREFIX.sub("", raw_clean).strip()
         raw_clean = _TRAILING_PLEASE.sub("", raw_clean).strip(" .,!?;:")
         llm_text = raw_clean if (_DEVANAGARI_WORD_RE.search(text or "") and raw_clean) else cleaned
-        ctx = self._build_llm_context()
+        ctx = self._build_llm_context(llm_text)
         reply_lang = self.last_reply_lang
         system_msg = self._llm_system_prompt(reply_lang=reply_lang)
         prompt = f"{ctx}\nReply language: {reply_lang}\nUser request: {llm_text}" if ctx else f"Reply language: {reply_lang}\nUser request: {llm_text}"
         picked, _used = self.brain.ask_json(
             prompt,
             system=system_msg,
+            max_tokens=700,
             ollama_fn=lambda: self._ollama_classify(llm_text, llm_url=llm_url, model=model),
         )
         if not picked:
@@ -1027,14 +1187,16 @@ class IntentRouter:
         else:
             lang_rule = "For tool='answer', write your actual 1-2 sentence reply concisely in natural English."
         return (
-            "You are Aero, a smart Windows desktop assistant. The user may speak English, Hindi (Devanagari), or Hinglish. "
-            "Return EITHER ONE JSON object {\"tool\":...,\"arg\":...,\"extra\":...} OR multi-step {\"steps\":[{\"tool\":...,\"arg\":...,\"extra\":...}]} (max 4 steps). "
+            "You are Aero, a smart Windows desktop assistant with memory. The user may speak English, Hindi (Devanagari), or Hinglish. "
+            "Return EITHER ONE JSON object {\"tool\":...,\"arg\":...,\"extra\":...} OR multi-step {\"steps\":[{\"tool\":...,\"arg\":...,\"extra\":...}]} (max 10 steps). "
             "Allowed tools ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, answer, lock, none. "
+            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, memory, goal_task, answer, lock, none. "
             "Use screen_qa when user asks about text/errors/content visible on screen (arg=summarize|explain|read|question). "
             "Use clipboard_ai when user asks to summarize/translate/fix grammar/draft reply for copied text (arg=summarize|grammar|translate|reply, extra=target language or 'paste'). "
             "Use find_file to open latest downloads, screenshots, PDFs or named files (arg=keywords or 'latest download'|'latest screenshot', extra=extension). "
+            "Use memory with arg=<fact key> and extra=<value> to save user info, or arg='get:<key>' to recall. "
+            "Use goal_task with arg=<multi-step dynamic UI/browser goal> when the workflow needs observing newly loaded pages and clicking/filling across multiple screens (max 12 turns). "
             "Use media_key with arg=play_pause|next|prev|stop; volume/brightness with up|down|mute or integer 0-100; "
             "scroll with up|down; system_info with time|date|battery; "
             "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
@@ -1056,7 +1218,7 @@ class IntentRouter:
                 "think": False,
                 "format": "json",
                 "keep_alive": "30m",
-                "options": {"temperature": 0.1, "num_predict": 180},
+                "options": {"temperature": 0.1, "num_predict": 450},
             }
         ).encode("utf-8")
         req = urllib.request.Request(llm_url, data=body, headers={"Content-Type": "application/json"})
@@ -1073,7 +1235,7 @@ class IntentRouter:
         steps = picked.get("steps")
         if isinstance(steps, list) and steps:
             out_lists: list[list[Intent]] = []
-            for item in steps[:4]:
+            for item in steps[:10]:
                 if not isinstance(item, dict):
                     continue
                 sub = self._resolve_single_llm_pick(item, raw_text=raw_text)
@@ -1171,6 +1333,15 @@ class IntentRouter:
             folder = "screenshots" if "screenshot" in low_a else ("downloads" if "download" in low_a else "all")
             kw = "" if folder != "all" else arg
             return [Intent("find_file", target=arg or extra, args={"folder": folder, "ext": extra.lower().lstrip("."), "keywords": kw}, raw_text=raw_text)]
+        if tool == "memory":
+            if arg.lower().startswith("get:"):
+                return [Intent("memory", target="get", args={"key": arg[4:].strip()}, raw_text=raw_text)]
+            if arg and extra:
+                return [Intent("memory", target="set", args={"key": arg, "value": extra}, raw_text=raw_text)]
+            if arg:
+                return [Intent("memory", target="get", args={"key": arg}, raw_text=raw_text)]
+        if tool == "goal_task" and (arg or raw_text):
+            return [Intent("goal_task", target=arg or raw_text, args={"max_turns": 12, "context": extra}, raw_text=raw_text)]
         if tool == "lock":
             return [Intent("control", target="lock", raw_text=raw_text)]
         return []
@@ -1187,7 +1358,7 @@ class IntentRouter:
     def _split_compound(self, text: str) -> list[str]:
         norm_hi = _HINGLISH_KARKE_SPLIT_RE.sub(r"\1 ;", text)
         parts = [p.strip(" ,") for p in _CHAIN_SPLIT_RE.split(norm_hi) if p and p.strip(" ,")]
-        if len(parts) <= 1 or len(parts) > 5:
+        if len(parts) <= 1 or len(parts) > 12:
             return [text]
         return parts
 

@@ -28,6 +28,7 @@ from freefall.safety.killswitch import KillSwitch
 
 from .brain import AeroBrain
 from .executor import WindowsExecutor
+from .models import Intent
 from .overlay import OverlayUI
 from .router import (
     IntentRouter,
@@ -35,6 +36,7 @@ from .router import (
     is_noise_hallucination,
     is_sleep_phrase,
     is_unclear_transcript,
+    match_send_confirmation,
     match_wake_phrase,
 )
 from .scheduler import ScheduleManager
@@ -372,6 +374,7 @@ async def _run_text(
     use_llm: bool = True,
     overlay: OverlayUI | None = None,
     scheduler: ScheduleManager | None = None,
+    interactive: bool = False,
 ) -> int:
     router = router or IntentRouter()
     if dry_run or not use_llm:
@@ -399,6 +402,22 @@ async def _run_text(
         for res in results:
             tag = "OK" if res.ok else "FAIL"
             print(f"  [{tag}] {res.message}")
+        if interactive and any(r.action_taken == "await_send_confirm" for r in results):
+            try:
+                ans = (await asyncio.to_thread(input, "[confirm] Send WhatsApp message now? [y/N]: ")).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans in {"y", "yes", "haan", "ha"}:
+                send_it = next((i for i in intents if i.kind == "send_message"), None)
+                c_res = await asyncio.to_thread(
+                    executor.confirm_whatsapp_send,
+                    send_it.target if send_it else "",
+                    reply_lang=router.last_reply_lang,
+                )
+                results.append(c_res)
+                print(f"  [{'OK' if c_res.ok else 'FAIL'}] {c_res.message}")
+            else:
+                print("  [OK] Kept draft in WhatsApp (not sent).")
         if results:
             router.remember(text, results[-1].message)
         if own_overlay and overlay_obj.enabled:
@@ -456,6 +475,7 @@ async def _run_voice(
     speaker: Speaker | None = None,
     overlay: OverlayUI | None = None,
     scheduler: ScheduleManager | None = None,
+    interactive: bool = False,
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
@@ -525,9 +545,13 @@ async def _run_voice(
         ks.reason = None
         ks._last_esc = None
 
+    pending_send: dict[str, Any] | None = None
+
     def _idle_status() -> tuple[str, str]:
         if standby and not active:
             return "Standby: Aero, Himanshu here", "#64748b"
+        if pending_send is not None and time.monotonic() <= float(pending_send.get("expires", 0.0)):
+            return "Confirm send? Say Yes/No", "#f59e0b"
         return "Listening...", "#38bdf8"
 
     prev_sigint = None
@@ -619,9 +643,10 @@ async def _run_voice(
             await chunk_q.put(("eof", None))
 
     def _enter_standby_state() -> None:
-        nonlocal active
+        nonlocal active, pending_send
         _stop_active_monitor()
         active = False
+        pending_send = None
         _reset_killswitch()
         overlay.show_status("Standby: Aero, Himanshu here", "#64748b")
 
@@ -634,7 +659,7 @@ async def _run_voice(
             stream_err = err
 
     async def _handle_utterance(audio: bytes, rate: int) -> str:
-        nonlocal discard_audio, active
+        nonlocal discard_audio, active, pending_send
         dur_s = len(audio) / 2 / rate
         if dur_s < _MIN_AUDIO_S or not heard_speech(audio, rate):
             if active:
@@ -661,6 +686,43 @@ async def _run_voice(
                 return "error"
 
             text = clean_transcript(raw)
+            if pending_send is not None and time.monotonic() > float(pending_send.get("expires", 0.0)):
+                pending_send = None
+
+            if pending_send is not None and active:
+                decision = match_send_confirmation(text)
+                if decision == "yes":
+                    cur = pending_send
+                    pending_send = None
+                    print(f"\n[Heard] {text} -> Confirmed WhatsApp send to '{cur['target']}'", flush=True)
+                    confirm_fn = getattr(executor, "confirm_whatsapp_send", None)
+                    if callable(confirm_fn):
+                        c_res = await asyncio.to_thread(confirm_fn, cur["target"], reply_lang=cur["lang"])
+                    else:
+                        c_res = (await asyncio.to_thread(executor.run_all, [Intent("hotkey", target="return", raw_text=text)]))[0]
+                    print(f"  -> {c_res.message}", flush=True)
+                    router.remember(text, c_res.message)
+                    await _say_reply(c_res.message, lang=cur["lang"])
+                    rearm_listening = True
+                    return "ok"
+                if decision == "no":
+                    cur = pending_send
+                    pending_send = None
+                    print(f"\n[Heard] {text} -> Cancelled WhatsApp send (draft kept)", flush=True)
+                    if cur["lang"] == "hi":
+                        c_msg = "ठीक है, मैसेज नहीं भेजा।"
+                    elif cur["lang"] == "hinglish":
+                        c_msg = "Theek hai, cancel kar diya. Draft WhatsApp me rakha hai."
+                    else:
+                        c_msg = "Cancelled. Draft kept in WhatsApp."
+                    print(f"  -> {c_msg}", flush=True)
+                    router.remember(text, c_msg)
+                    await _say_reply(c_msg, lang=cur["lang"])
+                    rearm_listening = True
+                    return "ok"
+                # Any unrelated command clears pending send and continues normal routing.
+                pending_send = None
+
             if is_noise_hallucination(text):
                 if active and raw and not raw.strip().startswith("["):
                     print(f"[Mic] (ignored noise/silence: {raw.strip()!r})", flush=True)
@@ -785,6 +847,14 @@ async def _run_voice(
             if results:
                 meaningful = [r for r in results if r.action_taken != "wait_ms"]
                 chosen = (meaningful[-1] if meaningful else results[-1])
+                if chosen.action_taken == "await_send_confirm":
+                    send_it = next((i for i in reversed(intents) if i.kind == "send_message"), None)
+                    pending_send = {
+                        "target": send_it.target if send_it else "",
+                        "text": str(send_it.args.get("text") or "") if send_it else "",
+                        "expires": time.monotonic() + 25.0,
+                        "lang": reply_lang,
+                    }
                 router.remember(text, chosen.message)
                 if chosen.action_taken != "tts_off":
                     await _say_reply(chosen.message, lang=reply_lang)
@@ -987,6 +1057,7 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
                     router=router,
                     overlay=repl_overlay,
                     scheduler=repl_scheduler,
+                    interactive=True,
                 )
                 continue
             await _run_text(
@@ -996,6 +1067,7 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
                 router=router,
                 overlay=repl_overlay,
                 scheduler=repl_scheduler,
+                interactive=True,
             )
     finally:
         repl_scheduler.clear_timers()
