@@ -10,6 +10,7 @@ import sys
 import time
 import webbrowser
 from ctypes import wintypes
+from pathlib import Path
 from urllib.parse import quote
 
 from freefall.act.events import OSEvent
@@ -18,10 +19,11 @@ from freefall.act.windows import BUTTON_DOWN, BUTTON_UP, WindowsBackend
 from freefall.safety.killswitch import KillSwitch
 
 from .app_index import ContactStore
+from .brain import AeroBrain, save_env_key
 from .models import ExecutionResult, Intent
 from .overlay import OverlayUI
 from .scheduler import ScheduleManager
-from .screen_find import find_target_xy, uia_act
+from .screen_find import capture_screen_png, find_target_xy, read_screen_text, uia_act
 
 _VK_VOLUME_MUTE = 0xAD
 _VK_VOLUME_DOWN = 0xAE
@@ -58,6 +60,84 @@ def _foreground_anchor() -> tuple[int, int]:
     return _cursor_pos()
 
 
+def _read_clipboard_text() -> str | None:
+    try:
+        import win32clipboard  # type: ignore
+        import win32con  # type: ignore
+    except Exception:
+        return None
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                val = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                return str(val) if val is not None else None
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        return None
+    return None
+
+
+def _write_clipboard_text(text: str) -> bool:
+    try:
+        import win32clipboard  # type: ignore
+        import win32con  # type: ignore
+    except Exception:
+        return False
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+            return True
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _default_file_roots(folder_hint: str) -> list[Path]:
+    home = Path.home()
+    onedrive = home / "OneDrive"
+    if folder_hint == "screenshots":
+        cands = [home / "Pictures" / "Screenshots", onedrive / "Pictures" / "Screenshots", home / "Desktop"]
+    elif folder_hint == "downloads":
+        cands = [home / "Downloads", onedrive / "Downloads"]
+    else:
+        cands = [
+            home / "Downloads",
+            home / "Desktop",
+            home / "Documents",
+            onedrive / "Desktop",
+            onedrive / "Documents",
+            home / "Pictures" / "Screenshots",
+        ]
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in cands:
+        key = str(p).lower()
+        if p.exists() and key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+_EXT_ALIASES: dict[str, set[str]] = {
+    "pdf": {".pdf"},
+    "doc": {".doc", ".docx"},
+    "docx": {".doc", ".docx"},
+    "xls": {".xls", ".xlsx", ".csv"},
+    "xlsx": {".xls", ".xlsx", ".csv"},
+    "csv": {".csv"},
+    "ppt": {".ppt", ".pptx"},
+    "pptx": {".ppt", ".pptx"},
+    "txt": {".txt", ".md", ".log"},
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".bmp"},
+}
+_TEMP_FILE_SUFFIXES = frozenset({".tmp", ".crdownload", ".part", ".partial", ".ini", ".lnk"})
+
+
 class WindowsExecutor:
     """Executes structured Intents reliably on Windows using the Win32 backend."""
 
@@ -66,11 +146,13 @@ class WindowsExecutor:
         overlay: OverlayUI | None = None,
         killswitch: KillSwitch | None = None,
         scheduler: ScheduleManager | None = None,
+        brain: AeroBrain | None = None,
     ) -> None:
         self.backend = WindowsBackend()
         self.overlay = overlay
         self.killswitch = killswitch or KillSwitch()
         self.scheduler = scheduler or ScheduleManager()
+        self.brain = brain or AeroBrain()
         self.freefall_exe = os.path.join(sys.prefix, "Scripts", "freefall.exe")
 
     def _post_safe(self, event: OSEvent) -> str | None:
@@ -237,6 +319,18 @@ class WindowsExecutor:
             self._status(intent.target[:36], "#38bdf8")
             self._pulse_here(intent.target[:22], pulse=False)
             return ExecutionResult(True, intent.target, verified=True, action_taken="answer")
+
+        if k == "screen_qa":
+            return self._screen_qa(intent)
+
+        if k == "clipboard_ai":
+            return self._clipboard_ai(intent)
+
+        if k == "find_file":
+            return self._find_file(intent)
+
+        if k == "brain_config":
+            return self._brain_config(intent)
 
         return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
 
@@ -483,39 +577,14 @@ class WindowsExecutor:
 
     def _clipboard_paste(self, text: str) -> str | None:
         """Atomically copy UTF-16 text to clipboard, press Ctrl+V, and restore prior clipboard."""
-        try:
-            import win32clipboard  # type: ignore
-            import win32con  # type: ignore
-        except Exception:
-            return self._post_safe(OSEvent("unicode", text=text))
-
-        prev_text: str | None = None
-        had_prev = False
-        try:
-            win32clipboard.OpenClipboard()
-            try:
-                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                    prev_text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-                    had_prev = True
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-            finally:
-                win32clipboard.CloseClipboard()
-        except Exception:
+        prev_text = _read_clipboard_text()
+        if not _write_clipboard_text(text):
             return self._post_safe(OSEvent("unicode", text=text))
 
         res = self._press_combo("control+v")
         time.sleep(0.06)
-        try:
-            win32clipboard.OpenClipboard()
-            try:
-                win32clipboard.EmptyClipboard()
-                if had_prev and prev_text is not None:
-                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, prev_text)
-            finally:
-                win32clipboard.CloseClipboard()
-        except Exception:
-            pass
+        if prev_text is not None:
+            _write_clipboard_text(prev_text)
         return None if res.ok else res.message
 
     def _type_text(self, text: str) -> ExecutionResult:
@@ -830,6 +899,17 @@ class WindowsExecutor:
         )
 
     def _control(self, action: str) -> ExecutionResult:
+        if action == "wake_voice":
+            self._status("Listening (Active)...", "#22c55e")
+            return ExecutionResult(True, "Yes Himanshu, listening.", verified=True, action_taken="wake_voice")
+        if action == "sleep_voice":
+            self._status("Standby: Aero, Himanshu here", "#64748b")
+            return ExecutionResult(
+                True,
+                "Going to sleep. Say Aero, Himanshu here to wake me.",
+                verified=True,
+                action_taken="sleep_voice",
+            )
         if action == "exit_voice":
             self._status("Voice paused", "#f59e0b")
             return ExecutionResult(True, "Exiting voice loop", verified=True, action_taken="exit_voice")
@@ -915,3 +995,183 @@ class WindowsExecutor:
         self._pulse_here(msg[:24], pulse=False)
         self._status(msg[:38], "#22c55e")
         return ExecutionResult(True, msg, verified=True, action_taken="system_info")
+
+    def _screen_qa(self, intent: Intent) -> ExecutionResult:
+        prompt_q = str(intent.args.get("prompt") or intent.raw_text or "What is on screen?").strip()
+        self._status("Reading screen (OCR)...", "#38bdf8")
+        self._pulse_here("Reading screen", pulse=False)
+        fg_title, ocr_text = read_screen_text(max_chars=3200)
+        img_png = capture_screen_png(max_width=1024) if len(ocr_text) < 40 else None
+
+        if not ocr_text and not img_png:
+            self._status("No text found on screen", "#f59e0b")
+            return ExecutionResult(False, "Could not read any text from the screen.", verified=True)
+
+        self._status("Thinking about screen...", "#a855f7")
+        sys_msg = (
+            "You are Aero, a concise Windows screen assistant. Answer clearly in 1-3 short plain sentences "
+            "suitable for speech output (no markdown headers, bullets, or code fences)."
+        )
+        full_prompt = (
+            f"Active window: {fg_title or 'Desktop'}\n"
+            f"Visible screen text:\n{ocr_text or '(no OCR text)'}\n\n"
+            f"User request: {prompt_q}"
+        )
+        rep = self.brain.ask_text(full_prompt, system=sys_msg, image_png=img_png, max_tokens=280)
+        if not rep.ok:
+            if ocr_text:
+                snippet = " ".join(ocr_text.splitlines()[:4])[:220]
+                self._status("OCR read (AI offline)", "#f59e0b")
+                return ExecutionResult(True, f"Screen text: {snippet}", verified=True, action_taken="screen_qa")
+            self._status("Screen Q&A failed", "#ef4444")
+            return ExecutionResult(False, f"Screen Q&A failed: {rep.error}", verified=False)
+
+        self._status(rep.text[:40], "#22c55e")
+        self._pulse_here(f"{rep.provider}: ready", pulse=True)
+        return ExecutionResult(True, rep.text, verified=True, action_taken="screen_qa")
+
+    def _clipboard_ai(self, intent: Intent) -> ExecutionResult:
+        clip = (_read_clipboard_text() or "").strip()
+        if not clip:
+            self._status("Clipboard is empty", "#f59e0b")
+            return ExecutionResult(False, "Clipboard is empty. Copy some text first.", verified=True)
+
+        task = intent.target.lower()
+        lang = str(intent.args.get("lang") or "hindi")
+        paste_it = bool(intent.args.get("paste"))
+        self._status(f"Clipboard AI ({task})...", "#a855f7")
+        self._pulse_here(f"AI {task}", pulse=False)
+
+        if task == "grammar":
+            sys_msg = "Fix spelling and grammar while keeping the meaning natural. Return ONLY the corrected text, nothing else."
+        elif task == "translate":
+            sys_msg = f"Translate the user's text naturally into {lang}. Return ONLY the translation, nothing else."
+        elif task == "reply":
+            sys_msg = "Draft a polite, natural 1-2 sentence reply to the user's copied message. Return ONLY the reply text."
+        else:
+            sys_msg = "Summarize the copied text clearly in 1-2 short plain sentences suitable for speech."
+
+        rep = self.brain.ask_text(clip[:3500], system=sys_msg, max_tokens=320)
+        if not rep.ok:
+            self._status("Clipboard AI failed", "#ef4444")
+            return ExecutionResult(False, f"Clipboard AI failed: {rep.error}", verified=False)
+
+        if paste_it:
+            err = self._clipboard_paste(rep.text)
+            if err:
+                return ExecutionResult(False, err, verified=True)
+            self._status("Pasted AI result", "#22c55e")
+            return ExecutionResult(True, f"Pasted: {rep.text}", verified=True, action_taken="clipboard_ai")
+
+        copied_note = ""
+        if task in {"grammar", "translate", "reply"} and _write_clipboard_text(rep.text):
+            copied_note = " (copied to clipboard)"
+        self._status(rep.text[:40], "#22c55e")
+        self._pulse_here("Done", pulse=True)
+        return ExecutionResult(True, f"{rep.text}{copied_note}", verified=True, action_taken="clipboard_ai")
+
+    def _find_file(self, intent: Intent, *, search_roots: list[Path] | None = None) -> ExecutionResult:
+        folder_hint = str(intent.args.get("folder") or "all").lower()
+        ext_hint = str(intent.args.get("ext") or "").lower().lstrip(".")
+        kw = str(intent.args.get("keywords") or "").lower().strip()
+        roots = search_roots if search_roots is not None else _default_file_roots(folder_hint)
+        if not roots:
+            return ExecutionResult(False, "No Downloads, Desktop, or Documents folders found.", verified=True)
+
+        allowed_exts = _EXT_ALIASES.get(ext_hint, {f".{ext_hint}"} if ext_hint else set())
+        if folder_hint == "screenshots" and not allowed_exts:
+            allowed_exts = _EXT_ALIASES["image"]
+        kw_tokens = [t for t in re.split(r"[\s_\-.]+", kw) if len(t) >= 2]
+
+        candidates: list[tuple[int, float, Path]] = []
+        scanned = 0
+        for root in roots:
+            if not root.exists():
+                continue
+            stack: list[tuple[Path, int]] = [(root, 0)]
+            while stack and scanned < 1500:
+                cur, depth = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            scanned += 1
+                            name = entry.name
+                            if name.startswith("."):
+                                continue
+                            p = Path(entry.path)
+                            if entry.is_dir(follow_symlinks=False):
+                                if depth < 2 and name.lower() not in {"node_modules", ".git", "__pycache__"}:
+                                    stack.append((p, depth + 1))
+                                continue
+                            if p.suffix.lower() in _TEMP_FILE_SUFFIXES:
+                                continue
+                            if allowed_exts and p.suffix.lower() not in allowed_exts:
+                                continue
+                            low_name = name.lower()
+                            if kw_tokens and not all(tok in low_name for tok in kw_tokens):
+                                continue
+                            try:
+                                mtime = entry.stat().st_mtime
+                            except OSError:
+                                continue
+                            exact_bonus = 1 if (kw and kw in low_name) else 0
+                            candidates.append((exact_bonus, mtime, p))
+                except OSError:
+                    continue
+
+        if not candidates:
+            label = kw or ext_hint or folder_hint
+            self._status(f"File not found: {label[:24]}", "#f59e0b")
+            return ExecutionResult(False, f"No matching recent file found for '{label}'.", verified=True)
+
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        best = candidates[0][2]
+        self._status(f"Opening {best.name[:32]}", "#38bdf8")
+        try:
+            os.startfile(str(best))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._status("File open failed", "#ef4444")
+            return ExecutionResult(False, f"Found '{best.name}' but failed to open: {exc}", verified=False)
+        self._pulse_here(best.name[:20], pulse=True)
+        self._status(f"Opened {best.name[:32]}", "#22c55e")
+        return ExecutionResult(True, f"Opened {best.name}", verified=True, action_taken="find_file")
+
+    def _brain_config(self, intent: Intent) -> ExecutionResult:
+        act = intent.target
+        if act == "status":
+            msg = f"Active brain: {self.brain.status_summary()}"
+            self._status(msg[:40], "#38bdf8")
+            return ExecutionResult(True, msg, verified=True, action_taken="brain_config")
+        if act == "set_key":
+            prov = str(intent.args.get("provider") or "")
+            key_val = str(intent.args.get("key") or "")
+            try:
+                var_name, env_path = save_env_key(
+                    prov,
+                    key_val,
+                    env_path=self.brain.env_path,
+                    environ=self.brain.environ,
+                )
+                cfg = self.brain.load_config()
+                if prov in {"gemini", "openrouter"}:
+                    if cfg["mode"] == "ollama":
+                        self.brain.set_mode(prov)
+                    else:
+                        cfg["cloud_first"] = prov
+                        self.brain.save_config(cfg)
+            except ValueError as exc:
+                return ExecutionResult(False, str(exc), verified=True)
+            msg = f"Saved {var_name} ({len(key_val)} chars) to {env_path.name}. {self.brain.status_summary()}"
+            self._status(f"Saved {prov} key", "#22c55e")
+            return ExecutionResult(True, msg, verified=True, action_taken="brain_config")
+        if act == "mode":
+            mode = str(intent.args.get("mode") or "auto")
+            model = str(intent.args.get("model") or "").strip() or None
+            try:
+                self.brain.set_mode(mode, model=model)
+            except ValueError as exc:
+                return ExecutionResult(False, str(exc), verified=True)
+            msg = f"Brain updated: {self.brain.status_summary()}"
+            self._status(f"Brain: {mode}", "#22c55e")
+            return ExecutionResult(True, msg, verified=True, action_taken="brain_config")
+        return ExecutionResult(False, f"Unknown brain config action: {act}", verified=True)

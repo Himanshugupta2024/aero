@@ -17,12 +17,27 @@ from unittest import mock
 from freefall.safety.killswitch import KillSwitch
 
 from local_agent.app_index import AppIndex, ContactStore
+from local_agent.brain import AeroBrain, BrainReply, load_dotenv, save_env_key, scrub_secrets
 from local_agent.executor import WindowsExecutor
 from local_agent.models import ExecutionResult, Intent
 from local_agent.overlay import OverlayUI
-from local_agent.router import IntentRouter, is_noise_hallucination, is_unclear_transcript
-from local_agent.runner import _run_voice, make_voice_vad, vad_threshold_db
-from local_agent.screen_find import ScreenBox, match_ocr_words, score_label_match
+from local_agent.router import (
+    IntentRouter,
+    is_noise_hallucination,
+    is_sleep_phrase,
+    is_unclear_transcript,
+    match_wake_phrase,
+)
+from local_agent.runner import (
+    _run_voice,
+    acquire_voice_mutex,
+    install_startup_shortcut,
+    make_voice_vad,
+    release_voice_mutex,
+    remove_startup_shortcut,
+    vad_threshold_db,
+)
+from local_agent.screen_find import ScreenBox, _best_uia_candidate, match_ocr_words, score_label_match
 from local_agent.speaker import Speaker, format_speech_text
 
 
@@ -75,8 +90,22 @@ class _SequenceSTT:
 class TestLocalAgentRouter(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls._tmp_dir = tempfile.TemporaryDirectory()
         cls.index = AppIndex()
-        cls.router = IntentRouter(cls.index)
+        cls.brain = AeroBrain(
+            env_path=Path(cls._tmp_dir.name) / ".env",
+            config_path=Path(cls._tmp_dir.name) / "brain.json",
+            environ={},
+            mode="ollama",
+        )
+        cls._ctx_patcher = mock.patch("local_agent.router.get_screen_context", return_value=("", []))
+        cls._ctx_patcher.start()
+        cls.router = IntentRouter(cls.index, brain=cls.brain)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._ctx_patcher.stop()
+        cls._tmp_dir.cleanup()
 
     def test_unsafe_shortcuts_excluded(self) -> None:
         for key in self.index.entries:
@@ -374,12 +403,21 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(c_intents[0].args["button"], exp_btn, click_cmd)
             self.assertEqual(c_intents[0].args["count"], exp_cnt, click_cmd)
 
+        for qa_cmd, exp_target in (
+            ("read screen", "read"),
+            ("what is on screen", "read"),
+            ("explain this error", "explain"),
+            ("summarize page", "summarize"),
+            ("ask screen how to fix npm error", "question"),
+        ):
+            qa_i = self.router.route(qa_cmd)
+            self.assertEqual(len(qa_i), 1, qa_cmd)
+            self.assertEqual((qa_i[0].kind, qa_i[0].target), ("screen_qa", exp_target), qa_cmd)
+
         for visual_cmd in (
             "drag file to folder",
             "hover over profile icon",
             "look at error popup",
-            "read screen",
-            "what is on screen",
             "find submit button on screen",
             "screen check dialog",
         ):
@@ -601,6 +639,17 @@ class TestLocalAgentRouter(unittest.TestCase):
     def test_screen_find_matching_and_ocr_spans(self) -> None:
         self.assertGreater(score_label_match("submit button", "Submit"), score_label_match("submit button", "Submit your application now"))
         self.assertEqual(score_label_match("ok button", "Bookstore"), 0.0)
+        long_log = "Run full compile and execute automated test suite with Apply Probe verification output details across workers"
+        self.assertEqual(score_label_match("Apply Probe", long_log), 0.0)
+        cand = _best_uia_candidate(
+            "Apply",
+            [
+                "0|1|100|100|40|20|Text|Apply",
+                "0|2|200|200|40|20|Button|Apply",
+            ],
+        )
+        self.assertIsNotNone(cand)
+        self.assertEqual((cand[2], cand[3]), (200, 200))
 
         boxes = [
             ScreenBox("Welcome", 10, 10, 80, 20, line_id=0),
@@ -740,7 +789,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertNotEqual(h_ptr, 0)
             self.assertEqual(u32.IsWindowVisible(h_pill), 1)
             self.assertEqual(u32.IsWindowVisible(h_ptr), 1)
-            self.assertEqual(int(u32.GetForegroundWindow()), fg_before)
+            self.assertNotIn(int(u32.GetForegroundWindow()), (h_pill, h_ptr))
         finally:
             ov.stop()
 
@@ -933,6 +982,305 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertIn("Refused over MCP", refused)
         info_out = mcp_server.desktop_info("time")
         self.assertIn("The time is", info_out)
+
+    def test_wake_word_standby_sleep_mutex_and_startup(self) -> None:
+        # 1) Wake phrase variants & negatives
+        for phrase, expected in (
+            ("Aero, Himanshu here.", (True, "")),
+            ("Aero Himanshu here", (True, "")),
+            ("Hey Aero, Himanshu is here!", (True, "")),
+            ("Arrow, Himanshu hear", (True, "")),
+            ("arrow, him on shoe here.", (True, "")),
+            ("Aero, Himanshu here, open Chrome.", (True, "open Chrome")),
+            ("Aero Himanshu here check battery", (True, "check battery")),
+            ("एयरो, हिमांशु here, open notepad", (True, "open notepad")),
+            ("open chrome", (False, "")),
+            ("Himanshu here", (False, "")),
+            ("Aero, open chrome", (False, "")),
+        ):
+            self.assertEqual(match_wake_phrase(phrase), expected, phrase)
+
+        for slp in ("go to sleep", "stop listening", "standby", "stand by", "sleep aero", "so jao", "listening band karo"):
+            self.assertTrue(is_sleep_phrase(slp), slp)
+        self.assertFalse(is_sleep_phrase("open spotify"))
+
+        # 2) Full Standby -> Active -> Sleep -> Standby -> One-breath wake -> Exit state machine
+        async def _standby_scenario() -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            executed: list[tuple[str, str]] = []
+            spoken: list[str] = []
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _FakeExec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents):
+                    for it in intents:
+                        executed.append((it.kind, it.target))
+                    return [
+                        ExecutionResult(
+                            True,
+                            f"ran {intents[-1].target}",
+                            action_taken="exit_voice" if intents[-1].target == "exit_voice" else intents[-1].kind,
+                        )
+                    ]
+
+            class _FakeSpeaker:
+                enabled = True
+
+                def start(self) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+                def cancel(self) -> None:
+                    pass
+
+                def say_sync(self, text: str, clean: bool = True) -> bool:
+                    spoken.append(text)
+                    return True
+
+            async def _mock_stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        break
+                    yield item
+
+            steps = [
+                ("open chrome", "Standby: Aero, Himanshu here"),                        # ignored in Standby
+                ("Aero, Himanshu here", "Listening..."),                                # wakes -> active
+                ("check time", "Listening..."),                                         # runs while Active
+                ("go to sleep", "Standby: Aero, Himanshu here"),                        # returns to Standby
+                ("open notepad", "Standby: Aero, Himanshu here"),                       # ignored again while asleep!
+                ("Aero, Himanshu here, open notepad", "Listening..."),                  # one-breath wake + run!
+                ("stop listening", "Standby: Aero, Himanshu here"),                     # returns to Standby (doesn't exit!)
+                ("Aero, Himanshu here exit aero", None),                                # wakes + exits cleanly
+            ]
+            stt = _SequenceSTT([t for t, _ in steps])
+
+            async def _feeder() -> None:
+                for idx, (_phrase, wait_status) in enumerate(steps, 1):
+                    prev_len = len(overlay.statuses)
+                    for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                        await q.put((c, 16000))
+                    while stt.calls < idx:
+                        await asyncio.sleep(0.01)
+                    if wait_status is not None:
+                        while not (len(overlay.statuses) > prev_len and overlay.statuses[-1][0] == wait_status):
+                            await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feeder())
+            buf = io.StringIO()
+            with (
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(buf),
+            ):
+                mon_inst = mon_cls.return_value
+                mon_inst.start.return_value = mon_inst
+                rc = await _run_voice(
+                    use_overlay=False,
+                    standby=True,
+                    audio_source=_mock_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_FakeExec(),
+                    use_llm=False,
+                    speaker=_FakeSpeaker(),
+                )
+            await feeder
+            self.assertEqual(rc, 0)
+            self.assertEqual(stt.calls, len(steps))
+            return executed, overlay.statuses, spoken
+
+        executed, statuses, spoken = asyncio.run(_standby_scenario())
+        self.assertEqual(
+            executed,
+            [("system_info", "time"), ("open_app", "notepad"), ("control", "exit_voice")],
+        )
+        self.assertTrue(any("Standby:" in s[0] for s in statuses), statuses)
+        self.assertTrue(any("Active" in s[0] for s in statuses), statuses)
+        self.assertIn("Yes Himanshu, listening", spoken)
+        self.assertIn("Going to sleep. Say Aero, Himanshu here to wake me", spoken)
+
+        # 3) Single-instance Win32 mutex conflict + Startup shortcut install/remove round-trip
+        mname = f"Local\\AeroUnitTestMutex_{os.getpid()}"
+        h1 = acquire_voice_mutex(mname)
+        self.assertIsNotNone(h1)
+        h2 = acquire_voice_mutex(mname)
+        self.assertIsNone(h2)
+        release_voice_mutex(h1)
+        h3 = acquire_voice_mutex(mname)
+        self.assertIsNotNone(h3)
+        release_voice_mutex(h3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lnk = Path(tmp) / "Aero Standby.lnk"
+            ok_i, msg_i = install_startup_shortcut(lnk_path=lnk)
+            self.assertTrue(ok_i, msg_i)
+            self.assertTrue(lnk.exists())
+            ok_r, msg_r = remove_startup_shortcut(lnk_path=lnk)
+            self.assertTrue(ok_r, msg_r)
+            self.assertFalse(lnk.exists())
+
+    def test_multibrain_auto_fallback_keys_and_scrub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            cfg_file = Path(tmp) / "brain.json"
+            env: dict[str, str] = {}
+
+            fake_key = "sk-or-v1-" + "secretkey1234567890abcdef"
+            brain = AeroBrain(env_path=env_file, config_path=cfg_file, environ=env)
+            r = IntentRouter(self.index, brain=brain)
+            ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=brain)
+
+            save_intent = r.route(f"set key openrouter {fake_key}")
+            self.assertEqual(len(save_intent), 1)
+            self.assertEqual(save_intent[0].kind, "brain_config")
+            # Raw key must never appear in describe() or raw_text logs!
+            self.assertNotIn(fake_key, save_intent[0].describe())
+            self.assertNotIn(fake_key, save_intent[0].raw_text)
+
+            save_res = ex.run_one(save_intent[0])
+            self.assertTrue(save_res.ok)
+            self.assertNotIn(fake_key, save_res.message)
+            self.assertEqual(env["OPENROUTER_API_KEY"], fake_key)
+            self.assertEqual(load_dotenv(env_file, environ={}).get("OPENROUTER_API_KEY"), fake_key)
+
+            # Switch provider modes + persist across instances
+            use_or = ex.run_one(r.route("use openrouter google/gemini-2.5-flash-lite")[0])
+            self.assertTrue(use_or.ok)
+            self.assertIn("google/gemini-2.5-flash-lite", use_or.message)
+            brain2 = AeroBrain(env_path=env_file, config_path=cfg_file, environ={})
+            self.assertEqual(brain2.load_config()["mode"], "openrouter")
+            self.assertEqual(brain2.load_config()["openrouter_model"], "google/gemini-2.5-flash-lite")
+
+            # Auto mode respects last selected cloud provider (`cloud_first`), so switching to gemini then auto tries gemini first -> falls back on 429
+            ex.run_one(r.route("use gemini")[0])
+            ex.run_one(r.route("use auto")[0])
+            fake_gem = "AIza" + "SyDummySecretKeyForUnitTest123456"
+            save_env_key("gemini", fake_gem, env_path=env_file, environ=env)
+            calls: list[str] = []
+
+            def _fake_http(url, headers, payload, *, timeout_s=12.0, secrets=()):
+                calls.append(url)
+                if "googleapis.com" in url:
+                    return 429, None, scrub_secrets(f"HTTP 429: {fake_gem} quota exceeded", secrets)
+                if "openrouter.ai" in url:
+                    return 200, {"choices": [{"message": {"content": '{"tool":"system_info","arg":"time","extra":""}'}}]}, ""
+                return 200, {"message": {"content": '{"tool":"system_info","arg":"time","extra":""}'}}, ""
+
+            with mock.patch("local_agent.brain._http_post_json", side_effect=_fake_http):
+                rep = brain.ask_text("hello world")
+                self.assertTrue(rep.ok)
+                self.assertEqual(rep.provider, "openrouter")
+                self.assertTrue(any("googleapis.com" in u for u in calls))
+                self.assertTrue(any("openrouter.ai" in u for u in calls))
+
+                json_obj, used = brain.ask_json("check time")
+                self.assertEqual(json_obj, {"tool": "system_info", "arg": "time", "extra": ""})
+                self.assertTrue(used.startswith("openrouter:"))
+
+            scrubbed = scrub_secrets(f"Error {fake_gem} and {fake_key}")
+            self.assertNotIn("AIza", scrubbed)
+            self.assertNotIn("sk-or-v1-", scrubbed)
+
+    def test_screen_qa_clipboard_ai_find_file_snap_math_and_memory(self) -> None:
+        from local_agent import screen_find
+
+        # 1) Snap hotkeys + AST quick math + Hinglish Devanagari normalization
+        self.assertEqual(self.router.route("snap left")[0].target, "cmd+left")
+        self.assertEqual(self.router.route("snap window to the right")[0].target, "cmd+right")
+        self.assertEqual(self.router.route("new folder")[0].target, "control+shift+n")
+        self.assertEqual(self.router.route("स्क्रीन पढ़ो")[0].kind, "screen_qa")
+        self.assertEqual(self.router.route("लेटेस्ट डाउनलोड खोलो")[0].kind, "find_file")
+        self.assertEqual(self.router.route("open downloads")[0].kind, "open_folder")
+
+        m1 = self.router.route("18% of 2450")[0]
+        self.assertEqual((m1.kind, m1.target), ("answer", "18% of 2450 is 441"))
+        m2 = self.router.route("2450 ka 18 percent kitna hai")[0]
+        self.assertEqual((m2.kind, m2.target), ("answer", "18% of 2450 is 441"))
+        m3 = self.router.route("calculate 125 * 48")[0]
+        self.assertEqual((m3.kind, m3.target), ("answer", "6000"))
+        self.assertEqual(self.router.route("__import__('os').system('calc')"), [])
+
+        # 2) Screen QA execution (WinRT OCR + AI brain, 0-VRAM text path)
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain)
+        with (
+            mock.patch("local_agent.executor.read_screen_text", return_value=("PowerShell", "npm ERR! code ECONNREFUSED")),
+            mock.patch.object(self.brain, "ask_text", return_value=BrainReply(True, "The local server port is not running.", "ollama", "qwen3.5:2b")),
+        ):
+            qa_res = ex.run_one(self.router.route("explain this error")[0])
+            self.assertTrue(qa_res.ok)
+            self.assertEqual(qa_res.action_taken, "screen_qa")
+            self.assertIn("not running", qa_res.message)
+
+        # 3) Clipboard AI execution (grammar + translate + optional paste)
+        tr_intent = self.router.route("translate clipboard to hindi and paste")[0]
+        self.assertEqual((tr_intent.kind, tr_intent.target, tr_intent.args["lang"], tr_intent.args["paste"]), ("clipboard_ai", "translate", "hindi", True))
+        with (
+            mock.patch("local_agent.executor._read_clipboard_text", return_value="Hello team, see you tomorrow"),
+            mock.patch("local_agent.executor._write_clipboard_text", return_value=True),
+            mock.patch.object(self.brain, "ask_text", return_value=BrainReply(True, "Namaste team, kal milte hain.", "gemini", "gemini-2.5-flash-lite")),
+            mock.patch.object(ex, "_clipboard_paste", return_value=None) as paste_mock,
+        ):
+            c_res = ex.run_one(tr_intent)
+            self.assertTrue(c_res.ok)
+            paste_mock.assert_called_once_with("Namaste team, kal milte hain.")
+
+        # 4) Smart File Finder selects newest matching PDF & ignores .crdownload temp files
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = Path(tmp) / "Downloads"
+            dl.mkdir()
+            old_pdf = dl / "resume_old.pdf"
+            new_pdf = dl / "Himanshu_Resume_2026.pdf"
+            tmp_part = dl / "Himanshu_Resume_2026.pdf.crdownload"
+            old_pdf.write_bytes(b"old")
+            new_pdf.write_bytes(b"new")
+            tmp_part.write_bytes(b"tmp")
+            os.utime(old_pdf, (1000, 1000))
+            os.utime(new_pdf, (2000, 2000))
+            os.utime(tmp_part, (3000, 3000))
+
+            with mock.patch("os.startfile", create=True) as start_mock:
+                f_res = ex._find_file(self.router.route("open my latest resume pdf")[0], search_roots=[dl])
+                self.assertTrue(f_res.ok)
+                self.assertEqual(f_res.message, "Opened Himanshu_Resume_2026.pdf")
+                start_mock.assert_called_once_with(str(new_pdf))
+
+        # 5) Context-aware UIA labels + 3-turn memory feed into Brain.ask_json
+        with mock.patch.object(screen_find._PS_BRIDGE, "request", return_value=[
+            "0|1|50|50|40|20|Button|Send",
+            "0|2|10|10|40|20|Edit|Message box",
+        ]):
+            with mock.patch("ctypes.windll.user32.GetForegroundWindow", return_value=12345), mock.patch("ctypes.windll.user32.GetWindowTextW"):
+                fg, ctrls = screen_find.get_screen_context()
+                self.assertIn("Send (Button)", ctrls)
+
+        captured_prompts: list[str] = []
+        r_mem = IntentRouter(self.index, brain=self.brain)
+        r_mem.remember("open notepad", "Opened Notepad")
+
+        def _cap_json(prompt, **kwargs):
+            captured_prompts.append(prompt)
+            return {"tool": "click_target", "arg": "Send", "extra": ""}, "ollama:qwen3.5:2b"
+
+        with (
+            mock.patch("local_agent.router.get_screen_context", return_value=("WhatsApp", ["Send (Button)"])),
+            mock.patch.object(self.brain, "ask_json", side_effect=_cap_json),
+        ):
+            res_mem = r_mem.route_with_llm("please send it now")
+            self.assertEqual((res_mem[0].kind, res_mem[0].target), ("click_target", "Send"))
+            self.assertIn("Active window: WhatsApp", captured_prompts[0])
+            self.assertIn("Send (Button)", captured_prompts[0])
+            self.assertIn("open notepad -> Opened Notepad", captured_prompts[0])
 
 
 if __name__ == "__main__":

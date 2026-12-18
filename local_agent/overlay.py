@@ -13,6 +13,9 @@ import sys
 import threading
 import time
 from ctypes import wintypes
+from pathlib import Path
+
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 _WS_POPUP = 0x80000000
 _WS_EX_TOPMOST = 0x00000008
@@ -48,8 +51,8 @@ def _load_ui_font(size: int):
     from PIL import ImageFont
 
     for path in (
+        r"C:\Windows\Fonts\seguisb.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\arial.ttf",
     ):
         if os.path.isfile(path):
@@ -60,120 +63,86 @@ def _load_ui_font(size: int):
     return ImageFont.load_default()
 
 
-def render_status_pill(text: str, color: str = "#38bdf8", width: int = 380, height: int = 46):
-    """Render frosted dark-glass status pill with crisp RGBA corners and zero black backing."""
+@functools.lru_cache(maxsize=8)
+def _load_sprite(name: str, size: int):
+    """Load and resize bundled Nano Banana RGBA icon asset cleanly."""
+    p = _ASSETS_DIR / name
+    if not p.is_file():
+        return None
+    try:
+        from PIL import Image
+
+        return Image.open(p).convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    except Exception:
+        return None
+
+
+def _draw_glass_capsule(im, box: tuple[int, int, int, int], *, radius: int, accent: tuple[int, int, int], fill_alpha: int = 204):
+    """Composite soft ambient drop shadow and frosted dark-glass capsule with top specular rim."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    x0, y0, x1, y1 = box
+    w, h = im.size
+    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.rounded_rectangle((x0, y0 + 2, x1, y1 + 2), radius=radius, fill=(0, 0, 0, 120))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=4))
+    out = Image.alpha_composite(im, shadow)
+
+    d = ImageDraw.Draw(out)
+    d.rounded_rectangle(box, radius=radius, fill=(13, 17, 29, fill_alpha), outline=(255, 255, 255, 48), width=1)
+    # Soft top hairline highlight + tiny state accent glow line
+    if x1 - x0 > radius * 2:
+        d.line([(x0 + radius, y0 + 1), (x1 - radius, y0 + 1)], fill=(255, 255, 255, 58), width=1)
+    d.rounded_rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), radius=max(1, radius - 1), outline=(*accent, 42), width=1)
+    return out
+
+
+def render_status_pill(text: str, color: str = "#38bdf8", width: int = 380, height: int = 52):
+    """Render compact auto-sizing frosted Dynamic-Island pill with Nano Banana 3D Aero orb."""
     from PIL import Image, ImageDraw, ImageFilter
 
     im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    pad = 4
-    box = (pad, pad, width - pad - 1, height - pad - 1)
-
-    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
-    sd.rounded_rectangle((pad, pad + 2, width - pad - 1, height - pad + 1), radius=16, fill=(0, 0, 0, 125))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=3))
-    im = Image.alpha_composite(im, shadow)
-
-    d = ImageDraw.Draw(im)
     rgb = _hex_rgba(color)[:3]
-    d.rounded_rectangle(box, radius=16, fill=(11, 17, 32, 232), outline=(*rgb, 210), width=2)
+    shown = (text or "Aero Ready").strip()[:34]
+    if shown == "Aero Companion Ready":
+        shown = "Aero Ready"
 
-    dot_r = 5
-    dcx, dcy = pad + 18, height // 2
-    d.ellipse((dcx - dot_r - 3, dcy - dot_r - 3, dcx + dot_r + 3, dcy + dot_r + 3), fill=(*rgb, 70))
-    d.ellipse((dcx - dot_r, dcy - dot_r, dcx + dot_r, dcy + dot_r), fill=(*rgb, 255))
+    font = _load_ui_font(14)
+    tb = ImageDraw.Draw(im).textbbox((0, 0), shown, font=font)
+    tw = max(44, int(tb[2] - tb[0]))
 
-    font = _load_ui_font(15)
-    shown = (text or "Aero Companion Ready").strip()[:42]
-    d.text((dcx + 14, dcy), shown, fill=(248, 250, 252, 255), font=font, anchor="lm")
-    return im
+    pill_h = 38
+    y0 = (height - pill_h) // 2
+    y1 = y0 + pill_h
+    cy = (y0 + y1) // 2
+    pill_w = min(width - 14, max(136, 46 + tw + 18))
+    x1 = width - 7
+    x0 = x1 - pill_w
+    orb_cx = x0 + 21
 
+    im = _draw_glass_capsule(im, (x0, y0, x1, y1), radius=pill_h // 2, accent=rgb)
 
-@functools.lru_cache(maxsize=4)
-def _cloud_badge_sprite(size: int = 84, pulse: bool = False):
-    """Build 3x-supersampled frosted cloud blossom sprite with midnight-sapphire gem core."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter
-
-    sc = 3
-    w = size * sc
-    cx = cy = w // 2
-
-    # 1. Soft 7-lobe pillowy cloud alpha silhouette
-    mask = Image.new("L", (w, w), 0)
-    md = ImageDraw.Draw(mask)
-    core_r = 16.5 * sc
-    md.ellipse((cx - core_r, cy - core_r, cx + core_r, cy + core_r), fill=255)
-    r_orbit = 13.5 * sc
-    for idx, lr in enumerate((12.8, 11.4, 13.2, 11.8, 12.6, 13.0, 11.6)):
-        ang = math.radians(idx * (360.0 / 7.0) - 90.0)
-        lx = cx + math.cos(ang) * r_orbit
-        ly = cy + math.sin(ang) * r_orbit
-        rad = lr * sc
-        md.ellipse((lx - rad, ly - rad, lx + rad, ly + rad), fill=255)
-
-    sh_col = Image.new("RGBA", (w, w), (10, 28, 66, 255))
-    sh_alpha = ImageChops.offset(mask, 0, int(1.8 * sc)).point(lambda p: int(p * 0.28)).filter(ImageFilter.GaussianBlur(radius=3.8 * sc))
-    sh_col.putalpha(sh_alpha)
-
-    # 2. Inner iridescent sky-cloud body clipped cleanly inside cloud silhouette
-    cloud = Image.new("RGBA", (w, w), (255, 255, 255, 255))
-    aura = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    # Subtle ambient color aura around orb edge (inside translucent glass)
+    aura = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     ad = ImageDraw.Draw(aura)
-    if pulse:
-        c_top = (251, 146, 60, 240)
-        c_bot = (236, 72, 153, 220)
-        c_mid = (56, 189, 248, 185)
+    ad.ellipse((orb_cx - 14, cy - 14, orb_cx + 14, cy + 14), fill=(*rgb, 90))
+    aura = aura.filter(ImageFilter.GaussianBlur(radius=5))
+    im = Image.alpha_composite(im, aura)
+
+    orb = _load_sprite("aero_orb.png", 28)
+    d = ImageDraw.Draw(im)
+    if orb is not None:
+        im.alpha_composite(orb, (orb_cx - 14, cy - 14))
+        d = ImageDraw.Draw(im)
     else:
-        c_top = (14, 215, 250, 245)
-        c_bot = (47, 112, 245, 230)
-        c_mid = (99, 102, 241, 150)
+        d.ellipse((orb_cx - 10, cy - 10, orb_cx + 10, cy + 10), fill=(*rgb, 240))
 
-    ad.ellipse((cx - 18 * sc, cy - 22 * sc, cx + 22 * sc, cy + 14 * sc), fill=c_top)
-    ad.ellipse((cx - 22 * sc, cy - 10 * sc, cx + 16 * sc, cy + 23 * sc), fill=c_bot)
-    ad.ellipse((cx - 14 * sc, cy - 14 * sc, cx + 14 * sc, cy + 14 * sc), fill=c_mid)
-    aura = aura.filter(ImageFilter.GaussianBlur(radius=6.0 * sc))
-    cloud = Image.alpha_composite(cloud, aura)
-
-    # Pillowy pearlescent white rim highlight
-    inner = mask.filter(ImageFilter.MinFilter(size=int(5 * sc) | 1))
-    rim_mask = ImageChops.subtract(mask, inner).filter(ImageFilter.GaussianBlur(radius=1.8 * sc))
-    white_rim = Image.new("RGBA", (w, w), (255, 255, 255, 255))
-    white_rim.putalpha(rim_mask.point(lambda p: min(255, int(p * 1.15))))
-    cloud = Image.alpha_composite(cloud, white_rim)
-
-    edge_outer = mask.filter(ImageFilter.MaxFilter(size=3))
-    border_mask = ImageChops.subtract(edge_outer, mask)
-    cloud.putalpha(mask)
-
-    composed = Image.alpha_composite(sh_col, cloud)
-    border_layer = Image.new("RGBA", (w, w), (178, 208, 235, 230))
-    border_layer.putalpha(border_mask)
-    composed = Image.alpha_composite(composed, border_layer)
-
-    # 3. Original deep midnight-sapphire 4-lobe neural-cushion gem (zero copied arrows)
-    gem_mask = Image.new("L", (w, w), 0)
-    gd = ImageDraw.Draw(gem_mask)
-    pts = []
-    for k in range(120):
-        t = 2.0 * math.pi * k / 120.0
-        rad = (8.8 + 1.85 * math.cos(4.0 * t)) * sc
-        rot = t + math.radians(15.0)
-        pts.append((cx + math.cos(rot) * rad, cy + math.sin(rot) * rad))
-    gd.polygon(pts, fill=255)
-    gem = Image.new("RGBA", (w, w), (7, 25, 58, 255))
-    sheen = Image.new("RGBA", (w, w), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(sheen)
-    sd.ellipse(
-        (cx - 10 * sc, cy - 12 * sc, cx + 10 * sc, cy + 4 * sc),
-        fill=(185, 68, 120, 215) if pulse else (24, 130, 185, 215),
-    )
-    sheen = sheen.filter(ImageFilter.GaussianBlur(radius=3.0 * sc))
-    gem = Image.alpha_composite(gem, sheen)
-    cd = ImageDraw.Draw(gem)
-    cd.ellipse((cx - 2.3 * sc, cy - 2.3 * sc, cx + 2.3 * sc, cy + 2.3 * sc), fill=(230, 249, 255, 245))
-    gem.putalpha(gem_mask)
-    composed = Image.alpha_composite(composed, gem)
-    return composed.resize((size, size), Image.Resampling.LANCZOS)
+    # Micro status dot tucked on lower-right rim of the 3D orb
+    d.ellipse((orb_cx + 5, cy + 5, orb_cx + 12, cy + 12), fill=(13, 17, 29, 245))
+    d.ellipse((orb_cx + 6, cy + 6, orb_cx + 11, cy + 11), fill=(*rgb, 255))
+    d.text((orb_cx + 21, cy), shown, fill=(244, 247, 254, 252), font=font, anchor="lm")
+    return im
 
 
 def render_prism_pointer(
@@ -182,49 +151,63 @@ def render_prism_pointer(
     label: str = "",
     angle_deg: float = 0.0,
     ripple_phase: float = 0.0,
-    width: int = 290,
+    width: int = 310,
     height: int = 84,
     center: tuple[int, int] = (42, 42),
     flip_left: bool = False,
 ):
-    """Render luminous frosted cloud blossom AI pointer with soft click ripple and glass pill."""
-    from PIL import Image, ImageDraw
+    """Render Aero pointer using Nano Banana 3D glass dart + matching frosted tag pill."""
+    from PIL import Image, ImageDraw, ImageFilter
 
     cx, cy = center
     im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     primary = (249, 115, 22) if pulse else (56, 189, 248)
-    secondary = (236, 72, 153) if pulse else (59, 130, 246)
+    secondary = (34, 197, 94) if pulse else (168, 85, 247)
+
+    gcx, gcy = cx + 6, cy + 6
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((gcx - 20, gcy - 20, gcx + 20, gcy + 20), fill=(*primary, 110 if pulse else 75))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=7))
+    im = Image.alpha_composite(im, glow)
+
     d = ImageDraw.Draw(im)
-
     if pulse:
-        rr = 26.0 + 13.0 * ripple_phase
-        ra = max(30, int(215 * (1.0 - ripple_phase)))
-        d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=(*primary, ra), width=2)
+        rr = 14.0 + 18.0 * ripple_phase
+        ra = max(30, int(225 * (1.0 - ripple_phase)))
+        d.ellipse((gcx - rr, gcy - rr, gcx + rr, gcy + rr), outline=(*primary, ra), width=2)
     else:
-        # Subtle breathing shimmer ring around the frosted cloud edge
-        br = 29.0 + 1.5 * math.sin(math.radians(angle_deg))
-        d.ellipse((cx - br, cy - br, cx + br, cy + br), outline=(125, 211, 252, 85), width=2)
+        br = 21.0 + 1.5 * math.sin(math.radians(angle_deg))
+        d.ellipse((gcx - br, gcy - br, gcx + br, gcy + br), outline=(125, 211, 252, 65), width=1)
 
-    sprite = _cloud_badge_sprite(84, pulse=pulse)
-    im.alpha_composite(sprite, (cx - 42, cy - 42))
+    sprite = _load_sprite("aero_cursor.png", 44)
+    if sprite is not None:
+        # Align glowing glass dart tip tightly with hotspot (cx, cy)
+        sx = max(0, min(width - 44, cx - 10))
+        sy = max(0, min(height - 44, cy - 9))
+        im.alpha_composite(sprite, (sx, sy))
+    else:
+        d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), fill=(*primary, 235), outline=(255, 255, 255, 210))
 
-    # Attached frosted glass action tag pill beside the cloud
     tag = (label or "").strip()[:26]
     if tag:
-        font = _load_ui_font(14)
-        tb = d.textbbox((0, 0), tag, font=font)
-        tw = max(40, (tb[2] - tb[0]))
-        y0, y1 = cy - 15, cy + 15
+        font = _load_ui_font(13)
+        tb = ImageDraw.Draw(im).textbbox((0, 0), tag, font=font)
+        tw = max(36, int(tb[2] - tb[0]))
+        y0 = max(4, min(height - 34, cy - 7))
+        y1 = y0 + 30
+        tag_cy = (y0 + y1) // 2
         if flip_left:
-            x1 = cx - 34
-            x0 = max(6, x1 - tw - 34)
+            x1 = cx - 18
+            x0 = max(6, x1 - tw - 32)
         else:
-            x0 = cx + 34
-            x1 = min(width - 6, x0 + tw + 34)
-        d.rounded_rectangle((x0 + 1, y0 + 2, x1 + 1, y1 + 2), radius=12, fill=(0, 0, 0, 110))
-        d.rounded_rectangle((x0, y0, x1, y1), radius=12, fill=(11, 17, 32, 232), outline=(*primary, 225), width=2)
-        d.ellipse((x0 + 10, cy - 4, x0 + 18, cy + 4), fill=(*secondary, 255))
-        d.text((x0 + 24, cy), tag, fill=(248, 250, 252, 255), font=font, anchor="lm")
+            x0 = cx + 38
+            x1 = min(width - 6, x0 + tw + 32)
+
+        im = _draw_glass_capsule(im, (x0, y0, x1, y1), radius=15, accent=primary, fill_alpha=212)
+        d = ImageDraw.Draw(im)
+        d.ellipse((x0 + 10, tag_cy - 4, x0 + 18, tag_cy + 4), fill=(*secondary, 255))
+        d.text((x0 + 23, tag_cy), tag, fill=(244, 247, 254, 252), font=font, anchor="lm")
 
     return im
 
@@ -372,9 +355,9 @@ def _serve_stdin() -> int:
     exstyle = _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE
     sw = max(640, int(u32.GetSystemMetrics(0)))
     sh = max(480, int(u32.GetSystemMetrics(1)))
-    pill_w, pill_h = 380, 46
-    pill_x, pill_y = max(12, sw - pill_w - 22), 18
-    ptr_w, ptr_h, ptr_cx, ptr_cy = 290, 84, 42, 42
+    pill_w, pill_h = 380, 52
+    pill_x, pill_y = max(12, sw - pill_w - 16), 14
+    ptr_w, ptr_h, ptr_cx, ptr_cy = 310, 84, 42, 42
 
     hwnd_pill = u32.CreateWindowExW(exstyle, cls_name, "AeroOverlay", _WS_POPUP, pill_x, pill_y, pill_w, pill_h, None, None, hinst, None)
     hwnd_ptr = u32.CreateWindowExW(exstyle, cls_name, "AeroPointer", _WS_POPUP, 0, 0, ptr_w, ptr_h, None, None, hinst, None)
@@ -410,7 +393,7 @@ def _serve_stdin() -> int:
         u32.ReleaseDC(None, sdc)
         u32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
-    _blit(hwnd_pill, pill_x, pill_y, render_status_pill("Aero Companion Ready", "#38bdf8", pill_w, pill_h))
+    _blit(hwnd_pill, pill_x, pill_y, render_status_pill("Aero Ready", "#38bdf8", pill_w, pill_h))
     u32.ShowWindow(hwnd_pill, _SW_SHOWNA)
 
     cmd_q: queue.Queue[dict] = queue.Queue()
