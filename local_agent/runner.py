@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,92 @@ def release_voice_mutex(handle: int | None) -> None:
         k32.CloseHandle(ctypes.c_void_p(handle))
     except Exception:
         pass
+
+
+def _probe_http(url: str, timeout: float = 0.8) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200)) < 400
+    except Exception:
+        return False
+
+
+_DEFAULT_WHISPER_PROMPT = (
+    "Aero, Himanshu here. Hey Aero, Himanshu is here. Open Chrome, Notepad, YouTube, WhatsApp, "
+    "brightness 50%, volume 60%, go to sleep, awaz kam karo, niche scroll karo, rahul ko message bhejo."
+)
+
+
+def ensure_local_servers(
+    *,
+    aero_home: Path | None = None,
+    whisper_prompt: str | None = None,
+    wait_s: float = 10.0,
+) -> tuple[bool, bool]:
+    """Start detached local Whisper STT and Ollama servers if offline; wait briefly for Whisper."""
+    home = aero_home or Path(__file__).resolve().parent.parent
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    prompt = whisper_prompt or os.environ.get("WHISPER_PROMPT") or _DEFAULT_WHISPER_PROMPT
+
+    w_ok = _probe_http("http://127.0.0.1:8178/", timeout=0.8)
+    if not w_ok:
+        w_exe = home / "whisper.cpp" / "Release" / "whisper-server.exe"
+        w_mod = home / "whisper.cpp" / "models" / "ggml-base.bin"
+        if w_exe.is_file() and w_mod.is_file():
+            with (
+                open(home / "whisper.log", "w", encoding="utf-8", errors="ignore") as out_f,
+                open(home / "whisper.err.log", "w", encoding="utf-8", errors="ignore") as err_f,
+            ):
+                subprocess.Popen(
+                    [
+                        str(w_exe),
+                        "--host", "127.0.0.1",
+                        "--port", "8178",
+                        "--inference-path", "/v1/audio/transcriptions",
+                        "-t", "6",
+                        "-l", "auto",
+                        "-sns",
+                        "--prompt", prompt,
+                        "-m", str(w_mod),
+                    ],
+                    cwd=str(w_exe.parent),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while time.monotonic() < deadline:
+                if _probe_http("http://127.0.0.1:8178/", timeout=0.6):
+                    w_ok = True
+                    break
+                time.sleep(0.25)
+
+    o_ok = _probe_http("http://127.0.0.1:11434/api/tags", timeout=0.8)
+    if not o_ok:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        o_exe = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+        if o_exe.is_file():
+            with (
+                open(home / "ollama.log", "w", encoding="utf-8", errors="ignore") as out_f,
+                open(home / "ollama.err.log", "w", encoding="utf-8", errors="ignore") as err_f,
+            ):
+                subprocess.Popen(
+                    [str(o_exe), "serve"],
+                    cwd=str(home),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+            o_ok = True
+    return w_ok, o_ok
 
 
 def startup_shortcut_path() -> Path:
@@ -842,6 +929,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aero Local Windows Voice Agent")
     parser.add_argument("--standby", action="store_true", help="Listen in Standby until 'Aero, Himanshu here'")
     parser.add_argument("--startup", action="store_true", help="Launched from Windows Startup (exit quietly if already active)")
+    parser.add_argument("--ensure-servers", action="store_true", help="Ensure local Whisper and Ollama servers are running")
     parser.add_argument("--install-startup", action="store_true", help="Add minimized Aero Standby shortcut to Windows Startup")
     parser.add_argument("--remove-startup", action="store_true", help="Remove Aero Standby shortcut from Windows Startup")
     parser.add_argument("--voice", action="store_true", help="Run continuous microphone voice loop immediately")
@@ -880,13 +968,19 @@ def main(argv: list[str] | None = None) -> int:
                 if args.startup:
                     print("[Aero] Standby already running in background; skipping duplicate startup.")
                     return 0
+                if args.ensure_servers:
+                    ensure_local_servers()
                 print("\n[Aero] Standby listener is already running (say 'Aero, Himanshu here' anytime).")
                 print("[Aero] Opening interactive Aero> text prompt in this window...")
                 return asyncio.run(_run_repl(use_overlay=False, use_tts=False))
             try:
+                if args.ensure_servers:
+                    ensure_local_servers()
                 return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=True))
             finally:
                 release_voice_mutex(mutex_h)
+        if args.ensure_servers:
+            ensure_local_servers()
         if args.voice:
             mutex_h = acquire_voice_mutex()
             if mutex_h is None:
