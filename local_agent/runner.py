@@ -43,6 +43,7 @@ from .overlay import OverlayUI
 from .router import (
     IntentRouter,
     detect_reply_language,
+    is_barge_in_stop,
     is_noise_hallucination,
     is_sleep_phrase,
     is_unclear_transcript,
@@ -893,6 +894,18 @@ async def _run_voice(
                     path=utterance_log,
                     brain=router.brain,
                 )
+
+            if is_barge_in_stop(text):
+                speaker_obj.cancel()
+                pending_send = None
+                pending_confirm = None
+                ks.trigger("Aero stop")
+                print(f"\n[Barge-in] '{text}' — cancelled speech and pending actions.", flush=True)
+                overlay.show_status("Stopped (Aero stop)", "#ef4444")
+                _log_v("barge_in_stop", intents=[Intent("control", target="stop", raw_text=text)], ok=True, msg="Stopped.", lang=detect_reply_language(text))
+                _reset_killswitch()
+                rearm_listening = True
+                return "barge_in_stop"
 
             if pending_send is not None and time.monotonic() > float(pending_send.get("expires", 0.0)):
                 pending_send = None

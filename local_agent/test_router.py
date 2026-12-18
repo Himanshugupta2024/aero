@@ -3048,6 +3048,139 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(img_out._format, "jpeg")
         self.assertEqual(img_out.data[:3], b"\xff\xd8\xff")
 
+    def test_phase8_overlay_cache_multimonitor_and_barge_in(self) -> None:
+        from local_agent import overlay as ov
+        from local_agent.router import is_barge_in_stop
+
+        # 8.1) Overlay caches static glow & glass capsule bitmaps (zero GaussianBlur per 33 ms frame)
+        ov._render_pointer_static_layers.cache_clear()
+        ov._render_pointer_glow_layer.cache_clear()
+        ov._render_glass_capsule_layer.cache_clear()
+        for idx in range(12):
+            ov.render_prism_pointer(
+                pulse=True,
+                label="Click Play",
+                angle_deg=float(idx * 12),
+                ripple_phase=(idx * 0.08) % 1.0,
+                width=310,
+                height=84,
+                center=(42, 42),
+                flip_left=False,
+            )
+        self.assertEqual(ov._render_pointer_glow_layer.cache_info().misses, 1)
+        self.assertEqual(ov._render_glass_capsule_layer.cache_info().misses, 1)
+        self.assertGreaterEqual(ov._render_pointer_static_layers.cache_info().hits, 11)
+
+        # 8.2) Multi-monitor virtual bounds support negative coordinates (monitor on left) and right-edge flip
+        wx_l, wy_l, cx_l, flip_l = ov.clamp_pointer_origin(
+            -1200, 300, ptr_w=310, ptr_h=84, ptr_cx=42, ptr_cy=42, bounds=(-1920, 0, 3840, 1080)
+        )
+        self.assertFalse(flip_l)
+        self.assertEqual((wx_l, wy_l, cx_l), (-1242, 258, 42))
+        wx_r, _, cx_r, flip_r = ov.clamp_pointer_origin(
+            1900, 300, ptr_w=310, ptr_h=84, ptr_cx=42, ptr_cy=42, bounds=(-1920, 0, 3840, 1080)
+        )
+        self.assertTrue(flip_r)
+        self.assertEqual(cx_r, 268)
+        self.assertLessEqual(wx_r + 310, 1920)
+
+        # 8.3) "Aero stop" voice barge-in matches EN/Hinglish/Hindi and cancels pending confirm + speech silently
+        for phrase in ("Aero stop", "Hey Aero, stop!", "stop aero", "aero ruk jao", "एरो स्टॉप", "एरो रुको"):
+            self.assertTrue(is_barge_in_stop(phrase), phrase)
+        for non in ("open chrome", "aero open notepad", "stop listening to spotify"):
+            self.assertFalse(is_barge_in_stop(non), non)
+
+        async def _barge_in_flow() -> tuple[list[str], int, list[str]]:
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            executed: list[str] = []
+            spoken: list[str] = []
+            cancels = 0
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _Exec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents, reply_lang="en"):
+                    for it in intents:
+                        executed.append(f"{it.kind}:{it.target}")
+                    it = intents[-1]
+                    act = it.target if it.kind == "control" else it.kind
+                    return [ExecutionResult(True, f"ran {it.target}", verified=True, action_taken=act)]
+
+            class _Spk:
+                enabled = True
+
+                def start(self) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+                def cancel(self) -> None:
+                    nonlocal cancels
+                    cancels += 1
+
+                def say_sync(self, text: str, clean: bool = True, lang: str = "auto") -> bool:
+                    spoken.append(text)
+                    return True
+
+            async def _stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            steps = [
+                ("Aero, Himanshu here", "Listening..."),
+                ("shutdown pc", "Confirm? Say Yes/No"),
+                ("Aero stop", "Listening..."),
+                ("exit voice", None),
+            ]
+            stt = _SequenceSTT([s[0] for s in steps])
+
+            async def _feed() -> None:
+                for idx, (_, wait_st) in enumerate(steps, 1):
+                    prev_len = len(overlay.statuses)
+                    for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                        await q.put((c, 16000))
+                    while stt.calls < idx:
+                        await asyncio.sleep(0.01)
+                    if wait_st is not None:
+                        while not (len(overlay.statuses) > prev_len and overlay.statuses[-1][0] == wait_st):
+                            await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feed())
+            with (
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mon_cls.return_value.start.return_value = mon_cls.return_value
+                rc = await _run_voice(
+                    use_overlay=False,
+                    standby=True,
+                    audio_source=_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_Exec(),  # type: ignore[arg-type]
+                    use_llm=False,
+                    speaker=_Spk(),  # type: ignore[arg-type]
+                )
+            await feeder
+            self.assertEqual(rc, 0)
+            return executed, cancels, spoken
+
+        executed, cancels, spoken = asyncio.run(_barge_in_flow())
+        self.assertEqual(executed, ["control:exit_voice"])
+        self.assertGreaterEqual(cancels, 1)
+        self.assertTrue(any("Confirm" in s for s in spoken), spoken)
+
 
 if __name__ == "__main__":
     unittest.main()
