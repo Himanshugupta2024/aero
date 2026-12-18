@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import array
 import asyncio
+import dataclasses
 import inspect
 import json
 import math
@@ -26,13 +27,13 @@ if __package__ in (None, ""):
         sys.path.insert(0, _pkg_root)
     __package__ = "local_agent"
 
-from freefall.act.interrupt import UserInputMonitor
-from freefall.audio.sources import mic_chunks
-from freefall.audio.stt import LocalWhisper
-from freefall.audio.utterance import clean_transcript, heard_speech, is_stop
-from freefall.audio.vad import EnergyVAD, rms_dbfs
-from freefall.config import load_config
-from freefall.safety.killswitch import KillSwitch
+from aero_core.act.interrupt import UserInputMonitor
+from aero_core.audio.sources import mic_chunks
+from aero_core.audio.stt import LocalWhisper
+from aero_core.audio.utterance import clean_transcript, heard_speech, is_stop
+from aero_core.audio.vad import EnergyVAD, rms_dbfs
+from aero_core.config import load_config
+from aero_core.safety.killswitch import KillSwitch
 
 from .brain import AeroBrain, DEFAULT_HOME_DIR, scrub_secrets
 from .executor import WindowsExecutor
@@ -174,9 +175,53 @@ def _probe_http(url: str, timeout: float = 0.8) -> bool:
 
 
 _DEFAULT_WHISPER_PROMPT = (
-    "Aero, Himanshu here. Hey Aero, Himanshu is here. Open Chrome, Close Chrome, Open WhatsApp, Close WhatsApp, "
-    "Notepad, YouTube, brightness 50%, volume 60%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, rahul ko message bhejo."
+    "Aero, Himanshu here. Open Chrome, Himanshu profile, Close Chrome, Open Antigravity, "
+    "Open WhatsApp, Close WhatsApp, VS Code, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, "
+    "brightness 50%, volume 60%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, "
+    "message bhejo."
 )
+
+
+def _build_whisper_prompt(
+    base_prompt: str | None = None,
+    *,
+    contacts_path: Path | None = None,
+    max_chars: int = 420,
+) -> str:
+    """Build Whisper Hinglish prompt combining base app vocabulary and saved contact names/aliases."""
+    from .app_index import ContactStore
+
+    prompt = (base_prompt or os.environ.get("WHISPER_PROMPT") or _DEFAULT_WHISPER_PROMPT).strip()
+    extra: list[str] = []
+    seen = {tok.lower() for tok in re.findall(r"[A-Za-z0-9]+", prompt)}
+    try:
+        entries = ContactStore(contacts_path).load_entries() if contacts_path is not None else ContactStore().load_entries()
+        for name, info in entries.items():
+            for cand in [name, *(info.get("aliases") or [])]:
+                clean = " ".join(str(cand).split()).strip()
+                if not clean:
+                    continue
+                key = clean.lower()
+                if key not in seen:
+                    seen.add(key)
+                    extra.append(clean.title() if clean.islower() else clean)
+    except Exception:
+        pass
+    if extra:
+        joined = prompt.rstrip(". ") + ". Contacts: " + ", ".join(extra) + "."
+        if len(joined) <= max_chars:
+            prompt = joined
+        else:
+            trimmed = prompt.rstrip(". ") + ". Contacts: "
+            kept: list[str] = []
+            for item in extra:
+                cand_s = trimmed + ", ".join(kept + [item]) + "."
+                if len(cand_s) > max_chars:
+                    break
+                kept.append(item)
+            if kept:
+                prompt = trimmed + ", ".join(kept) + "."
+    return prompt[:max_chars]
 
 
 def ensure_local_servers(
@@ -192,7 +237,7 @@ def ensure_local_servers(
         | getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
-    prompt = whisper_prompt or os.environ.get("WHISPER_PROMPT") or _DEFAULT_WHISPER_PROMPT
+    prompt = _build_whisper_prompt(whisper_prompt)
     try:
         stt_lang = (load_config().stt_language or "").strip()
     except Exception:
@@ -314,7 +359,7 @@ def warm_ollama_async(
     brain: AeroBrain | None = None,
 ) -> None:
     """Preload the local Ollama fallback model non-blocking only when no cloud key is active."""
-    if os.environ.get("AERO_NO_WARMUP") == "1" or os.environ.get("FREEFALL_NO_WARMUP") == "1":
+    if os.environ.get("AERO_NO_WARMUP") == "1":
         return
     if brain is not None and brain.has_active_cloud_key():
         return
@@ -558,7 +603,9 @@ class HybridSTT:
         self._groq_cooldown_until = 0.0
         self._gemini_cooldown_until = 0.0
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
+    async def transcribe(self, pcm: bytes, rate: int, *, local_only: bool = False) -> str:
+        if local_only:
+            return await self.fallback.transcribe(pcm, rate)
         cfg = self.brain.load_config()
         now = time.monotonic()
         if cfg["mode"] != "ollama":
@@ -617,9 +664,11 @@ async def _run_voice(
 
     if executor is None:
         overlay_obj = overlay if overlay is not None else OverlayUI(enabled=use_overlay).start()
-        sched_obj = scheduler if scheduler is not None else ScheduleManager(on_reminder=_post_reminder)
+        sched_obj = scheduler if scheduler is not None else ScheduleManager(on_reminder=_post_reminder, memory=router.memory)
         prev_cb = sched_obj.on_reminder
         sched_obj.on_reminder = _post_reminder
+        if scheduler is None:
+            sched_obj.restore_timers()
         executor = WindowsExecutor(
             overlay=overlay_obj,
             killswitch=ks,
@@ -669,12 +718,15 @@ async def _run_voice(
         ks._last_esc = None
 
     pending_send: dict[str, Any] | None = None
+    pending_confirm: dict[str, Any] | None = None
 
     def _idle_status() -> tuple[str, str]:
         if standby and not active:
             return "Standby: Aero, Himanshu here", "#64748b"
         if pending_send is not None and time.monotonic() <= float(pending_send.get("expires", 0.0)):
             return "Confirm send? Say Yes/No", "#f59e0b"
+        if pending_confirm is not None and time.monotonic() <= float(pending_confirm.get("expires", 0.0)):
+            return "Confirm? Say Yes/No", "#f59e0b"
         return "Listening...", "#38bdf8"
 
     prev_sigint = None
@@ -706,7 +758,7 @@ async def _run_voice(
     init_thresh = vad_threshold_db(vad)
     lang_label = cfg.stt_language or "auto"
     if standby:
-        print("Aero Standby Ready (100% Offline Whisper — Waiting for wake phrase).")
+        print("Aero Standby Ready (Local Whisper pre-wake -> Hybrid STT after wake).")
         print(
             f"- Mic: {mic_label} | VAD threshold: {init_thresh:.1f} dBFS "
             f"(min_db={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label}"
@@ -770,10 +822,11 @@ async def _run_voice(
             await chunk_q.put(("eof", None))
 
     def _enter_standby_state() -> None:
-        nonlocal active, pending_send
+        nonlocal active, pending_send, pending_confirm
         _stop_active_monitor()
         active = False
         pending_send = None
+        pending_confirm = None
         _reset_killswitch()
         overlay.show_status("Standby: Aero, Himanshu here", "#64748b")
 
@@ -786,7 +839,7 @@ async def _run_voice(
             stream_err = err
 
     async def _handle_utterance(audio: bytes, rate: int) -> str:
-        nonlocal discard_audio, active, pending_send
+        nonlocal discard_audio, active, pending_send, pending_confirm
         dur_s = len(audio) / 2 / rate
         if dur_s < _MIN_AUDIO_S or not heard_speech(audio, rate):
             if active:
@@ -803,7 +856,11 @@ async def _run_voice(
             if active:
                 overlay.show_status("Transcribing...", "#a855f7")
             try:
-                raw = await stt.transcribe(audio, rate)
+                # Keep standby pre-wake ambient speech strictly local (zero cloud STT upload before wake phrase).
+                if standby and not active and "local_only" in inspect.signature(stt.transcribe).parameters:
+                    raw = await stt.transcribe(audio, rate, local_only=True)
+                else:
+                    raw = await stt.transcribe(audio, rate)
             except Exception as exc:
                 print(f"[STT error] {exc}", flush=True)
                 overlay.show_status("Whisper server offline?", "#ef4444")
@@ -839,6 +896,56 @@ async def _run_voice(
 
             if pending_send is not None and time.monotonic() > float(pending_send.get("expires", 0.0)):
                 pending_send = None
+            if pending_confirm is not None and time.monotonic() > float(pending_confirm.get("expires", 0.0)):
+                pending_confirm = None
+
+            if pending_confirm is not None and active:
+                decision_c = match_send_confirmation(text)
+                if decision_c == "yes":
+                    cur_c = pending_confirm
+                    pending_confirm = None
+                    print(f"\n[Heard] {text} -> Confirmed '{cur_c['text']}'", flush=True)
+                    exec_intents = [dataclasses.replace(i, confirm=False) for i in cur_c["intents"]]
+                    run_kw_c: dict[str, Any] = {}
+                    if "reply_lang" in inspect.signature(executor.run_all).parameters:
+                        run_kw_c["reply_lang"] = cur_c["lang"]
+                    c_results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw_c)
+                    c_msg = c_results[-1].message if c_results else "Done."
+                    c_ok = all(r.ok for r in c_results) if c_results else False
+                    for r_c in c_results:
+                        print(f"  -> {r_c.message}", flush=True)
+                    fg_now = get_foreground_title()
+                    router.remember(cur_c["text"], c_msg, app=fg_now)
+                    _log_v(
+                        "confirmed_action" if c_ok else "confirm_action_failed",
+                        intents=exec_intents,
+                        ok=c_ok,
+                        msg=c_msg,
+                        lang=cur_c["lang"],
+                        app_title=fg_now,
+                    )
+                    await _say_reply(c_msg, lang=cur_c["lang"])
+                    rearm_listening = True
+                    return "ok"
+                if decision_c == "no":
+                    cur_c = pending_confirm
+                    pending_confirm = None
+                    print(f"\n[Heard] {text} -> Cancelled '{cur_c['text']}'", flush=True)
+                    if cur_c["lang"] == "hi":
+                        c_msg = "ठीक है, रद्द कर दिया।"
+                    elif cur_c["lang"] == "hinglish":
+                        c_msg = "Theek hai, cancel kar diya."
+                    else:
+                        c_msg = "Cancelled."
+                    print(f"  -> {c_msg}", flush=True)
+                    fg_now = get_foreground_title()
+                    router.remember(text, c_msg, app=fg_now)
+                    _log_v("cancelled_action", intents=[], ok=True, msg=c_msg, lang=cur_c["lang"], app_title=fg_now)
+                    await _say_reply(c_msg, lang=cur_c["lang"])
+                    rearm_listening = True
+                    return "ok"
+                # Unrelated command clears pending confirmation and routes normally.
+                pending_confirm = None
 
             if pending_send is not None and active:
                 decision = match_send_confirmation(text)
@@ -977,6 +1084,25 @@ async def _run_voice(
                 return "not_understood"
 
             if any(i.confirm for i in intents):
+                if standby:
+                    pending_confirm = {
+                        "intents": list(intents),
+                        "text": text,
+                        "expires": time.monotonic() + 25.0,
+                        "lang": reply_lang,
+                    }
+                    print(f"[Confirm] '{text}' — say yes to confirm or no to cancel.", flush=True)
+                    overlay.show_status("Confirm? Say Yes/No", "#f59e0b")
+                    _log_v("confirm_prompted", intents=intents, ok=True, lang=reply_lang, app_title=get_foreground_title())
+                    if reply_lang == "hi":
+                        conf_msg = f"क्या '{text[:40]}' चला दूँ? हाँ या नहीं बोलें।"
+                    elif reply_lang == "hinglish":
+                        conf_msg = f"'{text[:40]}' chala doon? Haan ya naa bolein."
+                    else:
+                        conf_msg = f"Confirm '{text[:40]}'? Say yes to run or no to cancel."
+                    await _say_reply(conf_msg, lang=reply_lang)
+                    rearm_listening = True
+                    return "confirm_prompted"
                 print(f"[Confirm required] Run '{text}' from Aero> prompt to confirm [y/N].", flush=True)
                 overlay.show_status("Confirm needed at Aero> prompt", "#f59e0b")
                 _log_v("confirm_blocked", intents=intents, ok=False, lang=reply_lang, app_title=get_foreground_title())

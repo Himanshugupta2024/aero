@@ -25,15 +25,15 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 **Prerequisites:**
-- **Git for Windows** (`git` on PATH) — used to download Aero and the pinned upstream [`freefall`](https://github.com/walidboulanouar/freefall) runtime
+- **Git for Windows** (`git` on PATH) — used to download Aero (MIT-licensed core runtime is bundled in `aero_core/`)
 - **Python 3.11+** or **[`uv`](https://docs.astral.sh/uv/)** (recommended — faster install)
 - *(Optional)* **Ollama** (`ollama pull qwen3.5:2b`) for 100% offline AI fallback
 - *(Optional)* **Node.js (`npx`)** / **`uvx`** for external MCP servers
 - *(Optional)* **whisper.cpp** (`whisper-server.exe` + `ggml-small-q5_1.bin` or `ggml-base.bin`) for 100% offline voice STT
 
 What `install.ps1` does (and never overwrites):
-- Installs `local_agent\` + `Aero.cmd` into `%USERPROFILE%\.freefall\` *(keeps any existing `.env`, `brain.json`, `contacts.json`, `memory.sqlite`, `mic.json`, `mcp.json` untouched)*
-- Creates `%USERPROFILE%\.freefall\voice-venv\` and installs pinned dependencies from `requirements.txt`
+- Installs `local_agent\`, `aero_core\`, + `Aero.cmd` into `%USERPROFILE%\.aero\` *(keeps any existing `.env`, `brain.json`, `contacts.json`, `memory.sqlite`, `mic.json`, `mcp.json` untouched)*
+- Creates `%USERPROFILE%\.aero\voice-venv\` and installs pinned dependencies from `requirements.txt`
 - Installs the global **`aero`** CLI shim at `%USERPROFILE%\.local\bin\aero.cmd` (UTF-8 ready for Hindi/Devanagari) and adds it to your **User PATH** (no admin required)
 - Runs `aero doctor` at the end
 
@@ -72,7 +72,7 @@ aero mic list                               # List & switch mics (e.g. earbuds /
 ## MCP Support (Client + Server)
 
 ### 1. Aero as an MCP Client (Lazy Spawn-on-Use — 0 Idle RAM)
-Servers live in `%USERPROFILE%\.freefall\mcp.json` (see `mcp.example.json`). Aero spawns a server only for the call and closes it via Windows Job Object teardown.
+Servers live in `%USERPROFILE%\.aero\mcp.json` (see `mcp.example.json`). Aero spawns a server only for the call and closes it via Windows Job Object teardown.
 
 ```powershell
 aero mcp list
@@ -83,7 +83,7 @@ aero mcp tools
 aero mcp call sequential-thinking sequentialthinking '{"thought":"plan","nextThoughtNeeded":false,"thoughtNumber":1,"totalThoughts":1}'
 ```
 
-Security built in: explicit `allowed_roots` for filesystem servers (blocks `~/.freefall`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini/config`, `AppData`, `C:\`, `~`, `.env`/`.pem`/`.key`), `confirm=True` gate on mutating/unannotated tools (overrides spoofed `readOnlyHint=True`), and secret scrubbing on args/outputs/logs.
+Security built in: explicit `allowed_roots` for filesystem servers (blocks `~/.aero`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini/config`, `AppData`, `C:\`, `~`, `.env`/`.pem`/`.key`), `confirm=True` gate on mutating/unannotated tools (overrides spoofed `readOnlyHint=True`), and secret scrubbing on args/outputs/logs.
 
 ### 2. Aero as an MCP Server (`aero-local` — 14 Hardened Tools)
 Print the config snippet for Antigravity, Claude Code, or Cursor:
@@ -107,13 +107,13 @@ Tools: `desktop_observe`, `desktop_screen_read`, `desktop_info`, `desktop_find_f
 ## Run Offline Tests
 
 ```powershell
-cd $env:USERPROFILE\.freefall
-.\voice-venv\Scripts\python.exe -m unittest -v local_agent.test_router local_agent.test_cli local_agent.test_mcp
+cd $env:USERPROFILE\.aero
+.\voice-venv\Scripts\python.exe -m unittest -v local_agent.test_router local_agent.test_cli local_agent.test_mcp local_agent.test_file_ops
 ```
 
 ---
 
 ## Safety & Privacy
-- Secrets stay in `%USERPROFILE%\.freefall\.env` (gitignored) and are scrubbed across logs, memory, and MCP outputs.
+- Secrets stay in `%USERPROFILE%\.aero\.env` (gitignored) and are scrubbed across logs, memory, and MCP outputs.
 - Press **Esc twice** anytime to stop live actions.
 - Destructive actions (`shutdown`, `restart`, `clear memory`, `schedule daily`, mutating MCP calls) require confirmation; WhatsApp messages never auto-send.

@@ -103,6 +103,7 @@ class Speaker:
         self._volume = max(0, min(100, int(volume)))
         self._voice_factory = voice_factory
         self._use_neural = bool(use_neural) and (voice_factory is None) and (edge_tts is not None)
+        self._neural_cooldown_until = 0.0
         self._q: queue.Queue[tuple[str, float, threading.Event, str] | None] = queue.Queue()
         self._cancel_evt = threading.Event()
         self._stop_evt = threading.Event()
@@ -140,6 +141,8 @@ class Speaker:
         """Synthesize Hindi/Hinglish/English via Edge Neural TTS and play via Win32 MCI with instant cancel."""
         if not self._use_neural or edge_tts is None:
             return False
+        if time.monotonic() < self._neural_cooldown_until:
+            return False
         voice_name = pick_neural_voice(text, lang)
         fd, mp3_path = tempfile.mkstemp(prefix="aero_tts_", suffix=".mp3")
         os.close(fd)
@@ -151,8 +154,12 @@ class Speaker:
                 await asyncio.wait_for(comm.save(mp3_path), timeout=min(5.0, float(timeout_s)))
 
             asyncio.run(_gen())
-            if self._stop_evt.is_set() or self._cancel_evt.is_set() or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 128:
+            if self._stop_evt.is_set() or self._cancel_evt.is_set():
                 return False
+            if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 128:
+                self._neural_cooldown_until = time.monotonic() + 120.0
+                return False
+            self._neural_cooldown_until = 0.0
             rc, _ = _mci(f'open "{mp3_path}" type mpegvideo alias {alias}')
             if rc != 0:
                 return False
@@ -171,6 +178,8 @@ class Speaker:
                 time.sleep(0.04)
             return True
         except Exception:
+            if not (self._stop_evt.is_set() or self._cancel_evt.is_set()):
+                self._neural_cooldown_until = time.monotonic() + 120.0
             return False
         finally:
             if opened:
@@ -197,18 +206,21 @@ class Speaker:
         try:
             factory = self._voice_factory or self._default_voice_factory
             voice = factory()
-            self._available = True
         except Exception:
-            self._available = False
-            self._ready_evt.set()
+            voice = None
             if pythoncom is not None:
                 try:
                     pythoncom.CoUninitialize()
                 except Exception:
                     pass
+                pythoncom = None
+
+        # Decouple Edge Neural TTS from SAPI init: keep worker alive if either backend works.
+        self._available = (voice is not None) or self._use_neural
+        self._ready_evt.set()
+        if not self._available:
             return
 
-        self._ready_evt.set()
         try:
             while not self._stop_evt.is_set():
                 try:
@@ -228,8 +240,8 @@ class Speaker:
                     if text and self.enabled and not self._stop_evt.is_set():
                         if self._speak_neural_sync(text, timeout_s=timeout_s, lang=lang):
                             continue
-                        if _DEVANAGARI_RE.search(text):
-                            # Local SAPI on this host lacks a hi-IN voice; avoid stalling on Devanagari tokens.
+                        if voice is None or _DEVANAGARI_RE.search(text):
+                            # Local SAPI unavailable or lacks a hi-IN voice; avoid stalling.
                             continue
                         voice.Speak(text, _SVS_ASYNC | _SVS_PURGE)
                         deadline = time.monotonic() + max(0.5, float(timeout_s))
@@ -258,10 +270,11 @@ class Speaker:
                 finally:
                     done_evt.set()
         finally:
-            try:
-                voice.Speak("", _SVS_PURGE)
-            except Exception:
-                pass
+            if voice is not None:
+                try:
+                    voice.Speak("", _SVS_PURGE)
+                except Exception:
+                    pass
             if pythoncom is not None:
                 try:
                     pythoncom.CoUninitialize()

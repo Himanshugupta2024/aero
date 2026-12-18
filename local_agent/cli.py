@@ -57,6 +57,7 @@ _REPL_HELP = (
     "  /mic [check|list|use <s>|reset]  Manage microphone input\n"
     "  /brain [status|use <m> [--model X]]  Inspect/switch AI brain\n"
     "  /mcp [list|tools|test|call|config|add|remove|serve]  Manage MCP servers\n"
+    "  /files [sort|mkdir|move|rename|copy|trash|undo]  Organize local files safely\n"
     "  /memory [list|add|macro|recall|forget|history]  Manage local memory\n"
     "  /contacts [list|add|alias|resolve]  Manage WhatsApp contacts\n"
     "  /goal <task>                 Run closed-loop multi-step goal\n"
@@ -255,6 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch.add_argument("action", nargs="?", default="list", choices=("list", "daily", "delete"))
     p_sch.add_argument("items", nargs="*", help="Time & command for 'daily', or name/all for 'delete'")
 
+    p_files = subs.add_parser("files", help="Safely organize user files/folders (Recycle Bin + undo)", parents=[common])
+    p_files.add_argument("action", nargs="?", default="sort", choices=("sort", "mkdir", "move", "rename", "copy", "trash", "undo"))
+    p_files.add_argument("items", nargs="*", help="Arguments for file action")
+    p_files.add_argument("--folder", default="", help="Base folder (downloads|desktop|documents|path)")
+
     p_mcp = subs.add_parser("mcp", help="Manage local MCP server and external MCP clients", parents=[common])
     mcp_subs = p_mcp.add_subparsers(dest="mcp_action")
     mcp_subs.add_parser("list", help="List configured MCP servers", parents=[common])
@@ -348,8 +354,8 @@ async def _execute_intents_cli(
         _emit(json_mode=json_mode, ok=True, command=command_name, status="dry_run", intents=intents, human_text=human)
         return 0
 
-    from freefall.act.interrupt import UserInputMonitor
-    from freefall.safety.killswitch import KillSwitch
+    from aero_core.act.interrupt import UserInputMonitor
+    from aero_core.safety.killswitch import KillSwitch
     from .executor import WindowsExecutor
 
     ks = KillSwitch()
@@ -840,11 +846,13 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    import importlib.util
+
     brain = _make_brain(args)
     cfg = brain.load_config()
     whisper_ok = _probe_http(_WHISPER_PROBE_URL)
     ollama_ok = _probe_http(_OLLAMA_PROBE_URL)
-    freefall_exe = Path(sys.prefix) / "Scripts" / "freefall.exe"
+    aero_core_ok = importlib.util.find_spec("aero_core") is not None
     _, mic_lbl = resolve_input_device(load_preferred_mic())
     mutex_active = _mutex_held()
     startup_lnk = startup_shortcut_path().is_file()
@@ -857,7 +865,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     data = {
         "whisper_ok": whisper_ok,
         "ollama_ok": ollama_ok,
-        "freefall_exe": freefall_exe.is_file(),
+        "aero_core_ok": aero_core_ok,
         "brain_mode": cfg["mode"],
         "brain_summary": brain.status_summary(),
         "cloud_key_active": cloud_active,
@@ -870,7 +878,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     lines = [
         f"Whisper :8178     : {'OK' if whisper_ok else 'OFFLINE'}",
         f"Ollama  :11434    : {'OK' if ollama_ok else 'OFFLINE'}",
-        f"freefall.exe      : {'OK' if freefall_exe.is_file() else 'MISSING'}",
+        f"aero_core         : {'OK' if aero_core_ok else 'MISSING'}",
         f"Brain             : {brain.status_summary()}",
         f"Preferred mic     : {mic_lbl}",
         f"Standby listener  : {'running' if mutex_active else 'stopped'}",
@@ -904,6 +912,130 @@ def _last_utterance_info(path: Path = DEFAULT_UTTERANCE_LOG) -> dict[str, str]:
     return {}
 
 
+def _probe_port(host: str, port: int, timeout: float = 0.35) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _fetch_json_get(url: str, timeout: float = 1.0) -> dict[str, Any] | None:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if int(getattr(resp, "status", 200)) >= 400:
+                return None
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _memory_headroom() -> dict[str, float]:
+    """Read RAM and pagefile/commit headroom via Win32 GlobalMemoryStatusEx (zero deps)."""
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return {}
+        mb = 1024.0 * 1024.0
+        return {
+            "ram_free_mb": round(st.ullAvailPhys / mb, 1),
+            "ram_total_mb": round(st.ullTotalPhys / mb, 1),
+            "commit_free_mb": round(st.ullAvailPageFile / mb, 1),
+            "commit_total_mb": round(st.ullTotalPageFile / mb, 1),
+        }
+    except Exception:
+        return {}
+
+
+def _vram_headroom() -> dict[str, Any]:
+    """Read NVIDIA GPU VRAM via nvidia-smi if available (read-only, short timeout)."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if proc.returncode != 0:
+            return {}
+        line = (proc.stdout or "").strip().splitlines()
+        if not line:
+            return {}
+        parts = [p.strip() for p in line[0].split(",")]
+        if len(parts) < 3:
+            return {}
+        return {"gpu": parts[0], "vram_free_mb": int(float(parts[1])), "vram_total_mb": int(float(parts[2]))}
+    except Exception:
+        return {}
+
+
+def _running_aero_processes() -> dict[str, int]:
+    """Count relevant Aero/local-model processes via tasklist (zero extra deps)."""
+    targets = {
+        "whisper-server.exe": "whisper-server",
+        "ollama.exe": "ollama",
+        "llama-server.exe": "llama-server",
+        "python.exe": "python",
+    }
+    counts: dict[str, int] = {v: 0 for v in targets.values()}
+    if os.name != "nt":
+        return counts
+    import csv
+    import io
+    import subprocess
+
+    try:
+        proc = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=3.0)
+        if proc.returncode != 0:
+            return counts
+        for row in csv.reader(io.StringIO(proc.stdout or "")):
+            if not row:
+                continue
+            label = targets.get(row[0].strip().lower())
+            if label:
+                counts[label] += 1
+    except Exception:
+        pass
+    return counts
+
+
+def _collect_model_availability(home: Path = DEFAULT_HOME_DIR) -> dict[str, Any]:
+    tags = _fetch_json_get("http://127.0.0.1:11434/api/tags", timeout=1.0)
+    ps = _fetch_json_get("http://127.0.0.1:11434/api/ps", timeout=1.0)
+    installed = [str(m.get("name") or "") for m in (tags.get("models") if tags else []) or [] if isinstance(m, dict) and m.get("name")]
+    loaded = [str(m.get("name") or "") for m in (ps.get("models") if ps else []) or [] if isinstance(m, dict) and m.get("name")]
+    models_dir = home / "whisper.cpp" / "models"
+    whisper_models = sorted(p.name for p in models_dir.glob("ggml-*.bin")) if models_dir.is_dir() else []
+    return {
+        "ollama_installed": installed,
+        "ollama_loaded": loaded,
+        "whisper_models": whisper_models,
+    }
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     brain = _make_brain(args)
     mem = MemoryStore()
@@ -914,10 +1046,24 @@ def _cmd_status(args: argparse.Namespace) -> int:
     _, mic_lbl = resolve_input_device(load_preferred_mic())
     last_u = _last_utterance_info()
     mutex_active = _mutex_held()
+    ports = {
+        "whisper_8178": _probe_http(_WHISPER_PROBE_URL),
+        "ollama_11434": _probe_http(_OLLAMA_PROBE_URL),
+        "brain_ws_8765": _probe_port("127.0.0.1", 8765),
+    }
+    procs = _running_aero_processes()
+    models = _collect_model_availability()
+    ram = _memory_headroom()
+    vram = _vram_headroom()
     data = {
         "brain": brain.status_summary(),
         "chain": brain.provider_chain(),
         "standby_running": mutex_active,
+        "ports": ports,
+        "processes": procs,
+        "models": models,
+        "memory_headroom": ram,
+        "vram_headroom": vram,
         "mic": mic_lbl,
         "memory_facts": len(facts),
         "macros": len(macros),
@@ -925,10 +1071,35 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "schedules": len(schedules),
         "last_utterance": last_u,
     }
+    port_str = (
+        f"whisper:8178={'UP' if ports['whisper_8178'] else 'DOWN'} | "
+        f"ollama:11434={'UP' if ports['ollama_11434'] else 'DOWN'} | "
+        f"ws:8765={'UP' if ports['brain_ws_8765'] else 'down'}"
+    )
+    proc_str = ", ".join(f"{k}={v}" for k, v in procs.items())
+    ol_inst = ", ".join(models["ollama_installed"]) or "none"
+    ol_load = ", ".join(models["ollama_loaded"]) or "none"
+    w_mods = ", ".join(models["whisper_models"]) or "none"
+    ram_str = (
+        f"RAM free {ram['ram_free_mb']:.0f}/{ram['ram_total_mb']:.0f} MB | "
+        f"Commit free {ram['commit_free_mb']:.0f}/{ram['commit_total_mb']:.0f} MB"
+        if ram
+        else "unavailable"
+    )
+    vram_str = (
+        f"{vram['gpu']} free {vram['vram_free_mb']}/{vram['vram_total_mb']} MiB"
+        if vram
+        else "unavailable"
+    )
     human = "\n".join(
         [
             f"Brain     : {brain.status_summary()}",
             f"Standby   : {'running' if mutex_active else 'stopped'}",
+            f"Ports     : {port_str}",
+            f"Processes : {proc_str}",
+            f"Models    : ollama=[{ol_inst}] (loaded: {ol_load}) | whisper=[{w_mods}]",
+            f"Headroom  : {ram_str}",
+            f"VRAM      : {vram_str}",
             f"Mic       : {mic_lbl}",
             f"Memory    : {len(facts)} facts, {len(macros)} macros",
             f"Contacts  : {len(contacts)}",
@@ -994,7 +1165,7 @@ def _dispatch_slash(line: str, args: argparse.Namespace, router: IntentRouter) -
         return f"history:{rest[0] if rest and rest[0].isdigit() else '10'}"
     if cmd == "goal":
         return ["goal"] + rest
-    if cmd in {"mic", "brain", "mcp", "memory", "contacts", "schedule", "doctor", "status", "logs"}:
+    if cmd in {"mic", "brain", "mcp", "files", "memory", "contacts", "schedule", "doctor", "status", "logs"}:
         return [cmd] + rest
     return "unknown"
 
@@ -1115,6 +1286,56 @@ async def _run_slash_repl(args: argparse.Namespace) -> int:
         repl_overlay.stop()
 
 
+def _cmd_files(args: argparse.Namespace) -> int:
+    from .file_ops import execute_file_op
+
+    act = args.action
+    items = list(args.items or [])
+    src = dst = name = ""
+    folder = str(args.folder or "").strip()
+    if act == "sort":
+        folder = folder or (items[0] if items else "downloads")
+    elif act == "mkdir":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="files", status="usage_error", error="Usage: aero files mkdir <name> [--folder downloads]")
+            return 2
+        name = " ".join(items)
+        folder = folder or "downloads"
+    elif act in {"move", "copy"}:
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="files", status="usage_error", error=f"Usage: aero files {act} <src> <dst>")
+            return 2
+        src, dst = items[0], items[1]
+    elif act == "rename":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="files", status="usage_error", error="Usage: aero files rename <src> <new_name>")
+            return 2
+        src, name = items[0], items[1]
+    elif act == "trash":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="files", status="usage_error", error="Usage: aero files trash <path>")
+            return 2
+        src = " ".join(items)
+
+    # Preview dry-run never needs confirmation; real mutating ops obey confirm_fn / --yes.
+    if not args.dry_run and act in {"sort", "move", "rename", "copy", "trash", "undo"}:
+        preview = execute_file_op(act, src=src, dst=dst, name=name, folder=folder, dry_run=True)
+        if not preview.get("ok"):
+            _emit(json_mode=args.json, ok=False, command="files", status="error", data=preview, error=preview.get("message", "File op failed."))
+            return 1
+        intent = Intent("file_ops", target=act, confirm=True, raw_text=str(preview.get("message") or f"files {act}"))
+        confirm_fn = make_confirm_fn(yes=args.yes, json_mode=args.json)
+        if not confirm_fn(intent):
+            _emit(json_mode=args.json, ok=False, command="files", status="cancelled", data=preview, error="Cancelled (confirmation required; pass --yes to approve).")
+            return 1
+
+    res = execute_file_op(act, src=src, dst=dst, name=name, folder=folder, dry_run=bool(args.dry_run))
+    ok = bool(res.get("ok"))
+    status = "dry_run" if args.dry_run and ok else ("ok" if ok else "error")
+    _emit(json_mode=args.json, ok=ok, command="files", status=status, data=res, error=None if ok else str(res.get("message")), human_text=str(res.get("message") or ""))
+    return 0 if ok else 1
+
+
 def _dispatch_sync_command(args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd == "ask":
@@ -1129,6 +1350,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_brain(args)
     if cmd == "schedule":
         return _cmd_schedule(args)
+    if cmd == "files":
+        return _cmd_files(args)
     if cmd == "mcp":
         return _cmd_mcp(args)
     if cmd == "doctor":

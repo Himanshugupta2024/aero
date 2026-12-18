@@ -6,10 +6,11 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 _TASK_PREFIX = "Aero_"
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -21,6 +22,7 @@ class ActiveTimer:
     seconds: int
     message: str
     handle: threading.Timer
+    fire_at: float = 0.0
 
 
 def parse_hhmm(raw: str) -> str | None:
@@ -54,43 +56,104 @@ def _sanitize_slug(text: str) -> str:
 class ScheduleManager:
     """Coordinates spoken in-process reminders and persistent daily Windows schtasks."""
 
-    def __init__(self, on_reminder: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_reminder: Callable[[str], None] | None = None,
+        *,
+        memory: Any = None,
+    ) -> None:
         self.on_reminder = on_reminder
+        self.memory = memory
         self._lock = threading.Lock()
         self._timers: dict[str, ActiveTimer] = {}
 
-    def set_timer(self, seconds: int, message: str = "Time's up!") -> ActiveTimer:
-        secs = max(1, min(86400, int(seconds)))
-        msg = (message or "Time's up!").strip()
-        tid = uuid.uuid4().hex[:6]
-
+    def _arm_timer(self, tid: str, delay_s: float, seconds: int, message: str, fire_at: float) -> ActiveTimer:
         def _fire() -> None:
             with self._lock:
                 self._timers.pop(tid, None)
+            if self.memory is not None:
+                try:
+                    self.memory.delete_timer(tid)
+                except Exception:
+                    pass
             if self.on_reminder is not None:
                 try:
-                    self.on_reminder(msg)
+                    self.on_reminder(message)
                 except Exception:
                     pass
 
-        t = threading.Timer(float(secs), _fire)
+        t = threading.Timer(max(0.05, float(delay_s)), _fire)
         t.daemon = True
-        entry = ActiveTimer(timer_id=tid, seconds=secs, message=msg, handle=t)
+        entry = ActiveTimer(timer_id=tid, seconds=seconds, message=message, handle=t, fire_at=float(fire_at))
         with self._lock:
             self._timers[tid] = entry
         t.start()
         return entry
 
+    def set_timer(self, seconds: int, message: str = "Time's up!") -> ActiveTimer:
+        secs = max(1, min(86400, int(seconds)))
+        msg = (message or "Time's up!").strip()
+        tid = uuid.uuid4().hex[:6]
+        fire_at = time.time() + float(secs)
+        if self.memory is not None:
+            try:
+                self.memory.save_timer(tid, fire_at, secs, msg)
+            except Exception:
+                pass
+        return self._arm_timer(tid, float(secs), secs, msg, fire_at)
+
+    def restore_timers(self, *, grace_s: float = 300.0) -> int:
+        """Re-arm persisted timers from memory.sqlite; fire recently overdue ones or drop stale rows."""
+        if self.memory is None:
+            return 0
+        try:
+            rows = list(self.memory.list_timers())
+        except Exception:
+            return 0
+        now = time.time()
+        restored = 0
+        for tid, fire_at, secs, msg in rows:
+            with self._lock:
+                if tid in self._timers:
+                    continue
+            rem = float(fire_at) - now
+            if rem > 0.0:
+                self._arm_timer(tid, rem, int(secs), msg, float(fire_at))
+                restored += 1
+            elif abs(rem) <= float(grace_s):
+                try:
+                    self.memory.delete_timer(tid)
+                except Exception:
+                    pass
+                if self.on_reminder is not None:
+                    try:
+                        self.on_reminder(f"[Missed reminder] {msg}")
+                    except Exception:
+                        pass
+                restored += 1
+            else:
+                try:
+                    self.memory.delete_timer(tid)
+                except Exception:
+                    pass
+        return restored
+
     def list_timers(self) -> list[ActiveTimer]:
         with self._lock:
             return list(self._timers.values())
 
-    def clear_timers(self) -> int:
+    def clear_timers(self, *, persist: bool = False) -> int:
+        """Cancel in-memory timer threads; only delete persisted SQLite rows when persist=True."""
         with self._lock:
             items = list(self._timers.values())
             self._timers.clear()
         for item in items:
             item.handle.cancel()
+            if persist and self.memory is not None:
+                try:
+                    self.memory.delete_timer(item.timer_id)
+                except Exception:
+                    pass
         return len(items)
 
     def create_daily_task(self, time_hhmm: str, task_cmd: str) -> tuple[bool, str]:

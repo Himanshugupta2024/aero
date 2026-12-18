@@ -149,17 +149,44 @@ function FfAwait($WinRtTask, $ResultType) {
 }
 function FfGetRoots([Int64]$fg) {
     $roots = @()
-    if ($fg -gt 0) {
-        $roots += [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($fg))
+    $seen = @{}
+    # Prefer visible #32770 modal dialogs first so Save/Confirm/Cancel popups win over parent windows.
+    try {
+        $dlgCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, '#32770')
+        $dlgs = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $dlgCond)
+        for ($di = 0; $di -lt [Math]::Min(8, $dlgs.Count); $di++) {
+            $d = $dlgs.Item($di)
+            if ($null -eq $d -or $d.Current.IsOffscreen) { continue }
+            $dh = [Int64]$d.Current.NativeWindowHandle
+            if ($dh -gt 0 -and -not $seen.ContainsKey($dh)) {
+                $seen[$dh] = $true
+                $roots += $d
+            }
+        }
+    } catch {}
+    if ($fg -gt 0 -and -not $seen.ContainsKey($fg)) {
+        $fgEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($fg))
+        if ($null -ne $fgEl) {
+            $seen[$fg] = $true
+            $roots += $fgEl
+        }
     }
     $tb = [FfDpi]::FindWindow('Shell_TrayWnd', $null)
-    if ($tb -ne [IntPtr]::Zero -and $tb.ToInt64() -ne $fg) {
-        $roots += [System.Windows.Automation.AutomationElement]::FromHandle($tb)
+    if ($tb -ne [IntPtr]::Zero) {
+        $tbh = [Int64]$tb.ToInt64()
+        if (-not $seen.ContainsKey($tbh)) {
+            $seen[$tbh] = $true
+            $roots += [System.Windows.Automation.AutomationElement]::FromHandle($tb)
+        }
     }
     return ,$roots
 }
 function FfAct($el, [string]$action, [string]$val) {
     if ($null -eq $el -or $el.Current.IsPassword) { return "FAIL|blocked" }
+    $sp = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$sp)) {
+        try { $sp.ScrollIntoView() } catch {}
+    }
     if ($action -eq "value") {
         $vp = $null
         if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) -and -not $vp.Current.IsReadOnly) {
@@ -184,6 +211,35 @@ function FfAct($el, [string]$action, [string]$val) {
         return "OK|ExpandCollapsePattern"
     }
     return "FAIL|no_invoke_pattern"
+}
+function FfNorm([string]$s) {
+    if ([string]::IsNullOrWhiteSpace($s)) { return "" }
+    $t = [regex]::Replace($s.ToLowerInvariant(), '[^\w\s&+%-]+', ' ')
+    return ([regex]::Replace($t, '\s+', ' ')).Trim()
+}
+function FfScore([string]$qRaw, [string]$qCore, [string]$cand) {
+    $c = FfNorm $cand
+    if (-not $qCore -or -not $c) { return 0.0 }
+    if ($qRaw -and $c -eq $qRaw) { return 1.0 }
+    if ($c -eq $qCore) { return 0.94 }
+    $ratio = [Math]::Min(1.0, ([double]$qCore.Length / [Math]::Max(1, $c.Length)))
+    $tooLong = $c.Length -gt [Math]::Max(72, $qCore.Length * 6)
+    foreach ($q in @($qRaw, $qCore)) {
+        if (-not $q) { continue }
+        if ($q.Length -le 2 -and $c -ne $q) { continue }
+        if ($c.StartsWith($q + ' ') -or $c.EndsWith(' ' + $q)) {
+            if ($tooLong -and -not $c.StartsWith($q + ' ')) { continue }
+            return (0.86 + 0.04 * $ratio)
+        }
+        if ($tooLong) { continue }
+        if ([regex]::IsMatch($c, '\b' + [regex]::Escape($q) + '\b')) {
+            return (0.80 + 0.04 * $ratio)
+        }
+        if ($q.Length -ge 4 -and $c.Contains($q)) {
+            return (0.62 + 0.04 * $ratio)
+        }
+    }
+    return 0.0
 }
 while ($true) {
     $b64 = [Console]::In.ReadLine()
@@ -211,6 +267,51 @@ while ($true) {
                     $ct = ($c.ControlType.ProgrammaticName -replace "^ControlType\.", "")
                     Write-Output ("$ri|$i|$cx|$cy|" + [int]$r.Width + "|" + [int]$r.Height + "|$ct|$cleanName")
                 }
+            }
+        } elseif ($req.op -eq "uia_find_and_act") {
+            $cond = [System.Windows.Automation.Condition]::TrueCondition
+            $roots = FfGetRoots ([Int64]$req.fg)
+            $qRaw = FfNorm ([string]$req.query_raw)
+            $qCore = FfNorm ([string]$req.query_core)
+            $prefer = @()
+            if ($null -ne $req.prefer_types) { $prefer = @($req.prefer_types) }
+            $bestEl = $null
+            $bestScore = 0.0
+            $bestArea = [Int64]::MaxValue
+            $bestCx = 0
+            $bestCy = 0
+            $bestName = ""
+            for ($ri = 0; $ri -lt $roots.Count; $ri++) {
+                $root = $roots[$ri]
+                if ($null -eq $root) { continue }
+                $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                $lim = [Math]::Min(1200, $els.Count)
+                for ($i = 0; $i -lt $lim; $i++) {
+                    $el = $els.Item($i)
+                    $c = $el.Current
+                    if ($c.IsOffscreen -or $c.IsPassword -or [string]::IsNullOrWhiteSpace($c.Name)) { continue }
+                    $r = $c.BoundingRectangle
+                    if ($r.Width -lt 4 -or $r.Height -lt 4 -or [double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.X)) { continue }
+                    $sc = FfScore $qRaw $qCore $c.Name
+                    if ($sc -le 0.0) { continue }
+                    $ct = ($c.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                    if ($prefer -contains $ct) { $sc += 0.05 }
+                    $area = [Int64][Math]::Max(1, [int]$r.Width * [int]$r.Height)
+                    if (($sc -gt $bestScore) -or (($sc -eq $bestScore) -and ($area -lt $bestArea))) {
+                        $bestScore = $sc
+                        $bestArea = $area
+                        $bestEl = $el
+                        $bestCx = [int]($r.X + $r.Width / 2)
+                        $bestCy = [int]($r.Y + $r.Height / 2)
+                        $bestName = ($c.Name -replace "[\r\n\t|]+", " ").Trim()
+                    }
+                }
+            }
+            if ($null -eq $bestEl) {
+                Write-Output "MISS"
+            } else {
+                $actRes = FfAct $bestEl ([string]$req.action) ([string]$req.value)
+                Write-Output ("$actRes|$bestCx|$bestCy|$bestName")
             }
         } elseif ($req.op -eq "uia_act") {
             $cond = [System.Windows.Automation.Condition]::TrueCondition
@@ -397,6 +498,48 @@ def find_via_uia(query: str, *, timeout_s: float = 3.5) -> tuple[int, int, str] 
     return best[2], best[3], f"uia:{best[4]}"
 
 
+def uia_find_and_act(
+    query: str,
+    *,
+    action: str = "invoke",
+    value: str = "",
+    timeout_s: float = 3.5,
+) -> tuple[bool, int, int, str] | None:
+    """Single-pass warm UIA scan (#32770 modal dialogs + fg + taskbar) and native action with ScrollItemPattern."""
+    fg = int(ctypes.windll.user32.GetForegroundWindow())
+    if not fg:
+        return None
+    prefer = sorted(_VALUE_TYPES if action == "value" else _INVOKE_TYPES)
+    lines = _PS_BRIDGE.request(
+        {
+            "op": "uia_find_and_act",
+            "fg": fg,
+            "query_raw": query,
+            "query_core": strip_ui_filler(query),
+            "prefer_types": prefer,
+            "action": action,
+            "value": value,
+        },
+        timeout_s=timeout_s,
+    )
+    if not lines:
+        return None
+    status = lines[0].strip()
+    if not status or status == "MISS":
+        return None
+    parts = status.split("|", 4)
+    if len(parts) < 5:
+        return None
+    ok = parts[0] == "OK"
+    pat = parts[1].strip()
+    try:
+        cx, cy = int(parts[2]), int(parts[3])
+    except ValueError:
+        return None
+    name = parts[4].strip()
+    return ok, cx, cy, f"{name} ({pat})"
+
+
 def uia_act(
     query: str,
     *,
@@ -404,23 +547,129 @@ def uia_act(
     value: str = "",
     timeout_s: float = 3.5,
 ) -> tuple[bool, int, int, str] | None:
-    """Find element via warm UIA and run native Invoke/Toggle/Select or ValuePattern."""
-    fg = int(ctypes.windll.user32.GetForegroundWindow())
-    if not fg:
+    """Find element via single-pass warm UIA and run native Invoke/Toggle/Select/ScrollIntoView or ValuePattern."""
+    return uia_find_and_act(query, action=action, value=value, timeout_s=timeout_s)
+
+
+def get_foreground_rect() -> tuple[int, int, int, int] | None:
+    """Return active foreground window rect (left, top, width, height) or None if unavailable."""
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            return None
+        r = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        w = int(r.right - r.left)
+        h = int(r.bottom - r.top)
+        if w < 16 or h < 16:
+            return None
+        return int(r.left), int(r.top), w, h
+    except Exception:
         return None
-    lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
-    best = _best_uia_candidate(query, lines, prefer_action=action)
-    if best is None:
+
+
+def capture_screen_frame():
+    """Capture one RGB PIL.Image of the primary monitor with mss: returns (img, off_x, off_y) or None."""
+    try:
+        import mss
+        from PIL import Image
+    except Exception:
         return None
-    _, _, cx, cy, name, ri, idx = best
-    res_lines = _PS_BRIDGE.request(
-        {"op": "uia_act", "fg": fg, "ri": ri, "idx": idx, "action": action, "value": value},
-        timeout_s=timeout_s,
-    )
-    status = res_lines[0] if res_lines else "FAIL|no_response"
-    ok = status.startswith("OK|")
-    pat = status.split("|", 1)[1] if "|" in status else status
-    return ok, cx, cy, f"{name} ({pat})"
+    try:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            raw = sct.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            return img, int(mon.get("left", 0)), int(mon.get("top", 0))
+    except Exception:
+        return None
+
+
+def crop_gray_roi(img, rect: tuple[int, int, int, int] | None, *, off_x: int = 0, off_y: int = 0):
+    """Return grayscale PIL crop for active window ROI from an already-captured full-screen image."""
+    if img is None:
+        return None
+    try:
+        if rect is None:
+            return img.convert("L")
+        rx, ry, rw, rh = rect
+        x1 = max(0, min(img.width - 1, int(rx) - int(off_x)))
+        y1 = max(0, min(img.height - 1, int(ry) - int(off_y)))
+        x2 = max(x1 + 1, min(img.width, int(rx) - int(off_x) + max(8, int(rw))))
+        y2 = max(y1 + 1, min(img.height, int(ry) - int(off_y) + max(8, int(rh))))
+        if (x2 - x1) < 8 or (y2 - y1) < 8:
+            return img.convert("L")
+        return img.crop((x1, y1, x2, y2)).convert("L")
+    except Exception:
+        return None
+
+
+def encode_png_from_image(img, *, max_width: int = 960) -> bytes | None:
+    """Downscale and encode an already-captured PIL.Image as PNG bytes."""
+    import io
+
+    if img is None:
+        return None
+    try:
+        out = img
+        if max_width > 0 and out.width > max_width:
+            nh = max(1, int(out.height * (max_width / out.width)))
+            out = out.resize((max_width, nh))
+        buf = io.BytesIO()
+        out.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _ocr_boxes_from_image(img, *, off_x: int = 0, off_y: int = 0, timeout_s: float = 4.5) -> list[ScreenBox]:
+    if img is None:
+        return []
+    fd, tmp_path = tempfile.mkstemp(prefix="ff_ocr_", suffix=".png")
+    os.close(fd)
+    try:
+        img.save(tmp_path, format="PNG")
+        lines = _PS_BRIDGE.request({"op": "ocr", "path": tmp_path}, timeout_s=timeout_s)
+    except Exception:
+        return []
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    boxes: list[ScreenBox] = []
+    for line in lines:
+        parts = line.split("|", 5)
+        if len(parts) != 6:
+            continue
+        try:
+            li, x, y, w, h = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+        except ValueError:
+            continue
+        txt = parts[5].strip()
+        if txt and w > 0 and h > 0:
+            boxes.append(ScreenBox(text=txt, x=off_x + x, y=off_y + y, w=w, h=h, line_id=li))
+    return boxes
+
+
+def read_text_from_image(img, *, off_x: int = 0, off_y: int = 0, max_chars: int = 3200, timeout_s: float = 4.5) -> str:
+    """Run WinRT OCR on an already-captured PIL.Image without a second mss grab."""
+    boxes = _ocr_boxes_from_image(img, off_x=off_x, off_y=off_y, timeout_s=timeout_s)
+    if not boxes:
+        return ""
+    by_line: dict[int, list[str]] = {}
+    for b in sorted(boxes, key=lambda item: (item.line_id, item.x)):
+        by_line.setdefault(b.line_id, []).append(b.text)
+    lines = [" ".join(words) for _, words in sorted(by_line.items()) if words]
+    joined = "\n".join(lines).strip()
+    if len(joined) > max_chars:
+        joined = joined[:max_chars].rstrip() + "..."
+    return joined
 
 
 def frame_mad(rect: tuple[int, int, int, int] | None = None):
@@ -433,12 +682,21 @@ def frame_mad(rect: tuple[int, int, int, int] | None = None):
     try:
         mss_cls = getattr(mss, "MSS", mss.mss)
         with mss_cls() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
             if rect is None:
-                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 region = mon
             else:
-                x, y, w, h = rect
-                region = {"left": x, "top": y, "width": max(8, w), "height": max(8, h)}
+                ox, oy = int(mon.get("left", 0)), int(mon.get("top", 0))
+                mw, mh = int(mon.get("width", 1920)), int(mon.get("height", 1080))
+                rx, ry, rw, rh = rect
+                x1 = max(ox, min(ox + mw - 1, int(rx)))
+                y1 = max(oy, min(oy + mh - 1, int(ry)))
+                x2 = max(x1 + 1, min(ox + mw, int(rx) + max(8, int(rw))))
+                y2 = max(y1 + 1, min(oy + mh, int(ry) + max(8, int(rh))))
+                if (x2 - x1) < 8 or (y2 - y1) < 8:
+                    region = mon
+                else:
+                    region = {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
             raw = sct.grab(region)
             return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").convert("L")
     except Exception:

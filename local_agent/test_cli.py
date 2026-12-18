@@ -127,7 +127,7 @@ class TestBrainMemoryModels(unittest.TestCase):
 
 class TestCli(unittest.TestCase):
     def setUp(self) -> None:
-        self._real_home = Path.home() / ".freefall"
+        self._real_home = Path.home() / ".aero"
         self._tracked = {
             p.name: (p.stat().st_mtime_ns, p.stat().st_size)
             for p in self._real_home.glob("*")
@@ -140,7 +140,7 @@ class TestCli(unittest.TestCase):
             for p in self._real_home.glob("*")
             if p.is_file() and p.name in {"brain.json", "memory.sqlite", "contacts.json", "utterances.jsonl", "mcp.json"}
         }
-        self.assertEqual(self._tracked, after, msg="Tests must never mutate real ~/.freefall files!")
+        self.assertEqual(self._tracked, after, msg="Tests must never mutate real ~/.aero files!")
 
     def test_argparse_flags_before_and_after_subcommand(self) -> None:
         p = cli.build_parser()
@@ -322,7 +322,7 @@ class TestCli(unittest.TestCase):
             err = io.StringIO()
             with (
                 mock.patch("local_agent.executor.WindowsExecutor", return_value=fake_ex),
-                mock.patch("freefall.act.interrupt.UserInputMonitor") as mon_cls,
+                mock.patch("aero_core.act.interrupt.UserInputMonitor") as mon_cls,
                 mock.patch("local_agent.cli.log_utterance"),
                 mock.patch("local_agent.cli.get_foreground_title", return_value="WhatsApp"),
                 contextlib.redirect_stdout(out),

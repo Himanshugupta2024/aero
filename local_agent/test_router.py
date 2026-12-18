@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from freefall.safety.killswitch import KillSwitch
+from aero_core.safety.killswitch import KillSwitch
 
 from local_agent import mcp_server as _mcp_server, memory as memory_mod
 from local_agent.app_index import AppIndex, ContactStore
@@ -1929,6 +1929,8 @@ class TestLocalAgentRouter(unittest.TestCase):
             ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=brain_ok, memory=mem)  # type: ignore[arg-type]
             with (
                 mock.patch("local_agent.executor.get_screen_context", return_value=("YouTube - Chrome", ["Trending", "Shorts"])),
+                mock.patch("local_agent.executor.capture_screen_frame", return_value=None),
+                mock.patch("local_agent.executor.get_foreground_rect", return_value=None),
                 mock.patch("local_agent.executor.read_screen_text", return_value=("YouTube - Chrome", "Trending Shorts Subscriptions")),
                 mock.patch("local_agent.executor.frame_mad", return_value=None),
                 mock.patch("local_agent.executor._foreground_info", return_value=(1, "YouTube - Chrome")),
@@ -1948,6 +1950,8 @@ class TestLocalAgentRouter(unittest.TestCase):
             ex_stuck = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=stuck_brain, memory=mem)  # type: ignore[arg-type]
             with (
                 mock.patch("local_agent.executor.get_screen_context", return_value=("Chrome", ["Home"])),
+                mock.patch("local_agent.executor.capture_screen_frame", return_value=None),
+                mock.patch("local_agent.executor.get_foreground_rect", return_value=None),
                 mock.patch("local_agent.executor.read_screen_text", return_value=("Chrome", "Home Feed")),
                 mock.patch("local_agent.executor.frame_mad", return_value=None),
                 mock.patch("local_agent.executor.capture_screen_png", return_value=None),
@@ -1966,6 +1970,8 @@ class TestLocalAgentRouter(unittest.TestCase):
             ex_risk = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=risky_brain, memory=mem)  # type: ignore[arg-type]
             with (
                 mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Send"])),
+                mock.patch("local_agent.executor.capture_screen_frame", return_value=None),
+                mock.patch("local_agent.executor.get_foreground_rect", return_value=None),
                 mock.patch("local_agent.executor.read_screen_text", return_value=("WhatsApp", "Type a message")),
                 mock.patch("local_agent.executor.frame_mad", return_value=None),
                 mock.patch.object(ex_risk, "_press_combo") as press_mock,
@@ -2004,6 +2010,8 @@ class TestLocalAgentRouter(unittest.TestCase):
             ex_rec = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=_VisionTimeoutBrain(), memory=mem)  # type: ignore[arg-type]
             with (
                 mock.patch("local_agent.executor.get_screen_context", return_value=("New tab - Google Chrome", [])),
+                mock.patch("local_agent.executor.capture_screen_frame", return_value=None),
+                mock.patch("local_agent.executor.get_foreground_rect", return_value=None),
                 mock.patch("local_agent.executor.read_screen_text", return_value=("New tab - Google Chrome", "New Tab")),
                 mock.patch("local_agent.executor.frame_mad", return_value=None),
                 mock.patch("local_agent.executor._foreground_info", return_value=(1, "New tab - Google Chrome")),
@@ -2027,7 +2035,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(m_play[0].target, str(ep_file))
 
     def test_isolation_and_utterance_jsonl_logging(self) -> None:
-        # 1) Default MemoryStore / Router / Executor / MCP never point at real ~/.freefall/memory.sqlite during tests
+        # 1) Default MemoryStore / Router / Executor / MCP never point at real ~/.aero/memory.sqlite during tests
         real_mem = self._real_memory_path
         before_stat = (real_mem.stat().st_mtime_ns, real_mem.stat().st_size) if real_mem.exists() else None
         self.assertNotEqual(MemoryStore().path, real_mem)
@@ -2612,6 +2620,433 @@ class TestLocalAgentRouter(unittest.TestCase):
                 self.assertIn("realme Buds Air7", load_preferred_mic(mic_p))
                 save_preferred_mic("default", mic_p)
                 self.assertEqual(load_preferred_mic(mic_p), "")
+
+    def test_phase5_pack_b_voice_brain_volume_profiles_and_speaker(self) -> None:
+        from local_agent.brain import _get_http_client, _http_post_raw, close_http_client
+        from local_agent.speaker import Speaker
+
+        # 5.1) Standby uses local Whisper ONLY pre-wake, switches to HybridSTT after wake phrase
+        class _SpyFallbackSTT:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def transcribe(self, pcm: bytes, rate: int) -> str:
+                self.calls += 1
+                return "local wake text"
+
+        async def _check_hybrid_local_only() -> tuple[str, int]:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {
+                    "GROQ_API_KEY": "gsk_" + "DummyPhase5GroqKey123456",
+                    "GEMINI_API_KEY": "AIza" + "DummyPhase5GeminiKey1234567",
+                }
+                b = AeroBrain(env_path=Path(tmp) / ".env", config_path=Path(tmp) / "brain.json", environ=env, mode="auto")
+                fb = _SpyFallbackSTT()
+                hstt = HybridSTT(b, fb)  # type: ignore[arg-type]
+                with (
+                    mock.patch.object(b, "transcribe_audio_groq") as g_mock,
+                    mock.patch.object(b, "transcribe_audio") as gem_mock,
+                ):
+                    txt = await hstt.transcribe(b"\x00\x00" * 800, 16000, local_only=True)
+                g_mock.assert_not_called()
+                gem_mock.assert_not_called()
+                return txt, fb.calls
+
+        lo_txt, lo_calls = asyncio.run(_check_hybrid_local_only())
+        self.assertEqual((lo_txt, lo_calls), ("local wake text", 1))
+
+        class _FlagSTT:
+            def __init__(self, phrases: list[str]) -> None:
+                self._phrases = list(phrases)
+                self.flags: list[bool] = []
+                self.calls = 0
+
+            async def transcribe(self, pcm: bytes, rate: int, *, local_only: bool = False) -> str:
+                self.flags.append(bool(local_only))
+                out = self._phrases[self.calls]
+                self.calls += 1
+                return out
+
+        async def _check_standby_local_only_and_confirm() -> tuple[list[bool], list[tuple[str, bool]], list[str]]:
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            executed: list[tuple[str, bool]] = []
+            spoken: list[str] = []
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _StandbyExec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents, reply_lang="en"):
+                    for it in intents:
+                        executed.append((f"{it.kind}:{it.target}", bool(it.confirm)))
+                    it = intents[-1]
+                    act = it.target if it.kind == "control" else it.kind
+                    return [ExecutionResult(True, f"ran {it.target}", verified=True, action_taken=act)]
+
+            class _SpySpeaker:
+                enabled = True
+
+                def start(self) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+                def cancel(self) -> None:
+                    pass
+
+                def say_sync(self, text: str, clean: bool = True, lang: str = "auto") -> bool:
+                    spoken.append(text)
+                    return True
+
+            async def _stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            # Sequence covers 5.1 (pre-wake local_only=True, post-wake local_only=False)
+            # AND 5.5 (spoken Yes/No confirm gate for confirm=True commands in standby mode).
+            steps = [
+                ("random background chat", "Standby: Aero, Himanshu here"),
+                ("Aero, Himanshu here", "Listening..."),
+                ("open notepad", "Listening..."),
+                ("shutdown pc", "Confirm? Say Yes/No"),
+                ("yes", "Listening..."),
+                ("shutdown pc", "Confirm? Say Yes/No"),
+                ("no", "Listening..."),
+                ("exit voice", None),
+            ]
+            stt = _FlagSTT([s[0] for s in steps])
+
+            async def _feed() -> None:
+                for idx, (_, wait_st) in enumerate(steps, 1):
+                    prev_len = len(overlay.statuses)
+                    for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                        await q.put((c, 16000))
+                    while stt.calls < idx:
+                        await asyncio.sleep(0.01)
+                    if wait_st is not None:
+                        while not (len(overlay.statuses) > prev_len and overlay.statuses[-1][0] == wait_st):
+                            await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feed())
+            with (
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mon_cls.return_value.start.return_value = mon_cls.return_value
+                rc = await _run_voice(
+                    use_overlay=False,
+                    standby=True,
+                    audio_source=_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_StandbyExec(),  # type: ignore[arg-type]
+                    use_llm=False,
+                    speaker=_SpySpeaker(),  # type: ignore[arg-type]
+                )
+            await feeder
+            self.assertEqual(rc, 0)
+            return stt.flags, executed, spoken
+
+        flags, executed, spoken = asyncio.run(_check_standby_local_only_and_confirm())
+        self.assertEqual(flags, [True, True, False, False, False, False, False, False])
+        self.assertEqual(executed, [("open_app:notepad", False), ("control:shutdown", False), ("control:exit_voice", False)])
+        self.assertTrue(any("Confirm" in s for s in spoken), spoken)
+        self.assertTrue(any("Cancelled" in s for s in spoken), spoken)
+
+        # 5.2) Brain cooldown cache (401/404/429), vision chain skips text-only Groq, shared httpx.Client
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "GEMINI_API_KEY": "AIza" + "DummyCooldownGemini12345678",
+                "GROQ_API_KEY": "gsk_" + "DummyCooldownGroq1234567890",
+                "OPENROUTER_API_KEY": "sk-or-v1-" + "DummyCooldownOR1234567890",
+            }
+            cfg_p = Path(tmp) / "brain.json"
+            cfg_p.write_text(json.dumps({"mode": "auto", "cloud_first": "groq"}), encoding="utf-8")
+            b_vis = AeroBrain(env_path=Path(tmp) / ".env", config_path=cfg_p, environ=env)
+            self.assertEqual(b_vis.provider_chain(for_vision=True), ["gemini", "openrouter", "ollama"])
+            b_groq = AeroBrain(env_path=Path(tmp) / ".env", config_path=cfg_p, environ=env, mode="groq")
+            self.assertEqual(b_groq.provider_chain(for_vision=True), ["groq", "gemini", "openrouter", "ollama"])
+            self.assertEqual(b_groq.provider_chain(for_vision=True, allow_fallback=False), ["groq"])
+
+            b_cd = AeroBrain(env_path=Path(tmp) / ".env", config_path=cfg_p, environ=env)
+            groq_calls = 0
+            gem_calls = 0
+            or_calls = 0
+
+            def _fake_groq(*a, **kw):
+                nonlocal groq_calls
+                groq_calls += 1
+                return BrainReply(False, "", "groq", "m", "HTTP 429: rate limit")
+
+            def _fake_gem(*a, **kw):
+                nonlocal gem_calls
+                gem_calls += 1
+                return BrainReply(False, "", "gemini", "m", "HTTP 401: invalid key")
+
+            def _fake_or(*a, **kw):
+                nonlocal or_calls
+                or_calls += 1
+                return BrainReply(False, "", "openrouter", "m", "HTTP 404: model missing")
+
+            with (
+                mock.patch.object(b_cd, "_call_groq", side_effect=_fake_groq),
+                mock.patch.object(b_cd, "_call_gemini", side_effect=_fake_gem),
+                mock.patch.object(b_cd, "_call_openrouter", side_effect=_fake_or),
+                mock.patch.object(b_cd, "_call_ollama", return_value=BrainReply(True, "local ok", "ollama", "q")),
+            ):
+                r1 = b_cd.ask_text("first")
+                r2 = b_cd.ask_text("second")
+            self.assertTrue(r1.ok and r2.ok)
+            self.assertEqual((groq_calls, gem_calls, or_calls), (1, 1, 1))
+            self.assertTrue(b_cd._is_cooled_down("groq"))
+            self.assertTrue(b_cd._is_cooled_down("gemini"))
+            self.assertTrue(b_cd._is_cooled_down("openrouter"))
+
+        close_http_client()
+        c1 = _get_http_client()
+        c2 = _get_http_client()
+        self.assertIs(c1, c2)
+        fake_resp = mock.Mock(status_code=200, text='{"ok": true}', reason_phrase="OK")
+        with mock.patch.object(c1, "post", return_value=fake_resp) as post_m:
+            code, data, err = _http_post_raw("https://example.invalid/api", {"Content-Type": "application/json"}, b"{}")
+        self.assertEqual((code, data, err), (200, {"ok": True}, ""))
+        post_m.assert_called_once()
+        close_http_client()
+        c3 = _get_http_client()
+        self.assertIsNot(c1, c3)
+        close_http_client()
+
+        # 5.3) _click_target scrolls once, retries UIA/OCR, then escalates to bounded _run_goal(max_turns=6) + forwards reply_lang
+        ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), memory=self.memory)
+        with (
+            mock.patch("local_agent.executor.uia_act", return_value=None) as uia_m,
+            mock.patch("local_agent.executor.find_target_xy", return_value=None) as find_m,
+            mock.patch.object(ex, "_scroll", return_value=ExecutionResult(True, "scrolled")) as scr_m,
+            mock.patch.object(ex, "_run_goal", return_value=ExecutionResult(True, "goal ok", action_taken="goal_done")) as goal_m,
+            mock.patch("time.sleep"),
+        ):
+            clk_res = ex.run_one(Intent("click_target", target="Next Page", raw_text="click Next Page"), reply_lang="hinglish")
+        self.assertTrue(clk_res.ok)
+        self.assertEqual(uia_m.call_count, 2)
+        self.assertEqual(find_m.call_count, 2)
+        scr_m.assert_called_once()
+        self.assertEqual(scr_m.call_args.args[0].args.get("dy"), -4)
+        goal_m.assert_called_once()
+        goal_intent = goal_m.call_args.args[0]
+        self.assertEqual(goal_intent.args.get("max_turns"), 6)
+        self.assertEqual(goal_m.call_args.kwargs.get("reply_lang"), "hinglish")
+
+        # 5.4) CoreAudio volume set (no _tap_vk), 150ms clipboard restore delay, Edge/Brave/custom profile dirs
+        with (
+            mock.patch("local_agent.executor._set_master_volume_scalar", return_value=True) as vol_m,
+            mock.patch.object(ex, "_tap_vk") as vk_m,
+        ):
+            v_res = ex._volume("set", 0, level=60)
+        self.assertTrue(v_res.ok)
+        vol_m.assert_called_once_with(60)
+        vk_m.assert_not_called()
+
+        with (
+            mock.patch("local_agent.executor._read_clipboard_text", return_value="old clip"),
+            mock.patch("local_agent.executor._write_clipboard_text", return_value=True) as wc_m,
+            mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "ok")),
+            mock.patch("local_agent.executor.time.sleep") as slp_m,
+        ):
+            self.assertIsNone(ex._clipboard_paste("new text"))
+        slp_m.assert_called_once_with(0.15)
+        self.assertEqual([c.args[0] for c in wc_m.call_args_list], ["new text", "old clip"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ls_custom = Path(tmp) / "Local State"
+            ls_custom.write_text(
+                json.dumps({
+                    "profile": {
+                        "info_cache": {
+                            "Work Custom": {"name": "Office Work"},
+                            "System Profile": {"name": "System"},
+                            "../bad": {"name": "Evil"},
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            idx = AppIndex.__new__(AppIndex)
+            idx.entries = {}
+            self.assertEqual(idx.resolve_browser_profile("office work", browser="microsoft edge", local_state_path=ls_custom), ("Work Custom", "Office Work"))
+            self.assertEqual(idx.resolve_browser_profile("work custom", browser="brave", local_state_path=ls_custom), ("Work Custom", "Office Work"))
+            self.assertIsNone(idx.resolve_browser_profile("system", browser="google chrome", local_state_path=ls_custom))
+            self.assertIsNone(idx.resolve_browser_profile("evil", browser="google chrome", local_state_path=ls_custom))
+
+        # 5.5) Speaker decouples edge_tts from SAPI init and cools down 120s on neural TTS failure
+        class _BoomEdgeTTS:
+            calls = 0
+
+            class Communicate:
+                def __init__(self, *a, **kw) -> None:
+                    _BoomEdgeTTS.calls += 1
+
+                async def save(self, path: str) -> None:
+                    raise RuntimeError("offline")
+
+        with (
+            mock.patch("local_agent.speaker.edge_tts", _BoomEdgeTTS),
+            mock.patch.object(Speaker, "_default_voice_factory", side_effect=RuntimeError("no SAPI")),
+        ):
+            sp = Speaker(enabled=True, use_neural=True)
+            sp.start()
+            try:
+                self.assertTrue(sp.available)
+                ok1 = sp._speak_neural_sync("Hello", timeout_s=2.0)
+                self.assertFalse(ok1)
+                self.assertEqual(_BoomEdgeTTS.calls, 1)
+                self.assertGreater(sp._neural_cooldown_until, time.monotonic() + 90.0)
+                ok2 = sp._speak_neural_sync("Hello again", timeout_s=2.0)
+                self.assertFalse(ok2)
+                self.assertEqual(_BoomEdgeTTS.calls, 1)
+            finally:
+                sp.stop()
+
+    def test_phase6_whisper_prompt_and_status(self) -> None:
+        from local_agent.cli import build_parser, _cmd_status
+        from local_agent.runner import _build_whisper_prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "contacts.json"
+            cs = ContactStore(cp)
+            cs.save_contact("Akash", "919111222333", aliases=["aakash", "akash bhai"])
+            prompt = _build_whisper_prompt(contacts_path=cp)
+            self.assertIn("Antigravity", prompt)
+            self.assertIn("WhatsApp", prompt)
+            self.assertIn("Himanshu profile", prompt)
+            self.assertIn("Akash", prompt)
+            self.assertIn("Aakash", prompt)
+            self.assertIn("Akash Bhai", prompt)
+            self.assertLessEqual(len(prompt), 420)
+
+            short_prompt = _build_whisper_prompt("Aero, Open Chrome", contacts_path=cp, max_chars=40)
+            self.assertLessEqual(len(short_prompt), 40)
+
+        args = build_parser().parse_args(["status", "--json"])
+        buf = io.StringIO()
+        with (
+            mock.patch("local_agent.cli._probe_http", return_value=True),
+            mock.patch("local_agent.cli._probe_port", return_value=False),
+            mock.patch("local_agent.cli._running_aero_processes", return_value={"whisper-server": 1, "ollama": 1, "llama-server": 0, "python": 2}),
+            mock.patch("local_agent.cli._collect_model_availability", return_value={"ollama_installed": ["qwen3.5:2b"], "ollama_loaded": [], "whisper_models": ["ggml-small-q5_1.bin"]}),
+            mock.patch("local_agent.cli._memory_headroom", return_value={"ram_free_mb": 5000.0, "ram_total_mb": 16000.0, "commit_free_mb": 4200.0, "commit_total_mb": 20000.0}),
+            mock.patch("local_agent.cli._vram_headroom", return_value={"gpu": "GTX 1650", "vram_free_mb": 3600, "vram_total_mb": 4096}),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = _cmd_status(args)
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["ports"], {"whisper_8178": True, "ollama_11434": True, "brain_ws_8765": False})
+        self.assertEqual(data["processes"]["whisper-server"], 1)
+        self.assertEqual(data["models"]["ollama_installed"], ["qwen3.5:2b"])
+        self.assertEqual(data["vram_headroom"]["vram_free_mb"], 3600)
+        self.assertIn("ram_free_mb", data["memory_headroom"])
+        self.assertIn("contacts", data)
+        self.assertIn("macros", data)
+
+    def test_phase7_uia_single_pass_roi_timers_and_jpeg_observe(self) -> None:
+        from PIL import Image
+        from local_agent import mcp_server as ms
+        from local_agent.scheduler import ScheduleManager
+        from local_agent.screen_find import _PS_WARM_PREAMBLE, crop_gray_roi, uia_find_and_act
+
+        # 7.2a) Single-pass uia_find_and_act, ScrollItemPattern, and #32770 modal dialog roots
+        self.assertIn("ScrollItemPattern", _PS_WARM_PREAMBLE)
+        self.assertIn("#32770", _PS_WARM_PREAMBLE)
+        self.assertIn("uia_find_and_act", _PS_WARM_PREAMBLE)
+        with (
+            mock.patch("local_agent.screen_find.ctypes.windll.user32.GetForegroundWindow", return_value=1234),
+            mock.patch("local_agent.screen_find._PS_BRIDGE.request", return_value=["OK|InvokePattern|400|300|Save"]) as req_m,
+        ):
+            res = uia_find_and_act("Save button", action="invoke")
+        self.assertEqual(res, (True, 400, 300, "Save (InvokePattern)"))
+        req_m.assert_called_once()
+        self.assertEqual(req_m.call_args.args[0]["op"], "uia_find_and_act")
+
+        # 7.2b) _run_goal uses ONE capture_screen_frame per turn and computes ROI on active window rect (including negative maximized border)
+        fake_img = Image.new("RGB", (1920, 1080), (120, 130, 140))
+        cropped = crop_gray_roi(fake_img, (-8, -8, 1008, 608), off_x=0, off_y=0)
+        self.assertEqual(cropped.size, (1000, 600))
+
+        class _DoneBrain:
+            def ask_json(self, prompt, **kw):
+                return {"action": "done", "text": "ok"}, "stub"
+
+        ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=_DoneBrain(), memory=self.memory)  # type: ignore[arg-type]
+        with (
+            mock.patch("local_agent.executor.get_screen_context", return_value=("Chrome", ["Play (Button)"])),
+            mock.patch("local_agent.executor.get_foreground_rect", return_value=(100, 50, 800, 500)),
+            mock.patch("local_agent.executor.capture_screen_frame", return_value=(fake_img, 0, 0)) as cap_m,
+            mock.patch("local_agent.executor.read_text_from_image", return_value="Play video") as ocr_m,
+            mock.patch("local_agent.executor.read_screen_text", side_effect=AssertionError("must not call read_screen_text")),
+            mock.patch("local_agent.executor.frame_mad", side_effect=AssertionError("must not grab again before action")),
+            mock.patch("local_agent.executor.capture_screen_png", side_effect=AssertionError("must not grab png separately")),
+            mock.patch.object(ex, "_pulse_here"),
+        ):
+            gr = ex.run_one(Intent("goal_task", target="check screen", args={"max_turns": 3}))
+        self.assertTrue(gr.ok)
+        cap_m.assert_called_once()
+        ocr_m.assert_called_once()
+
+        # 7.3a) ActiveTimer persists in memory.sqlite across ScheduleManager restarts and fires missed reminders within grace window
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = MemoryStore(path=Path(tmp) / "timers.sqlite")
+            fired1: list[str] = []
+            sm1 = ScheduleManager(on_reminder=fired1.append, memory=mem)
+            t = sm1.set_timer(60, "Drink water")
+            self.assertEqual(len(mem.list_timers()), 1)
+            # Clear without persist simulates process shutdown (SQLite row survives).
+            sm1.clear_timers(persist=False)
+            self.assertEqual(len(mem.list_timers()), 1)
+
+            fired2: list[str] = []
+            sm2 = ScheduleManager(on_reminder=fired2.append, memory=mem)
+            restored = sm2.restore_timers(grace_s=300.0)
+            self.assertEqual(restored, 1)
+            self.assertEqual(len(sm2.list_timers()), 1)
+            sm2.clear_timers(persist=True)
+            self.assertEqual(len(mem.list_timers()), 0)
+
+            # Missed timer within grace fires immediately; stale timer (> grace) is dropped silently.
+            mem.save_timer("recent", time.time() - 10.0, 60, "Check oven")
+            mem.save_timer("stale", time.time() - 900.0, 60, "Old task")
+            sm2.restore_timers(grace_s=300.0)
+            self.assertEqual(fired2, ["[Missed reminder] Check oven"])
+            self.assertEqual(mem.list_timers(), [])
+
+        # 7.3b) desktop_observe emits JPEG quality 75 (not PNG)
+        fake_raw = mock.Mock(size=(640, 360), bgra=b"\x20\x40\x60\xff" * (640 * 360))
+        fake_sct = mock.MagicMock()
+        fake_sct.__enter__.return_value = fake_sct
+        fake_sct.monitors = [{"left": 0, "top": 0, "width": 640, "height": 360}]
+        fake_sct.grab.return_value = fake_raw
+        with (
+            mock.patch("mss.mss", return_value=fake_sct),
+            mock.patch("mss.MSS", return_value=fake_sct, create=True),
+            mock.patch("local_agent.mcp_server._foreground_info", return_value=(1, "TestWin")),
+        ):
+            obs = ms.desktop_observe(max_edge=640)
+        meta = json.loads(obs[0])
+        self.assertEqual(meta["format"], "jpeg")
+        img_out = obs[1]
+        self.assertEqual(img_out._format, "jpeg")
+        self.assertEqual(img_out.data[:3], b"\xff\xd8\xff")
 
 
 if __name__ == "__main__":
