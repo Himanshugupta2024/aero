@@ -11,6 +11,9 @@ control-*.json
 acting.lock
 tasks.sqlite*
 memory.sqlite*
+clipboard.sqlite*
+chrome-debug-profile/
+briefings/
 brain.json
 mic.json
 voice.json

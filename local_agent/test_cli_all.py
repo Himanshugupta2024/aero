@@ -593,6 +593,32 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(json.loads(out4)["data"]["summary"], "short")
             tested.add("office")
 
+            # 32. learn (isolated temp MemoryStore)
+            with (
+                mock.patch.object(cli, "MemoryStore", return_value=MemoryStore(path=root / "learn.sqlite")),
+                mock.patch("local_agent.learning.DEFAULT_HOME_DIR", root),
+            ):
+                rc_ls, out_ls, err_ls = _run_cli(["learn", "status", "--json"])
+                rc_lr, out_lr, _ = _run_cli(["learn", "review", "--json"])
+                rc_le, out_le, _ = _run_cli(["learn", "export", "--json"])
+            self.assertEqual((rc_ls, rc_lr, rc_le), (0, 0, 0), err_ls)
+            self.assertTrue(json.loads(out_ls)["ok"])
+            self.assertTrue(json.loads(out_lr)["ok"])
+            self.assertTrue(json.loads(out_le)["ok"])
+            tested.add("learn")
+
+            # 33. email (dry-run, never opens browser/mail client)
+            rc_em, out_em, err_em = _run_cli(["email", "user@example.com", "meeting tomorrow", "--subject", "Sync", "--dry-run", "--json"])
+            self.assertEqual(rc_em, 0, err_em)
+            self.assertEqual(json.loads(out_em)["status"], "dry_run")
+            tested.add("email")
+
+            # 34. jobs (dry-run, no browser launch)
+            rc_jb, out_jb, err_jb = _run_cli(["jobs", "Python", "developer", "--location", "Pune", "--no-save", "--dry-run", "--json"])
+            self.assertEqual(rc_jb, 0, err_jb)
+            self.assertEqual(json.loads(out_jb)["status"], "dry_run")
+            tested.add("jobs")
+
             # 21. logs (temp jsonl + secret scrubbing)
             utt_path.write_text(
                 '{"text": "hi Bearer SuperSecretLogToken123", "status": "ok"}\n',

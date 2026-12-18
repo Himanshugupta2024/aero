@@ -39,6 +39,14 @@ What `install.ps1` does (and never overwrites):
 
 ---
 
+## What's New in v0.4.0
+- **Safe Self-Learning Engine (`aero learn`):** Additive SQLite tables (`learned_aliases`, `learning_patterns`, `learning_failures`, `learning_preferences`, `learning_feedback`, `learning_events`) reusing `memory.sqlite`. Approval-gated corrections, 3+ repeat habit macro suggestions, verification-gated failure recoveries, preferences/feedback, rollback (`undo`), prompt-injection/secret blocking, and MCP `-32001` refusal.
+- **Chrome CDP DOM Automation inside `goal_task`:** When loopback debug Chrome (`127.0.0.1:9222`) is active, `goal_task` observes fenced `[UNTRUSTED CDP DOM]` elements and uses `cdp_click` / `cdp_fill` / `cdp_navigate` (pauses safely on irreversible buttons and password fields; falls back to UIA/OCR otherwise).
+- **Smart Media-Tab Conflict Prompt:** If music/video (`YouTube`, `NetMirror`, `Netflix`, `Hotstar`, `Spotify`, etc.) is already open in Chrome, Aero asks in Hindi/Hinglish/English whether to play/resume that tab or open a new tab.
+- **Smart Email Drafter (`aero email`):** Subject + AI/fallback body drafting with `mailto:` (length-capped) or `--gmail` compose URLs, secret/OTP blocking, and manual send only.
+- **Job Search & Shortlist Assistant (`aero jobs`):** Builds LinkedIn, Naukri, and Indeed India search URLs, optionally reads visible CDP job links, saves non-overwriting Markdown shortlist reports to `Documents\Aero`, and keeps application submission strictly manual.
+- **Context & Voice Bug Fixes:** Fixed `fence_untrusted_text()` tuple-unpack crash in `_build_llm_context()` (OCR context now reaches the LLM) and allowed short numeric replies (`"5"`) during `pending_clarify` timer prompts instead of dropping them as silence noise.
+
 ## What's New in v0.3.0
 - **Built-in Live News Reader (`Google News RSS India`):** `"today's news"`, `"aaj ki news batao"`, `"आज की न्यूज़ बताओ"` — real live Hindi/English headlines with zero confirmation prompts and no fabricated LLM answers (`ddg-search` bot-detection errors handled cleanly).
 - **Global Push-to-Talk & Opt-In Double-Space:** `Ctrl+Alt+Space` wakes Standby immediately and cancels TTS (`--no-ptt` to disable). Optional `--double-space` / `voice.json` (`"double_space": true`) watches Space double-taps without blocking normal typing.

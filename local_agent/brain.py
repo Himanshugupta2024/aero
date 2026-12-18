@@ -142,16 +142,31 @@ def save_env_key(
     *,
     env_path: Path = DEFAULT_ENV_PATH,
     environ: MutableMapping[str, str] | None = None,
+    allow_custom: bool = False,
 ) -> tuple[str, Path]:
     """Persist an API key safely into ~/.aero/.env and update environ."""
-    var_name = KEY_MAP.get((provider_or_var or "").strip(), "")
-    if not var_name:
-        var_name = KEY_MAP.get((provider_or_var or "").strip().lower(), "")
+    raw_name = (provider_or_var or "").strip()
+    var_name = KEY_MAP.get(raw_name, "") or KEY_MAP.get(raw_name.lower(), "")
+    if not var_name and allow_custom and re.match(r"^[A-Z][A-Z0-9_]{1,63}_(?:API_)?KEY$", raw_name):
+        var_name = raw_name
     if not var_name:
         raise ValueError(f"Unknown key provider '{provider_or_var}'. Use gemini, groq, openrouter, or openai.")
     clean_val = (value or "").strip().strip("'\"")
     if not clean_val or any(ch.isspace() for ch in clean_val):
         raise ValueError("API key cannot be empty or contain spaces.")
+    if not clean_val.isascii() or any(ord(ch) < 33 or ord(ch) > 126 for ch in clean_val):
+        raise ValueError("API key must contain only printable ASCII characters (no Hindi/Unicode or control chars).")
+    if not allow_custom:
+        if len(clean_val) < 12:
+            raise ValueError(f"API key for {var_name} looks too short ({len(clean_val)} chars).")
+        if var_name == "OPENROUTER_API_KEY" and not clean_val.startswith("sk-or-"):
+            raise ValueError("OpenRouter API keys start with 'sk-or-'. Please copy the full key from openrouter.ai/keys.")
+        if var_name == "GROQ_API_KEY" and not clean_val.startswith("gsk_"):
+            raise ValueError("Groq API keys start with 'gsk_'. Please copy the full key from console.groq.com/keys.")
+        if var_name == "GEMINI_API_KEY" and not clean_val.startswith(("AIza", "AQ.")):
+            raise ValueError("Gemini API keys start with 'AIza' or 'AQ.'. Please copy the full key from aistudio.google.com/apikey.")
+        if var_name == "OPENAI_API_KEY" and not clean_val.startswith("sk-"):
+            raise ValueError("OpenAI API keys start with 'sk-'. Please copy the full key from platform.openai.com/api-keys.")
 
     env_path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
@@ -176,6 +191,62 @@ def save_env_key(
     env = os.environ if environ is None else environ
     env[var_name] = clean_val
     return var_name, env_path
+
+
+_CUSTOM_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,24}$")
+_CUSTOM_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_BUILTIN_PROVIDERS = frozenset({"auto", "ollama", "gemini", "groq", "openrouter", "openai"})
+
+
+def _normalize_custom_base_url(url: str) -> str:
+    clean = (url or "").strip().rstrip("/")
+    low = clean.lower()
+    if low.startswith("https://"):
+        pass
+    elif low.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+        pass
+    else:
+        raise ValueError("Custom API base URL must use https:// (or http://localhost / http://127.0.0.1 for local models).")
+    if any(ch.isspace() for ch in clean):
+        raise ValueError("Custom API base URL cannot contain whitespace.")
+    if not low.endswith("/chat/completions"):
+        clean = f"{clean}/chat/completions"
+    return clean
+
+
+def remove_env_key(
+    provider_or_var: str,
+    *,
+    env_path: Path = DEFAULT_ENV_PATH,
+    environ: MutableMapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Remove a built-in or custom API key from ~/.aero/.env and environ cleanly."""
+    raw_name = (provider_or_var or "").strip()
+    var_name = KEY_MAP.get(raw_name, "") or KEY_MAP.get(raw_name.lower(), "")
+    if not var_name and _CUSTOM_ENV_RE.match(raw_name):
+        var_name = raw_name
+    if not var_name:
+        raise ValueError(f"Unknown key provider or env var '{provider_or_var}'.")
+
+    removed = False
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+        new_lines: list[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k == var_name:
+                    removed = True
+                    continue
+            new_lines.append(line)
+        if removed:
+            env_path.write_text(("\n".join(new_lines) + "\n") if new_lines else "", encoding="utf-8")
+    env = os.environ if environ is None else environ
+    if var_name in env:
+        env.pop(var_name, None)
+        removed = True
+    return removed, var_name
 
 
 def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
@@ -360,17 +431,131 @@ class AeroBrain:
     def _clear_cooldown(self, provider: str) -> None:
         self._cooldown_until.pop(provider, None)
 
+    def _load_raw_config_dict(self) -> dict[str, Any]:
+        if not self.config_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _sanitize_custom_providers(self, raw_map: Any) -> dict[str, dict[str, Any]]:
+        if not isinstance(raw_map, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for name, item in raw_map.items():
+            cname = str(name or "").strip().lower()
+            if not _CUSTOM_NAME_RE.match(cname) or cname in _BUILTIN_PROVIDERS or not isinstance(item, dict):
+                continue
+            try:
+                base_url = _normalize_custom_base_url(str(item.get("base_url") or ""))
+            except ValueError:
+                continue
+            model = str(item.get("model") or "").strip()
+            env_var = str(item.get("api_key_env") or "").strip()
+            if not model or not _CUSTOM_ENV_RE.match(env_var):
+                continue
+            out[cname] = {
+                "name": cname,
+                "base_url": base_url,
+                "model": model,
+                "api_key_env": env_var,
+                "supports_vision": bool(item.get("supports_vision", False)),
+                "enabled": bool(item.get("enabled", True)),
+            }
+        return out
+
+    def list_custom_providers(self) -> list[dict[str, Any]]:
+        """Return configured OpenAI-compatible custom/multimodal providers with masked key status."""
+        load_dotenv(self.env_path, environ=self.environ, override=False)
+        raw_map = self._sanitize_custom_providers(self._load_raw_config_dict().get("custom_providers"))
+        rows: list[dict[str, Any]] = []
+        for cname, info in sorted(raw_map.items()):
+            rows.append({**info, "key_set": bool((self.environ.get(info["api_key_env"]) or "").strip())})
+        return rows
+
+    def _custom_providers_map(self) -> dict[str, dict[str, Any]]:
+        return self._sanitize_custom_providers(self._load_raw_config_dict().get("custom_providers"))
+
+    def add_custom_provider(
+        self,
+        name: str,
+        base_url: str,
+        model: str,
+        *,
+        api_key_env: str = "",
+        supports_vision: bool = False,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Register an OpenAI-compatible custom or multimodal API endpoint (key stored in .env only)."""
+        cname = (name or "").strip().lower()
+        if not _CUSTOM_NAME_RE.match(cname) or cname in _BUILTIN_PROVIDERS:
+            raise ValueError(f"Invalid custom provider name '{name}'. Use lowercase letters/digits/-/_ (not a built-in name).")
+        clean_url = _normalize_custom_base_url(base_url)
+        clean_model = (model or "").strip()
+        if not clean_model or any(ch.isspace() for ch in clean_model):
+            raise ValueError("Model name cannot be empty or contain spaces.")
+        env_var = (api_key_env or f"{re.sub(r'[^A-Z0-9]+', '_', cname.upper())}_API_KEY").strip()
+        if not _CUSTOM_ENV_RE.match(env_var):
+            raise ValueError(f"Invalid env variable name '{env_var}'. Use UPPER_SNAKE_CASE.")
+        if api_key is not None and api_key.strip():
+            save_env_key(env_var, api_key.strip(), env_path=self.env_path, environ=self.environ, allow_custom=True)
+
+        raw = self._load_raw_config_dict()
+        clean_cfg = dict(DEFAULT_CONFIG)
+        for k, v in raw.items():
+            if k in clean_cfg and isinstance(v, str) and v.strip():
+                clean_cfg[k] = v.strip()
+        if clean_cfg["mode"] not in VALID_MODES:
+            clean_cfg["mode"] = "auto"
+        custom_map = self._sanitize_custom_providers(raw.get("custom_providers"))
+        entry = {
+            "name": cname,
+            "base_url": clean_url,
+            "model": clean_model,
+            "api_key_env": env_var,
+            "supports_vision": bool(supports_vision),
+            "enabled": True,
+        }
+        custom_map[cname] = entry
+        out_payload: dict[str, Any] = {**clean_cfg, "custom_providers": custom_map}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        return entry
+
+    def remove_custom_provider(self, name: str, *, delete_key: bool = False) -> tuple[bool, str]:
+        """Remove a custom provider from brain.json (optionally removing its .env key too)."""
+        cname = (name or "").strip().lower()
+        raw = self._load_raw_config_dict()
+        custom_map = self._sanitize_custom_providers(raw.get("custom_providers"))
+        entry = custom_map.pop(cname, None)
+        if entry is None:
+            return False, f"Custom provider '{cname}' not found."
+        clean_cfg = dict(DEFAULT_CONFIG)
+        for k, v in raw.items():
+            if k in clean_cfg and isinstance(v, str) and v.strip():
+                clean_cfg[k] = v.strip()
+        out_payload: dict[str, Any] = {**clean_cfg}
+        if custom_map:
+            out_payload["custom_providers"] = custom_map
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        key_note = ""
+        if delete_key:
+            try:
+                removed, var = remove_env_key(entry["api_key_env"], env_path=self.env_path, environ=self.environ)
+                key_note = f" (removed {var})" if removed else ""
+            except ValueError:
+                pass
+        return True, f"Removed custom provider '{cname}'{key_note}."
+
     def load_config(self) -> dict[str, str]:
         cfg = dict(DEFAULT_CONFIG)
-        if self.config_path.exists():
-            try:
-                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if k in cfg and isinstance(v, str) and v.strip():
-                            cfg[k] = v.strip()
-            except Exception:
-                pass
+        raw = self._load_raw_config_dict()
+        for k, v in raw.items():
+            if k in cfg and isinstance(v, str) and v.strip():
+                cfg[k] = v.strip()
         if cfg["mode"] not in VALID_MODES:
             cfg["mode"] = "auto"
         if self._fixed_mode is not None:
@@ -391,8 +576,12 @@ class AeroBrain:
         for k, v in cfg.items():
             if k in clean and isinstance(v, str) and v.strip():
                 clean[k] = v.strip()
+        existing_custom = self._custom_providers_map()
+        out_payload: dict[str, Any] = {**clean}
+        if existing_custom:
+            out_payload["custom_providers"] = existing_custom
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+        self.config_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
         return clean
 
     def set_mode(self, mode: str, *, model: str | None = None) -> dict[str, str]:
@@ -412,18 +601,25 @@ class AeroBrain:
         return self.save_config(cfg)
 
     def get_key(self, provider: str) -> str:
-        var = KEY_MAP.get((provider or "").strip().lower(), "")
+        raw_p = (provider or "").strip()
+        var = KEY_MAP.get(raw_p, "") or KEY_MAP.get(raw_p.lower(), "")
+        if not var:
+            cp = self._custom_providers_map().get(raw_p.lower())
+            if cp:
+                var = str(cp.get("api_key_env") or "")
         if not var:
             return ""
         load_dotenv(self.env_path, environ=self.environ, override=False)
         return (self.environ.get(var) or "").strip()
 
     def _active_secrets(self) -> tuple[str, ...]:
-        return tuple(
-            v
-            for v in (self.get_key("gemini"), self.get_key("groq"), self.get_key("openrouter"), self.get_key("openai"))
-            if v
-        )
+        vals = [self.get_key("gemini"), self.get_key("groq"), self.get_key("openrouter"), self.get_key("openai")]
+        load_dotenv(self.env_path, environ=self.environ, override=False)
+        for info in self._custom_providers_map().values():
+            val = (self.environ.get(info["api_key_env"]) or "").strip()
+            if val:
+                vals.append(val)
+        return tuple(v for v in vals if v)
 
     def has_active_cloud_key(self) -> bool:
         """Return True when active mode uses a cloud provider that has an API key configured."""
@@ -432,7 +628,9 @@ class AeroBrain:
         if mode == "ollama":
             return False
         if mode == "auto":
-            return any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter"))
+            if any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter")):
+                return True
+            return any(bool(self.get_key(c)) for c, info in self._custom_providers_map().items() if info.get("enabled", True))
         return bool(self.get_key(mode))
 
     def _force_local(self) -> bool:
@@ -454,13 +652,24 @@ class AeroBrain:
         if mode == "ollama":
             return ["ollama"]
         if mode == "auto":
+            custom_chain: list[str] = []
+            for cname, info in self._custom_providers_map().items():
+                if not info.get("enabled", True):
+                    continue
+                is_local = str(info.get("base_url") or "").lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+                if not (self.get_key(cname) or is_local):
+                    continue
+                if vision and not info.get("supports_vision", False):
+                    continue
+                custom_chain.append(f"custom:{cname}")
+
             if norm_task != "general":
                 policy = TASK_PROVIDER_ORDER[norm_task]
-                chain = [p for p in policy if p == "ollama" or self.get_key(p)]
+                chain = [p for p in policy if p != "ollama" and self.get_key(p)]
                 if vision:
                     chain = [p for p in chain if p != "groq"]
-                if "ollama" not in chain:
-                    chain.append("ollama")
+                chain.extend(custom_chain)
+                chain.append("ollama")
                 return chain
             pref = cfg.get("cloud_first", "gemini")
             base = list(TASK_PROVIDER_ORDER["general"][:3])
@@ -469,6 +678,7 @@ class AeroBrain:
             if vision:
                 # Groq chat is text-only; keep vision-capable keyed cloud providers ahead of local Ollama.
                 chain = [p for p in chain if p != "groq"]
+            chain.extend(custom_chain)
             chain.append("ollama")
             return chain
         fb = (mode == "auto") if allow_fallback is None else allow_fallback
@@ -517,7 +727,12 @@ class AeroBrain:
                 head = f"Auto (OpenRouter {cfg['openrouter_model']} -> Ollama {cfg['ollama_model']})"
             else:
                 head = f"Auto (Local Ollama {cfg['ollama_model']})"
-        return f"{head} | Keys: Gemini={g_set}, Groq={q_set}, OpenRouter={o_set}"
+        extra_custom = ""
+        c_list = self.list_custom_providers()
+        if c_list:
+            vis_n = sum(1 for c in c_list if c.get("supports_vision"))
+            extra_custom = f", Custom={len(c_list)}" + (f" ({vis_n} vision)" if vis_n else "")
+        return f"{head} | Keys: Gemini={g_set}, Groq={q_set}, OpenRouter={o_set}{extra_custom}"
 
     def _call_gemini(
         self,
@@ -728,6 +943,38 @@ class AeroBrain:
             return BrainReply(False, "", "ollama", model, "Empty Ollama response")
         return BrainReply(True, txt, "ollama", model)
 
+    def _call_custom_provider(
+        self,
+        cname: str,
+        prompt: str,
+        *,
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        max_tokens: int = 450,
+        timeout_s: float = 14.0,
+    ) -> BrainReply:
+        info = self._custom_providers_map().get(cname)
+        if not info:
+            return BrainReply(False, "", f"custom:{cname}", "", f"Custom provider '{cname}' not configured")
+        if image_png and not info.get("supports_vision", False):
+            return BrainReply(False, "", f"custom:{cname}", info["model"], f"{cname} is text-only")
+        url = str(info["base_url"])
+        is_local = url.lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+        key = self.get_key(cname) or ("local" if is_local else "")
+        return self._call_openai_chat(
+            provider=f"custom:{cname}",
+            url=url,
+            key=key,
+            model=str(info["model"]),
+            prompt=prompt,
+            system=system,
+            image_png=image_png if info.get("supports_vision", False) else None,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+        )
+
     def ask_text(
         self,
         prompt: str,
@@ -760,6 +1007,15 @@ class AeroBrain:
             elif prov == "openrouter":
                 rep = self._call_openrouter(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
+                )
+            elif prov.startswith("custom:"):
+                rep = self._call_custom_provider(
+                    prov.split(":", 1)[1],
+                    prompt,
+                    system=system,
+                    image_png=image_png,
+                    max_tokens=max_tokens,
+                    timeout_s=timeout_s,
                 )
             else:
                 if cfg["mode"] != "ollama" and not self._force_local():
@@ -846,6 +1102,16 @@ class AeroBrain:
             elif prov == "groq":
                 rep = self._call_groq(
                     prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, max_tokens=max_tokens, timeout_s=timeout_s
+                )
+            elif prov.startswith("custom:"):
+                rep = self._call_custom_provider(
+                    prov.split(":", 1)[1],
+                    prompt,
+                    system=system,
+                    image_png=image_png,
+                    json_mode=True,
+                    max_tokens=max_tokens,
+                    timeout_s=timeout_s,
                 )
             else:
                 rep = self._call_openrouter(

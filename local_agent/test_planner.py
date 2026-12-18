@@ -513,6 +513,18 @@ class TestPlanner(unittest.TestCase):
         # Unsupported destructive op name (not in file_ops.py safe ops) stays rejected.
         self.assertIsNone(intent_from_action_dict({"kind": "file_ops", "target": "delete", "args": {"src": "x"}}))
 
+        # open_app / close_app / focus_app accept params.name / params.app_name aliases cleanly.
+        from local_agent.planner import Subtask, _step_to_intent
+
+        it_nm, err_nm = _step_to_intent(
+            Subtask(id="s1", title="Open WA", action="open_app", params={"name": "whatsapp"}, depends_on=[], permission="reversible"),
+            "reversible",
+        )
+        self.assertEqual(err_nm, "")
+        self.assertIsNotNone(it_nm)
+        assert it_nm is not None
+        self.assertEqual((it_nm.kind, it_nm.target), ("open_app", "whatsapp"))
+
 
 if __name__ == "__main__":
     unittest.main()

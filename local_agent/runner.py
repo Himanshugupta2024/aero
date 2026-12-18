@@ -43,6 +43,7 @@ from .overlay import OverlayUI
 from .router import (
     IntentRouter,
     build_followup_prompt,
+    combine_clarification_reply,
     detect_reply_language,
     is_barge_in_stop,
     is_followup_decline,
@@ -702,6 +703,20 @@ def load_voice_settings(path: Path | None = None) -> dict[str, bool]:
     return out
 
 
+def match_tab_choice(text: str) -> str | None:
+    """Classify a voice reply to 'play existing tab or open new tab?' -> 'reuse' | 'new_tab' | 'cancel' | None."""
+    low = " ".join((text or "").lower().replace("’", "'").split()).strip(" .!?,।")
+    if not low:
+        return None
+    if re.search(r"\b(?:new\s+tab|naya\s+tab|naye\s+tab|alag\s+tab|dusre\s+tab|doosre\s+tab|open\s+new|another\s+tab)\b", low) or "नया टैब" in low or "नए टैब" in low or "अलग टैब" in low:
+        return "new_tab"
+    if re.search(r"\b(?:existing|same\s+tab|current\s+tab|resume|isko|isiko|isey|ise|yehi|yahi|wahi|purane|purana|play\s+this|play\s+that|continue)\b", low) or "इसे" in low or "यही" in low or "वही" in low or "पुराने" in low:
+        return "reuse"
+    if re.search(r"\b(?:cancel|stop|no|nahi|rehne\s+do|mat\s+karo|leave\s+it)\b", low) or "नहीं" in low or "रद्द" in low or "रहने दो" in low:
+        return "cancel"
+    return None
+
+
 async def _run_voice(
     *,
     use_overlay: bool,
@@ -813,6 +828,8 @@ async def _run_voice(
     pending_send: dict[str, Any] | None = None
     pending_confirm: dict[str, Any] | None = None
     pending_followup: dict[str, Any] | None = None
+    pending_clarify: dict[str, Any] | None = None
+    pending_tab_choice: dict[str, Any] | None = None
     follow_up_enabled = os.environ.get("AERO_FOLLOWUP", "1").strip().lower() not in {"0", "off", "false", "no"}
     last_active_ts = time.monotonic()
 
@@ -823,6 +840,10 @@ async def _run_voice(
             return "Confirm send? Say Yes/No", "#f59e0b"
         if pending_confirm is not None and time.monotonic() <= float(pending_confirm.get("expires", 0.0)):
             return "Confirm? Say Yes/No", "#f59e0b"
+        if pending_clarify is not None and time.monotonic() <= float(pending_clarify.get("expires", 0.0)):
+            return "Waiting for your reply...", "#38bdf8"
+        if pending_tab_choice is not None and time.monotonic() <= float(pending_tab_choice.get("expires", 0.0)):
+            return "Play existing or new tab?", "#f59e0b"
         return "Listening...", "#38bdf8"
 
     prev_sigint = None
@@ -880,32 +901,57 @@ async def _run_voice(
     mic_label = _active_input_device_label()
     init_thresh = vad_threshold_db(vad)
     lang_label = cfg.stt_language or "auto"
+    from .resources import format_resource_summary
+    from .terminal_ui import render_startup_banner
+
     if standby:
-        print("Aero Standby Ready (Local Whisper pre-wake -> Hybrid STT after wake).")
-        print(
-            f"- Mic: {mic_label} | VAD threshold: {init_thresh:.1f} dBFS "
-            f"(min_db={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label}"
-            f" | Voice reply: {'on' if speaker_obj.enabled else 'off'}"
-        )
-        print("- Wake word : Say 'Aero, Himanshu here' (or 'Aero, Himanshu here open Chrome')")
+        extras = [
+            f"Mic: {mic_label}",
+            f"VAD threshold: {init_thresh:.1f} dBFS (min={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label} | Voice: {'on' if speaker_obj.enabled else 'off'}",
+            "Wake word : 'Aero, Himanshu here' (or 'Aero, Himanshu here open Chrome')",
+        ]
         if ptt_active_label:
-            print(f"- Push-to-Talk: {ptt_active_label} (press anytime to wake)")
+            extras.append(f"Push-to-Talk: {ptt_active_label} (press anytime to wake)")
         if ds_watcher is not None:
-            print("- Double-Space: tap Space twice quickly to toggle Standby/Active")
-        print("- Sleep word: Say 'go to sleep' or 'stop listening' (Esc twice also stops active mode)")
-        print("- Quit      : Say 'exit aero' while active, or press Ctrl+C.")
+            extras.append("Double-Space: tap Space twice quickly to toggle Standby/Active")
+        extras.append("Sleep/Quit: 'go to sleep' / 'stop listening' / Esc x2 | 'exit aero' or Ctrl+C")
+        tip = (
+            "Aero Standby Ready (Local Whisper pre-wake -> Hybrid STT)",
+            "Say 'Aero, Himanshu here' or press Ctrl+Alt+Space to wake.",
+            "Run 'aero' then /keys to add/remove API keys or custom multimodal models.",
+        )
+        print(
+            render_startup_banner(
+                router.brain,
+                resource_line=format_resource_summary(),
+                subtitle="Standby",
+                extra_lines=extras,
+                tip_override=tip,
+            ),
+            flush=True,
+        )
     else:
-        print("Aero Local Voice Ready (100% Offline Whisper + Fast Windows Router).")
-        print(
-            f"- Mic: {mic_label} | VAD threshold: {init_thresh:.1f} dBFS "
-            f"(min_db={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label}"
-            f" | Voice reply: {'on' if speaker_obj.enabled else 'off'}"
+        extras = [
+            f"Mic: {mic_label}",
+            f"VAD threshold: {init_thresh:.1f} dBFS (min={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label} | Voice: {'on' if speaker_obj.enabled else 'off'}",
+            "Speak naturally: 'open chrome', 'set brightness 50%', 'message rahul hi', 'mute voice'",
+            "Stop/Quit: 'stop listening', 'exit voice', or press Esc twice",
+        ]
+        tip = (
+            "Aero Voice Ready (Whisper + Multi-Brain Router)",
+            "Listening continuously — speak in English, Hinglish, or Hindi.",
+            "Run 'aero' then /keys to add/remove API keys or custom multimodal models.",
         )
         print(
-            "- Speak naturally: 'open chrome', 'set brightness 50%', 'set volume 60%', "
-            "'click submit', 'message rahul hi', 'mute voice'"
+            render_startup_banner(
+                router.brain,
+                resource_line=format_resource_summary(),
+                subtitle="Voice",
+                extra_lines=extras,
+                tip_override=tip,
+            ),
+            flush=True,
         )
-        print("- Say 'stop listening' or 'exit voice', or press Esc twice to quit.")
     idle_txt, idle_col = _idle_status()
     overlay.show_status(idle_txt, idle_col)
 
@@ -949,12 +995,14 @@ async def _run_voice(
             await chunk_q.put(("eof", None))
 
     def _enter_standby_state() -> None:
-        nonlocal active, pending_send, pending_confirm, pending_followup
+        nonlocal active, pending_send, pending_confirm, pending_followup, pending_clarify, pending_tab_choice
         _stop_active_monitor()
         active = False
         pending_send = None
         pending_confirm = None
         pending_followup = None
+        pending_clarify = None
+        pending_tab_choice = None
         _reset_killswitch()
         overlay.show_status("Standby: Aero, Himanshu here", "#64748b")
 
@@ -967,7 +1015,7 @@ async def _run_voice(
             stream_err = err
 
     async def _handle_utterance(audio: bytes, rate: int) -> str:
-        nonlocal discard_audio, active, pending_send, pending_confirm, pending_followup, last_active_ts
+        nonlocal discard_audio, active, pending_send, pending_confirm, pending_followup, pending_clarify, pending_tab_choice, last_active_ts
         dur_s = len(audio) / 2 / rate
         ok_primary, primary_why = is_likely_primary_speech(audio, rate, noise_db=baseline_noise_db)
         if dur_s < _MIN_AUDIO_S or not heard_speech(audio, rate) or not ok_primary:
@@ -1028,6 +1076,8 @@ async def _run_voice(
                 pending_send = None
                 pending_confirm = None
                 pending_followup = None
+                pending_clarify = None
+                pending_tab_choice = None
                 ks.trigger("Aero stop")
                 print(f"\n[Barge-in] '{text}' — cancelled speech and pending actions.", flush=True)
                 overlay.show_status("Stopped (Aero stop)", "#ef4444")
@@ -1042,6 +1092,37 @@ async def _run_voice(
                 pending_confirm = None
             if pending_followup is not None and time.monotonic() > float(pending_followup.get("expires", 0.0)):
                 pending_followup = None
+            if pending_clarify is not None and time.monotonic() > float(pending_clarify.get("expires", 0.0)):
+                pending_clarify = None
+            if pending_tab_choice is not None and time.monotonic() > float(pending_tab_choice.get("expires", 0.0)):
+                pending_tab_choice = None
+
+            if pending_tab_choice is not None and active and pending_send is None and pending_confirm is None:
+                choice = match_tab_choice(text)
+                if choice is not None:
+                    cur_tc = pending_tab_choice
+                    pending_tab_choice = None
+                    tc_lang = str(cur_tc.get("lang") or "en")
+                    if choice == "cancel":
+                        c_msg = "ठीक है, रद्द कर दिया।" if tc_lang == "hi" else ("Theek hai, cancel kar diya." if tc_lang == "hinglish" else "Cancelled.")
+                        print(f"\n[TabChoice] Cancelled: '{text}'", flush=True)
+                        _log_v("tab_choice_cancelled", intents=[], ok=True, msg=c_msg, lang=tc_lang)
+                        await _say_reply(c_msg, lang=tc_lang)
+                        rearm_listening = True
+                        return "ok"
+                    orig_it = cur_tc["intent"]
+                    retry_it = dataclasses.replace(orig_it, args={**orig_it.args, "tab_choice": choice, "caller_mode": "voice"})
+                    print(f"\n[TabChoice] '{text}' -> {choice}", flush=True)
+                    tc_kw: dict[str, Any] = {}
+                    if "reply_lang" in inspect.signature(executor.run_all).parameters:
+                        tc_kw["reply_lang"] = tc_lang
+                    tc_res = (await asyncio.to_thread(executor.run_all, [retry_it], **tc_kw))[0]
+                    print(f"  -> {tc_res.message}", flush=True)
+                    _log_v("tab_choice_resolved", intents=[retry_it], ok=tc_res.ok, msg=tc_res.message, lang=tc_lang)
+                    await _say_reply(tc_res.message, lang=tc_lang)
+                    rearm_listening = True
+                    return "ok"
+                pending_tab_choice = None
 
             if pending_followup is not None and active and pending_send is None and pending_confirm is None:
                 if is_followup_decline(text):
@@ -1164,11 +1245,31 @@ async def _run_voice(
                 # Any unrelated command clears pending send and continues normal routing.
                 pending_send = None
 
-            if is_noise_hallucination(text):
+            if is_noise_hallucination(text) and not (pending_clarify is not None and text.strip(" .!?।").isdigit()):
                 if active and raw and not raw.strip().startswith("["):
                     print(f"[Mic] (ignored noise/silence: {raw.strip()!r})", flush=True)
                 rearm_listening = True
                 return "noise"
+
+            if pending_clarify is not None and active and pending_send is None and pending_confirm is None:
+                cur_cl = pending_clarify
+                pending_clarify = None
+                cl_lang = str(cur_cl.get("lang") or "en")
+                if is_followup_decline(text) or is_stop(text):
+                    c_ack = "ठीक है, रद्द कर दिया।" if cl_lang == "hi" else ("Theek hai, cancel kar diya." if cl_lang == "hinglish" else "Okay, cancelled.")
+                    print(f"\n[Clarify] Cancelled: '{text}'", flush=True)
+                    _log_v("clarify_cancelled", intents=[], ok=True, msg=c_ack, lang=cl_lang)
+                    await _say_reply(c_ack, lang=cl_lang)
+                    rearm_listening = True
+                    return "ok"
+                if standby and is_sleep_phrase(text):
+                    _enter_standby_state()
+                    _log_v("sleep", intents=[Intent("control", target="sleep_voice", raw_text=text)], ok=True, lang=cl_lang)
+                    rearm_listening = True
+                    return "sleep"
+                combined = combine_clarification_reply(str(cur_cl.get("original_text") or ""), str(cur_cl.get("slot") or "detail"), text)
+                print(f"\n[Clarify] Combined '{text}' -> '{combined}'", flush=True)
+                text = combined
 
             raw_lang = detect_reply_language(text)
             woke, trailing = match_wake_phrase(text)
@@ -1274,6 +1375,23 @@ async def _run_voice(
                 return "ok"
 
             intents = await asyncio.to_thread(router.route_with_llm, text) if use_llm else router.route(text)
+            if len(intents) == 1 and intents[0].kind == "ask_user":
+                ask_it = intents[0]
+                question = ask_it.target.strip()
+                pending_clarify = {
+                    "question": question,
+                    "original_text": str(ask_it.args.get("original_text") or text),
+                    "slot": str(ask_it.args.get("slot") or "detail"),
+                    "lang": reply_lang,
+                    "expires": time.monotonic() + 30.0,
+                }
+                last_active_ts = time.monotonic()
+                print(f"[Ask] {question}", flush=True)
+                overlay.show_status("Waiting for your reply...", "#38bdf8")
+                _log_v("clarify_prompted", intents=intents, ok=True, msg=question, lang=reply_lang, app_title=get_foreground_title())
+                await _say_reply(question, lang=reply_lang)
+                rearm_listening = True
+                return "clarify_prompted"
             if not intents:
                 print(_not_understood_hint(text), flush=True)
                 overlay.show_status("Not understood — try open/play/ask", "#f59e0b")
@@ -1321,10 +1439,10 @@ async def _run_voice(
                 return "confirm_blocked"
 
             overlay.show_status(f"Heard: {text[:30]}", "#38bdf8")
-            # Mark MCP calls as voice-sourced so policy confirmation never blocks on terminal input().
+            # Mark MCP calls and open_url as voice-sourced so confirmations never block on terminal input().
             exec_intents = [
                 dataclasses.replace(i, args={**i.args, "caller_mode": "voice"})
-                if (i.kind == "mcp_call" and not i.args.get("caller_mode"))
+                if (i.kind in {"mcp_call", "open_url"} and not i.args.get("caller_mode"))
                 else i
                 for i in intents
             ]
@@ -1368,6 +1486,14 @@ async def _run_voice(
             if results:
                 meaningful = [r for r in results if r.action_taken != "wait_ms"]
                 chosen = (meaningful[-1] if meaningful else results[-1])
+                if chosen.action_taken == "await_tab_choice":
+                    url_it = next((i for i in reversed(exec_intents) if i.kind == "open_url"), None)
+                    if url_it is not None:
+                        pending_tab_choice = {
+                            "intent": url_it,
+                            "expires": time.monotonic() + 25.0,
+                            "lang": reply_lang,
+                        }
                 if chosen.action_taken == "await_send_confirm":
                     send_it = next((i for i in reversed(intents) if i.kind == "send_message"), None)
                     pending_send = {
@@ -1377,7 +1503,9 @@ async def _run_voice(
                         "lang": reply_lang,
                     }
                 fg_now = get_foreground_title()
-                all_ok = all(r.ok for r in results)
+                all_ok = all(r.ok for r in results) if results else False
+                if hasattr(router, "remember_context"):
+                    router.remember_context(intents, ok=all_ok)
                 router.remember(text, chosen.message, app=fg_now)
                 _log_v(
                     "ok" if all_ok else "exec_failed",
@@ -1389,7 +1517,7 @@ async def _run_voice(
                 )
                 if chosen.action_taken != "tts_off":
                     await _say_reply(chosen.message, lang=reply_lang)
-                if follow_up_enabled and chosen.action_taken != "await_send_confirm":
+                if follow_up_enabled and chosen.action_taken not in {"await_send_confirm", "await_tab_choice"}:
                     fq = build_followup_prompt(chosen.action_taken, reply_lang, ok=all_ok)
                     if fq and not ks.stopped:
                         pending_followup = {"lang": reply_lang, "expires": time.monotonic() + 20.0}
@@ -1430,7 +1558,7 @@ async def _run_voice(
                     if not active:
                         active = True
                         _start_active_monitor()
-                        print("\n[PTT] Activated (Ctrl+Alt+Space)", flush=True)
+                        print(f"\n[PTT] Activated ({ptt_active_label or 'Ctrl+Alt+Space'})", flush=True)
                         overlay.show_status("Active — Push-to-Talk", "#22c55e")
                 continue
             if kind == "double_space_toggle":
@@ -1493,6 +1621,8 @@ async def _run_voice(
                 and pending_send is None
                 and pending_confirm is None
                 and pending_followup is None
+                and pending_clarify is None
+                and pending_tab_choice is None
                 and (time.monotonic() - last_active_ts) >= idle_sleep_s
             ):
                 _enter_standby_state()
@@ -1701,6 +1831,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aero Local Windows Voice Agent")
     parser.add_argument("--standby", action="store_true", help="Listen in Standby until 'Aero, Himanshu here'")
     parser.add_argument("--startup", action="store_true", help="Launched from Windows Startup (exit quietly if already active)")
+    parser.add_argument("--no-menu", action="store_true", help="Skip interactive arrow-key Home menu on Standby launch")
     parser.add_argument("--ensure-servers", action="store_true", help="Ensure local Whisper and Ollama servers are running")
     parser.add_argument("--install-startup", action="store_true", help="Add minimized Aero Standby shortcut to Windows Startup")
     parser.add_argument("--remove-startup", action="store_true", help="Remove Aero Standby shortcut from Windows Startup")
@@ -1735,6 +1866,45 @@ def main(argv: list[str] | None = None) -> int:
             print(msg)
             return 0 if ok else 1
         if args.standby:
+            show_menu = (
+                not args.startup
+                and not args.no_menu
+                and os.environ.get("AERO_NO_MENU", "").strip().lower() not in {"1", "true", "yes"}
+                and getattr(sys.stdin, "isatty", lambda: False)()
+                and getattr(sys.stdout, "isatty", lambda: False)()
+            )
+            if show_menu:
+                from .resources import format_resource_summary
+                from .terminal_ui import run_home_menu
+
+                probe_h = acquire_voice_mutex()
+                already_running = probe_h is None
+                if probe_h is not None:
+                    release_voice_mutex(probe_h)
+                choice = run_home_menu(
+                    AeroBrain(),
+                    resource_line=format_resource_summary(),
+                    standby_running=already_running,
+                )
+                if choice == "exit":
+                    return 0
+                if choice == "cli":
+                    from .cli import main as cli_main
+
+                    return cli_main([])
+                if choice == "voice":
+                    mutex_h = acquire_voice_mutex()
+                    if mutex_h is None:
+                        print("[Aero] Another Aero voice/standby listener is already active.")
+                        return 1
+                    try:
+                        if args.ensure_servers:
+                            ensure_local_servers()
+                        return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False))
+                    finally:
+                        release_voice_mutex(mutex_h)
+                # choice == "standby" falls through into normal Standby launch below.
+
             mutex_h = acquire_voice_mutex()
             if mutex_h is None:
                 if args.startup:

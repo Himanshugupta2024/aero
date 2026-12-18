@@ -552,13 +552,13 @@ def _step_to_intent(step: Subtask, permission: str) -> tuple[Intent | None, str]
     conf = permission == "sensitive"
 
     if act == "open_app":
-        app = str(p.get("app") or p.get("target") or "").strip()
+        app = str(p.get("app") or p.get("name") or p.get("app_name") or p.get("target") or "").strip()
         if not app:
             return None, "open_app missing 'app'."
         extra = {"profile_query": str(p["profile"]).strip()} if p.get("profile") else {}
         return Intent("open_app", target=app, args=extra, confirm=conf, raw_text=f"open {app}"), ""
     if act in {"close_app", "focus_app"}:
-        app = str(p.get("app") or p.get("target") or "").strip()
+        app = str(p.get("app") or p.get("name") or p.get("app_name") or p.get("target") or "").strip()
         if not app:
             return None, f"{act} missing 'app'."
         return Intent(act, target=app, confirm=conf, raw_text=f"{act} {app}"), ""
@@ -832,6 +832,35 @@ def execute_plan(
             step.error = last_err or "Step failed."
             status_by_id[step.id] = "failed"
             failed += 1
+            if memory is not None:
+                try:
+                    from .learning import LearningEngine
+
+                    rec = LearningEngine(memory).record_failure(
+                        intent.raw_text or intent.describe(),
+                        step.error,
+                        task_name=step.action,
+                        context={
+                            "source": source,
+                            "plan_id": plan.plan_id,
+                            "step_id": step.id,
+                            "permission": perm,
+                            "action": step.action,
+                            "verifier": last_verify_detail[:60],
+                        },
+                        actor=source,
+                        origin=source,
+                        mirror_audit=False,
+                    )
+                    sugs = list(rec.get("suggested_solutions") or []) if isinstance(rec, dict) else []
+                    if sugs:
+                        top = sugs[0]
+                        gate = "approval required" if top.get("requires_approval") else "verified"
+                        step.output = _scrub_detail(
+                            f"Suggested fix {top['item_id']} (conf={float(top.get('confidence') or 0.0):.2f}, {gate}): '{top['fix_command']}'"
+                        )
+                except Exception:
+                    pass
             failure_notes.append(f"{step.id}: {step.error}")
             if not next_step_hint:
                 next_step_hint = f"Retry {step.id}: {step.title}"

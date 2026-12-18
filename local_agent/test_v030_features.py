@@ -249,6 +249,76 @@ class TestWindowReuseAndOfficeOps(unittest.TestCase):
             finally:
                 mcp_server._ROUTER = old
 
+    def test_existing_media_tab_prompts_reuse_or_new_tab(self) -> None:
+        from local_agent.runner import match_tab_choice
+
+        # Voice choice parser (English, Hinglish, Hindi)
+        self.assertEqual(match_tab_choice("new tab me kholo"), "new_tab")
+        self.assertEqual(match_tab_choice("open in new tab"), "new_tab")
+        self.assertEqual(match_tab_choice("नए टैब में"), "new_tab")
+        self.assertEqual(match_tab_choice("isko play karo"), "reuse")
+        self.assertEqual(match_tab_choice("play that tab"), "reuse")
+        self.assertEqual(match_tab_choice("यही चलाओ"), "reuse")
+        self.assertEqual(match_tab_choice("rehne do"), "cancel")
+        self.assertIsNone(match_tab_choice("open notepad"))
+
+        # Window & URL media detection
+        wins = [{"hwnd": 55, "title": "Home - NetMirror - Google Chrome", "proc": "chrome.exe", "minimized": False}]
+        mw = window_reuse.find_media_browser_window(windows=wins)
+        self.assertIsNotNone(mw)
+        self.assertEqual(mw["tab"], "Home - NetMirror")
+        self.assertTrue(window_reuse.is_media_url("https://www.youtube.com/results?search_query=lofi"))
+        self.assertFalse(window_reuse.is_media_url("https://github.com/trending"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ex = WindowsExecutor(
+                overlay=None,
+                killswitch=KillSwitch(),
+                brain=AeroBrain(env_path=p / ".env", config_path=p / "b.json", environ={}, mode="ollama"),
+                memory=MemoryStore(path=p / "m.sqlite"),
+            )
+            with (
+                mock.patch("local_agent.window_reuse.find_media_browser_window", return_value=mw),
+                mock.patch("local_agent.cdp_client.check_media_cdp", return_value={"playing": True, "resumed": False}),
+            ):
+                ask = ex.run_one(
+                    Intent("open_url", target="https://www.youtube.com", args={"label": "YouTube", "caller_mode": "voice"}),
+                    reply_lang="hinglish",
+                )
+            self.assertTrue(ask.ok)
+            self.assertEqual(ask.action_taken, "await_tab_choice")
+            self.assertIn("Isko play karu ya naye tab me kholu?", ask.message)
+
+            # Choosing reuse focuses existing window and resumes CDP media if paused
+            with (
+                mock.patch("local_agent.window_reuse.find_media_browser_window", return_value=mw),
+                mock.patch("local_agent.window_reuse.focus_and_restore", return_value=True) as m_foc,
+                mock.patch("local_agent.cdp_client.check_media_cdp", return_value={"playing": False, "resumed": True}),
+                mock.patch("local_agent.executor._foreground_anchor", return_value=(100, 100)),
+            ):
+                reused = ex.run_one(
+                    Intent("open_url", target="https://www.youtube.com", args={"label": "YouTube", "caller_mode": "voice", "tab_choice": "reuse"}),
+                    reply_lang="hinglish",
+                )
+            self.assertEqual(reused.action_taken, "tab_reuse")
+            self.assertIn("resumed playback", reused.message)
+            m_foc.assert_called_once_with(55)
+
+            # Choosing new_tab skips reuse and opens a new tab
+            with (
+                mock.patch("local_agent.window_reuse.find_matching_browser_tab") as m_match,
+                mock.patch("local_agent.executor.webbrowser.open_new_tab", return_value=True) as m_open,
+                mock.patch.object(ex, "_wait_foreground_change", return_value=(False, "")),
+            ):
+                nt = ex.run_one(
+                    Intent("open_url", target="https://www.youtube.com", args={"label": "YouTube", "caller_mode": "voice", "tab_choice": "new_tab"}),
+                    reply_lang="hinglish",
+                )
+            self.assertEqual(nt.action_taken, "open_url")
+            m_match.assert_not_called()
+            m_open.assert_called_once_with("https://www.youtube.com")
+
 
 if __name__ == "__main__":
     unittest.main()

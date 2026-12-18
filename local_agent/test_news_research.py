@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from local_agent import news_research
 from local_agent.brain import BrainReply
@@ -141,6 +142,18 @@ class TestNewsResearch(unittest.TestCase):
             )
             self.assertFalse(bad["ok"])
             self.assertIn("traversal", bad["error"].lower())
+
+            # Reject symlink / resolved path targeting protected directory.
+            orig_resolve = Path.resolve
+            fake_link = Path(tmp) / "link_to_sys"
+            with mock.patch.object(
+                Path,
+                "resolve",
+                lambda self_p, strict=False: Path(r"C:\Windows\System32") if self_p == fake_link else orig_resolve(self_p, strict=strict),
+            ):
+                sym = news_research.deep_research("EV Batteries", save_dir=fake_link, news_fn=_fake_news, mcp_call_fn=_fake_mcp)
+            self.assertFalse(sym["ok"])
+            self.assertIn("protected", sym["error"].lower())
 
         # Extractive fallback when brain is unavailable.
         ext = news_research.deep_research("EV Batteries", brain=None, news_fn=_fake_news, mcp_call_fn=_fake_mcp)
