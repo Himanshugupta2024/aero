@@ -4,7 +4,8 @@ __pycache__/
 voice-venv/
 whisper.cpp/
 runs/
-catalog/
+catalog/*
+!catalog/jiwa_data.json
 contacts.json
 control-*.json
 acting.lock
@@ -12,6 +13,7 @@ tasks.sqlite*
 memory.sqlite*
 brain.json
 mic.json
+voice.json
 mcp.json
 mcp_cache.json
 .env

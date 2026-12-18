@@ -7,6 +7,7 @@ import asyncio
 import getpass
 import json
 import os
+import re
 import shlex
 import sys
 import urllib.request
@@ -54,10 +55,11 @@ _REPL_HELP = (
     "  /help                        Show this help\n"
     "  /voice                       Start continuous mic mode\n"
     "  /standby                     Start wake-word Standby mode\n"
-    "  /mic [check|list|use <s>|reset]  Manage microphone input\n"
+    "  /mic [check|list|select|use <s>|reset]  Manage microphone input\n"
     "  /brain [status|use <m> [--model X]]  Inspect/switch AI brain\n"
     "  /mcp [list|tools|test|call|config|add|remove|serve]  Manage MCP servers\n"
     "  /files [sort|mkdir|move|rename|copy|trash|undo]  Organize local files safely\n"
+    "  /office [pptx|docx|xlsx|pdf-read|pdf-merge]  Create Office docs or read/merge PDFs\n"
     "  /memory [list|add|macro|recall|forget|history]  Manage local memory\n"
     "  /playbook [list|show|run|seed]  Run declarative multi-step playbooks\n"
     "  /inbox [list|approve|deny]   Review queued Approval Inbox items\n"
@@ -235,14 +237,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_goal.add_argument("--max-turns", type=int, default=12, help="Turn budget (clamped to 3..15)")
     p_goal.add_argument("task", nargs="*", help="Goal description (or use --stdin / '-')")
 
-    subs.add_parser("voice", help="Run continuous active voice mode", parents=[common])
+    p_voice = subs.add_parser("voice", help="Run continuous active voice mode", parents=[common])
+    p_voice.add_argument("--no-ptt", action="store_true", help="Disable Ctrl+Alt+Space global hotkey")
+    p_voice.add_argument("--double-space", action="store_true", help="Enable opt-in Double-Space toggle")
 
     p_standby = subs.add_parser("standby", help="Run wake-word Standby mode", parents=[common])
     p_standby.add_argument("--startup", action="store_true", help="Exit 0 quietly if already running")
     p_standby.add_argument("--repl-fallback", action="store_true", help="Open REPL if Standby already running")
+    p_standby.add_argument("--no-ptt", action="store_true", help="Disable Ctrl+Alt+Space global hotkey")
+    p_standby.add_argument("--double-space", action="store_true", help="Enable opt-in Double-Space toggle")
 
     p_mic = subs.add_parser("mic", help="Inspect or select microphone input", parents=[common])
-    p_mic.add_argument("action", nargs="?", default="check", choices=("check", "list", "use", "reset"))
+    p_mic.add_argument("action", nargs="?", default="check", choices=("check", "list", "select", "use", "reset"))
     p_mic.add_argument("spec", nargs="*", help="Device index or name alias for 'use'")
 
     p_mem = subs.add_parser("memory", help="Manage persistent local SQLite memory", parents=[common])
@@ -265,6 +271,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_files.add_argument("action", nargs="?", default="sort", choices=("sort", "mkdir", "move", "rename", "copy", "trash", "undo"))
     p_files.add_argument("items", nargs="*", help="Arguments for file action")
     p_files.add_argument("--folder", default="", help="Base folder (downloads|desktop|documents|path)")
+
+    p_office = subs.add_parser("office", help="Create/read/merge Office & PDF docs (PPTX/DOCX/XLSX/PDF/CSV)", parents=[common])
+    p_office.add_argument("action", nargs="?", default="pptx", choices=("pptx", "docx", "xlsx", "pdf-read", "pdf-merge", "to-xlsx", "summary", "read", "summarize"))
+    p_office.add_argument("items", nargs="*", help="Title or input/PDF path(s)")
+    p_office.add_argument("--out", default="", help="Optional output filename or path")
+    p_office.add_argument("--no-summary", action="store_true", help="Omit Total formula row in to-xlsx")
+    p_office.add_argument("--lang", choices=("en", "hi", "hinglish"), default="en")
 
     p_mcp = subs.add_parser("mcp", help="Manage local MCP server and external MCP clients", parents=[common])
     mcp_subs = p_mcp.add_subparsers(dest="mcp_action")
@@ -294,6 +307,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_cfg = mcp_subs.add_parser("config", help="Print sanitized MCP config or aero-local snippet", parents=[common])
     p_m_cfg.add_argument("--client", choices=("aero", "aero-local"), default="aero")
     mcp_subs.add_parser("serve", help="Run aero-local stdio MCP server", parents=[common])
+    p_m_health = mcp_subs.add_parser("health", help="Check MCP server health (read-only unless --live)", parents=[common])
+    p_m_health.add_argument("--live", action="store_true", help="Probe enabled servers with bounded timeout")
+    p_m_health.add_argument("--timeout", type=float, default=5.0)
+
+    p_res = subs.add_parser("resources", help="Show host RAM/VRAM headroom or unload Ollama", parents=[common])
+    p_res.add_argument("--unload", action="store_true", help="Unload active Ollama model (keep_alive=0)")
+
+    p_aud = subs.add_parser("audit", help="Inspect secret-scrubbed action audit log", parents=[common])
+    p_aud.add_argument("--limit", type=int, default=30)
+    p_aud.add_argument("--action", default="", help="Filter by action name")
+    p_aud.add_argument("--permission", choices=("readonly", "reversible", "sensitive"), default=None)
+
+    p_proj = subs.add_parser("project", help="Manage persistent project checkpoints", parents=[common])
+    p_proj.add_argument("action", nargs="?", default="list", choices=("list", "show", "save", "delete"))
+    p_proj.add_argument("name", nargs="?", default="", help="Project name for show/save/delete")
+    p_proj.add_argument("--path", default="")
+    p_proj.add_argument("--summary", default="")
+    p_proj.add_argument("--last-task", default="")
+    p_proj.add_argument("--next-step", default="")
+    p_proj.add_argument("--decision", action="append", default=None)
+    p_proj.add_argument("--failure", action="append", default=None)
+
+    p_srch = subs.add_parser("search", help="Search local memory and bounded user files", parents=[common])
+    p_srch.add_argument("query", nargs="*", help="Search query text (or use --stdin / '-')")
+    p_srch.add_argument("--limit", type=int, default=15)
+
+    p_plan = subs.add_parser("plan", help="Create and run a structured DAG task plan", parents=[common])
+    p_plan.add_argument("goal", nargs="*", help="Goal description (or use --stdin / '-')")
+    p_plan.add_argument("--project", default="", help="Optional project name for checkpointing")
+
+    p_news = subs.add_parser("news", help="Fetch Google News RSS headlines (optional AI summary)", parents=[common])
+    p_news.add_argument("query", nargs="*", help="Optional search topic (or use --stdin / '-')")
+    p_news.add_argument("--lang", choices=("en", "hi"), default="en")
+    p_news.add_argument("--limit", type=int, default=8)
+    p_news.add_argument("--summarize", action="store_true", help="Summarize fenced headlines with AI")
+
+    p_resch = subs.add_parser("research", help="Run cited multi-source research report", parents=[common])
+    p_resch.add_argument("topic", nargs="*", help="Research topic (or use --stdin / '-')")
+    p_resch.add_argument("--lang", choices=("en", "hi", "hinglish"), default="en")
+    p_resch.add_argument("--save", action="store_true", help="Save Markdown report to ~/Documents/AeroReports")
+
+    p_yt = subs.add_parser("yt", help="Summarize a YouTube video transcript via MCP", parents=[common])
+    p_yt.add_argument("url_or_id", nargs="?", default="", help="YouTube URL or 11-char video ID")
+    p_yt.add_argument("--lang", choices=("en", "hi", "hinglish"), default="en")
+
+    p_clips = subs.add_parser("clips", help="Manage secret-safe searchable clipboard history", parents=[common])
+    p_clips.add_argument("action", nargs="?", default="list", choices=("list", "search", "save", "capture", "delete", "clear"))
+    p_clips.add_argument("items", nargs="*", help="Query, text, or clip ID")
+    p_clips.add_argument("--limit", type=int, default=20)
 
     p_pb = subs.add_parser("playbook", help="List, seed, inspect, or run declarative playbooks", parents=[common])
     p_pb.add_argument("action", nargs="?", default="list", choices=("list", "show", "run", "seed"))
@@ -554,6 +616,8 @@ def _cmd_voice(args: argparse.Namespace, *, standby: bool) -> int:
                 standby=standby,
                 router=router,
                 use_llm=not args.no_llm,
+                ptt_enabled=False if getattr(args, "no_ptt", False) else None,
+                double_space=True if getattr(args, "double_space", False) else None,
             )
         )
     finally:
@@ -568,6 +632,27 @@ def _mutex_held() -> bool:
     return False
 
 
+def _save_resolved_mic(idx: int | None, lbl: str, *, json_mode: bool, command: str = "mic") -> dict[str, Any]:
+    """Persist resolved device name (never fragile numeric index) and build response payload."""
+    devs = list_input_devices()
+    saved_spec = ""
+    if idx is not None:
+        for d in devs:
+            if int(d["index"]) == int(idx):
+                saved_spec = str(d["name"]).strip()
+                break
+        if not saved_spec:
+            saved_spec = re.sub(r"^IN\[\d+\]\s*", "", lbl).strip()
+    save_preferred_mic(saved_spec)
+    standby_active = _mutex_held()
+    data: dict[str, Any] = {"index": idx, "label": lbl, "saved": saved_spec}
+    if standby_active:
+        data["standby_warning"] = "Standby is running with the old mic stream; say 'use mic ...' or restart Aero to apply."
+        if not json_mode:
+            print(f"[Mic] Note: {data['standby_warning']}", file=sys.stderr, flush=True)
+    return data
+
+
 def _cmd_mic(args: argparse.Namespace) -> int:
     act = args.action
     if act == "list":
@@ -578,21 +663,75 @@ def _cmd_mic(args: argparse.Namespace) -> int:
         for d in devs:
             mark = " *" if cur_idx == d["index"] else ""
             lines.append(f"  IN[{d['index']}] ({d['host']}) {d['name']}{mark}")
+        lines.append("Switch: aero mic select | aero mic use <index|alias> | aero mic reset")
         _emit(json_mode=args.json, ok=True, command="mic", status="ok", data=data, human_text="\n".join(lines))
+        return 0
+    if act == "select":
+        if args.json or not sys.stdin.isatty():
+            _emit(
+                json_mode=args.json,
+                ok=False,
+                command="mic",
+                status="usage_error",
+                error="Interactive picker requires a terminal. Use: aero mic list | aero mic use <index|alias> | aero mic reset",
+            )
+            return 2
+        devs = list_input_devices()
+        cur_idx, cur_lbl = resolve_input_device(load_preferred_mic())
+        print(f"Active: {cur_lbl}")
+        print("  [0] Windows OS default")
+        for pos, d in enumerate(devs, start=1):
+            mark = " *" if cur_idx == d["index"] else ""
+            print(f"  [{pos}] IN[{d['index']}] ({d['host']}) {d['name']}{mark}")
+        try:
+            raw = input("Select mic [0-{} or Enter to cancel]: ".format(len(devs))).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not raw:
+            print("Cancelled.")
+            return 0
+        if not raw.isdigit() or int(raw) > len(devs):
+            print(f"Invalid selection: {raw!r}", file=sys.stderr)
+            return 2
+        pick = int(raw)
+        if pick == 0:
+            idx, lbl = resolve_input_device("")
+            data = _save_resolved_mic(None, lbl, json_mode=False)
+            _emit(json_mode=False, ok=True, command="mic", status="ok", data=data, human_text=f"Mic reset to default: {lbl}")
+            return 0
+        chosen = devs[pick - 1]
+        lbl = f"IN[{chosen['index']}] {chosen['name']}"
+        data = _save_resolved_mic(int(chosen["index"]), lbl, json_mode=False)
+        _emit(json_mode=False, ok=True, command="mic", status="ok", data=data, human_text=f"Saved mic: {lbl}")
         return 0
     if act == "use":
         spec = " ".join(args.spec).strip()
         if not spec:
             _emit(json_mode=args.json, ok=False, command="mic", status="usage_error", error="Usage: aero mic use <index|alias>")
             return 2
-        save_preferred_mic(spec)
-        idx, lbl = resolve_input_device(spec)
-        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data={"index": idx, "label": lbl}, human_text=f"Saved mic: {lbl}")
+        if spec.lower() in {"default", "system", "auto", "reset"}:
+            idx, lbl = resolve_input_device("")
+            data = _save_resolved_mic(None, lbl, json_mode=args.json)
+            _emit(json_mode=args.json, ok=True, command="mic", status="ok", data=data, human_text=f"Mic reset to default: {lbl}")
+            return 0
+        idx, lbl = resolve_input_device(spec, allow_fallback=False)
+        if idx is None:
+            _emit(
+                json_mode=args.json,
+                ok=False,
+                command="mic",
+                status="not_found",
+                error=f"No matching mic found for '{spec}'. Run 'aero mic list' to see available microphones.",
+            )
+            return 1
+        data = _save_resolved_mic(idx, lbl, json_mode=args.json)
+        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data=data, human_text=f"Saved mic: {lbl}")
         return 0
     if act == "reset":
-        save_preferred_mic("")
         idx, lbl = resolve_input_device("")
-        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data={"index": idx, "label": lbl}, human_text=f"Mic reset to default: {lbl}")
+        data = _save_resolved_mic(None, lbl, json_mode=args.json)
+        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data=data, human_text=f"Mic reset to default: {lbl}")
         return 0
     if _mutex_held():
         print("[Mic] Warning: Standby listener holds the voice mutex and may be using the microphone.", file=sys.stderr, flush=True)
@@ -779,6 +918,23 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     if act == "serve":
         from .mcp_server import main as mcp_main
         return mcp_main()
+    if act == "health":
+        from .health_ptt import check_mcp_health, format_mcp_health
+
+        rep = check_mcp_health(
+            live_probe=bool(getattr(args, "live", False)),
+            timeout_s=float(getattr(args, "timeout", 5.0)),
+        )
+        _emit(
+            json_mode=args.json,
+            ok=bool(rep["ok"]),
+            command="mcp",
+            status="ok" if rep["ok"] else "error",
+            data=rep,
+            error=None if rep["ok"] else f"{rep['errors']} MCP server error(s).",
+            human_text=format_mcp_health(rep),
+        )
+        return 0 if rep["ok"] else 1
     if act == "config":
         if getattr(args, "client", "aero") == "aero-local":
             from .mcp_server import mcp_config_snippet
@@ -1071,7 +1227,8 @@ def _collect_model_availability(home: Path = DEFAULT_HOME_DIR) -> dict[str, Any]
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    from . import cdp_client
+    from . import cdp_client, resources
+    from .health_ptt import check_mcp_health
     from .playbooks import load_playbooks
 
     brain = _make_brain(args)
@@ -1098,15 +1255,24 @@ def _cmd_status(args: argparse.Namespace) -> int:
     models = _collect_model_availability()
     ram = _memory_headroom()
     vram = _vram_headroom()
+    res_summary = resources.format_resource_summary()
+    mcp_h = check_mcp_health(live_probe=False)
+    mcp_counts = {k: mcp_h[k] for k in ("ok", "total", "healthy", "degraded", "disabled", "errors")}
+    from .runner import load_voice_settings
+    v_cfg = load_voice_settings()
     data = {
         "brain": brain.status_summary(),
         "chain": brain.provider_chain(),
         "standby_running": mutex_active,
+        "ptt_enabled": v_cfg["ptt_enabled"],
+        "double_space": v_cfg["double_space"],
         "ports": ports,
         "processes": procs,
         "models": models,
         "memory_headroom": ram,
         "vram_headroom": vram,
+        "resources": res_summary,
+        "mcp_health": mcp_counts,
         "mic": mic_lbl,
         "memory_facts": len(facts),
         "macros": len(macros),
@@ -1148,6 +1314,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"Models    : ollama=[{ol_inst}] (loaded: {ol_load}) | whisper=[{w_mods}]",
             f"Headroom  : {ram_str}",
             f"VRAM      : {vram_str}",
+            f"Resources : {res_summary}",
+            f"MCP       : {mcp_h['total']} total ({mcp_h['healthy']} healthy, {mcp_h['degraded']} degraded, {mcp_h['disabled']} disabled, {mcp_h['errors']} errors)",
             f"Mic       : {mic_lbl}",
             f"Memory    : {len(facts)} facts, {len(macros)} macros",
             f"AI OS     : {len(playbooks_map)} playbooks, {len(pending_approvals)} pending approvals, {len(active_timers)} timers",
@@ -1214,7 +1382,7 @@ def _dispatch_slash(line: str, args: argparse.Namespace, router: IntentRouter) -
         return f"history:{rest[0] if rest and rest[0].isdigit() else '10'}"
     if cmd == "goal":
         return ["goal"] + rest
-    if cmd in {"mic", "brain", "mcp", "files", "memory", "contacts", "schedule", "playbook", "inbox", "briefing", "web", "dev", "doctor", "status", "logs"}:
+    if cmd in {"mic", "brain", "mcp", "files", "office", "memory", "contacts", "schedule", "playbook", "inbox", "briefing", "web", "dev", "doctor", "status", "logs"}:
         return [cmd] + rest
     return "unknown"
 
@@ -1333,6 +1501,77 @@ async def _run_slash_repl(args: argparse.Namespace) -> int:
         repl_scheduler.clear_timers()
         repl_speaker.stop()
         repl_overlay.stop()
+
+
+def _cmd_office(args: argparse.Namespace) -> int:
+    act = args.action
+    items = list(getattr(args, "items", None) or [])
+    out_name = str(getattr(args, "out", "") or "").strip()
+
+    if act in {"to-xlsx", "summary", "read", "summarize"}:
+        from .office_studio import csv_to_xlsx, read_document_text, read_table_summary, summarize_document
+
+        target = " ".join(items).strip()
+        if not target:
+            _emit(json_mode=args.json, ok=False, command="office", status="usage_error", error=f"Usage: aero office {act} <path>")
+            return 2
+        if act == "to-xlsx":
+            rep = csv_to_xlsx(target, out_name or None, add_summary=not bool(getattr(args, "no_summary", False)))
+            human = f"Wrote {rep.get('path')} ({rep.get('rows', 0)} rows, {rep.get('cols', 0)} cols)" if rep.get("ok") else None
+        elif act == "summary":
+            rep = read_table_summary(target)
+            human = json.dumps(rep, indent=2, ensure_ascii=False) if rep.get("ok") else None
+        elif act == "read":
+            rep = read_document_text(target)
+            human = str(rep.get("text") or "") if rep.get("ok") else None
+        else:
+            rep = summarize_document(
+                target,
+                brain=(None if args.no_llm else _make_brain(args)),
+                reply_lang=str(getattr(args, "lang", "en")),
+            )
+            human = str(rep.get("summary") or "") if rep.get("ok") else None
+        ok = bool(rep.get("ok"))
+        _emit(
+            json_mode=args.json,
+            ok=ok,
+            command="office",
+            status="ok" if ok else "error",
+            data=rep,
+            error=None if ok else str(rep.get("error") or "Office operation failed."),
+            human_text=human,
+        )
+        return 0 if ok else 1
+
+    from .office_ops import create_docx, create_pptx, create_xlsx, merge_pdfs, read_pdf
+
+    brain = None if (args.no_llm or args.dry_run) else _make_brain(args)
+    if act == "pptx":
+        title = " ".join(items).strip() or "Aero Presentation"
+        res = create_pptx(title, filename=out_name, brain=brain, dry_run=args.dry_run)
+    elif act == "docx":
+        title = " ".join(items).strip() or "Aero Document"
+        res = create_docx(title, filename=out_name, brain=brain, dry_run=args.dry_run)
+    elif act == "xlsx":
+        title = " ".join(items).strip() or "Aero Tracker"
+        res = create_xlsx(title, filename=out_name, dry_run=args.dry_run)
+    elif act == "pdf-read":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="office", status="usage_error", error="Usage: aero office pdf-read <file.pdf>")
+            return 2
+        res = read_pdf(" ".join(items))
+    elif act == "pdf-merge":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="office", status="usage_error", error="Usage: aero office pdf-merge <a.pdf> <b.pdf> [--out merged.pdf]")
+            return 2
+        res = merge_pdfs(items, filename=out_name or "merged.pdf", dry_run=args.dry_run)
+    else:
+        _emit(json_mode=args.json, ok=False, command="office", status="usage_error", error=f"Unknown office action: {act}")
+        return 2
+    ok = bool(res.get("ok"))
+    status = "dry_run" if (ok and args.dry_run) else ("ok" if ok else "error")
+    _emit(json_mode=args.json, ok=ok, command="office", status=status, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("message") or ""))
+    return 0 if ok else 1
 
 
 def _cmd_files(args: argparse.Namespace) -> int:
@@ -1644,6 +1883,299 @@ def _cmd_dev(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _cmd_resources(args: argparse.Namespace) -> int:
+    from . import resources
+
+    snap = resources.get_resource_snapshot()
+    summary = resources.format_resource_summary(snap)
+    data: dict[str, Any] = {
+        "ram_total_mb": snap.ram_total_mb,
+        "ram_avail_mb": snap.ram_avail_mb,
+        "ram_used_pct": snap.ram_used_pct,
+        "commit_avail_mb": snap.commit_avail_mb,
+        "vram_total_mb": snap.vram_total_mb,
+        "vram_free_mb": snap.vram_free_mb,
+        "ts": snap.ts,
+        "summary": summary,
+    }
+    lines = [summary]
+    ok = True
+    if getattr(args, "unload", False):
+        model = (getattr(args, "model", None) or "").strip() or _active_model(_make_brain(args), None)
+        unloaded = bool(resources.unload_ollama(model=model))
+        data["unload_model"] = model
+        data["unloaded"] = unloaded
+        ok = unloaded
+        lines.append(f"Ollama unload ({model}): {'OK' if unloaded else 'failed'}")
+    _emit(
+        json_mode=args.json,
+        ok=ok,
+        command="resources",
+        status="ok" if ok else "error",
+        data=data,
+        error=None if ok else "Failed to unload Ollama model.",
+        human_text="\n".join(lines),
+    )
+    return 0 if ok else 1
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    mem = MemoryStore()
+    rows = mem.list_audit(
+        limit=max(1, min(500, int(getattr(args, "limit", 30)))),
+        action=(getattr(args, "action", "") or None),
+        permission=(getattr(args, "permission", None) or None),
+    )
+    lines = [
+        f"  [{r['id']}] {'OK' if r['ok'] else 'FAIL'} {r['permission']} {r['action']} "
+        f"{r['target']} ({r['duration_ms']}ms)" + (f" — {r['detail']}" if r.get("detail") else "")
+        for r in rows
+    ]
+    human = "\n".join(lines) if lines else "No audit entries found."
+    _emit(json_mode=args.json, ok=True, command="audit", status="ok", data=rows, human_text=human)
+    return 0
+
+
+def _cmd_project(args: argparse.Namespace) -> int:
+    mem = MemoryStore()
+    act = args.action or "list"
+    if act == "list":
+        rows = mem.list_projects(limit=20)
+        lines = [
+            f"  {r['name']} — next: {r['next_step'] or '-'} ({r['summary'] or r['path'] or 'no summary'})"
+            for r in rows
+        ]
+        human = "\n".join(lines) if lines else "No projects saved."
+        _emit(json_mode=args.json, ok=True, command="project", status="ok", data=rows, human_text=human)
+        return 0
+    name = (args.name or "").strip()
+    if not name:
+        _emit(json_mode=args.json, ok=False, command="project", status="usage_error", error=f"Usage: aero project {act} <name>")
+        return 2
+    if act == "show":
+        proj = mem.get_project(name)
+        if proj is None:
+            _emit(json_mode=args.json, ok=False, command="project", status="not_found", error=f"Project '{name}' not found.")
+            return 1
+        _emit(json_mode=args.json, ok=True, command="project", status="ok", data=proj, human_text=json.dumps(proj, indent=2, ensure_ascii=False))
+        return 0
+    if act == "save":
+        ok, msg = mem.upsert_project(
+            name,
+            path=str(args.path or ""),
+            summary=str(args.summary or ""),
+            last_task=str(args.last_task or ""),
+            next_step=str(args.next_step or ""),
+            decisions=args.decision,
+            failures=args.failure,
+        )
+        _emit(json_mode=args.json, ok=ok, command="project", status="ok" if ok else "refused", data={"name": name, "message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    ok, msg = mem.delete_project(name)
+    _emit(json_mode=args.json, ok=ok, command="project", status="ok" if ok else "not_found", data={"name": name, "message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+    return 0 if ok else 1
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    from .planner import universal_search
+
+    query = _read_text_input(list(args.query or []), use_stdin=bool(args.stdin))
+    if not query:
+        _emit(json_mode=args.json, ok=False, command="search", status="usage_error", error="Usage: aero search <query>")
+        return 2
+    hits = universal_search(query, memory=MemoryStore(), limit=max(1, min(50, int(getattr(args, "limit", 15)))))
+    lines = [
+        f"  [{h.get('kind', h.get('source', '?'))}] {h.get('title', '')} — {h.get('path') or h.get('snippet', '')}"
+        for h in hits
+    ]
+    human = "\n".join(lines) if lines else f"No matches for '{query}'."
+    _emit(json_mode=args.json, ok=True, command="search", status="ok", data=hits, human_text=human)
+    return 0
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    from .planner import create_plan, execute_plan, format_plan_summary
+
+    goal = _read_text_input(list(args.goal or []), use_stdin=bool(args.stdin))
+    if not goal:
+        _emit(json_mode=args.json, ok=False, command="plan", status="usage_error", error="Usage: aero plan <goal>")
+        return 2
+    mem = MemoryStore()
+    brain = None if args.no_llm else _make_brain(args)
+    plan = create_plan(goal, brain=brain, memory=mem, project=str(getattr(args, "project", "") or ""))
+    if args.dry_run:
+        res = execute_plan(plan, executor=None, memory=mem, dry_run=True, source="cli_plan")
+    else:
+        from aero_core.safety.killswitch import KillSwitch
+        from .executor import WindowsExecutor
+
+        base_confirm = make_confirm_fn(auto_confirm=bool(args.yes), json_mode=bool(args.json))
+
+        def _plan_confirm(step: Any) -> bool:
+            it = Intent(
+                str(getattr(step, "action", "")),
+                target=str(getattr(step, "title", "")),
+                confirm=True,
+                raw_text=f"{getattr(step, 'id', '')}: {getattr(step, 'title', '')} ({getattr(step, 'action', '')})",
+            )
+            return base_confirm(it)
+
+        ex = WindowsExecutor(
+            overlay=OverlayUI(enabled=False),
+            killswitch=KillSwitch(),
+            brain=brain or _make_brain(args),
+            memory=mem,
+            confirm_fn=base_confirm,
+            auto_confirm=bool(args.yes),
+        )
+        res = execute_plan(plan, executor=ex, memory=mem, confirm_fn=_plan_confirm, dry_run=False, source="cli_plan")
+    ok = bool(res.get("ok"))
+    _emit(
+        json_mode=args.json,
+        ok=ok,
+        command="plan",
+        status=str(res.get("status", "ok" if ok else "error")),
+        data=res,
+        error=None if ok else f"Plan finished with status '{res.get('status')}'.",
+        human_text=format_plan_summary(res),
+    )
+    return 0 if ok else 1
+
+
+def _cmd_news(args: argparse.Namespace) -> int:
+    from .news_research import briefing_news, fetch_google_news, format_news
+
+    query = _read_text_input(list(args.query or []), use_stdin=bool(args.stdin))
+    limit = max(1, min(20, int(getattr(args, "limit", 8))))
+    if getattr(args, "summarize", False):
+        rep = briefing_news(
+            query,
+            lang=str(getattr(args, "lang", "en")),
+            brain=(None if args.no_llm else _make_brain(args)),
+            max_items=limit,
+        )
+    else:
+        rep = fetch_google_news(query, lang=str(getattr(args, "lang", "en")), max_items=limit)
+    ok = bool(rep.get("ok"))
+    _emit(
+        json_mode=args.json,
+        ok=ok,
+        command="news",
+        status="ok" if ok else "error",
+        data=rep,
+        error=None if ok else str(rep.get("error") or "News fetch failed."),
+        human_text=format_news(rep) if ok else None,
+    )
+    return 0 if ok else 1
+
+
+def _cmd_research(args: argparse.Namespace) -> int:
+    from .news_research import deep_research
+
+    topic = _read_text_input(list(args.topic or []), use_stdin=bool(args.stdin))
+    if not topic:
+        _emit(json_mode=args.json, ok=False, command="research", status="usage_error", error="Usage: aero research <topic>")
+        return 2
+    save_dir = (Path.home() / "Documents" / "AeroReports") if getattr(args, "save", False) else None
+    rep = deep_research(
+        topic,
+        brain=(None if args.no_llm else _make_brain(args)),
+        lang=str(getattr(args, "lang", "en")),
+        save_dir=save_dir,
+    )
+    ok = bool(rep.get("ok"))
+    human = str(rep.get("report") or rep.get("markdown") or "")
+    if rep.get("report_path"):
+        human = (human + f"\n\nSaved: {rep['report_path']}").strip()
+    _emit(
+        json_mode=args.json,
+        ok=ok,
+        command="research",
+        status="ok" if ok else "error",
+        data=rep,
+        error=None if ok else str(rep.get("error") or "Research failed."),
+        human_text=human if ok else None,
+    )
+    return 0 if ok else 1
+
+
+def _cmd_yt(args: argparse.Namespace) -> int:
+    from .news_research import summarize_youtube
+
+    target = str(getattr(args, "url_or_id", "") or "").strip()
+    if not target and args.stdin:
+        target = sys.stdin.read().strip()
+    if not target:
+        _emit(json_mode=args.json, ok=False, command="yt", status="usage_error", error="Usage: aero yt <url_or_id>")
+        return 2
+    rep = summarize_youtube(
+        target,
+        brain=(None if args.no_llm else _make_brain(args)),
+        lang=str(getattr(args, "lang", "en")),
+    )
+    ok = bool(rep.get("ok"))
+    human = str(rep.get("summary") or rep.get("text") or "")
+    _emit(
+        json_mode=args.json,
+        ok=ok,
+        command="yt",
+        status="ok" if ok else "error",
+        data=rep,
+        error=None if ok else str(rep.get("error") or "YouTube summary failed."),
+        human_text=human if ok else None,
+    )
+    return 0 if ok else 1
+
+
+def _cmd_clips(args: argparse.Namespace) -> int:
+    from .clipboard_history import ClipboardHistory, format_clips
+
+    store = ClipboardHistory()
+    act = args.action or "list"
+    items = list(args.items or [])
+    limit = max(1, min(200, int(getattr(args, "limit", 20))))
+    if act == "list":
+        rows = store.list_clips(limit=limit)
+        _emit(json_mode=args.json, ok=True, command="clips", status="ok", data=rows, human_text=format_clips(rows))
+        return 0
+    if act == "search":
+        q = _read_text_input(items, use_stdin=bool(args.stdin))
+        if not q:
+            _emit(json_mode=args.json, ok=False, command="clips", status="usage_error", error="Usage: aero clips search <query>")
+            return 2
+        rows = store.search_clips(q, limit=limit)
+        _emit(json_mode=args.json, ok=True, command="clips", status="ok", data=rows, human_text=format_clips(rows))
+        return 0
+    if act == "save":
+        text = _read_text_input(items, use_stdin=bool(args.stdin))
+        if not text:
+            _emit(json_mode=args.json, ok=False, command="clips", status="usage_error", error="Usage: aero clips save <text>")
+            return 2
+        ok, msg = store.save_clip(text)
+        _emit(json_mode=args.json, ok=ok, command="clips", status="ok" if ok else "refused", data={"message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "capture":
+        ok, msg = store.capture_current_clipboard()
+        _emit(json_mode=args.json, ok=ok, command="clips", status="ok" if ok else "error", data={"message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "delete":
+        if not items or not items[0].isdigit():
+            _emit(json_mode=args.json, ok=False, command="clips", status="usage_error", error="Usage: aero clips delete <id>")
+            return 2
+        cid = int(items[0])
+        ok = bool(store.delete_clip(cid))
+        msg = f"Deleted clip #{cid}." if ok else f"Clip #{cid} not found."
+        _emit(json_mode=args.json, ok=ok, command="clips", status="ok" if ok else "not_found", data={"id": cid}, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    confirm_fn = make_confirm_fn(auto_confirm=bool(args.yes), json_mode=bool(args.json))
+    if not confirm_fn(Intent("clips", target="clear", confirm=True, raw_text="clear clipboard history")):
+        _emit(json_mode=args.json, ok=False, command="clips", status="cancelled", error="Cancelled (pass --yes to clear clipboard history).")
+        return 1
+    removed = int(store.clear_clips())
+    _emit(json_mode=args.json, ok=True, command="clips", status="ok", data={"deleted": removed}, human_text=f"Cleared {removed} clip(s).")
+    return 0
+
+
 def _dispatch_sync_command(args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd == "ask":
@@ -1672,8 +2204,28 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_tray(args)
     if cmd == "files":
         return _cmd_files(args)
+    if cmd == "office":
+        return _cmd_office(args)
     if cmd == "mcp":
         return _cmd_mcp(args)
+    if cmd == "resources":
+        return _cmd_resources(args)
+    if cmd == "audit":
+        return _cmd_audit(args)
+    if cmd == "project":
+        return _cmd_project(args)
+    if cmd == "search":
+        return _cmd_search(args)
+    if cmd == "plan":
+        return _cmd_plan(args)
+    if cmd == "news":
+        return _cmd_news(args)
+    if cmd == "research":
+        return _cmd_research(args)
+    if cmd == "yt":
+        return _cmd_yt(args)
+    if cmd == "clips":
+        return _cmd_clips(args)
     if cmd == "doctor":
         return _cmd_doctor(args)
     if cmd == "status":

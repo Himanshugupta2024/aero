@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import json
 import re
 import sqlite3
 import threading
@@ -11,6 +12,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from .audit import PERMISSION_LEVELS, _KV_SECRET_RE, classify_action_permission, scrub_audit_detail
 from .brain import DEFAULT_HOME_DIR, _SECRET_RE, scrub_secrets
 
 DEFAULT_MEMORY_PATH = DEFAULT_HOME_DIR / "memory.sqlite"
@@ -26,6 +28,34 @@ def _norm_key(text: str) -> str:
     s = _NORM_WS.sub(" ", (text or "").replace("’", "'").strip().lower())
     s = re.sub(r"^(?:my|mera|meri|mere|the|that|ki)\s+", "", s).strip(" .,:;?!'\"")
     return s[:80]
+
+
+def _norm_project_name(text: str) -> str:
+    return _NORM_WS.sub(" ", (text or "").replace("’", "'").strip().lower()).strip(" .,:;?!'\"")[:80]
+
+
+def _as_str_list(items: list[str] | tuple[str, ...] | str | None, *, max_items: int = 50, max_len: int = 300) -> list[str]:
+    if items is None:
+        return []
+    raw_items = [items] if isinstance(items, str) else list(items)
+    out: list[str] = []
+    for item in raw_items:
+        s = _NORM_WS.sub(" ", str(item or "").strip())
+        if s:
+            out.append(s[:max_len])
+    return out[-max_items:]
+
+
+def _decode_str_list(raw: object) -> list[str]:
+    try:
+        parsed = json.loads(str(raw or "[]"))
+        return [str(x) for x in parsed] if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _like_escape(token: str) -> str:
+    return token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def is_sensitive_memory(key: str, value: str) -> bool:
@@ -99,6 +129,34 @@ class MemoryStore:
                         "ok INTEGER NOT NULL, "
                         "summary TEXT NOT NULL, "
                         "steps_json TEXT NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS action_audit ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "ts REAL NOT NULL, "
+                        "source TEXT NOT NULL DEFAULT '', "
+                        "action TEXT NOT NULL, "
+                        "target TEXT NOT NULL DEFAULT '', "
+                        "permission TEXT NOT NULL, "
+                        "ok INTEGER NOT NULL, "
+                        "verifier TEXT NOT NULL DEFAULT '', "
+                        "model_used TEXT NOT NULL DEFAULT '', "
+                        "duration_ms INTEGER NOT NULL DEFAULT 0, "
+                        "detail TEXT NOT NULL DEFAULT '')"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_action_audit_ts ON action_audit(ts DESC)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS projects ("
+                        "name TEXT PRIMARY KEY, "
+                        "path TEXT NOT NULL DEFAULT '', "
+                        "summary TEXT NOT NULL DEFAULT '', "
+                        "last_task TEXT NOT NULL DEFAULT '', "
+                        "next_step TEXT NOT NULL DEFAULT '', "
+                        "decisions TEXT NOT NULL DEFAULT '[]', "
+                        "failures TEXT NOT NULL DEFAULT '[]', "
+                        "updated_ts REAL NOT NULL)"
                     )
             except Exception:
                 pass
@@ -518,3 +576,340 @@ class MemoryStore:
             lines.append("Past history: " + " | ".join(f"{c} -> {o}" for c, o, _ in eps))
         joined = "\n".join(lines)
         return joined[:450] if len(joined) > 450 else joined
+
+    def log_audit(
+        self,
+        source: str = "",
+        action: str = "",
+        target: str = "",
+        permission: str = "",
+        ok: bool = True,
+        verifier: str = "",
+        model_used: str = "",
+        duration_ms: int = 0,
+        detail: str = "",
+        *,
+        ts: float | None = None,
+    ) -> int:
+        """Append a secret-scrubbed entry to action_audit and return its row id."""
+        act = scrub_audit_detail(_NORM_WS.sub(" ", (action or "").strip()), max_chars=80) or "unknown"
+        tgt = scrub_audit_detail(_NORM_WS.sub(" ", (target or "").strip()), max_chars=240)
+        perm = (permission or "").strip().lower()
+        if perm not in PERMISSION_LEVELS:
+            perm = classify_action_permission(act, target or "")
+        src = scrub_audit_detail(_NORM_WS.sub(" ", (source or "aero").strip()), max_chars=60) or "aero"
+        ver = scrub_audit_detail(_NORM_WS.sub(" ", (verifier or "").strip()), max_chars=120)
+        mod = scrub_audit_detail(_NORM_WS.sub(" ", (model_used or "").strip()), max_chars=80)
+        det = scrub_audit_detail(detail, max_chars=500)
+        dur = max(0, int(duration_ms or 0))
+        now = time.time() if ts is None else float(ts)
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO action_audit(ts, source, action, target, permission, ok, verifier, model_used, duration_ms, detail) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (now, src, act, tgt, perm, 1 if ok else 0, ver, mod, dur, det),
+                    )
+                    return int(cur.lastrowid or 0)
+            except Exception:
+                return 0
+
+    def list_audit(
+        self,
+        limit: int = 30,
+        action: str | None = None,
+        ok: bool | None = None,
+        permission: str | None = None,
+        *,
+        offset: int = 0,
+    ) -> list[dict[str, object]]:
+        """Query action_audit rows newest-first with optional filters and offset pagination."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if action:
+            clauses.append("action=?")
+            params.append(str(action).strip())
+        if ok is not None:
+            clauses.append("ok=?")
+            params.append(1 if ok else 0)
+        if permission:
+            clauses.append("permission=?")
+            params.append(str(permission).strip().lower())
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(500, int(limit)))
+        off = max(0, int(offset))
+        sql = (
+            "SELECT id, ts, source, action, target, permission, ok, verifier, model_used, duration_ms, detail "
+            f"FROM action_audit{where} ORDER BY id DESC LIMIT ? OFFSET ?"
+        )
+        params.extend([lim, off])
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(sql, params).fetchall()
+                return [
+                    {
+                        "id": int(r[0]),
+                        "ts": float(r[1]),
+                        "source": str(r[2]),
+                        "action": str(r[3]),
+                        "target": str(r[4]),
+                        "permission": str(r[5]),
+                        "ok": bool(r[6]),
+                        "verifier": str(r[7]),
+                        "model_used": str(r[8]),
+                        "duration_ms": int(r[9]),
+                        "detail": str(r[10]),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def prune_audit(self, keep_last: int = 2000) -> int:
+        """Delete oldest action_audit rows beyond keep_last and return deleted count."""
+        keep = max(0, int(keep_last))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    if keep == 0:
+                        cur = conn.execute("DELETE FROM action_audit")
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM action_audit WHERE id NOT IN ("
+                            "SELECT id FROM action_audit ORDER BY id DESC LIMIT ?"
+                            ")",
+                            (keep,),
+                        )
+                    return int(cur.rowcount or 0)
+            except Exception:
+                return 0
+
+    def upsert_project(
+        self,
+        name: str,
+        *,
+        path: str = "",
+        summary: str = "",
+        last_task: str = "",
+        next_step: str = "",
+        decisions: list[str] | tuple[str, ...] | str | None = None,
+        failures: list[str] | tuple[str, ...] | str | None = None,
+    ) -> tuple[bool, str]:
+        """Insert or partially update persistent project context while blocking secrets."""
+        proj = _norm_project_name(name)
+        if not proj:
+            return False, "Missing project name."
+        p_clean = (path or "").strip()[:260]
+        sum_clean = _NORM_WS.sub(" ", (summary or "").strip())[:500]
+        task_clean = _NORM_WS.sub(" ", (last_task or "").strip())[:300]
+        next_clean = _NORM_WS.sub(" ", (next_step or "").strip())[:300]
+        dec_list = None if decisions is None else _as_str_list(decisions)
+        fail_list = None if failures is None else _as_str_list(failures)
+
+        value_blob = "\n".join(
+            [p_clean, sum_clean, task_clean, next_clean, *(dec_list or []), *(fail_list or [])]
+        )
+        if is_sensitive_memory(proj, value_blob) or _KV_SECRET_RE.search(value_blob):
+            return False, "Refused to store secret or credential in project memory."
+
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    existing = conn.execute(
+                        "SELECT path, summary, last_task, next_step, decisions, failures FROM projects WHERE name=?",
+                        (proj,),
+                    ).fetchone()
+                    if existing:
+                        p_final = p_clean or str(existing[0])
+                        sum_final = sum_clean or str(existing[1])
+                        task_final = task_clean or str(existing[2])
+                        next_final = next_clean or str(existing[3])
+                        dec_final = _decode_str_list(existing[4]) if dec_list is None else dec_list
+                        fail_final = _decode_str_list(existing[5]) if fail_list is None else fail_list
+                    else:
+                        p_final = p_clean
+                        sum_final = sum_clean
+                        task_final = task_clean
+                        next_final = next_clean
+                        dec_final = dec_list or []
+                        fail_final = fail_list or []
+                    conn.execute(
+                        "INSERT INTO projects(name, path, summary, last_task, next_step, decisions, failures, updated_ts) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET "
+                        "path=excluded.path, summary=excluded.summary, last_task=excluded.last_task, "
+                        "next_step=excluded.next_step, decisions=excluded.decisions, "
+                        "failures=excluded.failures, updated_ts=excluded.updated_ts",
+                        (
+                            proj,
+                            p_final,
+                            sum_final,
+                            task_final,
+                            next_final,
+                            json.dumps(dec_final, ensure_ascii=False),
+                            json.dumps(fail_final, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                return True, f"Saved project '{proj}'."
+            except Exception as exc:
+                return False, f"Project save failed: {exc}"
+
+    def get_project(self, name: str) -> dict[str, object] | None:
+        """Fetch a single project checkpoint by name."""
+        proj = _norm_project_name(name)
+        if not proj:
+            return None
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    r = conn.execute(
+                        "SELECT name, path, summary, last_task, next_step, decisions, failures, updated_ts "
+                        "FROM projects WHERE name=?",
+                        (proj,),
+                    ).fetchone()
+                if not r:
+                    return None
+                return {
+                    "name": str(r[0]),
+                    "path": str(r[1]),
+                    "summary": str(r[2]),
+                    "last_task": str(r[3]),
+                    "next_step": str(r[4]),
+                    "decisions": _decode_str_list(r[5]),
+                    "failures": _decode_str_list(r[6]),
+                    "updated_ts": float(r[7]),
+                }
+            except Exception:
+                return None
+
+    def list_projects(self, limit: int = 20) -> list[dict[str, object]]:
+        """List saved projects ordered by most recently updated."""
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        "SELECT name, path, summary, last_task, next_step, decisions, failures, updated_ts "
+                        "FROM projects ORDER BY updated_ts DESC LIMIT ?",
+                        (max(1, min(200, int(limit))),),
+                    ).fetchall()
+                return [
+                    {
+                        "name": str(r[0]),
+                        "path": str(r[1]),
+                        "summary": str(r[2]),
+                        "last_task": str(r[3]),
+                        "next_step": str(r[4]),
+                        "decisions": _decode_str_list(r[5]),
+                        "failures": _decode_str_list(r[6]),
+                        "updated_ts": float(r[7]),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def delete_project(self, name: str) -> tuple[bool, str]:
+        """Delete a project checkpoint by name."""
+        proj = _norm_project_name(name)
+        if not proj:
+            return False, "Specify a project name to delete."
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute("DELETE FROM projects WHERE name=?", (proj,))
+                    if (cur.rowcount or 0) > 0:
+                        return True, f"Deleted project '{proj}'."
+                    return False, f"No project matching '{proj}'."
+            except Exception as exc:
+                return False, f"Project delete failed: {exc}"
+
+    def search_memory(self, query: str, limit: int = 12) -> list[dict[str, object]]:
+        """Search facts, macros, episodes, projects, and action_audit with SQLite LIKE tokens."""
+        raw_q = _NORM_WS.sub(" ", (query or "").strip()).lower()
+        if not raw_q:
+            return []
+        tokens = list(dict.fromkeys(re.findall(r"[a-z0-9\u0900-\u097f_.-]{2,}", raw_q)))[:8]
+        if not tokens:
+            tokens = [raw_q]
+        lim = max(1, min(100, int(limit)))
+        scan_lim = max(24, lim * 4)
+        likes = [f"%{_like_escape(tok)}%" for tok in tokens]
+        kind_bonus = {"fact": 0.35, "macro": 0.3, "project": 0.4, "episode": 0.15, "audit": 0.1}
+
+        def _where_like(cols: tuple[str, ...]) -> tuple[str, list[str]]:
+            parts: list[str] = []
+            params: list[str] = []
+            for pat in likes:
+                for col in cols:
+                    parts.append(f"LOWER({col}) LIKE ? ESCAPE '\\'")
+                    params.append(pat)
+            return " OR ".join(parts), params
+
+        def _score(key_text: str, body_text: str, kind: str) -> float:
+            key_low = key_text.lower()
+            full_low = f"{key_low} {body_text.lower()}"
+            tok_hits = sum(1 for tok in tokens if tok in full_low)
+            if tok_hits == 0:
+                return 0.0
+            key_hits = sum(1 for tok in tokens if tok in key_low)
+            exact_key = 1.5 if raw_q == key_low else (0.8 if raw_q in key_low else 0.0)
+            exact_body = 0.6 if raw_q in full_low else 0.0
+            return tok_hits * 1.0 + key_hits * 0.6 + exact_key + exact_body + kind_bonus.get(kind, 0.0)
+
+        hits: list[tuple[float, float, dict[str, object]]] = []
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    w, p = _where_like(("key", "value"))
+                    for k, v, cat, ts in conn.execute(
+                        f"SELECT key, value, category, updated_at FROM facts WHERE {w} ORDER BY updated_at DESC LIMIT ?",
+                        (*p, scan_lim),
+                    ).fetchall():
+                        kind = "macro" if str(cat) == "macro" else "fact"
+                        key_s, val_s, ts_f = str(k), str(v), float(ts)
+                        sc = _score(key_s, val_s, kind)
+                        if sc > 0:
+                            hits.append((sc, ts_f, {"kind": kind, "key": key_s, "text": val_s, "ts": ts_f}))
+
+                    w, p = _where_like(("name", "path", "summary", "last_task", "next_step", "decisions", "failures"))
+                    for name, path, summary, last_task, next_step, decs, fails, ts in conn.execute(
+                        f"SELECT name, path, summary, last_task, next_step, decisions, failures, updated_ts FROM projects WHERE {w} ORDER BY updated_ts DESC LIMIT ?",
+                        (*p, scan_lim),
+                    ).fetchall():
+                        key_s, ts_f = str(name), float(ts)
+                        parts = [str(summary), str(last_task), str(next_step), str(path), *_decode_str_list(decs), *_decode_str_list(fails)]
+                        body = " | ".join(x for x in parts if x)
+                        sc = _score(key_s, body, "project")
+                        if sc > 0:
+                            hits.append((sc, ts_f, {"kind": "project", "key": key_s, "text": body[:300], "ts": ts_f}))
+
+                    w, p = _where_like(("command", "outcome", "app"))
+                    for eid, ts, cmd, out, app in conn.execute(
+                        f"SELECT id, ts, command, outcome, app FROM episodes WHERE {w} ORDER BY id DESC LIMIT ?",
+                        (*p, scan_lim),
+                    ).fetchall():
+                        key_s, body, ts_f = str(app) or f"episode:{eid}", f"{cmd} -> {out}", float(ts)
+                        sc = _score(key_s, body, "episode")
+                        if sc > 0:
+                            hits.append((sc, ts_f, {"kind": "episode", "key": key_s, "text": body[:300], "ts": ts_f}))
+
+                    w, p = _where_like(("action", "target", "detail", "source"))
+                    for ts, act, tgt, perm, ok, det in conn.execute(
+                        f"SELECT ts, action, target, permission, ok, detail FROM action_audit WHERE {w} ORDER BY id DESC LIMIT ?",
+                        (*p, scan_lim),
+                    ).fetchall():
+                        key_s, ts_f = str(act), float(ts)
+                        parts = [str(tgt), str(det), f"ok={bool(ok)}", str(perm)]
+                        body = " | ".join(x for x in parts if x)
+                        sc = _score(key_s, body, "audit")
+                        if sc > 0:
+                            hits.append((sc, ts_f, {"kind": "audit", "key": key_s, "text": body[:300], "ts": ts_f}))
+            except Exception:
+                return []
+
+        hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in hits[:lim]]

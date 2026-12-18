@@ -346,6 +346,73 @@ class TestCli(unittest.TestCase):
             self.assertIn("Kept draft in WhatsApp", err.getvalue())
             self.assertTrue(json.loads(out.getvalue())["ok"])
 
+    def test_mic_dedup_use_name_and_interactive_select(self) -> None:
+        from local_agent.mic_config import list_input_devices
+
+        fake_devs = [
+            {"index": 1, "name": "Microphone Array (Intel® Smart ", "host": "MME", "rate": 44100, "channels": 4},
+            {"index": 2, "name": "Headset (realme Buds Air7)", "host": "MME", "rate": 44100, "channels": 1},
+            {"index": 3, "name": "Headset (M423SP)", "host": "MME", "rate": 44100, "channels": 1},
+            {"index": 10, "name": "Microphone Array (Intel® Smart Sound Technology)", "host": "Windows DirectSound", "rate": 44100, "channels": 4},
+            {"index": 11, "name": "Headset (realme Buds Air7)", "host": "Windows DirectSound", "rate": 44100, "channels": 1},
+            {"index": 12, "name": "Headset (M423SP)", "host": "Windows DirectSound", "rate": 44100, "channels": 1},
+            {"index": 22, "name": "Headset (realme Buds Air7)", "host": "Windows WASAPI", "rate": 16000, "channels": 1},
+        ]
+        deduped = list_input_devices(devices=fake_devs)
+        self.assertEqual([d["index"] for d in deduped], [1, 2, 3])
+
+        saved: list[str] = []
+        out_use = io.StringIO()
+        with (
+            mock.patch.object(cli, "list_input_devices", return_value=deduped),
+            mock.patch.object(cli, "resolve_input_device", return_value=(2, "IN[2] Headset (realme Buds Air7)")),
+            mock.patch.object(cli, "save_preferred_mic", side_effect=saved.append),
+            mock.patch.object(cli, "_mutex_held", return_value=True),
+            contextlib.redirect_stdout(out_use),
+        ):
+            rc = cli.main(["mic", "use", "2", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(saved, ["Headset (realme Buds Air7)"])
+        payload = json.loads(out_use.getvalue())
+        self.assertEqual(payload["data"]["saved"], "Headset (realme Buds Air7)")
+        self.assertIn("standby_warning", payload["data"])
+
+        # Unknown mic fails cleanly with exit 1 and does not call save_preferred_mic
+        out_bad = io.StringIO()
+        with (
+            mock.patch.object(cli, "resolve_input_device", return_value=(None, "")),
+            mock.patch.object(cli, "save_preferred_mic") as m_save_bad,
+            contextlib.redirect_stdout(out_bad),
+        ):
+            rc_bad = cli.main(["mic", "use", "nonexistent_xyz", "--json"])
+        self.assertEqual(rc_bad, 1)
+        m_save_bad.assert_not_called()
+        self.assertEqual(json.loads(out_bad.getvalue())["status"], "not_found")
+
+        # Interactive select picks device 3 and saves its name
+        saved_sel: list[str] = []
+        out_sel = io.StringIO()
+        with (
+            mock.patch.object(cli, "list_input_devices", return_value=deduped),
+            mock.patch.object(cli, "load_preferred_mic", return_value="Headset (realme Buds Air7)"),
+            mock.patch.object(cli, "resolve_input_device", return_value=(2, "IN[2] Headset (realme Buds Air7)")),
+            mock.patch.object(cli, "save_preferred_mic", side_effect=saved_sel.append),
+            mock.patch.object(cli, "_mutex_held", return_value=False),
+            mock.patch.object(cli.sys, "stdin", mock.Mock(isatty=lambda: True)),
+            mock.patch("builtins.input", return_value="3"),
+            contextlib.redirect_stdout(out_sel),
+        ):
+            rc_sel = cli.main(["mic", "select"])
+        self.assertEqual(rc_sel, 0)
+        self.assertEqual(saved_sel, ["Headset (M423SP)"])
+        self.assertIn("Saved mic: IN[3] Headset (M423SP)", out_sel.getvalue())
+
+        # select --json refuses non-interactive mode cleanly
+        out_sel_j = io.StringIO()
+        with contextlib.redirect_stdout(out_sel_j):
+            rc_sel_j = cli.main(["mic", "select", "--json"])
+        self.assertEqual(rc_sel_j, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

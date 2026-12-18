@@ -39,6 +39,18 @@ What `install.ps1` does (and never overwrites):
 
 ---
 
+## What's New in v0.3.0
+- **Built-in Live News Reader (`Google News RSS India`):** `"today's news"`, `"aaj ki news batao"`, `"आज की न्यूज़ बताओ"` — real live Hindi/English headlines with zero confirmation prompts and no fabricated LLM answers (`ddg-search` bot-detection errors handled cleanly).
+- **Global Push-to-Talk & Opt-In Double-Space:** `Ctrl+Alt+Space` wakes Standby immediately and cancels TTS (`--no-ptt` to disable). Optional `--double-space` / `voice.json` (`"double_space": true`) watches Space double-taps without blocking normal typing.
+- **Numbered UI Overlay Badges:** Say `"numbers dikhao"` / `"show numbers"` to label up to `48` clickable UIA controls on the active window (`20s` auto-hide), then `"click 3"` / `"3 pe click karo"` (refuses stale clicks if the window changed).
+- **Smart Window & Tab Reuse:** Reuses and un-minimizes open single-instance apps (`Notepad`, `Calculator`, `Settings`, `WhatsApp`, etc.) and matching `YouTube`/`Google` Chrome tabs — skips reuse when an explicit Chrome profile is requested.
+- **Terminal Mic Switcher:** `aero mic select` interactive numbered menu, `aero mic list` (keeps distinct Bluetooth headsets separate), name-based persistence in `mic.json`, and Standby hot-switch warning.
+- **Safe File Organizer (`aero files`):** `sort downloads`, `create folder <name> in downloads`, `rename`, `move`, `copy`, Recycle Bin `trash`, and `undo` journal (refused over MCP `-32001`).
+- **Office & PDF Pack (`aero office`):** Create 16:9 `.pptx`, `.docx`, `.xlsx`, read/merge PDFs into `Documents\Aero` (never overwrites; writes refused over MCP `-32001`), plus CSV/summary helpers.
+- **Hinglish & Indic Phrases:** Devanagari-to-Hinglish romanizer (`local_agent/hinglish.py`), 14+ natural Hinglish shortcut aliases (`neeche karo`, `agla tab`, `left click karo`, `desktop dikhao`, `win d dabao`), and `catalog/jiwa_data.json` adapted from MIT-licensed [AryaBandhu/jiwa](https://github.com/AryaBandhu/jiwa).
+
+---
+
 ## Quick Start (`aero` CLI)
 
 Open a new PowerShell or CMD terminal and run:

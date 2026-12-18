@@ -110,6 +110,14 @@ try {
   $AeroCmdDst = Join-Path $AeroHome 'Aero.cmd'
   if ((Test-Path $AeroCmdSrc) -and ($AeroCmdSrc.ToLowerInvariant() -ne $AeroCmdDst.ToLowerInvariant())) {
     Copy-Item -Path $AeroCmdSrc -Destination $AeroCmdDst -Force
+
+# 3b. Copy static MIT-licensed catalog data (never touches user caches like openrouter.json)
+$CatalogSrc = Join-Path $RepoRoot 'catalog\jiwa_data.json'
+if (Test-Path $CatalogSrc) {
+    $CatalogDst = Join-Path $AeroHome 'catalog'
+    if (-not (Test-Path $CatalogDst)) { New-Item -ItemType Directory -Path $CatalogDst | Out-Null }
+    Copy-Item -Path $CatalogSrc -Destination (Join-Path $CatalogDst 'jiwa_data.json') -Force
+}
   }
 
   foreach ($example in @('.env.example', 'mcp.example.json')) {

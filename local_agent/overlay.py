@@ -360,6 +360,51 @@ class OverlayUI:
     def show_pointer(self, x: float, y: float, pulse: bool = False, label: str = "") -> None:
         self._send({"kind": "pointer", "x": int(x), "y": int(y), "pulse": bool(pulse), "label": str(label)[:28]})
 
+    def show_numbers(self, badges: list[dict], ttl_s: float = 20.0) -> None:
+        compact = [
+            {"num": int(b["num"]), "x": int(b["x"]), "y": int(b["y"])}
+            for b in badges[:48]
+            if isinstance(b, dict) and "num" in b and "x" in b and "y" in b
+        ]
+        self._send({"kind": "numbers", "badges": compact, "ttl_s": float(max(1.0, min(60.0, ttl_s)))})
+
+    def hide_numbers(self) -> None:
+        self._send({"kind": "hide_numbers"})
+
+
+def render_number_badges(badges: list[dict]):
+    """Render numbered pill badges cropped to their bounding box on a transparent RGBA canvas."""
+    from PIL import Image, ImageDraw
+
+    if not badges:
+        return None, 0, 0
+    pad = 22
+    min_x = min(int(b["x"]) for b in badges) - pad
+    min_y = min(int(b["y"]) for b in badges) - pad
+    max_x = max(int(b["x"]) for b in badges) + pad
+    max_y = max(int(b["y"]) for b in badges) + pad
+    w = max(48, min(3840, max_x - min_x))
+    h = max(48, min(2160, max_y - min_y))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font = _load_ui_font(13)
+    for b in badges[:48]:
+        num = str(b["num"])
+        cx = int(b["x"]) - min_x
+        cy = int(b["y"]) - min_y
+        if cx < -20 or cy < -20 or cx > w + 20 or cy > h + 20:
+            continue
+        r = 12 if len(num) == 1 else 14
+        draw.rounded_rectangle(
+            (cx - r, cy - 11, cx + r, cy + 11),
+            radius=10,
+            fill=(15, 23, 42, 232),
+            outline=(56, 189, 248, 255),
+            width=2,
+        )
+        draw.text((cx, cy), num, fill=(248, 250, 252, 255), font=font, anchor="mm")
+    return img, min_x, min_y
+
 
 def _serve_stdin() -> int:
     """Entrypoint for Win32 layered overlay process (ULW_ALPHA + WDA_EXCLUDEFROMCAPTURE)."""
@@ -441,9 +486,10 @@ def _serve_stdin() -> int:
 
     hwnd_pill = u32.CreateWindowExW(exstyle, cls_name, "AeroOverlay", _WS_POPUP, pill_x, pill_y, pill_w, pill_h, None, None, hinst, None)
     hwnd_ptr = u32.CreateWindowExW(exstyle, cls_name, "AeroPointer", _WS_POPUP, 0, 0, ptr_w, ptr_h, None, None, hinst, None)
+    hwnd_nums = u32.CreateWindowExW(exstyle, cls_name, "AeroNumbers", _WS_POPUP, 0, 0, 64, 64, None, None, hinst, None)
 
     if os.environ.get("AERO_HUD_VISIBLE_IN_CAPTURE") != "1":
-        for h in (hwnd_pill, hwnd_ptr):
+        for h in (hwnd_pill, hwnd_ptr, hwnd_nums):
             try:
                 u32.SetWindowDisplayAffinity(h, _WDA_EXCLUDEFROMCAPTURE)
             except Exception:
@@ -496,6 +542,8 @@ def _serve_stdin() -> int:
     msg = wintypes.MSG()
     ptr_visible = False
     ptr_until = 0.0
+    nums_visible = False
+    nums_until = 0.0
     ptr_state = {"wx": 0, "wy": 0, "cx": ptr_cx, "flip": False, "pulse": False, "label": "", "angle": 0.0, "ripple": 0.0}
 
     try:
@@ -539,6 +587,30 @@ def _serve_stdin() -> int:
                     ptr_state["ripple"] = 0.0
                     ptr_until = time.monotonic() + (2.4 if (pulse or tag) else 1.8)
                     dirty_ptr = True
+                elif kind == "numbers":
+                    badges = item.get("badges") or []
+                    ttl_s = float(item.get("ttl_s") or 20.0)
+                    surf_n, nx, ny = render_number_badges(badges)
+                    if surf_n is not None:
+                        _blit(hwnd_nums, nx, ny, surf_n)
+                        u32.ShowWindow(hwnd_nums, _SW_SHOWNA)
+                        nums_visible = True
+                        nums_until = time.monotonic() + max(1.0, min(60.0, ttl_s))
+                    else:
+                        u32.ShowWindow(hwnd_nums, _SW_HIDE)
+                        nums_visible = False
+                        nums_until = 0.0
+                elif kind == "hide_numbers":
+                    if nums_visible:
+                        u32.ShowWindow(hwnd_nums, _SW_HIDE)
+                        nums_visible = False
+                    nums_until = 0.0
+
+            if nums_until and time.monotonic() > nums_until:
+                if nums_visible:
+                    u32.ShowWindow(hwnd_nums, _SW_HIDE)
+                    nums_visible = False
+                nums_until = 0.0
 
             if ptr_until and time.monotonic() > ptr_until:
                 if ptr_visible:
@@ -567,7 +639,7 @@ def _serve_stdin() -> int:
 
             time.sleep(0.033)
     finally:
-        for h in (hwnd_ptr, hwnd_pill):
+        for h in (hwnd_ptr, hwnd_pill, hwnd_nums):
             try:
                 u32.DestroyWindow(h)
             except Exception:

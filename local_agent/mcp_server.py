@@ -45,7 +45,7 @@ _ROUTER: IntentRouter | None = None
 _EXECUTOR: WindowsExecutor | None = None
 _MONITOR: UserInputMonitor | None = None
 
-_MCP_REFUSED_KINDS = frozenset({"send_message", "add_contact", "brain_config", "goal_task", "vision_task", "mcp_call", "file_ops"})
+_MCP_REFUSED_KINDS = frozenset({"send_message", "add_contact", "brain_config", "goal_task", "vision_task", "mcp_call", "file_ops", "office_ops"})
 _MEM_WIPE_KEYS = frozenset({"all", "everything", "sab", "all memory", "memory"})
 # Tight allowlist excluding return, space, control+v, control+w, control+shift+n, cmd+d, cmd+shift+s, option+f4, win+r.
 _MCP_SAFE_HOTKEYS = frozenset(

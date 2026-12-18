@@ -225,6 +225,41 @@ class TestAeroMcp(unittest.TestCase):
         self.assertEqual(mcp_client.policy_check({**cfg, "confirm_policy": "always"}, "get_status", {"readOnlyHint": True}, {})[0], "confirm_required")
         self.assertEqual(mcp_client.policy_check({**cfg, "confirm_policy": "readonly"}, "write_file", {"readOnlyHint": True}, {})[0], "deny")
 
+        # Known unannotated read-only informational tools are allowed under 'mutating', still gated under 'always' / destructiveHint.
+        self.assertEqual(mcp_client.policy_check(cfg, "search", None, {"query": "news"}, server_name="ddg-search")[0], "allow")
+        self.assertEqual(mcp_client.policy_check(cfg, "get_transcript", None, {"url": "https://youtu.be/x"}, server_name="youtube-transcript")[0], "allow")
+        self.assertEqual(mcp_client.policy_check({**cfg, "confirm_policy": "always"}, "search", None, {}, server_name="ddg-search")[0], "confirm_required")
+        self.assertEqual(mcp_client.policy_check(cfg, "search", {"destructiveHint": True}, {}, server_name="ddg-search")[0], "confirm_required")
+
+        # Router must strip pre-execution guessed 'answer' steps following 'mcp_call' (prevents hallucinated news).
+        ok_news, news_steps = validate_llm_plan(
+            {
+                "steps": [
+                    {"action": "mcp_call", "params": {"server": "ddg-search", "tool": "search", "args": {"query": "today news India"}}},
+                    {"action": "answer", "params": {"text": "FAKE NEWS HEADLINE"}},
+                ]
+            }
+        )
+        self.assertTrue(ok_news)
+        resolved_news = self.router._resolve_llm_pick({"steps": news_steps}, raw_text="aaj ki news")
+        self.assertEqual([i.kind for i in resolved_news], ["mcp_call"])
+
+        # Executor summarizes real ddg-search MCP output in reply_lang via brain (and falls back cleanly on brain failure).
+        fake_brain = mock.Mock()
+        fake_brain.ask.return_value = SimpleNamespace(ok=True, text="वास्तविक मुख्य खबर।")
+        ex_sum = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=fake_brain, memory=self.memory)
+        with mock.patch(
+            "local_agent.mcp_client.call_tool",
+            return_value={"ok": True, "confirm_required": False, "text": "Headline: ISRO launched mission.", "error": ""},
+        ):
+            r_sum = ex_sum._mcp_call(
+                Intent("mcp_call", target="ddg-search.search", args={"server": "ddg-search", "tool": "search", "args": {"query": "news"}, "caller_mode": "voice"}, raw_text="आज की न्यूज़"),
+                reply_lang="hi",
+            )
+        self.assertTrue(r_sum.ok)
+        self.assertEqual(r_sum.message, "वास्तविक मुख्य खबर।")
+        self.assertIn("ISRO launched mission.", fake_brain.ask.call_args.args[0])
+
     def test_mocked_stdio_client_lifecycle_errors_truncation_and_scrub(self) -> None:
         with self._ws_blocked_prefixes_patch():
             ok_demo, demo_msg = mcp_client.add_server("demo", "npx", ["-y", "demo-mcp"], allowed_roots=[str(self.ws)], path=self.mcp_cfg)

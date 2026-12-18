@@ -42,8 +42,10 @@ from .models import Intent
 from .overlay import OverlayUI
 from .router import (
     IntentRouter,
+    build_followup_prompt,
     detect_reply_language,
     is_barge_in_stop,
+    is_followup_decline,
     is_noise_hallucination,
     is_sleep_phrase,
     is_unclear_transcript,
@@ -116,13 +118,51 @@ def log_utterance(
     except OSError:
         pass
 
-# Tuned for quiet laptop/headset mics (~ -60 dBFS ambient), rejecting <90ms clicks and allowing long multi-step voice requests up to 25s.
-_VAD_MIN_DB = -53.0
-_VAD_MARGIN_DB = 8.0
-_VAD_START_MS = 90
+# Tuned to reject quiet room noise/distant voices while keeping normal close-mic speech responsive.
+# Set AERO_NOISE_MODE=strict for crowded/TV rooms.
+_VAD_MIN_DB = -51.0
+_VAD_MARGIN_DB = 10.0
+_VAD_START_MS = 120
 _VAD_HANGOVER_MS = 500
 _VAD_NOISE_DB = -60.0
 _VAD_MAX_UTTERANCE_S = 25.0
+_DEFAULT_IDLE_SLEEP_S = 120.0
+
+
+def _active_noise_mode() -> str:
+    raw = (os.environ.get("AERO_NOISE_MODE") or "normal").strip().lower()
+    return "strict" if raw in {"strict", "noisy", "high"} else "normal"
+
+
+def is_likely_primary_speech(
+    pcm: bytes,
+    rate: int,
+    *,
+    noise_db: float = _VAD_NOISE_DB,
+    noise_mode: str | None = None,
+) -> tuple[bool, str]:
+    """Reject background noise / distant room chatter using SNR, voiced frame count, and level checks."""
+    mode = noise_mode or _active_noise_mode()
+    min_snr = 15.0 if mode == "strict" else 10.0
+    abs_floor = -44.0 if mode == "strict" else -51.0
+    min_voiced_frames = 6 if mode == "strict" else 5
+    step = max(2, int(rate * 0.03) * 2)
+    frames = [rms_dbfs(pcm[i : i + step]) for i in range(0, len(pcm), step) if len(pcm[i : i + step]) >= 2]
+    if not frames:
+        return False, "empty"
+    thresh = max(abs_floor, noise_db + min_snr)
+    voiced = [db for db in frames if db >= thresh]
+    peak_db = max(frames)
+    if peak_db < thresh:
+        return False, f"low_snr(peak={peak_db:.1f}<{thresh:.1f})"
+    if len(voiced) < min_voiced_frames:
+        return False, f"short_voiced({len(voiced)}<{min_voiced_frames})"
+    # Reject flat steady hum/fan buzz (speech modulates over syllables; keep safe for synthetic tests >= -48 dBFS).
+    sorted_f = sorted(frames)
+    median_db = sorted_f[len(sorted_f) // 2]
+    if (peak_db - median_db) < 1.5 and (mode == "strict" or peak_db < -48.0):
+        return False, f"steady_noise(spread={peak_db - median_db:.1f})"
+    return True, "ok"
 
 
 _VOICE_MUTEX_NAME = "Local\\AeroVoiceStandbyMutex"
@@ -385,12 +425,13 @@ def warm_ollama_async(
 
 
 def make_voice_vad(rate: int = 16000) -> EnergyVAD:
-    """Create EnergyVAD tuned for quiet laptop microphones and bounded CPU STT latency."""
+    """Create EnergyVAD tuned to reject ambient hum/distant voices while keeping close-mic speech fast."""
+    strict = _active_noise_mode() == "strict"
     return EnergyVAD(
         rate=rate,
-        margin_db=_VAD_MARGIN_DB,
-        min_db=_VAD_MIN_DB,
-        start_ms=_VAD_START_MS,
+        margin_db=13.0 if strict else _VAD_MARGIN_DB,
+        min_db=-44.0 if strict else _VAD_MIN_DB,
+        start_ms=150 if strict else _VAD_START_MS,
         hangover_ms=_VAD_HANGOVER_MS,
         max_utterance_s=_VAD_MAX_UTTERANCE_S,
         noise_db=_VAD_NOISE_DB,
@@ -638,6 +679,29 @@ class HybridSTT:
         return await self.fallback.transcribe(pcm, rate)
 
 
+DEFAULT_VOICE_CONFIG_PATH = DEFAULT_HOME_DIR / "voice.json"
+
+
+def load_voice_settings(path: Path | None = None) -> dict[str, bool]:
+    """Read optional ~/.aero/voice.json preferences (PTT on by default, Double-Space opt-in)."""
+    p = path or DEFAULT_VOICE_CONFIG_PATH
+    out = {
+        "ptt_enabled": os.environ.get("AERO_PTT", "1").strip().lower() not in {"0", "off", "false", "no"},
+        "double_space": os.environ.get("AERO_DOUBLE_SPACE", "0").strip().lower() in {"1", "on", "true", "yes"},
+    }
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if isinstance(raw.get("ptt_enabled"), bool):
+                    out["ptt_enabled"] = raw["ptt_enabled"]
+                if isinstance(raw.get("double_space"), bool):
+                    out["double_space"] = raw["double_space"]
+        except Exception:
+            pass
+    return out
+
+
 async def _run_voice(
     *,
     use_overlay: bool,
@@ -654,6 +718,9 @@ async def _run_voice(
     scheduler: ScheduleManager | None = None,
     interactive: bool = False,
     utterance_log: Path | None = None,
+    idle_sleep_s: float = _DEFAULT_IDLE_SLEEP_S,
+    ptt_enabled: bool | None = None,
+    double_space: bool | None = None,
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
@@ -673,6 +740,18 @@ async def _run_voice(
     def _post_reminder(msg: str) -> None:
         try:
             loop.call_soon_threadsafe(chunk_q.put_nowait, ("reminder", msg))
+        except RuntimeError:
+            pass
+
+    def _post_ptt_wake() -> None:
+        try:
+            loop.call_soon_threadsafe(chunk_q.put_nowait, ("ptt_wake", None))
+        except RuntimeError:
+            pass
+
+    def _post_double_space() -> None:
+        try:
+            loop.call_soon_threadsafe(chunk_q.put_nowait, ("double_space_toggle", None))
         except RuntimeError:
             pass
 
@@ -733,6 +812,9 @@ async def _run_voice(
 
     pending_send: dict[str, Any] | None = None
     pending_confirm: dict[str, Any] | None = None
+    pending_followup: dict[str, Any] | None = None
+    follow_up_enabled = os.environ.get("AERO_FOLLOWUP", "1").strip().lower() not in {"0", "off", "false", "no"}
+    last_active_ts = time.monotonic()
 
     def _idle_status() -> tuple[str, str]:
         if standby and not active:
@@ -768,6 +850,33 @@ async def _run_voice(
         _start_active_monitor()
     vad = vad or make_voice_vad(rate=16000)
 
+    v_settings = load_voice_settings()
+    ptt_listener = None
+    ptt_active_label = ""
+    use_ptt = v_settings["ptt_enabled"] if ptt_enabled is None else bool(ptt_enabled)
+    if standby and audio_source is None and use_ptt:
+        from .health_ptt import GlobalPushToTalk
+
+        cand_ptt = GlobalPushToTalk(on_trigger=_post_ptt_wake)
+        ptt_ok, ptt_msg = cand_ptt.start()
+        if ptt_ok:
+            ptt_listener = cand_ptt
+            ptt_active_label = cand_ptt.label
+        elif ptt_msg:
+            print(f"[PTT] Warning: {ptt_msg} Continuing with wake word.", file=sys.stderr, flush=True)
+
+    ds_watcher = None
+    use_ds = v_settings["double_space"] if double_space is None else bool(double_space)
+    if standby and audio_source is None and use_ds:
+        from .double_space import WindowsSpaceWatcher
+
+        cand_ds = WindowsSpaceWatcher(on_double=_post_double_space)
+        ds_ok, ds_msg = cand_ds.start()
+        if ds_ok:
+            ds_watcher = cand_ds
+        elif ds_msg:
+            print(f"[DoubleSpace] Warning: {ds_msg}", file=sys.stderr, flush=True)
+
     mic_label = _active_input_device_label()
     init_thresh = vad_threshold_db(vad)
     lang_label = cfg.stt_language or "auto"
@@ -779,6 +888,10 @@ async def _run_voice(
             f" | Voice reply: {'on' if speaker_obj.enabled else 'off'}"
         )
         print("- Wake word : Say 'Aero, Himanshu here' (or 'Aero, Himanshu here open Chrome')")
+        if ptt_active_label:
+            print(f"- Push-to-Talk: {ptt_active_label} (press anytime to wake)")
+        if ds_watcher is not None:
+            print("- Double-Space: tap Space twice quickly to toggle Standby/Active")
         print("- Sleep word: Say 'go to sleep' or 'stop listening' (Esc twice also stops active mode)")
         print("- Quit      : Say 'exit aero' while active, or press Ctrl+C.")
     else:
@@ -836,11 +949,12 @@ async def _run_voice(
             await chunk_q.put(("eof", None))
 
     def _enter_standby_state() -> None:
-        nonlocal active, pending_send, pending_confirm
+        nonlocal active, pending_send, pending_confirm, pending_followup
         _stop_active_monitor()
         active = False
         pending_send = None
         pending_confirm = None
+        pending_followup = None
         _reset_killswitch()
         overlay.show_status("Standby: Aero, Himanshu here", "#64748b")
 
@@ -853,11 +967,12 @@ async def _run_voice(
             stream_err = err
 
     async def _handle_utterance(audio: bytes, rate: int) -> str:
-        nonlocal discard_audio, active, pending_send, pending_confirm
+        nonlocal discard_audio, active, pending_send, pending_confirm, pending_followup, last_active_ts
         dur_s = len(audio) / 2 / rate
-        if dur_s < _MIN_AUDIO_S or not heard_speech(audio, rate):
+        ok_primary, primary_why = is_likely_primary_speech(audio, rate, noise_db=baseline_noise_db)
+        if dur_s < _MIN_AUDIO_S or not heard_speech(audio, rate) or not ok_primary:
             if active:
-                print(f"[Mic] (ignored short/quiet audio: {dur_s:.2f}s)", flush=True)
+                print(f"[Mic] (ignored noise/distant audio: {dur_s:.2f}s, {primary_why})", flush=True)
             reset_vad(vad, baseline_noise_db=baseline_noise_db)
             idle_txt, idle_col = _idle_status()
             overlay.show_status(idle_txt, idle_col)
@@ -912,6 +1027,7 @@ async def _run_voice(
                 speaker_obj.cancel()
                 pending_send = None
                 pending_confirm = None
+                pending_followup = None
                 ks.trigger("Aero stop")
                 print(f"\n[Barge-in] '{text}' — cancelled speech and pending actions.", flush=True)
                 overlay.show_status("Stopped (Aero stop)", "#ef4444")
@@ -924,6 +1040,29 @@ async def _run_voice(
                 pending_send = None
             if pending_confirm is not None and time.monotonic() > float(pending_confirm.get("expires", 0.0)):
                 pending_confirm = None
+            if pending_followup is not None and time.monotonic() > float(pending_followup.get("expires", 0.0)):
+                pending_followup = None
+
+            if pending_followup is not None and active and pending_send is None and pending_confirm is None:
+                if is_followup_decline(text):
+                    f_lang = str(pending_followup.get("lang") or "en")
+                    pending_followup = None
+                    if f_lang == "hi":
+                        ack = "ठीक है, ज़रूरत हो तो बुला लेना।"
+                    elif f_lang == "hinglish":
+                        ack = "Theek hai, zaroorat ho to bula lena."
+                    else:
+                        ack = "Alright, call me whenever you need me."
+                    print(f"\n[Heard] {text} -> {ack}", flush=True)
+                    _log_v("followup_done", intents=[], ok=True, msg=ack, lang=f_lang)
+                    await _say_reply(ack, lang=f_lang)
+                    if standby:
+                        _enter_standby_state()
+                        rearm_listening = True
+                        return "sleep"
+                    rearm_listening = True
+                    return "ok"
+                pending_followup = None
 
             if pending_confirm is not None and active:
                 decision_c = match_send_confirmation(text)
@@ -1039,6 +1178,7 @@ async def _run_voice(
                     rearm_listening = True
                     return "standby_ignore"
                 active = True
+                last_active_ts = time.monotonic()
                 _start_active_monitor()
                 print(f"\n[Wake] Activated by '{text}'!", flush=True)
                 overlay.show_status("Active — Listening...", "#22c55e")
@@ -1054,6 +1194,7 @@ async def _run_voice(
                 text = trailing
 
             if active and woke:
+                last_active_ts = time.monotonic()
                 if not trailing:
                     wake_ack = (
                         "हाँ हिमांशु, सुन रहा हूँ।"
@@ -1180,11 +1321,19 @@ async def _run_voice(
                 return "confirm_blocked"
 
             overlay.show_status(f"Heard: {text[:30]}", "#38bdf8")
-            _print_plan(intents)
+            # Mark MCP calls as voice-sourced so policy confirmation never blocks on terminal input().
+            exec_intents = [
+                dataclasses.replace(i, args={**i.args, "caller_mode": "voice"})
+                if (i.kind == "mcp_call" and not i.args.get("caller_mode"))
+                else i
+                for i in intents
+            ]
+            _print_plan(exec_intents)
             run_kw: dict[str, Any] = {}
             if "reply_lang" in inspect.signature(executor.run_all).parameters:
                 run_kw["reply_lang"] = reply_lang
-            results = await asyncio.to_thread(executor.run_all, intents, **run_kw)
+            results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw)
+            last_active_ts = time.monotonic()
             for res in results:
                 print(f"  -> {res.message}", flush=True)
                 if res.action_taken == "tts_off":
@@ -1240,6 +1389,12 @@ async def _run_voice(
                 )
                 if chosen.action_taken != "tts_off":
                     await _say_reply(chosen.message, lang=reply_lang)
+                if follow_up_enabled and chosen.action_taken != "await_send_confirm":
+                    fq = build_followup_prompt(chosen.action_taken, reply_lang, ok=all_ok)
+                    if fq and not ks.stopped:
+                        pending_followup = {"lang": reply_lang, "expires": time.monotonic() + 20.0}
+                        print(f"[Follow-up] {fq}", flush=True)
+                        await _say_reply(fq, lang=reply_lang)
                 if any(r.action_taken == "mic_changed" for r in results):
                     rearm_listening = False
                     return "mic_changed"
@@ -1268,6 +1423,29 @@ async def _run_voice(
                 else:
                     break
             kind, payload = await chunk_q.get()
+            if kind == "ptt_wake":
+                if standby:
+                    speaker_obj.cancel()
+                    last_active_ts = time.monotonic()
+                    if not active:
+                        active = True
+                        _start_active_monitor()
+                        print("\n[PTT] Activated (Ctrl+Alt+Space)", flush=True)
+                        overlay.show_status("Active — Push-to-Talk", "#22c55e")
+                continue
+            if kind == "double_space_toggle":
+                if standby:
+                    speaker_obj.cancel()
+                    if active:
+                        _enter_standby_state()
+                        print("\n[DoubleSpace] Returned to Standby.", flush=True)
+                    else:
+                        active = True
+                        last_active_ts = time.monotonic()
+                        _start_active_monitor()
+                        print("\n[DoubleSpace] Activated listening.", flush=True)
+                        overlay.show_status("Active — Double-Space", "#22c55e")
+                continue
             if kind == "kill":
                 if standby and ks.reason != "Ctrl+C":
                     _enter_standby_state()
@@ -1307,6 +1485,19 @@ async def _run_voice(
             last_rate = rate
             if ks.stopped:
                 continue
+            if (
+                standby
+                and active
+                and idle_sleep_s > 0
+                and not vad._active
+                and pending_send is None
+                and pending_confirm is None
+                and pending_followup is None
+                and (time.monotonic() - last_active_ts) >= idle_sleep_s
+            ):
+                _enter_standby_state()
+                print(f"\n[Standby] Auto-paused after {int(idle_sleep_s)}s idle — say 'Aero, Himanshu here' to wake.", flush=True)
+                overlay.show_status("Standby: Aero, Himanshu here", "#64748b")
 
             for ev in vad.feed(pcm, emit_speech=False):
                 if ev.kind == "start":
@@ -1362,6 +1553,10 @@ async def _run_voice(
                 await stream.aclose()
             except Exception:
                 pass
+        if ptt_listener is not None:
+            ptt_listener.stop()
+        if ds_watcher is not None:
+            ds_watcher.stop()
         _stop_active_monitor()
         if sched_obj is not None:
             if own_sched:

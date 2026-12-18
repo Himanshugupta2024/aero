@@ -30,6 +30,7 @@ ALLOWED_ACTIONS = frozenset(
         "click_target",
         "screen_qa",
         "memory",
+        "file_ops",
         "mcp_call",
         "send_message",
         "goal_task",
@@ -37,6 +38,8 @@ ALLOWED_ACTIONS = frozenset(
     }
 )
 _ALWAYS_APPROVAL_ACTIONS = frozenset({"send_message", "goal_task"})
+_SAFE_FILE_OPS = frozenset({"sort", "mkdir", "move", "copy", "rename", "trash", "undo"})
+_SENSITIVE_FILE_OPS = frozenset({"trash"})
 _IRREVERSIBLE_LABEL_RE = re.compile(
     r"\b(?:send|pay|buy|purchase|checkout|confirm|submit|publish|transfer|delete|remove|erase|uninstall|bhejo|hatao|khareedo)\b",
     re.I,
@@ -164,6 +167,10 @@ def validate_playbook(doc: Any) -> tuple[bool, dict[str, Any] | str]:
             return False, f"Step {idx} mcp_call requires 'server' and 'tool'."
         if act == "send_message" and (not str(params.get("to") or "").strip() or not str(params.get("text") or "").strip()):
             return False, f"Step {idx} send_message requires 'to' and 'text'."
+        if act == "file_ops":
+            op = str(params.get("op") or params.get("target") or "").strip().lower()
+            if op not in _SAFE_FILE_OPS:
+                return False, f"Step {idx} file_ops uses unsupported op '{op}'."
         clean_steps.append(
             {
                 "action": act,
@@ -256,6 +263,13 @@ def step_to_intent(step: dict[str, Any], variables: dict[str, str] | None = None
         op = str(params.get("op") or "get").strip().lower()
         args = {k: v for k, v in params.items() if k != "op"}
         return Intent("memory", target=op, args=args, confirm=(req_conf or op == "forget"), raw_text=f"memory {op}"), ""
+    if act == "file_ops":
+        op = str(params.get("op") or params.get("target") or "").strip().lower()
+        if op not in _SAFE_FILE_OPS:
+            return None, f"Unsupported file_ops op '{op}'."
+        args = {k: v for k, v in params.items() if k not in {"op", "target"}}
+        conf = req_conf or (op in _SENSITIVE_FILE_OPS)
+        return Intent("file_ops", target=op, args=args, confirm=conf, raw_text=f"file_ops {op}"), ""
     if act == "mcp_call":
         srv = str(params.get("server") or "").strip()
         tool = str(params.get("tool") or "").strip()
@@ -345,6 +359,11 @@ def intent_from_action_dict(payload: dict[str, Any]) -> Intent | None:
     raw_text = str(payload.get("raw_text") or f"{kind} {target}")
     if kind == "open_url" and not _safe_http_url(target):
         return None
+    if kind == "file_ops":
+        op = target.strip().lower()
+        if op not in _SAFE_FILE_OPS:
+            return None
+        return Intent("file_ops", target=op, args=dict(args), confirm=False, raw_text=raw_text)
     return Intent(kind, target=target, args=dict(args), confirm=False, raw_text=raw_text)
 
 
