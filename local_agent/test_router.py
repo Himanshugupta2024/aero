@@ -20,6 +20,7 @@ from freefall.safety.killswitch import KillSwitch
 from local_agent.app_index import AppIndex, ContactStore
 from local_agent.brain import AeroBrain, BrainReply, load_dotenv, save_env_key, scrub_secrets
 from local_agent.executor import WindowsExecutor
+from local_agent.memory import MemoryStore
 from local_agent.models import ExecutionResult, Intent
 from local_agent.overlay import OverlayUI
 from local_agent.router import (
@@ -32,6 +33,7 @@ from local_agent.router import (
     match_wake_phrase,
 )
 from local_agent.runner import (
+    _VAD_MAX_UTTERANCE_S,
     HybridSTT,
     _run_voice,
     acquire_voice_mutex,
@@ -171,7 +173,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(lc[0].args["count"], 1)
 
         self.assertEqual(self.router.route("vision task:"), [])
-        self.assertLessEqual(make_voice_vad().max_utterance_s, 10.0)
+        self.assertEqual(make_voice_vad().max_utterance_s, 25.0)
 
     def test_folders_local_movies_media_messaging_and_llm_fallback(self) -> None:
         # 1) Folder resolution & movie playback
@@ -1681,6 +1683,216 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(confirmed, [("Rahul", "en")])
         self.assertTrue(any("Sent message to 'Rahul" in s for s in spoken), spoken)
         self.assertTrue(any("Cancelled" in s for s in spoken), spoken)
+
+        # 4) Period after contact name in "message to Himanshu. Hi buddy." extracts 'Himanshu', never 'to'; AI prompt writing doesn't type literally
+        m_dot = self.router.route("Open WhatsApp and message to Himanshu. Hi buddy.")
+        self.assertEqual([i.kind for i in m_dot], ["open_app", "wait_ms", "send_message"])
+        self.assertEqual((m_dot[2].target, m_dot[2].args["text"]), ("Himanshu", "Hi buddy"))
+        self.assertEqual(self.router.route("Can you write a prompt for make it better mode?"), [])
+
+    def test_memory_store_persistence_secrets_and_macros(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "memory.sqlite"
+            mem = MemoryStore(path=db_path)
+
+            ok, _ = mem.remember_fact("email", "himanshu@example.com")
+            self.assertTrue(ok)
+            ok2, _ = mem.remember_fact("favorite language", "Python")
+            self.assertTrue(ok2)
+
+            # Secret guard rejects keys, tokens, OTPs, and passwords
+            for bad_k, bad_v in (
+                ("gemini api key", "demo-key"),
+                ("note", "AIzaSyDemo12345678901234567890"),
+                ("wifi password", "secret123"),
+                ("bank otp", "482910"),
+                ("token", "gsk_abcdefghijklmnop123456"),
+            ):
+                bad_ok, bad_msg = mem.remember_fact(bad_k, bad_v)
+                self.assertFalse(bad_ok, (bad_k, bad_v))
+                self.assertIn("Refused", bad_msg)
+
+            ok_m, _ = mem.save_macro("office setup", "open chrome and open notepad")
+            self.assertTrue(ok_m)
+            mem.log_episode("open notepad", "Opened Notepad", app="Notepad")
+
+            # Re-open from disk with a fresh MemoryStore instance to prove cross-session SQLite persistence
+            reopened = MemoryStore(path=db_path)
+            self.assertEqual(reopened.recall_fact("email"), ("email", "himanshu@example.com", "fact"))
+            self.assertEqual(reopened.resolve_macro("office setup"), ("office setup", "open chrome and open notepad"))
+            ctx = reopened.format_context(query="email")
+            self.assertIn("himanshu@example.com", ctx)
+            self.assertIn("office setup", ctx)
+            self.assertIn("Opened Notepad", ctx)
+
+            ok_del, _ = reopened.forget("email")
+            self.assertTrue(ok_del)
+            self.assertIsNone(reopened.recall_fact("email"))
+            ok_all, _ = reopened.forget("all")
+            self.assertTrue(ok_all)
+            self.assertEqual(reopened.list_facts(), [])
+
+    def test_router_and_executor_memory_and_macro_execution(self) -> None:
+        self.assertGreaterEqual(_VAD_MAX_UTTERANCE_S, 25.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = MemoryStore(path=Path(tmp) / "mem.sqlite")
+            router = IntentRouter(app_index=self.index, memory=mem)
+            ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), memory=mem)
+
+            set_intents = router.route("remember my favorite editor is VS Code")
+            self.assertEqual(len(set_intents), 1)
+            self.assertEqual(set_intents[0].kind, "memory")
+            self.assertEqual(set_intents[0].target, "set")
+            res_set = ex.run_one(set_intents[0])
+            self.assertTrue(res_set.ok)
+
+            get_intents = router.route("what is my favorite editor")
+            self.assertEqual(len(get_intents), 1)
+            self.assertEqual(get_intents[0].kind, "memory")
+            self.assertEqual(get_intents[0].target, "get")
+            res_get = ex.run_one(get_intents[0])
+            self.assertTrue(res_get.ok)
+            self.assertIn("VS Code", res_get.message)
+
+            # Built-in system queries must never be shadowed by memory lookup
+            bat_intents = router.route("what is battery")
+            self.assertEqual(bat_intents[0].kind, "system_info")
+            self.assertEqual(bat_intents[0].target, "battery")
+
+            mac_intents = router.route("when I say coding mode, open notepad and wait 1 second")
+            self.assertEqual(mac_intents[0].kind, "memory")
+            self.assertEqual(mac_intents[0].target, "macro")
+            self.assertTrue(ex.run_one(mac_intents[0]).ok)
+
+            expanded = router.route("coding mode")
+            self.assertEqual([i.kind for i in expanded], ["open_app", "wait_ms", "wait_ms"])
+            self.assertEqual(expanded[0].target, "notepad")
+
+            clear_intents = router.route("clear memory")
+            self.assertEqual(clear_intents[0].kind, "memory")
+            self.assertTrue(clear_intents[0].confirm)
+
+    def test_long_task_routing_and_closed_loop_goal_execution(self) -> None:
+        class _OfflineBrain:
+            def status_summary(self) -> str:
+                return "Offline stub"
+
+            def ask_json(self, *args, **kwargs):
+                return None, "offline"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = MemoryStore(path=Path(tmp) / "goal_mem.sqlite")
+            router = IntentRouter(app_index=self.index, brain=_OfflineBrain(), memory=mem)  # type: ignore[arg-type]
+
+            # 1) Chains >5 steps (up to 12) must all parse deterministically without dropping
+            seven = router.route("mute, unmute, volume down, brightness down, scroll down, scroll up, pause")
+            self.assertEqual(len(seven), 7)
+            eight = router.route("open notepad, wait 1 second, mute, unmute, volume down, brightness down, scroll down")
+            self.assertEqual(len(eight), 8)
+
+            # 2) Explicit long goal prefix produces goal_task
+            explicit = router.route("goal open youtube in himanshu profile and play first trending video")
+            self.assertEqual(len(explicit), 1)
+            self.assertEqual(explicit[0].kind, "goal_task")
+            self.assertEqual(explicit[0].args.get("max_turns"), 12)
+
+            # 3) Hybrid partial chain keeps deterministic prefix and hands dynamic tail to goal_task
+            fake_chrome = str(Path(tmp) / "chrome.exe")
+            Path(fake_chrome).write_text("", encoding="utf-8")
+            ls_path = Path(tmp) / "Local State"
+            ls_path.write_text(
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Work"}, "Profile 1": {"name": "Himanshu"}}}}),
+                encoding="utf-8",
+            )
+            orig_resolve_prof = self.index.resolve_chrome_profile
+            with (
+                mock.patch.dict(self.index.entries, {**self.index.entries, "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu")}),
+                mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
+            ):
+                hybrid = router.route_with_llm(
+                    "crome open kar ke himanshu profile khol kar youtube kholo aur pehle trending video par click karo"
+                )
+            self.assertGreaterEqual(len(hybrid), 2)
+            self.assertEqual(hybrid[0].kind, "open_url")
+            self.assertEqual(hybrid[0].args.get("profile_dir"), "Profile 1")
+            self.assertEqual(hybrid[-1].kind, "goal_task")
+            self.assertIn("trending", hybrid[-1].target.lower())
+
+            # 4) Closed-loop _run_goal step-by-step Observe -> Act -> Verify -> Done
+            scripted_steps = [
+                {"action": "click_target", "target": "Trending", "thought": "open trending"},
+                {"action": "scroll", "direction": "down", "thought": "scroll down"},
+                {"action": "done", "text": "Opened Trending video cleanly."},
+            ]
+
+            class _StepBrain:
+                def __init__(self, steps):
+                    self._steps = list(steps)
+                    self.calls = 0
+
+                def ask_json(self, prompt, **kwargs):
+                    self.calls += 1
+                    idx = min(self.calls - 1, len(self._steps) - 1)
+                    return dict(self._steps[idx]), "stub"
+
+            brain_ok = _StepBrain(scripted_steps)
+            ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=brain_ok, memory=mem)  # type: ignore[arg-type]
+            with (
+                mock.patch("local_agent.executor.get_screen_context", return_value=("YouTube - Chrome", ["Trending", "Shorts"])),
+                mock.patch("local_agent.executor.read_screen_text", return_value=("YouTube - Chrome", "Trending Shorts Subscriptions")),
+                mock.patch("local_agent.executor.frame_mad", return_value=None),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1, "YouTube - Chrome")),
+                mock.patch("local_agent.executor.uia_act", return_value=(True, 200, 180, "Trending")),
+                mock.patch.object(ex, "_glide_overlay"),
+                mock.patch.object(ex, "_pulse_here"),
+                mock.patch.object(ex, "_scroll", return_value=ExecutionResult(True, "Scrolled down", verified=True, action_taken="scroll")),
+                mock.patch("time.sleep"),
+            ):
+                g_res = ex.run_one(Intent("goal_task", target="open trending video", args={"max_turns": 6}))
+            self.assertTrue(g_res.ok)
+            self.assertEqual(g_res.action_taken, "goal_done")
+            self.assertEqual(brain_ok.calls, 3)
+
+            # 5) Repeat guard stops infinite loops cleanly
+            stuck_brain = _StepBrain([{"action": "click_target", "target": "MissingBtn"}] * 8)
+            ex_stuck = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=stuck_brain, memory=mem)  # type: ignore[arg-type]
+            with (
+                mock.patch("local_agent.executor.get_screen_context", return_value=("Chrome", ["Home"])),
+                mock.patch("local_agent.executor.read_screen_text", return_value=("Chrome", "Home Feed")),
+                mock.patch("local_agent.executor.frame_mad", return_value=None),
+                mock.patch("local_agent.executor.capture_screen_png", return_value=None),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1, "Chrome")),
+                mock.patch("local_agent.executor.uia_act", return_value=None),
+                mock.patch("local_agent.executor.find_target_xy", return_value=None),
+                mock.patch.object(ex_stuck, "_pulse_here"),
+            ):
+                s_res = ex_stuck.run_one(Intent("goal_task", target="click missing", args={"max_turns": 8}))
+            self.assertFalse(s_res.ok)
+            self.assertEqual(s_res.action_taken, "goal_stuck")
+            self.assertEqual(stuck_brain.calls, 4)
+
+            # 6) Risky action inside autonomous goal mode pauses for confirmation without firing
+            risky_brain = _StepBrain([{"action": "hotkey", "target": "return", "requires_confirmation": True}])
+            ex_risk = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=risky_brain, memory=mem)  # type: ignore[arg-type]
+            with (
+                mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Send"])),
+                mock.patch("local_agent.executor.read_screen_text", return_value=("WhatsApp", "Type a message")),
+                mock.patch("local_agent.executor.frame_mad", return_value=None),
+                mock.patch.object(ex_risk, "_press_combo") as press_mock,
+            ):
+                r_res = ex_risk.run_one(Intent("goal_task", target="send hello", args={"max_turns": 5}))
+            self.assertFalse(r_res.ok)
+            self.assertEqual(r_res.action_taken, "goal_confirm")
+            press_mock.assert_not_called()
+
+            # 7) KillSwitch aborts immediately before querying brain
+            ks_stop = KillSwitch()
+            ks_stop.trigger("Esc pressed twice")
+            ks_brain = _StepBrain([{"action": "done", "text": "should not run"}])
+            ex_ks = WindowsExecutor(overlay=None, killswitch=ks_stop, brain=ks_brain, memory=mem)  # type: ignore[arg-type]
+            k_res = ex_ks.run_one(Intent("goal_task", target="anything"))
+            self.assertFalse(k_res.ok)
+            self.assertEqual(ks_brain.calls, 0)
 
 
 if __name__ == "__main__":

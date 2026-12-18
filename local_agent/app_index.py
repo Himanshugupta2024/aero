@@ -733,3 +733,10 @@ class ContactStore:
         if close:
             return close[0], contacts[close[0]]
         return None
+
+
+def resolve_chrome_profile(raw_query: str, *, local_state_path: Path | None = None) -> tuple[str, str] | None:
+    """Resolve Chrome profile directory + display name without re-indexing Start Menu shortcuts."""
+    idx = AppIndex.__new__(AppIndex)
+    idx.entries = {}
+    return idx.resolve_chrome_profile(raw_query, local_state_path=local_state_path)

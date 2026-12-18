@@ -40,19 +40,20 @@ from .router import (
     match_wake_phrase,
 )
 from .scheduler import ScheduleManager
+from .screen_find import get_foreground_title
 from .speaker import Speaker, format_speech_text
 
 _WHISPER_BASE_URL = "http://127.0.0.1:8178/v1"
 _OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
 _MIN_AUDIO_S = 0.35
 
-# Tuned for quiet laptop/headset mics (~ -60 dBFS ambient) while rejecting <90ms clicks and capping at 10s for CPU Whisper.
+# Tuned for quiet laptop/headset mics (~ -60 dBFS ambient), rejecting <90ms clicks and allowing long multi-step voice requests up to 25s.
 _VAD_MIN_DB = -53.0
 _VAD_MARGIN_DB = 8.0
 _VAD_START_MS = 90
 _VAD_HANGOVER_MS = 500
 _VAD_NOISE_DB = -60.0
-_VAD_MAX_UTTERANCE_S = 10.0
+_VAD_MAX_UTTERANCE_S = 25.0
 
 
 _VOICE_MUTEX_NAME = "Local\\AeroVoiceStandbyMutex"
@@ -396,7 +397,13 @@ async def _run_text(
     sched_obj = scheduler if scheduler is not None else ScheduleManager()
     monitor = UserInputMonitor(ks).start()
     try:
-        executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj, brain=router.brain)
+        executor = WindowsExecutor(
+            overlay=overlay_obj,
+            killswitch=ks,
+            scheduler=sched_obj,
+            brain=router.brain,
+            memory=router.memory,
+        )
         print(f"Plan: {', '.join(i.describe() for i in intents)}")
         results = await asyncio.to_thread(executor.run_all, intents, reply_lang=router.last_reply_lang)
         for res in results:
@@ -419,7 +426,7 @@ async def _run_text(
             else:
                 print("  [OK] Kept draft in WhatsApp (not sent).")
         if results:
-            router.remember(text, results[-1].message)
+            router.remember(text, results[-1].message, app=get_foreground_title())
         if own_overlay and overlay_obj.enabled:
             await asyncio.sleep(0.75)
         return 0 if all(r.ok for r in results) else 1
@@ -503,7 +510,13 @@ async def _run_voice(
         sched_obj = scheduler if scheduler is not None else ScheduleManager(on_reminder=_post_reminder)
         prev_cb = sched_obj.on_reminder
         sched_obj.on_reminder = _post_reminder
-        executor = WindowsExecutor(overlay=overlay_obj, killswitch=ks, scheduler=sched_obj, brain=router.brain)
+        executor = WindowsExecutor(
+            overlay=overlay_obj,
+            killswitch=ks,
+            scheduler=sched_obj,
+            brain=router.brain,
+            memory=router.memory,
+        )
     else:
         overlay_obj = executor.overlay if executor.overlay is not None else OverlayUI(enabled=False)
         sched_obj = getattr(executor, "scheduler", None)
@@ -855,7 +868,7 @@ async def _run_voice(
                         "expires": time.monotonic() + 25.0,
                         "lang": reply_lang,
                     }
-                router.remember(text, chosen.message)
+                router.remember(text, chosen.message, app=get_foreground_title())
                 if chosen.action_taken != "tts_off":
                     await _say_reply(chosen.message, lang=reply_lang)
             rearm_listening = True
@@ -988,9 +1001,10 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
     print(f"\nAero Hybrid Agent Ready ({router.brain.status_summary()}).")
     print("- standby      : Wake-word Standby mode (say 'Aero, Himanshu here' to activate)")
     print("- voice        : Continuous mic mode immediately (Whisper + Multi-Brain Router)")
-    print("- mic / contacts: Check mic level or list saved WhatsApp contacts")
+    print("- mic / contacts / memory: Check mic level, saved WhatsApp contacts, or Aero memory")
     print("- AI brains    : 'which ai', 'use gemini|openrouter|ollama|auto', 'set key openrouter <KEY>'")
     print("- Smart tasks  : 'read screen', 'explain this error', 'summarize clipboard', 'open latest download', '18% of 2450'")
+    print("- Memory/Long  : 'remember my <k> is <v>', 'when I say <phrase>, <actions>', 'goal <multi-step workflow>'")
     print("- <task> / dry : Run task (e.g. open spotify, snap left, fix grammar) or 'dry <task>'")
     print("- Safety       : Esc twice stops actions. Shutdown/Close window ask [y/N]. Type exit to quit.\n")
 
@@ -1045,6 +1059,16 @@ async def _run_repl(*, use_overlay: bool, use_tts: bool = True) -> int:
                 else:
                     for k, v in saved.items():
                         print(f"  {k}: {v}")
+                continue
+            if low in {"memory", "mem"}:
+                items = router.memory.list_facts(limit=25)
+                if not items:
+                    print(f"No memory saved yet ({router.memory.path}). Try: remember my email is you@example.com")
+                else:
+                    print(f"Memory ({router.memory.path}):")
+                    for k, v, cat in items:
+                        tag = "macro" if cat == "macro" else "fact"
+                        print(f"  [{tag}] {k}: {v}")
                 continue
             if low.startswith("dry "):
                 await _run_text(line[4:].strip(), dry_run=True, use_overlay=False, router=router, use_llm=False)

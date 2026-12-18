@@ -34,7 +34,8 @@ def _get_router() -> IntentRouter:
 def _get_executor() -> WindowsExecutor:
     global _EXECUTOR
     if _EXECUTOR is None:
-        _EXECUTOR = WindowsExecutor(overlay=None, killswitch=KillSwitch())
+        r = _get_router()
+        _EXECUTOR = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=r.brain, memory=r.memory)
     return _EXECUTOR
 
 
@@ -109,6 +110,8 @@ def desktop_run(command: str) -> str:
     if any(i.confirm for i in intents):
         return f"Refused over MCP (-32001): '{cmd}' requires local confirmation."
     results = _get_executor().run_all(intents)
+    if results:
+        _get_router().remember(cmd, results[-1].message)
     return " | ".join(f"{'OK' if r.ok else 'FAIL'}: {r.message}" for r in results)
 
 
