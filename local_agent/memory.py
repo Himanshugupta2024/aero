@@ -79,8 +79,228 @@ class MemoryStore:
                         "seconds INTEGER NOT NULL, "
                         "message TEXT NOT NULL)"
                     )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS approvals ("
+                        "id TEXT PRIMARY KEY, "
+                        "source TEXT NOT NULL, "
+                        "action_json TEXT NOT NULL, "
+                        "summary TEXT NOT NULL, "
+                        "created_at REAL NOT NULL, "
+                        "expires_at REAL NOT NULL, "
+                        "status TEXT NOT NULL, "
+                        "decided_at REAL, "
+                        "app_context TEXT NOT NULL DEFAULT '')"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS playbook_runs ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "playbook TEXT NOT NULL, "
+                        "ts REAL NOT NULL, "
+                        "ok INTEGER NOT NULL, "
+                        "summary TEXT NOT NULL, "
+                        "steps_json TEXT NOT NULL)"
+                    )
             except Exception:
                 pass
+
+    def queue_approval(
+        self,
+        source: str,
+        action_json: str,
+        summary: str,
+        *,
+        ttl_s: float = 3600.0,
+        app_context: str = "",
+    ) -> tuple[bool, str]:
+        """Enqueue a pending confirmation item with TTL and secret blocking."""
+        import uuid
+
+        src = _NORM_WS.sub(" ", (source or "aero").strip())[:60] or "aero"
+        sum_clean = _NORM_WS.sub(" ", (summary or "").strip())[:240]
+        raw_action = (action_json or "").strip()
+        if not sum_clean or not raw_action:
+            return False, "Missing approval summary or action payload."
+        if is_sensitive_memory(sum_clean, raw_action):
+            return False, "Refused to queue secret or credential in approval inbox."
+        aid = uuid.uuid4().hex[:8]
+        now = time.time()
+        exp = now + max(10.0, min(86400.0, float(ttl_s)))
+        app_clean = _NORM_WS.sub(" ", (app_context or "").strip())[:80]
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        "INSERT INTO approvals(id, source, action_json, summary, created_at, expires_at, status, app_context) "
+                        "VALUES(?, ?, ?, ?, ?, ?, 'pending', ?)",
+                        (aid, src, scrub_secrets(raw_action)[:4000], scrub_secrets(sum_clean), now, exp, app_clean),
+                    )
+            except Exception as exc:
+                return False, f"Approval queue write failed: {exc}"
+        return True, aid
+
+    def expire_stale_approvals(self, *, now: float | None = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        "UPDATE approvals SET status='expired', decided_at=? WHERE status='pending' AND expires_at<=?",
+                        (ts, ts),
+                    )
+                    return int(cur.rowcount or 0)
+            except Exception:
+                return 0
+
+    def list_approvals(self, *, status: str = "pending", include_expired: bool = False, limit: int = 50) -> list[dict[str, object]]:
+        self.expire_stale_approvals()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    if include_expired or status == "all":
+                        rows = conn.execute(
+                            "SELECT id, source, action_json, summary, created_at, expires_at, status, decided_at, app_context "
+                            "FROM approvals ORDER BY created_at DESC LIMIT ?",
+                            (max(1, min(200, int(limit))),),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT id, source, action_json, summary, created_at, expires_at, status, decided_at, app_context "
+                            "FROM approvals WHERE status=? ORDER BY created_at ASC LIMIT ?",
+                            (status, max(1, min(200, int(limit)))),
+                        ).fetchall()
+                return [
+                    {
+                        "id": str(r[0]),
+                        "source": str(r[1]),
+                        "action_json": str(r[2]),
+                        "summary": str(r[3]),
+                        "created_at": float(r[4]),
+                        "expires_at": float(r[5]),
+                        "status": str(r[6]),
+                        "decided_at": float(r[7]) if r[7] is not None else None,
+                        "app_context": str(r[8]),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def get_approval(self, approval_id: str) -> dict[str, object] | None:
+        self.expire_stale_approvals()
+        aid = (approval_id or "").strip()
+        if not aid:
+            return None
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    r = conn.execute(
+                        "SELECT id, source, action_json, summary, created_at, expires_at, status, decided_at, app_context "
+                        "FROM approvals WHERE id=?",
+                        (aid,),
+                    ).fetchone()
+                if not r:
+                    return None
+                return {
+                    "id": str(r[0]),
+                    "source": str(r[1]),
+                    "action_json": str(r[2]),
+                    "summary": str(r[3]),
+                    "created_at": float(r[4]),
+                    "expires_at": float(r[5]),
+                    "status": str(r[6]),
+                    "decided_at": float(r[7]) if r[7] is not None else None,
+                    "app_context": str(r[8]),
+                }
+            except Exception:
+                return None
+
+    def claim_approval(self, approval_id: str, decision: str) -> tuple[bool, dict[str, object] | None, str]:
+        """Atomically transition a non-expired pending approval to 'approved' or 'denied' (single-consume)."""
+        aid = (approval_id or "").strip()
+        dec = (decision or "").strip().lower()
+        if dec not in {"approved", "denied"}:
+            return False, None, f"Invalid decision '{decision}'."
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        "UPDATE approvals SET status='expired', decided_at=? WHERE status='pending' AND expires_at<=?",
+                        (now, now),
+                    )
+                    cur = conn.execute(
+                        "UPDATE approvals SET status=?, decided_at=? WHERE id=? AND status='pending' AND expires_at>?",
+                        (dec, now, aid, now),
+                    )
+                    if (cur.rowcount or 0) != 1:
+                        row = conn.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()
+                        if not row:
+                            return False, None, f"Approval '{aid}' not found."
+                        return False, None, f"Approval '{aid}' is already {row[0]}."
+                    r = conn.execute(
+                        "SELECT id, source, action_json, summary, created_at, expires_at, status, decided_at, app_context "
+                        "FROM approvals WHERE id=?",
+                        (aid,),
+                    ).fetchone()
+                item = {
+                    "id": str(r[0]),
+                    "source": str(r[1]),
+                    "action_json": str(r[2]),
+                    "summary": str(r[3]),
+                    "created_at": float(r[4]),
+                    "expires_at": float(r[5]),
+                    "status": str(r[6]),
+                    "decided_at": float(r[7]) if r[7] is not None else None,
+                    "app_context": str(r[8]),
+                }
+                return True, item, dec
+            except Exception as exc:
+                return False, None, f"Approval update failed: {exc}"
+
+    def log_playbook_run(self, playbook: str, ok: bool, summary: str, steps: list[dict[str, object]]) -> None:
+        import json
+
+        name = _norm_key(playbook) or "unknown"
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        "INSERT INTO playbook_runs(playbook, ts, ok, summary, steps_json) VALUES(?, ?, ?, ?, ?)",
+                        (name, time.time(), 1 if ok else 0, scrub_secrets((summary or "")[:240]), json.dumps(steps, ensure_ascii=False)[:6000]),
+                    )
+                    conn.execute(
+                        "DELETE FROM playbook_runs WHERE id NOT IN (SELECT id FROM playbook_runs ORDER BY id DESC LIMIT 100)"
+                    )
+            except Exception:
+                pass
+
+    def recent_playbook_runs(self, limit: int = 20) -> list[dict[str, object]]:
+        import json
+
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        "SELECT id, playbook, ts, ok, summary, steps_json FROM playbook_runs ORDER BY id DESC LIMIT ?",
+                        (max(1, min(100, int(limit))),),
+                    ).fetchall()
+                out: list[dict[str, object]] = []
+                for r in rows:
+                    try:
+                        steps = json.loads(str(r[5]))
+                    except Exception:
+                        steps = []
+                    out.append({
+                        "id": int(r[0]),
+                        "playbook": str(r[1]),
+                        "ts": float(r[2]),
+                        "ok": bool(r[3]),
+                        "summary": str(r[4]),
+                        "steps": steps,
+                    })
+                return out
+            except Exception:
+                return []
 
     def save_timer(self, timer_id: str, fire_at: float, seconds: int, message: str) -> None:
         tid = (timer_id or "").strip()

@@ -417,6 +417,19 @@ def reset_vad(vad: EnergyVAD, *, baseline_noise_db: float | None = None) -> None
         vad.noise_db = baseline_noise_db
 
 
+_BRIEFING_VOICE_RE = re.compile(
+    r"^(?:good\s+morning(?:\s+aero)?|morning\s+briefing|daily\s+briefing|my\s+briefing|"
+    r"subah\s+ki\s+briefing|aaj\s+ki\s+briefing|briefing\s+(?:batao|sunao|do)|"
+    r"सुबह\s+की\s+ब्रीफिंग|आज\s+की\s+ब्रीफिंग|ब्रीफिंग\s+(?:बताओ|सुनाओ|दो))$",
+    re.I,
+)
+
+
+def _is_briefing_phrase(text: str) -> bool:
+    clean = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:-")
+    return bool(clean and _BRIEFING_VOICE_RE.match(clean))
+
+
 def _active_input_device_label() -> str:
     """Return active or preferred input device label without raising."""
     _, lbl = resolve_input_device(load_preferred_mic())
@@ -1080,6 +1093,44 @@ async def _run_voice(
                 await _say_reply("Didn't catch that. Please repeat.", lang="en")
                 rearm_listening = True
                 return "unclear"
+
+            if _is_briefing_phrase(text):
+                from .briefing import build_briefing
+
+                overlay.show_status("Preparing briefing...", "#38bdf8")
+                b_data = await asyncio.to_thread(build_briefing, memory=router.memory, lang=reply_lang, save=True)
+                b_msg = str(b_data.get("spoken_summary") or "Briefing ready.")
+                print(f"  -> {b_msg}", flush=True)
+                _log_v("briefing", intents=[Intent("briefing", target=reply_lang, raw_text=text)], ok=True, msg=b_msg, lang=reply_lang)
+                await _say_reply(b_msg, lang=reply_lang)
+                rearm_listening = True
+                return "ok"
+
+            from .playbooks import match_playbook, run_playbook
+
+            pb = match_playbook(text)
+            if pb is not None:
+                overlay.show_status(f"Playbook: {pb['name'][:22]}", "#38bdf8")
+                pb_res = await asyncio.to_thread(
+                    run_playbook,
+                    pb,
+                    executor=executor,
+                    memory=router.memory,
+                    reply_lang=reply_lang,
+                    app_context=get_foreground_title(),
+                )
+                pb_msg = str(pb_res.get("summary") or f"Playbook '{pb['name']}' finished.")
+                print(f"  -> {pb_msg}", flush=True)
+                _log_v(
+                    "playbook",
+                    intents=[Intent("playbook", target=pb["name"], raw_text=text)],
+                    ok=bool(pb_res.get("ok")),
+                    msg=pb_msg,
+                    lang=reply_lang,
+                )
+                await _say_reply(pb_msg, lang=reply_lang)
+                rearm_listening = True
+                return "ok"
 
             intents = await asyncio.to_thread(router.route_with_llm, text) if use_llm else router.route(text)
             if not intents:

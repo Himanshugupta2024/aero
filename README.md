@@ -104,11 +104,24 @@ Tools: `desktop_observe`, `desktop_screen_read`, `desktop_info`, `desktop_find_f
 
 ---
 
+
+## All-in-One AI OS (Phase 9: A + B + C)
+- **Playbooks & Approval Inbox (Pillar C):**
+  - `aero playbook [seed|list|show <name>|run <name> --var k=v --dry-run]` — declarative JSON workflows (`~/.aero/playbooks/`); `coding_mode`, `focus_mode`, and `study_digest` included.
+  - `aero inbox [list [--all]|approve <id>|deny <id>]` — atomic single-consume SQLite confirmation queue (`approvals` table with TTL expiry and secret blocking).
+- **Morning Briefing & System Tray (Pillar A):**
+  - `aero briefing [--lang en|hinglish|hi] [--no-save] [--speak] [--json]` — read-only summary (time, timers, approvals, recent Downloads, optional HTTPS `.ics` feed and free `open-meteo.com` weather via `~/.aero/briefing.json`).
+  - `aero tray` — zero-bloat pure Win32 `ctypes` System Tray icon (re-registers on Explorer restart; quick access to status, briefing, inbox badge, Standby, and playbooks).
+- **Dedicated-Profile Chrome CDP & Dev Copilot (Pillar B):**
+  - `aero web [status|launch|read|elements|click <id>|fill <id> <text>|open <url>]` — loopback `127.0.0.1:9222` using a separate `~/.aero/chrome-debug-profile` (password & irreversible labels blocked; automatic UIA/OCR fallback when closed).
+  - `aero dev [status [path]|explain [text|--stdin] --repo <path>]` — read-only git status and secret-scrubbed error explainer.
+---
+
 ## Run Offline Tests
 
 ```powershell
 cd $env:USERPROFILE\.aero
-.\voice-venv\Scripts\python.exe -m unittest -v local_agent.test_router local_agent.test_cli local_agent.test_mcp local_agent.test_file_ops
+.\voice-venv\Scripts\python.exe -m unittest -v local_agent.test_router local_agent.test_cli local_agent.test_mcp local_agent.test_file_ops local_agent.test_playbooks local_agent.test_personal_os local_agent.test_dev_copilot
 ```
 
 ---
