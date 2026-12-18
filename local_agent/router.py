@@ -146,7 +146,21 @@ _HINDI_WORD_MAP: dict[str, str] = {
     "शुरू": "shuru",
     "सुनना": "sunna",
     "एयरो": "aero",
+    "एरो": "aero",
+    "ऐरो": "aero",
+    "आरो": "aero",
+    "ईरो": "ero",
+    "हीरो": "hero",
     "हिमांशु": "himanshu",
+    "हिमांशू": "himanshu",
+    "हिमान्शु": "himanshu",
+    "हियर": "here",
+    "हिर": "here",
+    "यहाँ": "here",
+    "यहा": "here",
+    "मैं": "i am",
+    "हूँ": "here",
+    "हूं": "here",
     "लेटेस्ट": "latest",
     "डाउनलोड": "download",
     "स्क्रीनशॉट": "screenshot",
@@ -347,13 +361,14 @@ _SLEEP_VOICE_RE = re.compile(
 )
 
 _WAKE_PHRASE_RE = re.compile(
-    r"^\s*(?:(?:hey|hi|hello|ok|okay|please)[,\s]+)*"
-    r"(?:aero|arrow|airo|ero|eros|error|hero|euro|hi\s*ro)[,\s.!?;:-]+"
-    r"(?:i\s+am\s+|i['’]?m\s+|this\s+is\s+)?"
-    r"(?:himanshu|himanshoo|hemanshu|himansu|himanshus|himanshoe|himan\s*sh(?:u|oo|oe)|"
+    r"^\s*(?:(?:hey|hi|hello|ok|okay|please|himanshu|himanshoo|himansu|himanso|bhai|yaar|so|haan|listen)[,\s.!?;:-]+)*"
+    r"(?:aero|arrow|airo|ayro|airoo|aro|era|ero|eros|error|hero|euro|hi\s*ro|heero|iro)\b[,\s.!?;:-]+"
+    r"(?:i\s+am\s+|i['’]?m\s+|this\s+is\s+|my\s+name\s+is\s+)?"
+    r"(?:himanshu|himanshoo|hemanshu|himansu|himanshus|himanshoe|himanso|himansho|himanchu|himamshu|emanshu|imanshu|manshu|"
+    r"himan\s*sh(?:u|oo|oe|o)|"
     r"hi\s+manshu|he\s+manshu|hey\s+manshu|"
-    r"(?:him|he|hi|hey)\s+(?:on|an|and|man)\s+sh(?:u|oo|oe))[,\s.!?;:-]+"
-    r"(?:is\s+)?(?:here|hear|speaking|online|ready|back|present)\b"
+    r"(?:him|he|hi|hey)\s+(?:on|an|and|man)\s+sh(?:u|oo|oe|o))"
+    r"(?:[,\s.!?;:-]+(?:is\s+)?(?:here|hear|hair|year|speaking|online|ready|back|present|hai|ji|yahan)\b)?"
     r"(?:[,\s.!?;:-]*(?:please|now)\b)?[,\s.!?;:-]*(.*)$",
     re.I,
 )
