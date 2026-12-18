@@ -1,0 +1,507 @@
+"""Zero-VRAM local screen target finder using Windows UI Automation and WinRT OCR."""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import ctypes
+import json
+import os
+import queue
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+
+_UI_NOUN_SUFFIX_RE = re.compile(
+    r"\s+(?:button|btn|icon|tab|link|box|field|menu|option|checkbox|switch|toggle)$",
+    re.I,
+)
+_PUNCT_RE = re.compile(r"[^\w\s&+%-]+", re.UNICODE)
+_WS_RE = re.compile(r"\s+")
+
+
+@dataclass(slots=True)
+class ScreenBox:
+    text: str
+    x: int
+    y: int
+    w: int
+    h: int
+    line_id: int = 0
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return self.x + self.w // 2, self.y + self.h // 2
+
+
+def _norm(text: str) -> str:
+    s = _PUNCT_RE.sub(" ", (text or "").lower())
+    return _WS_RE.sub(" ", s).strip()
+
+
+def strip_ui_filler(query: str) -> str:
+    """Remove leading articles and trailing UI noun hints like 'button' or 'icon'."""
+    q = _WS_RE.sub(" ", (query or "").strip())
+    q = re.sub(r"^(?:the|a|an)\s+", "", q, flags=re.I)
+    stripped = _UI_NOUN_SUFFIX_RE.sub("", q).strip()
+    return stripped or q
+
+
+def score_label_match(query: str, candidate: str) -> float:
+    """Return match confidence in [0.0, 1.0] for matching UI/OCR text against query."""
+    q_raw = _norm(query)
+    q_core = _norm(strip_ui_filler(query))
+    c = _norm(candidate)
+    if not q_core or not c:
+        return 0.0
+    if q_raw and c == q_raw:
+        return 1.0
+    if c == q_core:
+        return 0.94
+    ratio = min(1.0, len(q_core) / max(1, len(c)))
+    for q in (q_raw, q_core):
+        if not q:
+            continue
+        if len(q) <= 2 and c != q:
+            # Avoid accidental 1-2 char substring hits on unrelated UI words.
+            continue
+        if c.startswith(q + " ") or c.endswith(" " + q):
+            return 0.86 + 0.04 * ratio
+        if re.search(rf"\b{re.escape(q)}\b", c):
+            return 0.80 + 0.04 * ratio
+        if len(q) >= 4 and q in c:
+            return 0.62 + 0.04 * ratio
+    return 0.0
+
+
+def match_ocr_words(query: str, words: list[ScreenBox]) -> tuple[int, int, str, float] | None:
+    """Find best matching single word or contiguous same-line word span."""
+    if not words:
+        return None
+    by_line: dict[int, list[ScreenBox]] = {}
+    for w in words:
+        by_line.setdefault(w.line_id, []).append(w)
+
+    q_words = len(_norm(strip_ui_filler(query)).split())
+    max_span = max(1, min(6, q_words + 2))
+    best: tuple[float, int, int, int, str] | None = None  # score, -span_area, x, y, text
+
+    for line_boxes in by_line.values():
+        n = len(line_boxes)
+        for i in range(n):
+            for j in range(i + 1, min(n, i + max_span) + 1):
+                span = line_boxes[i:j]
+                phrase = " ".join(b.text for b in span)
+                sc = score_label_match(query, phrase)
+                if sc <= 0.0:
+                    continue
+                x1 = min(b.x for b in span)
+                y1 = min(b.y for b in span)
+                x2 = max(b.x + b.w for b in span)
+                y2 = max(b.y + b.h for b in span)
+                area = max(1, (x2 - x1) * (y2 - y1))
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                cand = (sc, -area, cx, cy, phrase)
+                if best is None or cand > best:
+                    best = cand
+
+    if best is None:
+        return None
+    return best[2], best[3], best[4], best[0]
+
+
+_END_SENTINEL = "__FF_END__"
+
+_PS_WARM_PREAMBLE = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition '
+using System;
+using System.Runtime.InteropServices;
+public static class FfDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern IntPtr FindWindow(string cls, string name);
+}
+' | Out-Null
+[FfDpi]::SetProcessDPIAware() | Out-Null
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+$script:FfAsTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*'
+})[0]
+$script:FfOcrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+function FfAwait($WinRtTask, $ResultType) {
+    $netTask = $script:FfAsTask.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+function FfGetRoots([Int64]$fg) {
+    $roots = @()
+    if ($fg -gt 0) {
+        $roots += [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($fg))
+    }
+    $tb = [FfDpi]::FindWindow('Shell_TrayWnd', $null)
+    if ($tb -ne [IntPtr]::Zero -and $tb.ToInt64() -ne $fg) {
+        $roots += [System.Windows.Automation.AutomationElement]::FromHandle($tb)
+    }
+    return ,$roots
+}
+function FfAct($el, [string]$action, [string]$val) {
+    if ($null -eq $el -or $el.Current.IsPassword) { return "FAIL|blocked" }
+    if ($action -eq "value") {
+        $vp = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) -and -not $vp.Current.IsReadOnly) {
+            try { $el.SetFocus() } catch {}
+            $vp.SetValue($val)
+            return "OK|ValuePattern"
+        }
+        return "FAIL|no_value_pattern"
+    }
+    $p = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+        $p.Invoke(); return "OK|InvokePattern"
+    }
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {
+        $p.Toggle(); return "OK|TogglePattern"
+    }
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {
+        $p.Select(); return "OK|SelectionItemPattern"
+    }
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) {
+        if ($p.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) { $p.Expand() } else { $p.Collapse() }
+        return "OK|ExpandCollapsePattern"
+    }
+    return "FAIL|no_invoke_pattern"
+}
+while ($true) {
+    $b64 = [Console]::In.ReadLine()
+    if ($null -eq $b64) { break }
+    $b64 = $b64.Trim()
+    if (-not $b64) { continue }
+    try {
+        $req = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json
+        if ($req.op -eq "uia_find") {
+            $cond = [System.Windows.Automation.Condition]::TrueCondition
+            $roots = FfGetRoots ([Int64]$req.fg)
+            for ($ri = 0; $ri -lt $roots.Count; $ri++) {
+                $root = $roots[$ri]
+                if ($null -eq $root) { continue }
+                $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                $lim = [Math]::Min(1200, $els.Count)
+                for ($i = 0; $i -lt $lim; $i++) {
+                    $c = $els.Item($i).Current
+                    if ($c.IsOffscreen -or $c.IsPassword -or [string]::IsNullOrWhiteSpace($c.Name)) { continue }
+                    $r = $c.BoundingRectangle
+                    if ($r.Width -lt 4 -or $r.Height -lt 4 -or [double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.X)) { continue }
+                    $cx = [int]($r.X + $r.Width / 2)
+                    $cy = [int]($r.Y + $r.Height / 2)
+                    $cleanName = $c.Name -replace "[\r\n\t|]+", " "
+                    Write-Output ("$ri|$i|$cx|$cy|" + [int]$r.Width + "|" + [int]$r.Height + "|" + $cleanName)
+                }
+            }
+        } elseif ($req.op -eq "uia_act") {
+            $cond = [System.Windows.Automation.Condition]::TrueCondition
+            $roots = FfGetRoots ([Int64]$req.fg)
+            $ri = [int]$req.ri
+            $idx = [int]$req.idx
+            if ($ri -ge 0 -and $ri -lt $roots.Count -and $null -ne $roots[$ri]) {
+                $els = $roots[$ri].FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                if ($idx -ge 0 -and $idx -lt $els.Count) {
+                    Write-Output (FfAct $els.Item($idx) ([string]$req.action) ([string]$req.value))
+                } else { Write-Output "FAIL|stale_idx" }
+            } else { Write-Output "FAIL|no_root" }
+        } elseif ($req.op -eq "ocr") {
+            if ($null -ne $script:FfOcrEngine -and (Test-Path $req.path)) {
+                $file = FfAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
+                $stream = FfAwait ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+                try {
+                    $decoder = FfAwait ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                    $bitmap = FfAwait ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                    $ocr = FfAwait ($script:FfOcrEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+                    $li = 0
+                    foreach ($line in $ocr.Lines) {
+                        foreach ($w in $line.Words) {
+                            $r = $w.BoundingRect
+                            $t = $w.Text -replace "[\r\n\t|]+", " "
+                            Write-Output ("$li|" + [int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height + "|" + $t)
+                        }
+                        $li++
+                    }
+                } finally { $stream.Dispose() }
+            }
+        }
+    } catch {
+        Write-Output ("ERR|" + $_.Exception.Message)
+    } finally {
+        Write-Output "__FF_END__"
+    }
+}
+"""
+
+
+class _PsBridge:
+    """Lazy warm PowerShell STA worker avoiding 900ms CLR cold-start per UIA/OCR query."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._out_q: queue.Queue[str | None] = queue.Queue()
+        atexit.register(self.close)
+
+    def _start_locked(self) -> None:
+        self.close_locked()
+        enc = base64.b64encode(_PS_WARM_PREAMBLE.encode("utf-16le")).decode("ascii")
+        self._out_q = queue.Queue()
+        self._proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        proc = self._proc
+        q = self._out_q
+
+        def _pump() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        q.put(line.rstrip("\r\n"))
+            finally:
+                q.put(None)
+
+        threading.Thread(target=_pump, name="aero-uia-ps", daemon=True).start()
+
+    def close_locked(self) -> None:
+        p = self._proc
+        self._proc = None
+        if p is not None:
+            try:
+                if p.stdin:
+                    p.stdin.close()
+            except Exception:
+                pass
+            try:
+                p.terminate()
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self.close_locked()
+
+    def request(self, payload: dict, *, timeout_s: float = 4.5) -> list[str]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None or self._proc.stdin is None:
+                self._start_locked()
+            proc = self._proc
+            if proc is None or proc.stdin is None:
+                return []
+            while not self._out_q.empty():
+                try:
+                    self._out_q.get_nowait()
+                except queue.Empty:
+                    break
+            raw_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+            try:
+                proc.stdin.write(raw_b64 + "\n")
+                proc.stdin.flush()
+            except Exception:
+                self.close_locked()
+                return []
+
+            lines: list[str] = []
+            t_end = time.monotonic() + timeout_s
+            while time.monotonic() < t_end:
+                rem = max(0.05, t_end - time.monotonic())
+                try:
+                    line = self._out_q.get(timeout=rem)
+                except queue.Empty:
+                    self.close_locked()
+                    return []
+                if line is None:
+                    self.close_locked()
+                    return lines
+                if line == _END_SENTINEL:
+                    return lines
+                lines.append(line)
+            self.close_locked()
+            return []
+
+
+_PS_BRIDGE = _PsBridge()
+
+
+def _best_uia_candidate(query: str, lines: list[str]) -> tuple[float, int, int, int, str, int, int] | None:
+    best: tuple[float, int, int, int, str, int, int] | None = None
+    for line in lines:
+        parts = line.split("|", 6)
+        if len(parts) != 7:
+            continue
+        try:
+            ri, idx, cx, cy, w, h = (
+                int(parts[0]),
+                int(parts[1]),
+                int(parts[2]),
+                int(parts[3]),
+                int(parts[4]),
+                int(parts[5]),
+            )
+        except ValueError:
+            continue
+        name = parts[6].strip()
+        sc = score_label_match(query, name)
+        if sc <= 0.0:
+            continue
+        area = max(1, w * h)
+        cand = (sc, -area, cx, cy, name, ri, idx)
+        if best is None or cand > best:
+            best = cand
+    return best
+
+
+def find_via_uia(query: str, *, timeout_s: float = 3.5) -> tuple[int, int, str] | None:
+    """Locate a UI element in the foreground window or taskbar via warm Windows UIA."""
+    fg = int(ctypes.windll.user32.GetForegroundWindow())
+    if not fg:
+        return None
+    lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
+    best = _best_uia_candidate(query, lines)
+    if best is None:
+        return None
+    return best[2], best[3], f"uia:{best[4]}"
+
+
+def uia_act(
+    query: str,
+    *,
+    action: str = "invoke",
+    value: str = "",
+    timeout_s: float = 3.5,
+) -> tuple[bool, int, int, str] | None:
+    """Find element via warm UIA and run native Invoke/Toggle/Select or ValuePattern."""
+    fg = int(ctypes.windll.user32.GetForegroundWindow())
+    if not fg:
+        return None
+    lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
+    best = _best_uia_candidate(query, lines)
+    if best is None:
+        return None
+    _, _, cx, cy, name, ri, idx = best
+    res_lines = _PS_BRIDGE.request(
+        {"op": "uia_act", "fg": fg, "ri": ri, "idx": idx, "action": action, "value": value},
+        timeout_s=timeout_s,
+    )
+    status = res_lines[0] if res_lines else "FAIL|no_response"
+    ok = status.startswith("OK|")
+    pat = status.split("|", 1)[1] if "|" in status else status
+    return ok, cx, cy, f"{name} ({pat})"
+
+
+def frame_mad(rect: tuple[int, int, int, int] | None = None):
+    """Capture a lightweight grayscale frame for 0-VRAM visual diff verification."""
+    try:
+        import mss
+        from PIL import Image
+    except Exception:
+        return None
+    mss_cls = getattr(mss, "MSS", mss.mss)
+    with mss_cls() as sct:
+        if rect is None:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            region = mon
+        else:
+            x, y, w, h = rect
+            region = {"left": x, "top": y, "width": max(8, w), "height": max(8, h)}
+        raw = sct.grab(region)
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").convert("L")
+
+
+def mean_abs_diff(img_a, img_b) -> float:
+    """Compute pixel mean absolute difference [0..255] between two grayscale frames."""
+    if img_a is None or img_b is None or img_a.size != img_b.size:
+        return 0.0
+    from PIL import ImageChops, ImageStat
+
+    diff = ImageChops.difference(img_a, img_b)
+    return float(ImageStat.Stat(diff).mean[0])
+
+
+def find_via_ocr(query: str, *, timeout_s: float = 4.5) -> tuple[int, int, str] | None:
+    """Capture screen via mss and match on-screen words via warm WinRT Windows.Media.Ocr."""
+    try:
+        import mss
+        from PIL import Image
+    except Exception:
+        return None
+
+    fd, tmp_path = tempfile.mkstemp(prefix="ff_ocr_", suffix=".png")
+    os.close(fd)
+    try:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            raw = sct.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            img.save(tmp_path, format="PNG")
+            off_x = int(mon.get("left", 0))
+            off_y = int(mon.get("top", 0))
+
+        lines = _PS_BRIDGE.request({"op": "ocr", "path": tmp_path}, timeout_s=timeout_s)
+    except Exception:
+        return None
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+    boxes: list[ScreenBox] = []
+    for line in lines:
+        parts = line.split("|", 5)
+        if len(parts) != 6:
+            continue
+        try:
+            li, x, y, w, h = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+        except ValueError:
+            continue
+        txt = parts[5].strip()
+        if txt and w > 0 and h > 0:
+            boxes.append(ScreenBox(text=txt, x=off_x + x, y=off_y + y, w=w, h=h, line_id=li))
+
+    matched = match_ocr_words(query, boxes)
+    if matched is None:
+        return None
+    return matched[0], matched[1], f"ocr:{matched[2]}"
+
+
+def find_target_xy(
+    query: str,
+    *,
+    use_uia: bool = True,
+    use_ocr: bool = True,
+) -> tuple[int, int, str] | None:
+    """Find best screen (x, y) pixel center for query using UIA first, then WinRT OCR."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    if use_uia:
+        hit = find_via_uia(q)
+        if hit is not None:
+            return hit
+    if use_ocr:
+        hit = find_via_ocr(q)
+        if hit is not None:
+            return hit
+    return None

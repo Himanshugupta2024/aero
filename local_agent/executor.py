@@ -1,0 +1,917 @@
+"""Windows Executor worker: OS actions, smooth cursor feedback, launch verification, and Aero fallback."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import time
+import webbrowser
+from ctypes import wintypes
+from urllib.parse import quote
+
+from freefall.act.events import OSEvent
+from freefall.act.keys import parse_combo
+from freefall.act.windows import BUTTON_DOWN, BUTTON_UP, WindowsBackend
+from freefall.safety.killswitch import KillSwitch
+
+from .app_index import ContactStore
+from .models import ExecutionResult, Intent
+from .overlay import OverlayUI
+from .scheduler import ScheduleManager
+from .screen_find import find_target_xy, uia_act
+
+_VK_VOLUME_MUTE = 0xAD
+_VK_VOLUME_DOWN = 0xAE
+_VK_VOLUME_UP = 0xAF
+_VK_MEDIA_NEXT = 0xB0
+_VK_MEDIA_PREV = 0xB1
+_VK_MEDIA_STOP = 0xB2
+_VK_MEDIA_PLAY_PAUSE = 0xB3
+
+
+def _foreground_info() -> tuple[int, str]:
+    user32 = ctypes.windll.user32
+    hwnd = int(user32.GetForegroundWindow())
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+    return hwnd, buf.value.strip()
+
+
+def _cursor_pos() -> tuple[int, int]:
+    pt = wintypes.POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def _foreground_anchor() -> tuple[int, int]:
+    """Return a visible anchor inside the foreground app window (falls back to cursor pos)."""
+    hwnd, title = _foreground_info()
+    if hwnd and title not in {"AeroOverlay", "AeroPointer"}:
+        rc = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            w, h = rc.right - rc.left, rc.bottom - rc.top
+            if w > 80 and h > 80:
+                return int(rc.left + w // 2), int(rc.top + min(110, max(48, h // 4)))
+    return _cursor_pos()
+
+
+class WindowsExecutor:
+    """Executes structured Intents reliably on Windows using the Win32 backend."""
+
+    def __init__(
+        self,
+        overlay: OverlayUI | None = None,
+        killswitch: KillSwitch | None = None,
+        scheduler: ScheduleManager | None = None,
+    ) -> None:
+        self.backend = WindowsBackend()
+        self.overlay = overlay
+        self.killswitch = killswitch or KillSwitch()
+        self.scheduler = scheduler or ScheduleManager()
+        self.freefall_exe = os.path.join(sys.prefix, "Scripts", "freefall.exe")
+
+    def _post_safe(self, event: OSEvent) -> str | None:
+        """Dispatch one SendInput event, returning an error string if UIPI/OS blocks it."""
+        try:
+            self.backend.post(event)
+            return None
+        except OSError as exc:
+            self._status("Input blocked (Admin window?)", "#ef4444")
+            return f"Input blocked by Windows (elevated window?): {exc}"
+
+    def _status(self, msg: str, color: str = "#38bdf8") -> None:
+        if self.overlay is not None:
+            self.overlay.show_status(msg, color)
+
+    def _pointer(self, x: float, y: float, pulse: bool = False, label: str = "") -> None:
+        if self.overlay is not None:
+            self.overlay.show_pointer(x, y, pulse=pulse, label=label)
+
+    def _glide_overlay(self, tx: float, ty: float, *, label: str = "", steps: int = 8) -> None:
+        """Glide the Skydive visual companion smoothly without moving the physical hardware cursor."""
+        if self.overlay is None:
+            return
+        sx, sy = _cursor_pos()
+        for i in range(1, steps):
+            t = i / steps
+            eased = 1 - (1 - t) * (1 - t)
+            self._pointer(sx + (tx - sx) * eased, sy + (ty - sy) * eased, pulse=False, label=label)
+            time.sleep(0.014)
+        self._pointer(tx, ty, pulse=True, label=label)
+
+    def _pulse_here(self, label: str = "", *, pulse: bool = True) -> None:
+        cx, cy = _cursor_pos()
+        self._pointer(cx, cy, pulse=pulse, label=label)
+
+    def smooth_move_to(self, tx: float, ty: float, steps: int = 14, *, label: str = "") -> None:
+        sx, sy = _cursor_pos()
+        for i in range(1, steps + 1):
+            if self.killswitch.stopped:
+                return
+            t = i / steps
+            # Smooth ease-out curve so movement stays visible and natural
+            eased = 1 - (1 - t) * (1 - t)
+            nx = sx + (tx - sx) * eased
+            ny = sy + (ty - sy) * eased
+            if self._post_safe(OSEvent("mouse_move", nx, ny)) is not None:
+                return
+            self._pointer(nx, ny, pulse=False, label=label)
+            time.sleep(0.012)
+
+    def run_all(self, intents: list[Intent]) -> list[ExecutionResult]:
+        results: list[ExecutionResult] = []
+        last_sig: tuple[str, str] | None = None
+        repeat_count = 0
+        for intent in intents:
+            if self.killswitch.stopped:
+                results.append(ExecutionResult(False, "Stopped by user (Esc x2)", verified=True))
+                break
+            sig = (intent.kind, intent.target)
+            if intent.kind != "wait_ms":
+                repeat_count = (repeat_count + 1) if sig == last_sig else 1
+                last_sig = sig
+                if repeat_count >= 4:
+                    results.append(ExecutionResult(False, f"RepeatGuard stopped repeated action: {intent.kind}", verified=True))
+                    break
+            if intent.confirm and not self._confirm(intent):
+                results.append(ExecutionResult(False, f"Cancelled: {intent.raw_text}", verified=True))
+                continue
+            res = self.run_one(intent)
+            results.append(res)
+            if not res.ok:
+                break
+        return results
+
+    def _confirm(self, intent: Intent) -> bool:
+        self._status(f"Confirm: {intent.raw_text}?", "#f59e0b")
+        try:
+            ans = input(f"[confirm] Run '{intent.raw_text}'? [y/N]: ").strip().lower()
+        except EOFError:
+            return False
+        return ans in {"y", "yes"}
+
+    def run_one(self, intent: Intent) -> ExecutionResult:
+        k = intent.kind
+        if k == "wait_ms":
+            time.sleep(max(0, int(intent.args.get("ms", 500))) / 1000.0)
+            return ExecutionResult(True, "waited", verified=True)
+
+        if k == "open_app":
+            return self._open_app(intent)
+
+        if k == "close_app":
+            return self._close_app(intent)
+
+        if k == "focus_app":
+            return self._focus_app(intent)
+
+        if k == "open_folder":
+            return self._open_folder(intent)
+
+        if k == "play_media":
+            return self._play_media(intent)
+
+        if k == "open_url":
+            return self._open_url(intent)
+
+        if k == "hotkey":
+            return self._press_combo(intent.target)
+
+        if k == "type_text":
+            return self._type_text(intent.target)
+
+        if k == "fill_field":
+            return self._fill_field(intent)
+
+        if k == "scroll":
+            dy = int(intent.args.get("dy", -4))
+            cx, cy = _cursor_pos()
+            dir_lbl = "Scrolling up" if dy > 0 else "Scrolling down"
+            self._pointer(cx, cy, pulse=True, label=dir_lbl)
+            self._status(dir_lbl, "#38bdf8")
+            err = self._post_safe(OSEvent("scroll", cx, cy, dx=0, dy=dy))
+            if err:
+                return ExecutionResult(False, err, verified=True)
+            return ExecutionResult(True, f"Scrolled dy={dy}", verified=True, action_taken="scroll")
+
+        if k == "click":
+            return self._click_here(intent.args.get("button", "left"), int(intent.args.get("count", 1)))
+
+        if k == "click_target":
+            return self._click_target(intent)
+
+        if k == "schedule":
+            return self._schedule(intent)
+
+        if k == "move":
+            return self._move_to(intent)
+
+        if k == "volume":
+            return self._volume(intent.target, int(intent.args.get("steps", 4)), intent.args.get("level"))
+
+        if k == "media_key":
+            return self._media_key(intent.target)
+
+        if k == "brightness":
+            return self._brightness(intent.target, intent.args.get("level"))
+
+        if k == "add_contact":
+            return self._add_contact(intent)
+
+        if k == "send_message":
+            return self._send_message(intent)
+
+        if k == "control":
+            return self._control(intent.target)
+
+        if k == "vision_task":
+            return self._run_vision(intent.target)
+
+        if k == "system_info":
+            return self._system_info(intent.target)
+
+        if k == "answer":
+            self._status(intent.target[:36], "#38bdf8")
+            self._pulse_here(intent.target[:22], pulse=False)
+            return ExecutionResult(True, intent.target, verified=True, action_taken="answer")
+
+        return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
+
+    def _wait_foreground_change(self, before_hwnd: int, before_title: str, timeout_s: float = 2.5) -> tuple[bool, str]:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            hwnd, title = _foreground_info()
+            if title in {"AeroOverlay", "AeroPointer"}:
+                time.sleep(0.1)
+                continue
+            if hwnd != before_hwnd or (title and title != before_title):
+                return True, title
+            time.sleep(0.15)
+        return False, before_title
+
+    def _find_app_hwnds(self, proc_names: set[str]) -> list[int]:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        matched_hwnds: list[int] = []
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return True
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if not hproc:
+                return True
+            try:
+                buf = ctypes.create_unicode_buffer(260)
+                size = wintypes.DWORD(260)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                    exe = os.path.basename(buf.value).lower()
+                    if exe in proc_names:
+                        matched_hwnds.append(int(hwnd))
+            finally:
+                kernel32.CloseHandle(hproc)
+            return True
+
+        cb = WNDENUMPROC(_enum_cb)
+        user32.EnumWindows(cb, 0)
+        return matched_hwnds
+
+    def _open_app(self, intent: Intent) -> ExecutionResult:
+        target = intent.args.get("launch_target", intent.target)
+        label = intent.target.title()
+        before_hwnd, before_title = _foreground_info()
+        self._status(f"Opening {label}...", "#38bdf8")
+        self._pulse_here(f"Opening {label[:18]}", pulse=False)
+        try:
+            if intent.args.get("source") == "start_apps" or str(target).startswith("shell:AppsFolder\\"):
+                subprocess.Popen(["explorer.exe", str(target)])
+            else:
+                os.startfile(target)  # noqa: S606 - resolved from safe Start Menu / PATH / UWP whitelist
+        except Exception as exc:
+            self._status(f"Failed: {label}", "#ef4444")
+            return ExecutionResult(False, f"Could not launch {label}: {exc}", verified=True)
+
+        changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=3.0)
+        ax, ay = _foreground_anchor() if changed else _cursor_pos()
+        if changed:
+            shown = new_title or label
+            self._glide_overlay(ax, ay, label=f"Opened {label[:18]}")
+            self._status(f"Opened {shown[:32]}", "#22c55e")
+            return ExecutionResult(True, f"Opened {label} ({shown})", verified=True, action_taken="open_app")
+        self._pulse_here(f"Launched {label[:18]}", pulse=True)
+        self._status(f"Launched {label}", "#22c55e")
+        return ExecutionResult(True, f"Launched {label}", verified=False, action_taken="open_app")
+
+    def _close_app(self, intent: Intent) -> ExecutionResult:
+        """Close top-level windows of the named app gracefully via WM_CLOSE (keeps save prompts safe)."""
+        proc_names = {p.lower() for p in intent.args.get("process_names", []) if p}
+        label = intent.target.title()
+        if not proc_names:
+            return ExecutionResult(False, f"No process mapping for {label}", verified=True)
+
+        user32 = ctypes.windll.user32
+        WM_CLOSE = 0x0010
+        matched_hwnds = self._find_app_hwnds(proc_names)
+        if not matched_hwnds:
+            self._status(f"{label} is not open", "#f59e0b")
+            return ExecutionResult(False, f"{label} is not open", verified=True)
+
+        self._status(f"Closing {label}...", "#f59e0b")
+        self._pulse_here(f"Closing {label[:18]}", pulse=False)
+        for hwnd in matched_hwnds:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if not any(user32.IsWindow(h) and user32.IsWindowVisible(h) for h in matched_hwnds):
+                self._pulse_here(f"Closed {label[:18]}", pulse=True)
+                self._status(f"Closed {label}", "#22c55e")
+                return ExecutionResult(True, f"Closed {label}", verified=True, action_taken="close_app")
+            time.sleep(0.1)
+
+        self._pulse_here(f"Close {label[:18]}", pulse=True)
+        self._status(f"Requested close for {label}", "#22c55e")
+        return ExecutionResult(True, f"Sent close signal to {label}", verified=False, action_taken="close_app")
+
+    def _focus_app(self, intent: Intent) -> ExecutionResult:
+        proc_names = {p.lower() for p in intent.args.get("process_names", []) if p}
+        label = intent.target.title()
+        matched = self._find_app_hwnds(proc_names) if proc_names else []
+        if not matched:
+            self._status(f"{label} not open", "#f59e0b")
+            return ExecutionResult(False, f"{label} is not open (say 'open {intent.target}' to launch)", verified=True)
+        user32 = ctypes.windll.user32
+        hwnd = matched[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        ax, ay = _foreground_anchor()
+        self._glide_overlay(ax, ay, label=f"Focused {label[:18]}")
+        self._status(f"Switched to {label}", "#22c55e")
+        return ExecutionResult(True, f"Focused {label}", verified=True, action_taken="focus_app")
+
+    def _open_folder(self, intent: Intent) -> ExecutionResult:
+        folder = intent.target
+        if not os.path.isdir(folder):
+            self._status("Folder not found", "#ef4444")
+            return ExecutionResult(False, f"Folder not found: {folder}", verified=True)
+        before_hwnd, before_title = _foreground_info()
+        name = os.path.basename(folder) or folder
+        self._status(f"Opening {name}...", "#38bdf8")
+        self._pulse_here(f"Opening {name[:18]}", pulse=False)
+        try:
+            os.startfile(folder)  # noqa: S606
+        except Exception as exc:
+            return ExecutionResult(False, f"Could not open folder {folder}: {exc}", verified=True)
+        changed, _ = self._wait_foreground_change(before_hwnd, before_title, timeout_s=2.0)
+        if changed:
+            ax, ay = _foreground_anchor()
+            self._glide_overlay(ax, ay, label=f"Opened {name[:18]}")
+        else:
+            self._pulse_here(f"Opened {name[:18]}", pulse=True)
+        self._status(f"Opened {name}", "#22c55e")
+        return ExecutionResult(True, f"Opened folder {folder}", verified=True, action_taken="open_folder")
+
+    def _play_media(self, intent: Intent) -> ExecutionResult:
+        media_path = intent.target
+        label = intent.args.get("label") or os.path.basename(media_path)
+        player_exe = intent.args.get("player_exe")
+        if not os.path.isfile(media_path):
+            self._status("Media file missing", "#ef4444")
+            return ExecutionResult(False, f"Media file not found: {media_path}", verified=True)
+        before_hwnd, before_title = _foreground_info()
+        self._status(f"Playing {label[:28]}...", "#38bdf8")
+        self._pulse_here(f"Playing {label[:16]}", pulse=False)
+        try:
+            if player_exe and os.path.isfile(player_exe):
+                subprocess.Popen([player_exe, media_path])
+            else:
+                os.startfile(media_path)  # noqa: S606
+        except Exception as exc:
+            return ExecutionResult(False, f"Could not play {label}: {exc}", verified=True)
+        changed, _ = self._wait_foreground_change(before_hwnd, before_title, timeout_s=2.5)
+        if changed:
+            ax, ay = _foreground_anchor()
+            self._glide_overlay(ax, ay, label=f"Playing {label[:16]}")
+        else:
+            self._pulse_here(f"Playing {label[:16]}", pulse=True)
+        self._status(f"Playing {label[:28]}", "#22c55e")
+        return ExecutionResult(True, f"Playing {media_path}", verified=True, action_taken="play_media")
+
+    def _open_url(self, intent: Intent) -> ExecutionResult:
+        url = intent.target
+        label = intent.args.get("label", url)
+        browser = intent.args.get("browser")
+        browser_exe = intent.args.get("browser_exe")
+        use_exe = bool(browser_exe and os.path.isfile(browser_exe))
+        self._status(
+            f"Opening {label[:24]} in {browser}..." if (use_exe and browser) else f"Opening {label[:32]}...",
+            "#38bdf8",
+        )
+        self._pulse_here(f"Opening {label[:16]}", pulse=False)
+        before_hwnd, before_title = _foreground_info()
+
+        launched_via_exe = False
+        if use_exe:
+            try:
+                subprocess.Popen([browser_exe, url])
+                launched_via_exe = True
+            except Exception:
+                launched_via_exe = False
+
+        if not launched_via_exe and not webbrowser.open_new_tab(url):
+            self._status("Browser launch failed", "#ef4444")
+            return ExecutionResult(False, f"Failed to open URL: {url}", verified=True)
+
+        changed, _ = self._wait_foreground_change(before_hwnd, before_title, timeout_s=2.5)
+        if changed:
+            ax, ay = _foreground_anchor()
+            self._glide_overlay(ax, ay, label=f"Opened {label[:16]}")
+        else:
+            self._pulse_here(f"Opened {label[:16]}", pulse=True)
+
+        if launched_via_exe:
+            browser_name = browser or os.path.splitext(os.path.basename(browser_exe))[0]
+            self._status(f"Opened {label[:28]} in {browser_name}", "#22c55e")
+            return ExecutionResult(True, f"Opened {label} in {browser_name}", verified=True, action_taken="open_url")
+
+        self._status(f"Opened {label[:32]}", "#22c55e")
+        return ExecutionResult(True, f"Opened {url}", verified=True, action_taken="open_url")
+
+    def _press_combo(self, combo: str) -> ExecutionResult:
+        keys = parse_combo(combo)
+        if not keys:
+            return ExecutionResult(False, f"Unknown key combo: {combo}", verified=True)
+        self._status(f"Key: {combo}", "#38bdf8")
+        self._pulse_here(f"Key {combo[:18]}", pulse=True)
+        try:
+            for k in keys:
+                self.backend.post(OSEvent("key_down", key=k))
+            for k in reversed(keys):
+                self.backend.post(OSEvent("key_up", key=k))
+        except Exception as exc:
+            self._status("Input blocked (Admin window?)", "#ef4444")
+            return ExecutionResult(False, f"Key injection failed: {exc}", verified=True)
+        self._status(f"Pressed {combo}", "#22c55e")
+        return ExecutionResult(True, f"Pressed {combo}", verified=True, action_taken="hotkey")
+
+    def _click_at(self, cx: int, cy: int, button: str, count: int, *, detail: str = "") -> ExecutionResult:
+        if button not in BUTTON_DOWN or button not in BUTTON_UP:
+            return ExecutionResult(False, f"Unsupported mouse button: {button}", verified=True)
+        tag = f"{'Double ' if count > 1 else ''}{button.title()} click"
+        self._pointer(cx, cy, pulse=True, label=tag)
+        self._status(tag, "#f97316")
+        for _ in range(count):
+            for ev in (OSEvent("mouse_down", cx, cy, button=button), OSEvent("mouse_up", cx, cy, button=button)):
+                err = self._post_safe(ev)
+                if err:
+                    return ExecutionResult(False, err, verified=True)
+        msg = f"Clicked {detail} ({button} x{count}) at ({cx},{cy})" if detail else f"Clicked ({button} x{count}) at ({cx},{cy})"
+        return ExecutionResult(True, msg, verified=True, action_taken="click")
+
+    def _click_here(self, button: str, count: int) -> ExecutionResult:
+        cx, cy = _cursor_pos()
+        return self._click_at(cx, cy, button, count)
+
+    def _clipboard_paste(self, text: str) -> str | None:
+        """Atomically copy UTF-16 text to clipboard, press Ctrl+V, and restore prior clipboard."""
+        try:
+            import win32clipboard  # type: ignore
+            import win32con  # type: ignore
+        except Exception:
+            return self._post_safe(OSEvent("unicode", text=text))
+
+        prev_text: str | None = None
+        had_prev = False
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    prev_text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                    had_prev = True
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            return self._post_safe(OSEvent("unicode", text=text))
+
+        res = self._press_combo("control+v")
+        time.sleep(0.06)
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                if had_prev and prev_text is not None:
+                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, prev_text)
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+        return None if res.ok else res.message
+
+    def _type_text(self, text: str) -> ExecutionResult:
+        self._status(f"Typing: {text[:28]}", "#22c55e")
+        self._pulse_here(f"Typing {text[:16]}", pulse=False)
+        if len(text) > 24 or "\n" in text or "\r" in text:
+            err = self._clipboard_paste(text)
+        else:
+            err = self._post_safe(OSEvent("unicode", text=text))
+        if err:
+            return ExecutionResult(False, err, verified=True)
+        self._pulse_here(f"Typed {len(text)} chars", pulse=True)
+        self._status("Done typing", "#22c55e")
+        return ExecutionResult(True, f"Typed {len(text)} chars", verified=True, action_taken="type")
+
+    def _click_target(self, intent: Intent) -> ExecutionResult:
+        self._status(f"Finding: {intent.target[:28]}", "#38bdf8")
+        self._pulse_here(f"Finding {intent.target[:16]}", pulse=False)
+        button = str(intent.args.get("button", "left"))
+        count = int(intent.args.get("count", 1))
+        if button == "left" and count == 1:
+            u_res = uia_act(intent.target, action="invoke")
+            if u_res is not None:
+                ok_pat, tx, ty, detail = u_res
+                self._glide_overlay(tx, ty, label=f"Invoke {intent.target[:16]}")
+                if self.killswitch.stopped:
+                    return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+                if ok_pat:
+                    self._status(f"Invoked {intent.target[:24]}", "#22c55e")
+                    return ExecutionResult(True, f"Invoked '{detail}' via UIA at ({tx},{ty})", verified=True, action_taken="click")
+                self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
+                if self.killswitch.stopped:
+                    return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+                return self._click_at(tx, ty, button, count, detail=f"'{detail}' (uia)")
+
+        hit = find_target_xy(intent.target)
+        if hit is None:
+            return self._run_vision(intent.raw_text or f"click {intent.target}")
+        tx, ty, source = hit
+        self._status(f"Click {intent.target[:22]}", "#22c55e")
+        self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
+        if self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+        label_name = source.split(":", 1)[1] if ":" in source else intent.target
+        return self._click_at(tx, ty, button, count, detail=f"'{label_name}' ({source.split(':', 1)[0]})")
+
+    def _fill_field(self, intent: Intent) -> ExecutionResult:
+        val = str(intent.args.get("text") or "")
+        self._status(f"Filling {intent.target[:20]}...", "#38bdf8")
+        u_res = uia_act(intent.target, action="value", value=val)
+        if u_res is not None:
+            ok_pat, tx, ty, detail = u_res
+            self._glide_overlay(tx, ty, label=f"Fill {intent.target[:16]}")
+            if ok_pat:
+                self._status(f"Filled {intent.target[:22]}", "#22c55e")
+                return ExecutionResult(True, f"Set '{detail}' to {len(val)} chars via UIA", verified=True, action_taken="fill_field")
+        else:
+            hit = find_target_xy(intent.target)
+            if hit is None:
+                return ExecutionResult(False, f"Could not locate field '{intent.target}' on screen", verified=True)
+            tx, ty, detail = hit
+
+        # Focus field via click -> select existing text -> paste/type cleanly.
+        self.smooth_move_to(tx, ty, label=f"Fill {intent.target[:16]}")
+        if self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+        clk = self._click_at(tx, ty, "left", 1, detail=detail)
+        if not clk.ok:
+            return clk
+        time.sleep(0.08)
+        self._press_combo("control+a")
+        time.sleep(0.05)
+        return self._type_text(val)
+
+    def _schedule(self, intent: Intent) -> ExecutionResult:
+        t = intent.target
+        if t == "timer":
+            secs = int(intent.args.get("seconds", 60))
+            msg = str(intent.args.get("message") or "Timer finished")
+            entry = self.scheduler.set_timer(secs, msg)
+            unit_lbl = f"{secs // 60}m {secs % 60}s" if secs >= 60 else f"{secs}s"
+            self._pulse_here(f"Timer {unit_lbl}", pulse=True)
+            self._status(f"Timer: {unit_lbl}", "#22c55e")
+            return ExecutionResult(True, f"Reminder set for {unit_lbl}: {msg} (id={entry.timer_id})", verified=True, action_taken="schedule")
+        if t == "daily":
+            ok, out = self.scheduler.create_daily_task(str(intent.args.get("time", "")), str(intent.args.get("task", "")))
+            self._pulse_here("Scheduled" if ok else "Schedule failed", pulse=ok)
+            self._status("Scheduled daily task" if ok else "Schedule error", "#22c55e" if ok else "#ef4444")
+            return ExecutionResult(ok, out, verified=True, action_taken="schedule")
+        if t == "list":
+            timers = [f"[{x.timer_id}] in {x.seconds}s: {x.message}" for x in self.scheduler.list_timers()]
+            daily = self.scheduler.list_daily_tasks()
+            parts = []
+            if timers:
+                parts.append("Timers: " + "; ".join(timers))
+            if daily:
+                parts.append("Daily tasks: " + ", ".join(daily))
+            msg = " | ".join(parts) if parts else "No active reminders or scheduled tasks."
+            self._status("Listed schedules", "#38bdf8")
+            return ExecutionResult(True, msg, verified=True, action_taken="schedule")
+        if t == "clear_timers":
+            n = self.scheduler.clear_timers()
+            msg = f"Cleared {n} active reminder(s)."
+            self._status(msg, "#f59e0b")
+            return ExecutionResult(True, msg, verified=True, action_taken="schedule")
+        if t == "delete":
+            ok, out = self.scheduler.delete_daily_task(str(intent.args.get("name", "")))
+            self._status(out[:36], "#22c55e" if ok else "#ef4444")
+            return ExecutionResult(ok, out, verified=True, action_taken="schedule")
+        return ExecutionResult(False, f"Unknown schedule action: {t}", verified=True)
+
+    def _move_to(self, intent: Intent) -> ExecutionResult:
+        u32 = ctypes.windll.user32
+        w = max(1, int(u32.GetSystemMetrics(0)))
+        h = max(1, int(u32.GetSystemMetrics(1)))
+        anchors = {
+            "center": (w * 0.5, h * 0.5),
+            "left": (w * 0.2, h * 0.5),
+            "right": (w * 0.8, h * 0.5),
+            "top": (w * 0.5, h * 0.15),
+            "bottom": (w * 0.5, h * 0.85),
+        }
+        if intent.target == "xy":
+            tx = max(0, min(w - 1, int(intent.args["x"])))
+            ty = max(0, min(h - 1, int(intent.args["y"])))
+        else:
+            tx, ty = anchors.get(intent.target, (w * 0.5, h * 0.5))
+        self._status(f"Moving cursor -> {intent.target}", "#38bdf8")
+        self.smooth_move_to(tx, ty, label=f"Move -> {intent.target}")
+        cx, cy = _cursor_pos()
+        self._pointer(cx, cy, pulse=True, label=f"At {intent.target}")
+        return ExecutionResult(True, f"Moved cursor to ({cx},{cy})", verified=True, action_taken="move")
+
+    def _tap_vk(self, vk: int, repeats: int = 1) -> str | None:
+        inputs = []
+        for _ in range(max(1, repeats)):
+            inputs.extend(self.backend._vk_inputs(vk, up=False))
+            inputs.extend(self.backend._vk_inputs(vk, up=True))
+        try:
+            self.backend._dispatch(inputs)
+            return None
+        except OSError as exc:
+            self._status("Input blocked (Admin window?)", "#ef4444")
+            return f"Key blocked by Windows (Admin window?): {exc}"
+
+    def _volume(self, action: str, steps: int, level: int | None = None) -> ExecutionResult:
+        if action == "set":
+            lvl = max(0, min(100, int(50 if level is None else level)))
+            # Floor Windows volume to 0 (50 steps x 2%) then step cleanly up to lvl%.
+            err = self._tap_vk(_VK_VOLUME_DOWN, 50)
+            if err:
+                return ExecutionResult(False, err, verified=True)
+            up_steps = round(lvl / 2)
+            if up_steps > 0:
+                err = self._tap_vk(_VK_VOLUME_UP, up_steps)
+                if err:
+                    return ExecutionResult(False, err, verified=True)
+            self._pulse_here(f"Volume {lvl}%", pulse=True)
+            self._status(f"Volume: {lvl}%", "#22c55e")
+            return ExecutionResult(True, f"Volume set to {lvl}%", verified=True, action_taken="volume")
+
+        vk = _VK_VOLUME_MUTE if action == "mute" else (_VK_VOLUME_UP if action == "up" else _VK_VOLUME_DOWN)
+        err = self._tap_vk(vk, 1 if action == "mute" else steps)
+        if err:
+            return ExecutionResult(False, err, verified=True)
+        self._pulse_here(f"Volume {action}", pulse=True)
+        self._status(f"Volume {action}", "#22c55e")
+        return ExecutionResult(True, f"Volume {action}", verified=True, action_taken="volume")
+
+    def _media_key(self, action: str) -> ExecutionResult:
+        vk_map = {
+            "play_pause": _VK_MEDIA_PLAY_PAUSE,
+            "next": _VK_MEDIA_NEXT,
+            "prev": _VK_MEDIA_PREV,
+            "stop": _VK_MEDIA_STOP,
+        }
+        vk = vk_map.get(action)
+        if vk is None:
+            return ExecutionResult(False, f"Unknown media key: {action}", verified=True)
+        err = self._tap_vk(vk, 1)
+        if err:
+            return ExecutionResult(False, err, verified=True)
+        self._pulse_here(f"Media {action}", pulse=True)
+        self._status(f"Media: {action}", "#22c55e")
+        return ExecutionResult(True, f"Media key {action}", verified=True, action_taken="media_key")
+
+    def _brightness(self, direction: str, level: int | None = None) -> ExecutionResult:
+        self._pulse_here("Setting brightness...", pulse=False)
+        if direction == "set":
+            tgt = max(0, min(100, int(50 if level is None else level)))
+            set_expr = f"$target = [byte]{tgt}; "
+        else:
+            delta = 15 if direction == "up" else -15
+            set_expr = (
+                "$b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1; "
+                f"$target = [byte][Math]::Max(5, [Math]::Min(100, [int]$b.CurrentBrightness + ({delta}))); "
+            )
+        ps_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            + set_expr
+            + "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1; "
+            "$m | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Timeout = [uint32]1; Brightness = $target } | Out-Null; "
+            "Write-Output ([int]$target)"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-InputFormat", "None", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0:
+            self._status("Brightness unsupported", "#f59e0b")
+            return ExecutionResult(False, "Brightness control unsupported on active display", verified=True)
+        out_level = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else str(level or direction)
+        self._pulse_here(f"Brightness {out_level}%", pulse=True)
+        self._status(f"Brightness: {out_level}%", "#22c55e")
+        return ExecutionResult(True, f"Brightness set to {out_level}%", verified=True, action_taken="brightness")
+
+    def _add_contact(self, intent: Intent) -> ExecutionResult:
+        val = str(intent.args.get("value") or "").strip()
+        if not val:
+            return ExecutionResult(False, "Missing contact phone number or email", verified=True)
+        store = ContactStore()
+        saved_key = store.save_contact(intent.target, val)
+        self._status(f"Saved contact: {saved_key}", "#22c55e")
+        return ExecutionResult(True, f"Saved contact '{saved_key}' -> {val} ({store.path})", verified=True, action_taken="add_contact")
+
+    def _send_message(self, intent: Intent) -> ExecutionResult:
+        channel = str(intent.args.get("channel") or "whatsapp")
+        text = str(intent.args.get("text") or "").strip()
+        store = ContactStore()
+        match = store.resolve(intent.target)
+
+        if channel == "email":
+            addr = match[1] if (match and "@" in match[1]) else (intent.target if "@" in intent.target else "")
+            if not addr:
+                self._status(f"Add email for {intent.target}", "#f59e0b")
+                return ExecutionResult(
+                    False,
+                    f"No email saved for '{intent.target}'. Run: add contact {intent.target} user@example.com",
+                    verified=True,
+                )
+            uri = f"mailto:{addr}?body={quote(text)}"
+            os.startfile(uri)  # noqa: S606
+            self._status(f"Email draft ready: {addr}", "#22c55e")
+            self._pulse_here(f"Email -> {intent.target[:16]}", pulse=True)
+            return ExecutionResult(True, f"Opened email draft for {addr} (review and send manually)", verified=True, action_taken="send_message")
+
+        if match:
+            contact_name, raw_num = match
+            digits = re.sub(r"\D", "", raw_num)
+            if len(digits) == 10:
+                digits = "91" + digits
+            if len(digits) >= 10:
+                uri = f"whatsapp://send?phone={digits}&text={quote(text)}"
+                before_hwnd, before_title = _foreground_info()
+                os.startfile(uri)  # noqa: S606
+                self._wait_foreground_change(before_hwnd, before_title, timeout_s=2.5)
+                ax, ay = _foreground_anchor()
+                self._glide_overlay(ax, ay, label=f"WhatsApp -> {contact_name.title()[:14]}")
+                self._status(f"WhatsApp draft -> {contact_name.title()}", "#22c55e")
+                return ExecutionResult(
+                    True,
+                    f"Opened WhatsApp chat for '{contact_name}' with message drafted — review and press Enter to send.",
+                    verified=True,
+                    action_taken="send_message",
+                )
+
+        # Contact missing from local book: open/focus WhatsApp Desktop, search by name, and draft text safely.
+        before_hwnd, before_title = _foreground_info()
+        os.startfile("whatsapp:")  # noqa: S606
+        if "whatsapp" not in before_title.lower():
+            changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=4.0)
+        else:
+            changed, new_title = True, before_title
+
+        fg_hwnd, fg_title = _foreground_info()
+        if "whatsapp" in (fg_title or new_title).lower():
+            ax, ay = _foreground_anchor()
+            self._glide_overlay(ax, ay, label=f"Search WhatsApp: {intent.target[:14]}")
+            # Focus WhatsApp search box -> filter contact name -> select first chat -> type message (wait on Enter).
+            for combo_or_step in ("control+f", "control+a"):
+                if self._press_combo(combo_or_step).ok:
+                    time.sleep(0.18)
+            err = self._post_safe(OSEvent("unicode", text=intent.target))
+            if err:
+                return ExecutionResult(False, err, verified=True)
+            time.sleep(0.85)
+            self._press_combo("return")
+            time.sleep(0.35)
+            if text:
+                err = self._post_safe(OSEvent("unicode", text=text))
+                if err:
+                    return ExecutionResult(False, err, verified=True)
+            self._glide_overlay(ax, ay, label=f"Drafted -> {intent.target[:14]}")
+            self._status(f"WhatsApp chat ready: {intent.target[:18]}", "#22c55e")
+            return ExecutionResult(
+                True,
+                f"Opened WhatsApp chat for '{intent.target}' and typed draft — review and press Enter (or say 'press enter') to send.",
+                verified=True,
+                action_taken="send_message",
+            )
+
+        self._pulse_here(f"WhatsApp ({intent.target[:14]})", pulse=True)
+        self._status(f"Add number for {intent.target}", "#f59e0b")
+        return ExecutionResult(
+            True,
+            f"Opened WhatsApp Desktop. Save number once via 'add contact {intent.target} 91XXXXXXXXXX' for direct chat draft.",
+            verified=False,
+            action_taken="send_message",
+        )
+
+    def _control(self, action: str) -> ExecutionResult:
+        if action == "exit_voice":
+            self._status("Voice paused", "#f59e0b")
+            return ExecutionResult(True, "Exiting voice loop", verified=True, action_taken="exit_voice")
+        if action == "tts_off":
+            self._status("Voice replies muted", "#f59e0b")
+            return ExecutionResult(True, "Voice replies muted", verified=True, action_taken="tts_off")
+        if action == "tts_on":
+            self._status("Voice replies enabled", "#22c55e")
+            return ExecutionResult(True, "Voice replies enabled", verified=True, action_taken="tts_on")
+        if action == "lock":
+            ctypes.windll.user32.LockWorkStation()
+            return ExecutionResult(True, "Locked workstation", verified=True, action_taken="lock")
+        if action == "shutdown":
+            subprocess.Popen(["shutdown", "/s", "/t", "5"])
+            return ExecutionResult(True, "Shutting down in 5s", verified=True, action_taken="shutdown")
+        if action == "restart":
+            subprocess.Popen(["shutdown", "/r", "/t", "5"])
+            return ExecutionResult(True, "Restarting in 5s", verified=True, action_taken="restart")
+        return ExecutionResult(False, f"Unknown control command: {action}", verified=True)
+
+    def _run_vision(self, task: str) -> ExecutionResult:
+        self._status("Vision (qwen3.5:2b) thinking...", "#a855f7")
+        cx, cy = _cursor_pos()
+        self._pointer(cx, cy, pulse=True, label="Vision thinking...")
+        cmd = [
+            self.freefall_exe,
+            "run",
+            "--live",
+            "--yes-live",
+            "--no-confirm",
+            "--max-turns",
+            "4",
+            "--text",
+            task,
+        ]
+        try:
+            proc = subprocess.Popen(cmd)
+            while proc.poll() is None:
+                if self.killswitch.stopped:
+                    proc.terminate()
+                    self._status("Vision stopped (Esc x2)", "#ef4444")
+                    return ExecutionResult(False, "Vision task stopped by Esc x2", verified=True)
+                nx, ny = _cursor_pos()
+                if (nx, ny) != (cx, cy):
+                    cx, cy = nx, ny
+                    self._pointer(cx, cy, pulse=False, label="Vision acting...")
+                time.sleep(0.1)
+        except Exception as exc:
+            self._status("Vision failed", "#ef4444")
+            return ExecutionResult(False, f"Aero vision error: {exc}", verified=False)
+
+        ok = proc.returncode == 0
+        self._status("Vision done" if ok else f"Vision exited ({proc.returncode})", "#22c55e" if ok else "#ef4444")
+        return ExecutionResult(ok, f"Aero vision finished (code={proc.returncode})", verified=ok, action_taken="vision")
+
+    def _system_info(self, metric: str) -> ExecutionResult:
+        import datetime
+
+        now = datetime.datetime.now()
+        if metric == "time":
+            msg = f"The time is {now.strftime('%I:%M %p').lstrip('0')}"
+        elif metric == "date":
+            msg = f"Today is {now.strftime('%A, %d %B %Y')}"
+        elif metric == "battery":
+            class _SPS(ctypes.Structure):
+                _fields_ = [
+                    ("ACLineStatus", ctypes.c_ubyte),
+                    ("BatteryFlag", ctypes.c_ubyte),
+                    ("BatteryLifePercent", ctypes.c_ubyte),
+                    ("SystemStatusFlag", ctypes.c_ubyte),
+                    ("BatteryLifeTime", wintypes.DWORD),
+                    ("BatteryFullLifeTime", wintypes.DWORD),
+                ]
+
+            sps = _SPS()
+            if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)) or sps.BatteryLifePercent > 100:
+                msg = "Battery status unavailable"
+            else:
+                state = "charging" if sps.ACLineStatus == 1 else "on battery"
+                msg = f"Battery is {sps.BatteryLifePercent} percent, {state}"
+        else:
+            return ExecutionResult(False, f"Unknown info query: {metric}", verified=True)
+        self._pulse_here(msg[:24], pulse=False)
+        self._status(msg[:38], "#22c55e")
+        return ExecutionResult(True, msg, verified=True, action_taken="system_info")

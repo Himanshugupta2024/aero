@@ -1,0 +1,939 @@
+"""Offline unit tests for AppIndex, IntentRouter, and voice runner guards."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import math
+import os
+import struct
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from freefall.safety.killswitch import KillSwitch
+
+from local_agent.app_index import AppIndex, ContactStore
+from local_agent.executor import WindowsExecutor
+from local_agent.models import ExecutionResult, Intent
+from local_agent.overlay import OverlayUI
+from local_agent.router import IntentRouter, is_noise_hallucination, is_unclear_transcript
+from local_agent.runner import _run_voice, make_voice_vad, vad_threshold_db
+from local_agent.screen_find import ScreenBox, match_ocr_words, score_label_match
+from local_agent.speaker import Speaker, format_speech_text
+
+
+def _tone_pcm16(duration_s: float, dbfs: float, rate: int = 16000, freq_hz: float = 440.0) -> bytes:
+    """Synthesize a mono PCM16 sine wave at an exact RMS dBFS level."""
+    n = int(rate * duration_s)
+    amp = min(32767.0, (10.0 ** (dbfs / 20.0)) * 32768.0 * math.sqrt(2.0))
+    samples = [int(amp * math.sin(2.0 * math.pi * freq_hz * i / rate)) for i in range(n)]
+    return struct.pack(f"<{n}h", *samples)
+
+
+def _silence_pcm16(duration_s: float, rate: int = 16000) -> bytes:
+    return b"\x00\x00" * int(rate * duration_s)
+
+
+def _chunk_pcm(pcm: bytes, rate: int = 16000, chunk_ms: int = 30) -> list[bytes]:
+    step = rate * chunk_ms // 1000 * 2
+    return [pcm[i : i + step] for i in range(0, len(pcm), step) if pcm[i : i + step]]
+
+
+class _FakeOverlay:
+    def __init__(self) -> None:
+        self.statuses: list[tuple[str, str]] = []
+        self.pointers: list[tuple[int, int, bool, str]] = []
+
+    def start(self):
+        return self
+
+    def stop(self) -> None:
+        pass
+
+    def show_status(self, text: str, color: str = "#38bdf8") -> None:
+        self.statuses.append((text, color))
+
+    def show_pointer(self, x: float, y: float, pulse: bool = False, label: str = "") -> None:
+        self.pointers.append((int(x), int(y), bool(pulse), str(label)))
+
+
+class _SequenceSTT:
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        idx = min(self.calls, len(self.responses) - 1)
+        self.calls += 1
+        return self.responses[idx]
+
+
+class TestLocalAgentRouter(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.index = AppIndex()
+        cls.router = IntentRouter(cls.index)
+
+    def test_unsafe_shortcuts_excluded(self) -> None:
+        for key in self.index.entries:
+            self.assertNotIn("uninstall", key)
+            self.assertNotIn("documentation", key)
+
+    def test_whisper_notepad_and_chrome_typos(self) -> None:
+        for phrase in (
+            "Open Node Pad",
+            "open nodepad",
+            "Open Notepad",
+            "open notebad",
+            "open up windows notepad",
+            "open text editor",
+            "notepad",
+        ):
+            intents = self.router.route(phrase)
+            self.assertEqual(len(intents), 1, phrase)
+            self.assertEqual(intents[0].kind, "open_app", phrase)
+            self.assertEqual(intents[0].target, "notepad", phrase)
+
+        for phrase in ("Open Chrome Browser", "open crome", "open cro", "open krome", "open the chrome", "launch Google Chrome", "open chrome.exe"):
+            intents = self.router.route(phrase)
+            self.assertEqual(len(intents), 1, phrase)
+            self.assertEqual(intents[0].kind, "open_app", phrase)
+            self.assertIn("chrome", intents[0].target.lower(), phrase)
+
+        blc = self.router.route("open blc")
+        self.assertEqual(blc[0].kind, "open_app")
+        self.assertIn("vlc", blc[0].target.lower())
+
+        np_exe = self.router.route("open notepad.exe")
+        self.assertEqual(np_exe[0].kind, "open_app")
+        self.assertEqual(np_exe[0].target, "notepad")
+
+    def test_close_app_and_key_edge_cases(self) -> None:
+        cc = self.router.route("Close Chrome.")
+        self.assertEqual(len(cc), 1)
+        self.assertEqual(cc[0].kind, "close_app")
+        self.assertEqual(cc[0].target, "Google Chrome")
+        self.assertIn("chrome.exe", cc[0].args["process_names"])
+
+        cn = self.router.route("notepad band karo")
+        self.assertEqual(len(cn), 1)
+        self.assertEqual(cn[0].kind, "close_app")
+        self.assertEqual(cn[0].target, "notepad")
+
+        # Never fall back to opening an unknown app when closing/deleting!
+        for negative in ("close nonexistent app", "kill unknown", "stop foobar"):
+            self.assertEqual(self.router.route(negative), [], negative)
+
+        esc = self.router.route("press escape")
+        self.assertEqual(esc[0].kind, "hotkey")
+        self.assertEqual(esc[0].target, "escape")
+
+        lc = self.router.route("left click here")
+        self.assertEqual(lc[0].kind, "click")
+        self.assertEqual(lc[0].args["button"], "left")
+        self.assertEqual(lc[0].args["count"], 1)
+
+        self.assertEqual(self.router.route("vision task:"), [])
+        self.assertLessEqual(make_voice_vad().max_utterance_s, 10.0)
+
+    def test_folders_local_movies_media_messaging_and_llm_fallback(self) -> None:
+        # 1) Folder resolution & movie playback
+        dl = self.router.route("open downloads")
+        self.assertEqual(dl[0].kind, "open_folder")
+        self.assertTrue(dl[0].target.lower().endswith("downloads"))
+
+        if os.path.isdir(r"E:\Downloads\Video"):
+            blc_movie = self.router.route("Open, BLC and play my movie")
+            self.assertEqual(len(blc_movie), 1)
+            self.assertEqual(blc_movie[0].kind, "play_media")
+            self.assertTrue(os.path.isfile(blc_movie[0].target))
+
+            folder_play = self.router.route(
+                r"open this folder E:\Downloads\Video and play this movie Nayyi.Navelli.2026.1080p.Hindi.WEB-DL.5.1.ESub.x264-HDHub4u.Ag"
+            )
+            self.assertEqual([i.kind for i in folder_play], ["open_folder", "wait_ms", "play_media"])
+            self.assertIn("Nayyi.Navelli", folder_play[2].target)
+
+        # 2) Messaging, contacts, media keys, focus, brightness, lock
+        msg = self.router.route("message rahul I am coming in 10 minutes")
+        self.assertEqual(msg[0].kind, "send_message")
+        self.assertEqual(msg[0].target, "rahul")
+        self.assertEqual(msg[0].args["channel"], "whatsapp")
+        self.assertEqual(msg[0].args["text"], "I am coming in 10 minutes")
+
+        msg2 = self.router.route("send message to mom that reached safely")
+        self.assertEqual(msg2[0].kind, "send_message")
+        self.assertEqual(msg2[0].target, "mom")
+
+        mail = self.router.route("email john@example.com hello")
+        self.assertEqual(mail[0].kind, "send_message")
+        self.assertEqual(mail[0].args["channel"], "email")
+
+        addc = self.router.route("add contact rahul 919876543210")
+        self.assertEqual(addc[0].kind, "add_contact")
+        self.assertEqual(addc[0].args["value"], "919876543210")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContactStore(Path(tmp) / "contacts.json")
+            store.save_contact("Rahul Sharma", "9876543210")
+            self.assertEqual(store.resolve("rahul sharma"), ("rahul sharma", "9876543210"))
+            self.assertEqual(store.resolve("rahul shrma"), ("rahul sharma", "9876543210"))
+
+        self.assertEqual(self.router.route("pause video")[0].kind, "media_key")
+        self.assertEqual(self.router.route("next song")[0].target, "next")
+        self.assertEqual(self.router.route("brightness up")[0].kind, "brightness")
+        self.assertEqual(self.router.route("switch to chrome")[0].kind, "focus_app")
+        self.assertEqual(self.router.route("lock screen")[0].target, "lock")
+
+        # 3) Fast text-only LLM fallback accepts safe tool picks and rejects unapproved ones
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "brightness", "arg": "up", "extra": ""},
+        ):
+            picked = self.router.route_with_llm("please make my screen a bit brighter")
+            self.assertEqual(picked[0].kind, "brightness")
+            self.assertEqual(picked[0].target, "up")
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "run_shell", "arg": "del /f *", "extra": ""},
+        ):
+            self.assertEqual(self.router.route_with_llm("do something weird"), [])
+
+    def test_natural_explorer_calculator_settings_variations(self) -> None:
+        for phrase in ("open file manager", "open my files", "open windows explorer"):
+            intents = self.router.route(phrase)
+            self.assertEqual(intents[0].kind, "open_app", phrase)
+            self.assertEqual(intents[0].target, "file explorer", phrase)
+
+        for phrase in ("open calci", "open calculater", "open windows calculator"):
+            intents = self.router.route(phrase)
+            self.assertEqual(intents[0].kind, "open_app", phrase)
+            self.assertEqual(intents[0].target, "calculator", phrase)
+
+        for phrase in ("open setting", "open system settings", "open pc settings"):
+            intents = self.router.route(phrase)
+            self.assertEqual(intents[0].kind, "open_app", phrase)
+            self.assertEqual(intents[0].target, "ms-settings:", phrase)
+
+    def test_hinglish_commands(self) -> None:
+        np = self.router.route("notepad kholo")
+        self.assertEqual(len(np), 1)
+        self.assertEqual(np[0].kind, "open_app")
+        self.assertEqual(np[0].target, "notepad")
+
+        ch = self.router.route("chrome chalao")
+        self.assertEqual(len(ch), 1)
+        self.assertEqual(ch[0].kind, "open_app")
+        self.assertIn("chrome", ch[0].target.lower())
+
+        yt = self.router.route("youtube chala do")
+        self.assertEqual(yt[0].kind, "open_url")
+        self.assertEqual(yt[0].target, "https://www.youtube.com")
+
+        tp = self.router.route("likho namaste duniya")
+        self.assertEqual(tp[0].kind, "type_text")
+        self.assertEqual(tp[0].target, "namaste duniya")
+
+    def test_compound_open_and_type(self) -> None:
+        intents = self.router.route("Open Notepad and type hello world")
+        self.assertEqual([i.kind for i in intents], ["open_app", "wait_ms", "type_text"])
+        self.assertEqual(intents[0].target, "notepad")
+        self.assertEqual(intents[2].target, "hello world")
+
+        hi = self.router.route("notepad kholo aur likho namaste")
+        self.assertEqual([i.kind for i in hi], ["open_app", "wait_ms", "type_text"])
+        self.assertEqual(hi[0].target, "notepad")
+        self.assertEqual(hi[2].target, "namaste")
+
+        comma = self.router.route("open notepad, then type hello")
+        self.assertEqual([i.kind for i in comma], ["open_app", "wait_ms", "type_text"])
+        self.assertEqual(comma[2].target, "hello")
+
+        web = self.router.route("open chrome and search python tutorials")
+        self.assertEqual([i.kind for i in web], ["open_url"])
+        self.assertIn("google.com/search?q=python+tutorials", web[0].target)
+        self.assertIn("chrome", web[0].args["browser"].lower())
+        if web[0].args["browser_exe"] is not None:
+            self.assertTrue(os.path.isfile(web[0].args["browser_exe"]))
+
+        non_url_step2 = self.router.route("open bravebrowser and press ctrl+t")
+        self.assertEqual([i.kind for i in non_url_step2], ["open_app", "wait_ms", "hotkey"])
+        self.assertEqual(non_url_step2[0].target, "Brave")
+
+        non_browser_step1 = self.router.route("open notepad and open youtube")
+        self.assertEqual([i.kind for i in non_browser_step1], ["open_app", "wait_ms", "open_url"])
+        self.assertEqual(non_browser_step1[0].target, "notepad")
+        self.assertEqual(non_browser_step1[2].target, "https://www.youtube.com")
+
+    def test_browser_aliases_and_resolve_browser_exe(self) -> None:
+        self.assertEqual(self.index.resolve_app("bravebrowser").name, "Brave")
+        self.assertEqual(self.index.resolve_app("brave-browser").name, "Brave")
+        self.assertEqual(self.index.resolve_app("edgebrowser").name, "Microsoft Edge")
+        self.assertEqual(self.index.resolve_url("youtube music"), "https://music.youtube.com")
+        self.assertEqual(self.index.resolve_url("yt music"), "https://music.youtube.com")
+        self.assertEqual(self.index.resolve_url("youtubemusic"), "https://music.youtube.com")
+
+        self.assertIsNone(self.index.resolve_browser_exe("notepad"))
+        self.assertIsNone(self.index.resolve_browser_exe(r"C:\Windows\System32\notepad.exe"))
+
+        for browser_query, expected_exe in (
+            ("chrome", "chrome.exe"),
+            ("bravebrowser", "brave.exe"),
+            ("edgebrowser", "msedge.exe"),
+            ("firefox", "firefox.exe"),
+        ):
+            resolved = self.index.resolve_browser_exe(browser_query)
+            if resolved is not None:
+                self.assertTrue(os.path.isfile(resolved), browser_query)
+                self.assertTrue(resolved.lower().endswith(expected_exe), resolved)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_local = root / "LocalAppData"
+            fake_brave = fake_local / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"
+            fake_brave.parent.mkdir(parents=True, exist_ok=True)
+            fake_brave.write_bytes(b"")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ProgramData": str(root / "EmptyProgramData"),
+                    "APPDATA": str(root / "EmptyAppData"),
+                    "ProgramFiles": str(root / "EmptyPF"),
+                    "ProgramFiles(x86)": str(root / "EmptyPF86"),
+                    "LOCALAPPDATA": str(fake_local),
+                },
+                clear=False,
+            ), mock.patch("local_agent.app_index.shutil.which", return_value=None):
+                fallback_index = AppIndex()
+                brave_entry = fallback_index.resolve_app("bravebrowser")
+                self.assertIsNotNone(brave_entry)
+                self.assertEqual(brave_entry.launch_target, str(fake_brave))
+                self.assertEqual(fallback_index.resolve_browser_exe("brave"), str(fake_brave))
+
+    def test_play_youtube_music_and_browser_compound(self) -> None:
+        brave_ytm = self.router.route("open bravebrowser and play youtube music")
+        self.assertEqual(len(brave_ytm), 1)
+        self.assertEqual(brave_ytm[0].kind, "open_url")
+        self.assertEqual(brave_ytm[0].target, "https://music.youtube.com")
+        self.assertEqual(brave_ytm[0].args["browser"], "Brave")
+        expected_brave_exe = self.index.resolve_browser_exe("brave")
+        self.assertEqual(brave_ytm[0].args["browser_exe"], expected_brave_exe)
+        if expected_brave_exe is not None:
+            self.assertTrue(os.path.isfile(expected_brave_exe))
+            self.assertTrue(expected_brave_exe.lower().endswith("brave.exe"))
+
+        for phrase in ("play youtube music", "open youtube music", "youtube music", "play yt music"):
+            intents = self.router.route(phrase)
+            self.assertEqual(len(intents), 1, phrase)
+            self.assertEqual(intents[0].kind, "open_url", phrase)
+            self.assertEqual(intents[0].target, "https://music.youtube.com", phrase)
+
+        lofi = self.router.route("play lofi beats")
+        self.assertEqual(len(lofi), 1)
+        self.assertEqual(lofi[0].kind, "open_url")
+        self.assertEqual(lofi[0].target, "https://www.youtube.com/results?search_query=lofi+beats")
+
+        chrome_lofi = self.router.route("open chrome and play lofi beats")
+        self.assertEqual(len(chrome_lofi), 1)
+        self.assertEqual(chrome_lofi[0].kind, "open_url")
+        self.assertEqual(chrome_lofi[0].target, "https://www.youtube.com/results?search_query=lofi+beats")
+        self.assertIn("chrome", chrome_lofi[0].args["browser"].lower())
+
+    def test_vision_safety_gate(self) -> None:
+        for non_visual in (
+            "hi",
+            "how are you",
+            "open unknown xyz",
+            "random unknown phrase",
+            "open unknownxyz and play youtube music",
+            "vision",
+        ):
+            self.assertEqual(self.router.route(non_visual), [], non_visual)
+
+        vis_prefix = self.router.route("vision click login button")
+        self.assertEqual(len(vis_prefix), 1)
+        self.assertEqual(vis_prefix[0].kind, "vision_task")
+        self.assertEqual(vis_prefix[0].target, "click login button")
+
+        for click_cmd, exp_target, exp_btn, exp_cnt in (
+            ("click on submit button", "submit button", "left", 1),
+            ("double click the folder icon", "the folder icon", "left", 2),
+            ("right click on desktop", "desktop", "right", 1),
+        ):
+            c_intents = self.router.route(click_cmd)
+            self.assertEqual(len(c_intents), 1, click_cmd)
+            self.assertEqual(c_intents[0].kind, "click_target", click_cmd)
+            self.assertEqual(c_intents[0].target, exp_target, click_cmd)
+            self.assertEqual(c_intents[0].args["button"], exp_btn, click_cmd)
+            self.assertEqual(c_intents[0].args["count"], exp_cnt, click_cmd)
+
+        for visual_cmd in (
+            "drag file to folder",
+            "hover over profile icon",
+            "look at error popup",
+            "read screen",
+            "what is on screen",
+            "find submit button on screen",
+            "screen check dialog",
+        ):
+            intents = self.router.route(visual_cmd)
+            self.assertEqual(len(intents), 1, visual_cmd)
+            self.assertEqual(intents[0].kind, "vision_task", visual_cmd)
+
+    def test_web_search_and_urls(self) -> None:
+        yt = self.router.route("youtube lo-fi beats")
+        self.assertEqual(yt[0].kind, "open_url")
+        self.assertIn("youtube.com/results?search_query=lo-fi+beats", yt[0].target)
+
+        yt2 = self.router.route("play lo-fi beats on youtube")
+        self.assertEqual(yt2[0].kind, "open_url")
+        self.assertIn("youtube.com/results?search_query=lo-fi+beats", yt2[0].target)
+
+        web = self.router.route("open youtube please")
+        self.assertEqual(web[0].kind, "open_url")
+        self.assertEqual(web[0].target, "https://www.youtube.com")
+
+    def test_controls_and_safety_confirm(self) -> None:
+        shut = self.router.route("shutdown pc")
+        self.assertEqual(shut[0].kind, "control")
+        self.assertTrue(shut[0].confirm)
+
+        close_win = self.router.route("close window")
+        self.assertEqual(close_win[0].kind, "hotkey")
+        self.assertTrue(close_win[0].confirm)
+
+        vol = self.router.route("volume up")
+        self.assertEqual(vol[0].kind, "volume")
+        self.assertEqual(vol[0].target, "up")
+
+        vol2 = self.router.route("turn up the volume")
+        self.assertEqual(vol2[0].kind, "volume")
+        self.assertEqual(vol2[0].target, "up")
+
+        reopen = self.router.route("reopen closed tab")
+        self.assertEqual(reopen[0].kind, "hotkey")
+        self.assertEqual(reopen[0].target, "control+shift+t")
+
+    def test_move_scroll_and_vision_fallback(self) -> None:
+        mv = self.router.route("move mouse to center")
+        self.assertEqual(mv[0].kind, "move")
+        self.assertEqual(mv[0].target, "center")
+
+        sc = self.router.route("scroll down 5")
+        self.assertEqual(sc[0].kind, "scroll")
+        self.assertEqual(sc[0].args["dy"], -5)
+
+        sc_word = self.router.route("scroll down five")
+        self.assertEqual(sc_word[0].kind, "scroll")
+        self.assertEqual(sc_word[0].args["dy"], -5)
+
+        ct = self.router.route("click on the sign in button in the top right")
+        self.assertEqual(ct[0].kind, "click_target")
+        self.assertEqual(ct[0].target, "the sign in button in the top right")
+
+    def test_hallucination_and_non_latin_unclear_guard(self) -> None:
+        self.assertTrue(is_noise_hallucination("Thank you."))
+        self.assertTrue(is_noise_hallucination("Thank you very much."))
+        self.assertTrue(is_noise_hallucination("Thank you so much."))
+        self.assertTrue(is_noise_hallucination("[BLANK_AUDIO]"))
+        self.assertTrue(is_noise_hallucination(""))
+        self.assertFalse(is_noise_hallucination("open notepad"))
+
+        for bad in ("오픈 크로.", "打开浏览器", "오픈 크로 1a", "...", "1234", "krrr", "zzzz", "uh huh"):
+            self.assertTrue(is_unclear_transcript(bad), bad)
+            self.assertEqual(self.router.route(bad), [], bad)
+
+        # Stray single unrecognized fragments should not trigger vision_task either.
+        for fragment in ("Buh.", "Yeah.", "Actually."):
+            self.assertEqual(self.router.route(fragment), [], fragment)
+
+        # English, Hinglish & Hindi (Devanagari) commands must never be rejected by unclear guard.
+        for good in ("open notepad", "notepad kholo", "chrome chalao", "likho hello", "open wt", "नोटपैड खोलो", "आवाज़ 60 कर दो"):
+            self.assertFalse(is_unclear_transcript(good), good)
+
+    def test_voice_vad_sensitivity_unclear_guard_and_queue_drain(self) -> None:
+        vad = make_voice_vad()
+        self.assertLess(vad.min_db, -45.0)
+        self.assertLess(vad_threshold_db(vad), -45.0)
+
+        # Quiet speech at -50 dBFS (which previously failed min_db=-45.0) triggers VAD cleanly.
+        quiet_utterance = _silence_pcm16(0.15) + _tone_pcm16(0.55, dbfs=-50.0) + _silence_pcm16(0.60)
+        seen_events: list[str] = []
+        for chunk in _chunk_pcm(quiet_utterance):
+            for ev in vad.feed(chunk, emit_speech=False):
+                seen_events.append(ev.kind)
+        self.assertEqual(seen_events, ["start", "end"])
+
+        async def _scenario() -> tuple[str, list[list[str]], list[tuple[str, str]]]:
+            loop = asyncio.get_running_loop()
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            executed: list[list[str]] = []
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            class _FakeExecutor:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents):
+                    executed.append([i.kind for i in intents])
+                    if intents[0].kind == "open_app":
+                        # Simulate loud room/click noise queued from mic callback WHILE command runs.
+                        noisy_pcm = _tone_pcm16(0.45, dbfs=-32.0) + _silence_pcm16(0.55)
+                        for c in _chunk_pcm(noisy_pcm):
+                            loop.call_soon_threadsafe(q.put_nowait, (c, 16000))
+                        time.sleep(0.06)
+                    return [
+                        ExecutionResult(
+                            True,
+                            "ok",
+                            action_taken="exit_voice" if intents[0].target == "exit_voice" else "open_app",
+                        )
+                    ]
+
+            async def _mock_stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        break
+                    yield item
+
+            stt = _SequenceSTT(["오픈 크로.", "open notepad", "exit voice"])
+
+            async def _feed_utterances() -> None:
+                # 1) Unclear Korean transcript -> must NOT call executor / vision_task
+                for c in _chunk_pcm(_silence_pcm16(0.1) + _tone_pcm16(0.45, dbfs=-49.0) + _silence_pcm16(0.55)):
+                    await q.put((c, 16000))
+                while not any("Unclear" in s[0] for s in overlay.statuses):
+                    await asyncio.sleep(0.01)
+
+                # 2) Valid quiet English command -> executor injects stale audio during execution
+                for c in _chunk_pcm(_tone_pcm16(0.45, dbfs=-49.0) + _silence_pcm16(0.55)):
+                    await q.put((c, 16000))
+                while len(executed) < 1:
+                    await asyncio.sleep(0.01)
+                # Wait until _handle_utterance completes execution, drains stale queue, and re-arms Listening...
+                while overlay.statuses[-1][0] != "Listening...":
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+
+                # 3) Clean exit after VAD reset + stale queue drain
+                for c in _chunk_pcm(_tone_pcm16(0.45, dbfs=-48.0) + _silence_pcm16(0.55)):
+                    await q.put((c, 16000))
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feed_utterances())
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = await _run_voice(
+                    use_overlay=False,
+                    audio_source=_mock_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_FakeExecutor(),
+                    use_llm=False,
+                )
+            await feeder
+            self.assertEqual(rc, 0)
+            self.assertEqual(stt.calls, 3)
+            return buf.getvalue(), executed, overlay.statuses
+
+        out, executed, statuses = asyncio.run(_scenario())
+        self.assertIn("VAD threshold:", out)
+        self.assertIn("STT lang:", out)
+        self.assertIn("[Mic] Hearing...", out)
+        self.assertIn("[Unclear] Heard '오픈 크로.' — please repeat in English/Hinglish", out)
+        # Only "open notepad" and "exit voice" executed; stale noise during execution never triggered a 3rd STT call!
+        self.assertEqual(executed, [["open_app"], ["control"]])
+        self.assertTrue(any("Unclear" in s[0] for s in statuses))
+
+    def test_exact_brightness_volume_and_llm_numeric_args(self) -> None:
+        for cmd, lvl in (
+            ("Set brightness level at 50%.", 50),
+            ("Adjust the brightness at 40%.", 40),
+            ("brightness 85", 85),
+            ("full brightness", 100),
+            ("min brightness", 10),
+            ("half brightness", 50),
+        ):
+            intents = self.router.route(cmd)
+            self.assertEqual(len(intents), 1, cmd)
+            self.assertEqual(intents[0].kind, "brightness", cmd)
+            self.assertEqual(intents[0].target, "set", cmd)
+            self.assertEqual(intents[0].args["level"], lvl, cmd)
+
+        for cmd, lvl in (("set volume to 60%", 60), ("adjust sound at 25 percent", 25), ("volume 0", 0)):
+            intents = self.router.route(cmd)
+            self.assertEqual(len(intents), 1, cmd)
+            self.assertEqual(intents[0].kind, "volume", cmd)
+            self.assertEqual(intents[0].target, "set", cmd)
+            self.assertEqual(intents[0].args["level"], lvl, cmd)
+
+        self.assertEqual(self.router.route("mute voice")[0].target, "tts_off")
+        self.assertEqual(self.router.route("speak replies")[0].target, "tts_on")
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "brightness", "arg": "45%", "extra": ""},
+        ):
+            res = self.router.route_with_llm("make display forty five percent please")
+            self.assertEqual(res[0].kind, "brightness")
+            self.assertEqual(res[0].args["level"], 45)
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "click_target", "arg": "Save", "extra": ""},
+        ):
+            res2 = self.router.route_with_llm("please hit the save option")
+            self.assertEqual(res2[0].kind, "click_target")
+            self.assertEqual(res2[0].target, "Save")
+
+    def test_screen_find_matching_and_ocr_spans(self) -> None:
+        self.assertGreater(score_label_match("submit button", "Submit"), score_label_match("submit button", "Submit your application now"))
+        self.assertEqual(score_label_match("ok button", "Bookstore"), 0.0)
+
+        boxes = [
+            ScreenBox("Welcome", 10, 10, 80, 20, line_id=0),
+            ScreenBox("Sign", 100, 50, 40, 20, line_id=1),
+            ScreenBox("in", 145, 50, 25, 20, line_id=1),
+            ScreenBox("Cancel", 200, 50, 60, 20, line_id=1),
+        ]
+        hit = match_ocr_words("the sign in button", boxes)
+        self.assertIsNotNone(hit)
+        self.assertEqual((hit[0], hit[1]), (135, 60))
+        self.assertEqual(hit[2], "Sign in")
+
+    def test_speaker_formatting_and_tts_echo_suppression(self) -> None:
+        self.assertEqual(format_speech_text("-> Opened Google Chrome (Google Chrome)"), "Opened Google Chrome")
+        self.assertEqual(format_speech_text("-> Brightness set to 50%"), "Brightness set to 50 percent")
+        self.assertEqual(
+            format_speech_text("[Not understood] 'foo bar' — try 'open <app>'"),
+            "Didn't understand foo bar",
+        )
+        self.assertEqual(format_speech_text("[Unclear] Heard 'x'"), "Didn't catch that. Please repeat.")
+
+        async def _tts_scenario() -> tuple[list[str], int]:
+            loop = asyncio.get_running_loop()
+            overlay = _FakeOverlay()
+            ks = KillSwitch()
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+            spoken_lines: list[str] = []
+
+            class _FakeVoice:
+                def Speak(self, text: str, _flags: int = 0) -> None:
+                    pass
+
+                def WaitUntilDone(self, _ms: int = 40) -> bool:
+                    return True
+
+            class _SpySpeaker(Speaker):
+                def say_sync(self, text: str, *, timeout_s: float = 8.0, clean: bool = True) -> bool:
+                    spoken_lines.append(text)
+                    # Simulate microphone picking up speaker audio while agent talks!
+                    echo_pcm = _tone_pcm16(0.45, dbfs=-32.0) + _silence_pcm16(0.55)
+                    for c in _chunk_pcm(echo_pcm):
+                        loop.call_soon_threadsafe(q.put_nowait, (c, 16000))
+                    return True
+
+            class _SimpleExec:
+                def __init__(self) -> None:
+                    self.overlay = overlay
+                    self.killswitch = ks
+
+                def run_all(self, intents):
+                    if intents[0].target == "tts_off":
+                        return [ExecutionResult(True, "Voice replies muted", action_taken="tts_off")]
+                    if intents[0].target == "exit_voice":
+                        return [ExecutionResult(True, "Exiting voice loop", action_taken="exit_voice")]
+                    return [ExecutionResult(True, "Brightness set to 50%", action_taken="brightness")]
+
+            async def _mock_stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        break
+                    yield item
+
+            stt = _SequenceSTT(["set brightness 50%", "mute voice", "exit voice"])
+            spy_speaker = _SpySpeaker(enabled=True, voice_factory=_FakeVoice)
+
+            async def _feeder() -> None:
+                for _turn in range(3):
+                    for c in _chunk_pcm(_tone_pcm16(0.45, dbfs=-48.0) + _silence_pcm16(0.55)):
+                        await q.put((c, 16000))
+                    if _turn < 2:
+                        target_calls = _turn + 1
+                        while stt.calls < target_calls or overlay.statuses[-1][0] != "Listening...":
+                            await asyncio.sleep(0.01)
+                await q.put(None)
+
+            feeder = asyncio.create_task(_feeder())
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = await _run_voice(
+                    use_overlay=False,
+                    audio_source=_mock_stream(),
+                    stt=stt,
+                    router=self.router,
+                    executor=_SimpleExec(),
+                    use_llm=False,
+                    use_tts=True,
+                    speaker=spy_speaker,
+                )
+            await feeder
+            self.assertEqual(rc, 0)
+            return spoken_lines, stt.calls
+
+        lines, calls = asyncio.run(_tts_scenario())
+        self.assertEqual(calls, 3)
+        self.assertEqual(lines, ["Brightness set to 50 percent"])
+
+    def test_skydive_pointer_feedback_and_live_overlay_visibility(self) -> None:
+        import ctypes
+
+        fake = _FakeOverlay()
+        ex = WindowsExecutor(overlay=fake, killswitch=KillSwitch())
+        with (
+            mock.patch.object(ex, "_post_safe", return_value=None),
+            mock.patch.object(ex, "_tap_vk", return_value=None),
+            mock.patch.object(ex, "_wait_foreground_change", return_value=(False, "")),
+            mock.patch("webbrowser.open_new_tab", return_value=True),
+        ):
+            ex.run_one(Intent("open_url", target="https://example.com", args={"label": "Example"}))
+            ex.run_one(Intent("volume", target="set", args={"level": 50}))
+            ex.run_one(Intent("type_text", target="hello"))
+            ex.run_one(Intent("hotkey", target="control+t"))
+
+        labels = [p[3] for p in fake.pointers]
+        self.assertTrue(any("Example" in lb for lb in labels), labels)
+        self.assertTrue(any("Volume 50%" in lb for lb in labels), labels)
+        self.assertTrue(any("Typed 5 chars" in lb for lb in labels), labels)
+        self.assertTrue(any("Key control+t" in lb for lb in labels), labels)
+
+        # Live overlay subprocess must map both windows visibly without stealing focus.
+        u32 = ctypes.windll.user32
+        fg_before = int(u32.GetForegroundWindow())
+        ov = OverlayUI(enabled=True).start()
+        try:
+            ov.show_status("Testing Aero Pointer", "#38bdf8")
+            ov.show_pointer(500, 400, pulse=True, label="Aero Test")
+            deadline = time.monotonic() + 2.5
+            h_pill = 0
+            h_ptr = 0
+            while time.monotonic() < deadline:
+                h_pill = int(u32.FindWindowW(None, "AeroOverlay"))
+                h_ptr = int(u32.FindWindowW(None, "AeroPointer"))
+                if h_pill and h_ptr and u32.IsWindowVisible(h_pill) and u32.IsWindowVisible(h_ptr):
+                    break
+                time.sleep(0.05)
+            self.assertNotEqual(h_pill, 0)
+            self.assertNotEqual(h_ptr, 0)
+            self.assertEqual(u32.IsWindowVisible(h_pill), 1)
+            self.assertEqual(u32.IsWindowVisible(h_ptr), 1)
+            self.assertEqual(int(u32.GetForegroundWindow()), fg_before)
+        finally:
+            ov.stop()
+
+    def test_hindi_hinglish_and_whatsapp_fallback(self) -> None:
+        # Hindi Devanagari + digits normalization -> deterministic routes
+        self.assertEqual(self.router.route("नोटपैड खोलो")[0].kind, "open_app")
+        self.assertEqual(self.router.route("नोटपैड खोलो")[0].target, "notepad")
+        b_hi = self.router.route("ब्राइटनेस 50 कर दो")[0]
+        self.assertEqual((b_hi.kind, b_hi.target, b_hi.args["level"]), ("brightness", "set", 50))
+        v_hi = self.router.route("आवाज़ 60 कर दो")[0]
+        self.assertEqual((v_hi.kind, v_hi.target, v_hi.args["level"]), ("volume", "set", 60))
+        self.assertEqual(self.router.route("आवाज़ कम करो")[0].target, "down")
+        self.assertEqual(self.router.route("नीचे स्क्रॉल करो")[0].args["dy"], -4)
+        self.assertEqual(self.router.route("सबमिट पर क्लिक करो")[0].kind, "click_target")
+        self.assertEqual(self.router.route("राहुल को हेलो भेजो")[0].kind, "send_message")
+
+        # Hinglish daily phrases & Whisper "across" quirk on messaging
+        self.assertEqual(self.router.route("brightness 40 kar do")[0].args["level"], 40)
+        self.assertEqual(self.router.route("brightness badhao")[0].target, "up")
+        self.assertEqual(self.router.route("awaz kam karo")[0].target, "down")
+        self.assertEqual(self.router.route("awaz mute karo")[0].target, "mute")
+        self.assertEqual(self.router.route("niche scroll karo")[0].args["dy"], -4)
+        self.assertEqual(self.router.route("submit par click karo")[0].target, "submit")
+        self.assertEqual(self.router.route("naya tab kholo")[0].target, "control+t")
+        self.assertEqual(self.router.route("tab band karo")[0].target, "control+w")
+        self.assertEqual(self.router.route("piche jao")[0].target, "option+left")
+        self.assertEqual(self.router.route("youtube par lofi songs chalao")[0].kind, "open_url")
+        self.assertEqual(self.router.route("bolna band karo")[0].target, "tts_off")
+
+        m1 = self.router.route("Send message across EC2 Hello.")[0]
+        self.assertEqual((m1.kind, m1.target, m1.args["text"]), ("send_message", "EC2", "Hello"))
+        m2 = self.router.route("rahul ko message bhejo I am coming")[0]
+        self.assertEqual((m2.kind, m2.target, m2.args["text"]), ("send_message", "rahul", "I am coming"))
+
+        # Unsaved WhatsApp contact triggers in-app Ctrl+F search + draft typing (without auto-sending Enter).
+        fake = _FakeOverlay()
+        ex = WindowsExecutor(overlay=fake, killswitch=KillSwitch())
+        posted_events: list[tuple[str, str]] = []
+        combos: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_contacts = Path(tmp) / "contacts.json"
+            empty_contacts.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch("local_agent.app_index._CONTACTS_PATH", empty_contacts),
+                mock.patch("os.startfile"),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
+                mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
+                mock.patch("time.sleep"),
+                mock.patch.object(ex, "_press_combo", side_effect=lambda c: combos.append(c) or ExecutionResult(True, c)),
+                mock.patch.object(ex, "_post_safe", side_effect=lambda ev: posted_events.append((ev.kind, str(ev.text or ""))) or None),
+            ):
+                res = ex.run_one(Intent("send_message", target="Rahul", args={"text": "Hello", "channel": "whatsapp"}))
+        self.assertTrue(res.ok)
+        self.assertTrue(res.verified)
+        self.assertEqual(combos, ["control+f", "control+a", "return"])
+        self.assertEqual(posted_events, [("unicode", "Rahul"), ("unicode", "Hello")])
+
+    def test_startapps_spotify_settings_system_info_and_llm_tools(self) -> None:
+        # Windows StartApps / Store apps (Spotify, Camera, Snipping Tool) + Settings subpages
+        spotify = self.router.route("Open Spotify")
+        self.assertEqual(len(spotify), 1)
+        self.assertEqual(spotify[0].kind, "open_app")
+        self.assertIn("spotify", spotify[0].target.lower())
+
+        wifi = self.router.route("open wifi settings")
+        self.assertEqual((wifi[0].kind, wifi[0].args["launch_target"]), ("open_app", "ms-settings:network-wifi"))
+        bt = self.router.route("open bluetooth settings")
+        self.assertEqual((bt[0].kind, bt[0].args["launch_target"]), ("open_app", "ms-settings:bluetooth"))
+
+        cap = self.router.route("capture this")
+        self.assertEqual((cap[0].kind, cap[0].target), ("hotkey", "cmd+shift+s"))
+        cap2 = self.router.route("take screenshot")
+        self.assertEqual((cap2[0].kind, cap2[0].target), ("hotkey", "cmd+shift+s"))
+
+        sp_play = self.router.route("play kesariya on spotify")
+        self.assertEqual(sp_play[0].kind, "open_url")
+        self.assertEqual(sp_play[0].target, "spotify:search:kesariya")
+
+        t_info = self.router.route("what time is it")
+        self.assertEqual((t_info[0].kind, t_info[0].target), ("system_info", "time"))
+        d_info = self.router.route("what's today's date")
+        self.assertEqual((d_info[0].kind, d_info[0].target), ("system_info", "date"))
+        b_info = self.router.route("check battery")
+        self.assertEqual((b_info[0].kind, b_info[0].target), ("system_info", "battery"))
+
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+        self.assertEqual(self.router.route("hey aero, open notepad")[0].target, "notepad")
+        self.assertEqual(self.router.route("exit aero")[0].target, "exit_voice")
+        self.assertIn("The time is", ex.run_one(t_info[0]).message)
+        self.assertIn("Today is", ex.run_one(d_info[0]).message)
+        bat_res = ex.run_one(b_info[0])
+        self.assertTrue(bat_res.ok)
+        self.assertTrue("Battery" in bat_res.message)
+
+        # Expanded LLM fallback tools: answer, safe hotkey, scroll, and unsafe hotkey rejection
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "answer", "arg": "Python is a programming language.", "extra": ""},
+        ):
+            ans = self.router.route_with_llm("what is python")
+            self.assertEqual((ans[0].kind, ans[0].target), ("answer", "Python is a programming language."))
+            self.assertEqual(ex.run_one(ans[0]).message, "Python is a programming language.")
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "hotkey", "arg": "cmd+shift+s", "extra": ""},
+        ):
+            hk = self.router.route_with_llm("snap my screen please")
+            self.assertEqual((hk[0].kind, hk[0].target), ("hotkey", "cmd+shift+s"))
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "hotkey", "arg": "option+f4", "extra": ""},
+        ):
+            self.assertEqual(self.router.route_with_llm("force close something"), [])
+
+    def test_multistep_chains_fill_repeat_guard_scheduler_and_mcp(self) -> None:
+        from local_agent import mcp_server
+        from local_agent.scheduler import ScheduleManager, parse_hhmm
+
+        # 1) Multi-step 3+ clause deterministic chain
+        chain = self.router.route("open notepad, then type hello, then check battery")
+        self.assertEqual([i.kind for i in chain], ["open_app", "wait_ms", "type_text", "system_info"])
+        self.assertEqual(chain[0].target, "notepad")
+        self.assertEqual(chain[2].target, "hello")
+        self.assertEqual(chain[3].target, "battery")
+
+        # 2) Multi-step JSON array from Ollama fallback
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={
+                "steps": [
+                    {"tool": "open_app", "arg": "notepad", "extra": ""},
+                    {"tool": "fill_field", "arg": "search box", "extra": "aero"},
+                    {"tool": "click_target", "arg": "Submit", "extra": ""},
+                ]
+            },
+        ):
+            llm_steps = self.router.route_with_llm("open notepad fill search with aero and click submit")
+        self.assertEqual([i.kind for i in llm_steps], ["open_app", "wait_ms", "fill_field", "click_target"])
+        self.assertEqual(llm_steps[2].args["text"], "aero")
+
+        # 3) fill_field and schedule routing
+        ff1 = self.router.route("fill email field with a@b.com")[0]
+        self.assertEqual((ff1.kind, ff1.target, ff1.args["text"]), ("fill_field", "email field", "a@b.com"))
+        ff2 = self.router.route("enter hello into search box")[0]
+        self.assertEqual((ff2.kind, ff2.target, ff2.args["text"]), ("fill_field", "search box", "hello"))
+
+        tm = self.router.route("remind me in 2 minutes check tea")[0]
+        self.assertEqual((tm.kind, tm.target, tm.args["seconds"], tm.args["message"]), ("schedule", "timer", 120, "check tea"))
+        sc = self.router.route("schedule daily at 9:30pm open gmail")[0]
+        self.assertEqual((sc.kind, sc.target, sc.args["time"], sc.args["task"]), ("schedule", "daily", "9:30pm", "open gmail"))
+        dl = self.router.route("delete schedule Gmail")[0]
+        self.assertEqual((dl.kind, dl.target, dl.confirm), ("schedule", "delete", True))
+
+        # 4) RepeatGuard + UIA fill_field execution + live in-process reminder timer
+        fired: list[str] = []
+        sched = ScheduleManager(on_reminder=fired.append)
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), scheduler=sched)
+        rep = [Intent("system_info", target="time", raw_text="time") for _ in range(5)]
+        rep_res = ex.run_all(rep)
+        self.assertEqual(len(rep_res), 4)
+        self.assertFalse(rep_res[-1].ok)
+        self.assertIn("RepeatGuard", rep_res[-1].message)
+
+        with mock.patch("local_agent.executor.uia_act", return_value=(True, 200, 200, "Email (ValuePattern)")):
+            f_res = ex.run_one(ff1)
+            self.assertTrue(f_res.ok)
+            self.assertIn("UIA", f_res.message)
+
+        self.assertEqual(parse_hhmm("9am"), "09:00")
+        self.assertEqual(parse_hhmm("9:30 pm"), "21:30")
+        self.assertIsNone(parse_hhmm("25:99"))
+        self.assertFalse(sched.create_daily_task("09:00", "shutdown pc")[0])
+
+        t_res = ex.run_one(Intent("schedule", target="timer", args={"seconds": 1, "message": "Break time"}))
+        self.assertTrue(t_res.ok)
+        deadline = time.monotonic() + 2.0
+        while not fired and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(fired, ["Break time"])
+        sched.clear_timers()
+
+        # 5) Local MCP server safety gate refuses confirm=True actions
+        refused = mcp_server.desktop_run("shutdown pc")
+        self.assertIn("Refused over MCP", refused)
+        info_out = mcp_server.desktop_info("time")
+        self.assertIn("The time is", info_out)
+
+
+if __name__ == "__main__":
+    unittest.main()
