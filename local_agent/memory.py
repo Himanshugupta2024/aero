@@ -158,6 +158,138 @@ class MemoryStore:
                         "failures TEXT NOT NULL DEFAULT '[]', "
                         "updated_ts REAL NOT NULL)"
                     )
+                    # Aero v0.4 additive self-learning schema (non-destructive, approval-gated).
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS learned_aliases ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "source_phrase TEXT NOT NULL, "
+                        "normalized_phrase TEXT NOT NULL, "
+                        "target_command TEXT NOT NULL, "
+                        "source TEXT NOT NULL DEFAULT 'correction', "
+                        "status TEXT NOT NULL DEFAULT 'pending', "
+                        "confidence REAL NOT NULL DEFAULT 0.0, "
+                        "hit_count INTEGER NOT NULL DEFAULT 0, "
+                        "reason TEXT NOT NULL DEFAULT '', "
+                        "safety_status TEXT NOT NULL DEFAULT 'safe', "
+                        "created_at REAL NOT NULL, "
+                        "decided_at REAL, "
+                        "rolled_back_at REAL, "
+                        "UNIQUE(normalized_phrase, target_command))"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_learned_aliases_norm ON learned_aliases(normalized_phrase, status)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS learning_patterns ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "pattern_key TEXT NOT NULL UNIQUE, "
+                        "sequence_json TEXT NOT NULL, "
+                        "count INTEGER NOT NULL DEFAULT 0, "
+                        "suggested_macro TEXT NOT NULL DEFAULT '', "
+                        "macro_key TEXT NOT NULL DEFAULT '', "
+                        "status TEXT NOT NULL DEFAULT 'pending', "
+                        "created_at REAL NOT NULL, "
+                        "decided_at REAL, "
+                        "rolled_back_at REAL)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS learning_failures ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "error_hash TEXT NOT NULL UNIQUE, "
+                        "command TEXT NOT NULL, "
+                        "error_category TEXT NOT NULL, "
+                        "error_detail TEXT NOT NULL, "
+                        "recovery_command TEXT NOT NULL DEFAULT '', "
+                        "recovery_verified INTEGER NOT NULL DEFAULT 0, "
+                        "occurrences INTEGER NOT NULL DEFAULT 1, "
+                        "status TEXT NOT NULL DEFAULT 'pending', "
+                        "last_seen_at REAL NOT NULL, "
+                        "verified_at REAL, "
+                        "decided_at REAL, "
+                        "rolled_back_at REAL, "
+                        "task_name TEXT NOT NULL DEFAULT '', "
+                        "group_key TEXT NOT NULL DEFAULT '', "
+                        "context_json TEXT NOT NULL DEFAULT '{}', "
+                        "first_seen_at REAL, "
+                        "origin TEXT NOT NULL DEFAULT 'executor', "
+                        "success_count INTEGER NOT NULL DEFAULT 0, "
+                        "failure_count INTEGER NOT NULL DEFAULT 0, "
+                        "confidence REAL NOT NULL DEFAULT 0.0, "
+                        "solutions_json TEXT NOT NULL DEFAULT '[]', "
+                        "last_outcome TEXT NOT NULL DEFAULT '', "
+                        "rollback_json TEXT NOT NULL DEFAULT '{}')"
+                    )
+                    # Idempotent Phase 2 additive migrations for pre-existing learning_failures tables.
+                    existing_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(learning_failures)").fetchall()
+                    }
+                    failure_migrations = (
+                        ("task_name", "TEXT NOT NULL DEFAULT ''"),
+                        ("group_key", "TEXT NOT NULL DEFAULT ''"),
+                        ("context_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("first_seen_at", "REAL"),
+                        ("origin", "TEXT NOT NULL DEFAULT 'executor'"),
+                        ("success_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("failure_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("confidence", "REAL NOT NULL DEFAULT 0.0"),
+                        ("solutions_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("last_outcome", "TEXT NOT NULL DEFAULT ''"),
+                        ("rollback_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    )
+                    for col_name, col_def in failure_migrations:
+                        if col_name not in existing_cols:
+                            conn.execute(f"ALTER TABLE learning_failures ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "UPDATE learning_failures SET first_seen_at=last_seen_at WHERE first_seen_at IS NULL"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_learning_failures_group ON learning_failures(group_key, status)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_learning_failures_task ON learning_failures(task_name, error_category)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS learning_preferences ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "pref_type TEXT NOT NULL, "
+                        "pref_key TEXT NOT NULL, "
+                        "pref_value TEXT NOT NULL, "
+                        "source TEXT NOT NULL DEFAULT 'user', "
+                        "status TEXT NOT NULL DEFAULT 'pending', "
+                        "created_at REAL NOT NULL, "
+                        "decided_at REAL, "
+                        "rolled_back_at REAL, "
+                        "UNIQUE(pref_type, pref_key))"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS learning_feedback ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "ts REAL NOT NULL, "
+                        "task_text TEXT NOT NULL, "
+                        "outcome TEXT NOT NULL DEFAULT '', "
+                        "rating INTEGER NOT NULL, "
+                        "note TEXT NOT NULL DEFAULT '', "
+                        "app TEXT NOT NULL DEFAULT '', "
+                        "item_ref TEXT NOT NULL DEFAULT '', "
+                        "status TEXT NOT NULL DEFAULT 'pending', "
+                        "decided_at REAL, "
+                        "rolled_back_at REAL)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS learning_events ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "ts REAL NOT NULL, "
+                        "item_type TEXT NOT NULL, "
+                        "item_id TEXT NOT NULL, "
+                        "event TEXT NOT NULL, "
+                        "actor TEXT NOT NULL DEFAULT 'cli', "
+                        "before_json TEXT NOT NULL DEFAULT '{}', "
+                        "after_json TEXT NOT NULL DEFAULT '{}', "
+                        "detail TEXT NOT NULL DEFAULT '')"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_learning_events_item ON learning_events(item_type, item_id, ts DESC)"
+                    )
             except Exception:
                 pass
 

@@ -19,7 +19,7 @@ from .brain import AeroBrain
 from .hinglish import apply_jiwa_phrase_aliases
 from .memory import MemoryStore
 from .models import Intent
-from .screen_find import get_foreground_title, get_screen_context
+from .screen_find import get_foreground_title, get_screen_context, read_screen_text
 
 _POLITE_PREFIX = re.compile(
     r"^(?:please\s+|(?:hey|hi|hello)\s+aero[,\s]+|aero[,\s]+(?!band\s+(?:karo?|kar\s+do)\b|exit\b|quit\b|close\b|stop\b)|jarvis[,\s]+|"
@@ -743,6 +743,8 @@ def is_unclear_transcript(text: str) -> bool:
 
     if ascii_letters == 0 and hi_letters == 0:
         return True
+    if other_non_latin >= 2:
+        return True
     if other_non_latin > 0 and other_non_latin >= (ascii_letters + hi_letters):
         return True
     if non_ascii_latin >= 2 and hi_letters == 0:
@@ -847,7 +849,7 @@ _ALLOWED_LLM_TOOLS = frozenset({
     "youtube_search", "google_search", "media_key", "volume", "brightness",
     "click_target", "fill_field", "scroll", "hotkey", "type_text", "send_message",
     "screen_qa", "clipboard_ai", "find_file", "system_info", "memory", "goal_task",
-    "mcp_call", "answer", "lock", "none",
+    "mcp_call", "answer", "ask_user", "lock", "none",
 })
 _BAD_ANSWER_PLACEHOLDERS = frozenset({
     "concise", "reply", "answer", "response", "text",
@@ -942,6 +944,8 @@ def _coerce_plan_step(item: object) -> dict[str, str] | None:
             arg, extra = f"{srv}:{tname}", json.dumps(raw_mcp_args, ensure_ascii=False)
         elif action == "answer":
             arg, extra = _p("text", "reply", "answer", "target"), ""
+        elif action == "ask_user":
+            arg, extra = _p("question", "prompt", "text", "target"), _p("slot", "missing", "extra")
         elif action == "lock":
             arg, extra = "", ""
         else:
@@ -955,7 +959,7 @@ def _coerce_plan_step(item: object) -> dict[str, str] | None:
         extra = str(raw_extra or "").strip()
 
     # Action-specific schema validation so malformed values trigger safe fallback to the old router.
-    if action in {"open_app", "close_app", "focus_app", "open_folder", "play_media", "open_url", "youtube_search", "google_search", "click_target", "type_text", "goal_task"} and not arg:
+    if action in {"open_app", "close_app", "focus_app", "open_folder", "play_media", "open_url", "youtube_search", "google_search", "click_target", "type_text", "goal_task", "ask_user"} and not arg:
         return None
     if action in {"fill_field", "send_message"} and (not arg or not extra):
         return None
@@ -1262,6 +1266,85 @@ def _match_ui_numbers(text: str) -> Intent | None:
     return None
 
 
+def _match_email_draft(text: str) -> Intent | None:
+    """Match smart email drafting requests (draft only, never auto-send)."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not s:
+        return None
+    low = s.lower()
+    use_gmail = "gmail" in low
+
+    m_en = re.match(
+        r"^(?:draft|compose|write)\s+(?:an?\s+)?(?:gmail|e-?mail|mail)\s+(?:to|for)\s+([a-z0-9@._+\-]+)(?:\s+(?:subject|sub)\s+[\"']?([^\"']+?)[\"']?)?(?:\s+(?:about|regarding|for|saying|body|:|-)\s+(.+))?$",
+        s,
+        re.I,
+    )
+    if m_en:
+        to_t = m_en.group(1).strip()
+        subj = (m_en.group(2) or "").strip()
+        topic = (m_en.group(3) or "").strip()
+        if to_t and (subj or topic):
+            return Intent("email_draft", target=to_t, args={"subject": subj, "topic": topic, "mode": "gmail" if use_gmail else "mailto"}, raw_text=s)
+
+    m_hi = re.match(
+        r"^([a-z0-9@._+\-]+)\s+ko\s+(?:gmail|e-?mail|mail)\s+(?:draft|likho|banao|karo|bhejo)(?:\s+(?:about|ke\s+baare\s+me|regarding|:|-))?\s+(.+)$",
+        s,
+        re.I,
+    )
+    if m_hi:
+        to_t = m_hi.group(1).strip()
+        topic = m_hi.group(2).strip()
+        if to_t and topic:
+            return Intent("email_draft", target=to_t, args={"subject": "", "topic": topic, "mode": "gmail" if use_gmail else "mailto"}, raw_text=s)
+    return None
+
+
+def _match_job_search(text: str) -> Intent | None:
+    """Match job search & shortlist requests across LinkedIn, Naukri, and Indeed (manual apply only)."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not s:
+        return None
+    low = s.lower()
+    if not re.search(r"\b(?:jobs?|roles?|vacanc(?:y|ies)|openings?|internships?)\b", low):
+        return None
+
+    plats: list[str] = []
+    for p in ("linkedin", "naukri", "indeed"):
+        if p in low:
+            plats.append(p)
+    if not plats:
+        # Require explicit job-search intent when no platform is named so casual talk doesn't trigger.
+        if not re.match(r"^(?:find|search|look\s+for|show)\b", low):
+            return None
+        plats = ["linkedin", "naukri", "indeed"]
+
+    m_hi = re.match(
+        r"^(?:linkedin|naukri|indeed)(?:\s+(?:par|pe|mein|me))?\s+(.+?)\s+(?:jobs?|openings?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundho|dhoondho|batao|dikhao|nikalo|apply))?(?:\s+karo|\s+kar\s+do)?$",
+        s,
+        re.I,
+    )
+    m_en = re.match(
+        r"^(?:find|search(?:\s+for)?|look\s+for|show)\s+(.+?)\s+(?:jobs?|openings?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+on\s+(?:linkedin|naukri|indeed(?:\s*(?:,|and)\s*(?:linkedin|naukri|indeed))*))?$",
+        s,
+        re.I,
+    )
+    m_simple = re.match(
+        r"^(.+?)\s+(?:jobs?|openings?|internships?)\s+on\s+(?:linkedin|naukri|indeed)$",
+        s,
+        re.I,
+    )
+    m = m_hi or m_en or m_simple
+    if not m:
+        return None
+    role = (m.group(1) or "").strip()
+    role = re.sub(r"\s+on\s+(?:linkedin|naukri|indeed).*$", "", role, flags=re.I).strip()
+    loc = (m.group(2) if m.lastindex and m.lastindex >= 2 and m.group(2) else "India").strip()
+    loc = re.sub(r"\s+on\s+(?:linkedin|naukri|indeed).*$", "", loc, flags=re.I).strip() or "India"
+    if not role or role.lower() in {"a", "the", "me", "my", "some", "good"}:
+        return None
+    return Intent("job_search", target=role, args={"location": loc, "platforms": plats}, raw_text=s)
+
+
 def _match_office_ops(text: str) -> Intent | None:
     """Match Office & PDF creation/read/merge commands."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
@@ -1505,6 +1588,73 @@ def _match_memory_intent(text: str, memory: MemoryStore) -> Intent | None:
     return None
 
 
+_SCREEN_CONTEXT_CUE_RE = re.compile(
+    r"\b(?:this|that|here|current(?:ly)?|screen|page|window|error|bug|issue|crash(?:ing)?|fail(?:ing)?|"
+    r"fix|debug|check|explain|summarize|read|what(?:'s|\s+is)\s+on|continue|resume|working\s+on|"
+    r"isko|ise|isme|ye|yeh|yahan|dekho|dekh|padho|samjhao|batao)\b|"
+    r"(?:देखो|पढ़ो|समझाओ|स्क्रीन|इसको|यह|ये|यहाँ|एरर)",
+    re.I,
+)
+
+
+def _match_clarify_slot(text: str, reply_lang: str = "en") -> Intent | None:
+    """Ask a concise clarifying question for incomplete commands instead of failing silently."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
+    if not s:
+        return None
+    low = s.lower()
+    lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+
+    def _q(hi: str, hinglish: str, en: str, slot: str) -> Intent:
+        msg = {"hi": hi, "hinglish": hinglish, "en": en}[lang]
+        return Intent("ask_user", target=msg, args={"slot": slot, "original_text": s}, raw_text=s)
+
+    if re.match(r"^(?:send\s+(?:a\s+)?(?:whatsapp\s+|text\s+)?(?:message|msg)|(?:whatsapp\s+)?(?:message|msg)\s+(?:bhejo|bhej\s+do|karo|kar\s+do)|whatsapp\s+message)$", low):
+        return _q("किसको और क्या मैसेज भेजना है?", "Kisko aur kya message bhejna hai?", "Who should I message, and what should I say?", "message")
+    if re.match(r"^(?:set\s+(?:a\s+)?(?:timer|reminder)|remind\s+me|(?:timer|reminder)\s+(?:lagao|laga\s+do|set\s+karo))$", low):
+        return _q("कितने मिनट का टाइमर या रिमाइंडर लगाऊँ?", "Kitne minute ka timer ya reminder lagaoon?", "For how many minutes, and what should I remind you?", "timer")
+    if re.match(r"^(?:(?:google|youtube)\s+(?:par|pe)\s+)?(?:search(?:\s+karo|\s+kar\s+do)?|khojo)$|^google\s+search$|^youtube\s+search$", low):
+        return _q("क्या सर्च करना है?", "Kya search karna hai?", "What would you like me to search for?", "search")
+    if re.match(r"^(?:open\s+folder|folder\s+(?:kholo|open\s+karo))$", low):
+        return _q("कौन सा फ़ोल्डर खोलूँ?", "Kaunsa folder kholoon?", "Which folder should I open?", "folder")
+    if re.match(r"^(?:summarize|summarise)\s+(?:a\s+|the\s+|my\s+)?(?:file|pdf|doc|document)$|^(?:file|pdf)\s+summarize\s+karo$", low):
+        return _q("कौन सी फ़ाइल समराइज़ करूँ?", "Kaunsi file summarize karoon?", "Which file should I summarize?", "file")
+    return None
+
+
+def combine_clarification_reply(original_text: str, slot: str, reply_text: str) -> str:
+    """Merge a user's follow-up answer with the original incomplete request for clean re-routing."""
+    orig = " ".join((original_text or "").split()).strip()
+    rep = " ".join((reply_text or "").split()).strip(" .!?")
+    if not rep:
+        return orig
+    low_rep = rep.lower()
+    if slot == "message":
+        if re.match(r"^(?:message|msg|send|whatsapp)\b", low_rep):
+            return rep
+        return f"message {rep}"
+    if slot == "timer":
+        if re.match(r"^(?:set\s+timer|remind\s+me)\b", low_rep):
+            return rep
+        if rep.isdigit():
+            return f"set timer {rep} minutes"
+        return f"set timer {rep}"
+    if slot == "search":
+        if "youtube" in orig.lower():
+            return f"youtube {rep}"
+        return f"search {rep}"
+    if slot == "folder":
+        return rep if "folder" in low_rep else f"open {rep} folder"
+    if slot == "file":
+        return rep if re.match(r"^(?:open|find|summarize)\b", low_rep) else f"open {rep} pdf"
+    return f"{orig} {rep}".strip()
+
+
+def needs_screen_ocr_context(text: str) -> bool:
+    """Return True when the utterance references visible work/errors/screen elements."""
+    return bool(_SCREEN_CONTEXT_CUE_RE.search(text or ""))
+
+
 class IntentRouter:
     """Routes voice/text commands into deterministic OS actions, multi-brain AI tools, or vision fallback."""
 
@@ -1519,6 +1669,113 @@ class IntentRouter:
         self.memory = memory or MemoryStore()
         self._history: deque[tuple[str, str]] = deque(maxlen=4)
         self.last_reply_lang: str = "en"
+        self.last_app: str = ""
+        self.last_folder: str = ""
+        self.last_file: str = ""
+        self.active_project: str = ""
+
+    def remember_context(self, intents: list[Intent], *, ok: bool = True) -> None:
+        """Track last opened app/folder/media/file so follow-up pronouns resolve accurately."""
+        if not ok:
+            return
+        for it in intents:
+            k = it.kind
+            t = (it.target or "").strip()
+            if k in {"open_app", "focus_app"} and t:
+                self.last_app = t
+            elif k == "open_folder" and t:
+                self.last_folder = t
+            elif k == "play_media" and t:
+                self.last_file = t
+                p = Path(t)
+                if p.parent.is_dir():
+                    self.last_folder = str(p.parent)
+            elif k == "find_file" and t and ("\\" in t or "/" in t):
+                self.last_file = t
+
+    def _next_media_in_last_folder(self) -> str | None:
+        if not self.last_folder or not Path(self.last_folder).is_dir():
+            return None
+        exts = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".mp3", ".wav", ".flac", ".m4a"}
+        try:
+            files = sorted(
+                (p for p in Path(self.last_folder).iterdir() if p.is_file() and p.suffix.lower() in exts),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            return None
+        if not files:
+            return None
+        if self.last_file:
+            cur_name = Path(self.last_file).name.lower()
+            for i, f in enumerate(files):
+                if f.name.lower() == cur_name:
+                    return str(files[i + 1]) if i + 1 < len(files) else None
+        return str(files[0])
+
+    def _match_context_pronoun(self, text: str) -> Intent | None:
+        s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
+        if not s:
+            return None
+        low = s.lower()
+        lang = self.last_reply_lang if self.last_reply_lang in {"hi", "hinglish", "en"} else "en"
+
+        if re.match(r"^(?:close\s+(?:it|that|this(?:\s+app)?)|(?:isko|ise|isey)\s+(?:close|band)\s*(?:karo|kar\s+do)?|इसे\s+बंद\s+करो)$", low):
+            if self.last_app:
+                app = self.app_index.resolve_app(self.last_app)
+                if app:
+                    procs = self.app_index.resolve_process_names(app)
+                    if procs:
+                        return Intent("close_app", target=app.name, args={"process_names": procs}, raw_text=s)
+            q = {"hi": "कौन सा ऐप बंद करूँ?", "hinglish": "Kaunsa app band karoon?", "en": "Which app should I close?"}[lang]
+            return Intent("ask_user", target=q, args={"slot": "detail", "original_text": "close"}, raw_text=s)
+
+        if re.match(r"^(?:reopen|open\s+last|wapas\s+kholo)\s+folder$|^folder\s+wapas\s+kholo$|^last\s+folder\s+(?:kholo|open\s+karo)$", low):
+            if self.last_folder and Path(self.last_folder).is_dir():
+                return Intent("open_folder", target=self.last_folder, raw_text=s)
+            q = {"hi": "कौन सा फ़ोल्डर खोलूँ?", "hinglish": "Kaunsa folder kholoon?", "en": "Which folder should I open?"}[lang]
+            return Intent("ask_user", target=q, args={"slot": "folder", "original_text": "open folder"}, raw_text=s)
+
+        if re.match(r"^(?:next|agla)\s+episode(?:\s+(?:chalao|chala\s+do|play(?:\s+karo)?))?$", low):
+            nxt = self._next_media_in_last_folder()
+            if nxt:
+                return Intent(
+                    "play_media",
+                    target=nxt,
+                    args={"player_exe": self.app_index.resolve_vlc_exe(), "label": Path(nxt).name},
+                    raw_text=s,
+                )
+
+        m_proj = re.match(
+            r"^(?:continue|resume)\s+(?:my\s+|the\s+)?(?:project\s+(.+?)|(.+?)\s+project|work|my\s+work)$|"
+            r"^(?:mera|meri)\s+(?:(.+?)\s+project|project|kaam)\s+(?:continue|resume)\s+(?:karo|kar\s+do)$",
+            low,
+        )
+        if m_proj:
+            req_name = (m_proj.group(1) or m_proj.group(2) or m_proj.group(3) or "").strip()
+            req_name = re.sub(r"\s+from\s+where.*$", "", req_name, flags=re.I).strip()
+            proj = self.memory.get_project(req_name) if req_name else None
+            if proj is None and not req_name:
+                rows = self.memory.list_projects(limit=1)
+                proj = rows[0] if rows else None
+            if proj:
+                self.active_project = str(proj.get("name") or "")
+                last_t = str(proj.get("last_task") or "").strip() or "none saved"
+                nxt_s = str(proj.get("next_step") or "").strip() or "continue where you left off"
+                msg = {
+                    "hi": f"प्रोजेक्ट '{self.active_project}': पिछला काम '{last_t}' था। अगला कदम: {nxt_s}।",
+                    "hinglish": f"Project '{self.active_project}': pichla kaam '{last_t}' tha. Next step: {nxt_s}.",
+                    "en": f"Project '{self.active_project}': last task was '{last_t}'. Next step: {nxt_s}.",
+                }[lang]
+                return Intent("answer", target=msg, raw_text=s)
+            if req_name:
+                q = {
+                    "hi": f"'{req_name}' प्रोजेक्ट सेव नहीं मिला। क्या इसे अभी नया सेव करूँ या क्या काम करना है?",
+                    "hinglish": f"'{req_name}' project saved nahi mila. Kya aage kya kaam karna hai batayein?",
+                    "en": f"No saved checkpoint for project '{req_name}'. What would you like to work on next?",
+                }[lang]
+                return Intent("ask_user", target=q, args={"slot": "detail", "original_text": s}, raw_text=s)
+        return None
 
     def remember(self, user_text: str, outcome: str, *, app: str = "") -> None:
         u = " ".join((user_text or "").split())[:120]
@@ -1537,12 +1794,41 @@ class IntentRouter:
                 parts.append("Visible controls: " + ", ".join(labels[:10]))
         except Exception:
             pass
+        if needs_screen_ocr_context(query):
+            try:
+                _t, ocr_txt = read_screen_text(max_chars=900, timeout_s=1.8)
+                if ocr_txt:
+                    from .audit import fence_untrusted_text
+
+                    fenced_ocr = fence_untrusted_text("SCREEN_OCR", ocr_txt, max_chars=900)
+                    parts.append(fenced_ocr)
+            except Exception:
+                pass
         mem_ctx = self.memory.format_context(query, fact_limit=5, ep_limit=3)
         if mem_ctx:
             parts.append(mem_ctx)
+        try:
+            from .learning import LearningEngine
+
+            learn_ctx = LearningEngine(self.memory).format_approved_context(max_chars=220)
+            if learn_ctx:
+                parts.append(learn_ctx)
+        except Exception:
+            pass
         if self._history:
             hist = " | ".join(f"{u} -> {o}" for u, o in self._history)
             parts.append(f"Session turns: {hist[:220]}")
+        ctx_bits = []
+        if self.last_app:
+            ctx_bits.append(f"last_app={self.last_app}")
+        if self.last_folder:
+            ctx_bits.append(f"last_folder={self.last_folder}")
+        if self.last_file:
+            ctx_bits.append(f"last_file={Path(self.last_file).name}")
+        if self.active_project:
+            ctx_bits.append(f"active_project={self.active_project}")
+        if ctx_bits:
+            parts.append("Session context: " + ", ".join(ctx_bits))
         try:
             from .mcp_client import compact_tool_prompt
 
@@ -1575,11 +1861,54 @@ class IntentRouter:
         if not cleaned or is_unclear_transcript(cleaned):
             return []
 
-        # Custom voice shortcut/macro expansion (guarded against recursive cycles)
+        # Custom voice shortcut/macro & approved learned alias expansion (guarded against recursive cycles)
         if _macro_depth == 0:
             macro_hit = self.memory.resolve_macro(cleaned)
             if macro_hit is not None:
                 return self.route(macro_hit[1], _macro_depth=1)
+            try:
+                from .learning import LearningEngine
+
+                alias_hit = LearningEngine(self.memory).resolve_approved_alias(cleaned)
+                if alias_hit is not None:
+                    return self.route(alias_hit[1], _macro_depth=1)
+            except Exception:
+                pass
+            # Explicit user correction/feedback proposals (always saved as pending — never auto-approved).
+            m_corr = re.match(
+                r"^(?:no[, ]+\s*i\s+meant|galat\s+tha[, ]+\s*(?:mera\s+matlab)?)\s+(.+)$",
+                cleaned,
+                re.I,
+            )
+            if m_corr and self._history:
+                target_cmd = m_corr.group(1).strip(" .!?")
+                prev_utt = self._history[-1][0]
+                return [
+                    Intent(
+                        "learn",
+                        target="propose_correction",
+                        args={"source": prev_utt, "target": target_cmd},
+                        raw_text=cleaned,
+                    )
+                ]
+            if re.match(r"^(?:good\s+job|nice\s+work|well\s+done|shabash|bahut\s+badhiya)$", cleaned, re.I) and self._history:
+                return [
+                    Intent(
+                        "learn",
+                        target="feedback",
+                        args={"rating": 1, "task": self._history[-1][0], "outcome": self._history[-1][1]},
+                        raw_text=cleaned,
+                    )
+                ]
+            if re.match(r"^(?:that\s+was\s+wrong|wrong\s+action|galat\s+hua|yeh\s+galat\s+tha)$", cleaned, re.I) and self._history:
+                return [
+                    Intent(
+                        "learn",
+                        target="feedback",
+                        args={"rating": -1, "task": self._history[-1][0], "outcome": self._history[-1][1]},
+                        raw_text=cleaned,
+                    )
+                ]
 
         # Explicit closed-loop long-task prefix ("goal ...", "auto ...", "step by step ...", "long task ...")
         m_goal = re.match(r"^(?:goal|auto|long\s+task|step\s+by\s+step)[:,\s]+(.+)$", cleaned, re.I)
@@ -1871,6 +2200,12 @@ class IntentRouter:
         office_it = _match_office_ops(text)
         if office_it is not None:
             return [office_it]
+        em_it = _match_email_draft(text)
+        if em_it is not None:
+            return [em_it]
+        jb_it = _match_job_search(text)
+        if jb_it is not None:
+            return [jb_it]
         ui_num_it = _match_ui_numbers(text)
         if ui_num_it is not None:
             return [ui_num_it]
@@ -1887,10 +2222,20 @@ class IntentRouter:
         if not cleaned or is_unclear_transcript(cleaned):
             return []
 
-        # Custom voice shortcut/macro expansion stays deterministic before LLM calls.
+        # Custom voice shortcut/macro & approved learned alias expansion stays deterministic before LLM calls.
         macro_hit = self.memory.resolve_macro(cleaned)
         if macro_hit is not None:
             return self.route(macro_hit[1], _macro_depth=1)
+        try:
+            from .learning import LearningEngine
+
+            alias_hit = LearningEngine(self.memory).resolve_approved_alias(cleaned)
+            if alias_hit is not None:
+                return self.route(alias_hit[1], _macro_depth=1)
+        except Exception:
+            pass
+        if self._history and re.match(r"^(?:no[, ]+\s*i\s+meant|galat\s+tha[, ]+\s*(?:mera\s+matlab)?)\s+.+$", cleaned, re.I):
+            return self.route(cleaned)
 
         fast = self._fast_path(text)
         if fast:
@@ -1952,7 +2297,8 @@ class IntentRouter:
             "Return a structured JSON plan: {\"steps\":[{\"action\":\"<action>\",\"params\":{...}}]} (1-10 steps). "
             "Allowed actions ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, lock, none. "
+            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
+            "Use ask_user (params={\"question\":\"<1 short clarifying question>\",\"slot\":\"message|timer|search|folder|file|detail\"}) whenever a request is missing a required target/detail or is ambiguous — NEVER guess blindly. "
             "Use screen_qa when user asks about text/errors/content visible on screen (params={\"mode\":\"summarize|explain|read|question\",\"question\":\"...\"}). "
             "Use clipboard_ai when user asks to summarize/translate/fix grammar/draft reply for copied text (params={\"task\":\"summarize|grammar|translate|reply\",\"lang\":\"hindi\",\"paste\":false}). "
             "Use find_file to open latest downloads, screenshots, PDFs or named files (params={\"query\":\"latest download\",\"ext\":\"pdf\"}). "
@@ -2161,6 +2507,8 @@ class IntentRouter:
                     raw_text=raw_text,
                 )
             ]
+        if tool == "ask_user" and arg:
+            return [Intent("ask_user", target=arg[:240], args={"slot": extra or "detail", "original_text": raw_text}, raw_text=raw_text)]
         if tool == "lock":
             return [Intent("control", target="lock", raw_text=raw_text)]
         return []
@@ -2185,10 +2533,18 @@ class IntentRouter:
     def _route_single(self, text: str) -> list[Intent]:
         low = text.lower().strip()
 
-        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_office_ops, _match_ui_numbers, _match_news, _match_file_ops, _match_find_file):
+        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_email_draft, _match_job_search, _match_office_ops, _match_ui_numbers, _match_news, _match_file_ops, _match_find_file):
             hit = matcher(text)
             if hit is not None:
                 return [hit]
+
+        clarify = _match_clarify_slot(text, reply_lang=self.last_reply_lang)
+        if clarify is not None:
+            return [clarify]
+
+        ctx_pron = self._match_context_pronoun(text)
+        if ctx_pron is not None:
+            return [ctx_pron]
 
         if re.match(
             r"^(?:what\s+(?:all\s+)?(?:things\s+)?can\s+you\s+do|which\s+(?:of\s+the\s+)?things\s+(?:can\s+you\s+do|you\s+have\s+to\s+do)|"

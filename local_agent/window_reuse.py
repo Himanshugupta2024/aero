@@ -169,6 +169,45 @@ def find_matching_browser_tab(
     return None
 
 
+_MEDIA_TITLE_RE = re.compile(
+    r"(?:\byoutube\b|\bnetflix\b|\bnetmirror\b|\bhotstar\b|\bjiohotstar\b|\bprime\s+video\b|"
+    r"\bspotify\b|\bsoundcloud\b|\btwitch\b|\bjiosaavn\b|\bgaana\b|\bwynk\b|\bmusic\b)",
+    re.I,
+)
+_MEDIA_HOST_RE = re.compile(
+    r"(?:^|\.)(?:youtube\.com|youtu\.be|spotify\.com|netflix\.com|netmirror\.\w+|"
+    r"hotstar\.com|jiohotstar\.com|primevideo\.com|soundcloud\.com|twitch\.tv|jiosaavn\.com|gaana\.com)$",
+    re.I,
+)
+
+
+def is_media_url(url: str) -> bool:
+    """Return True when URL points at a video/music streaming site."""
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except Exception:
+        return False
+    return bool(host and _MEDIA_HOST_RE.search(host))
+
+
+def find_media_browser_window(
+    *,
+    browser_procs: set[str] | frozenset[str] | None = None,
+    windows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Return a visible browser window whose active tab looks like music/video playback."""
+    allowed = {p.lower() for p in (browser_procs or _BROWSER_PROCS)}
+    wlist = list_visible_windows() if windows is None else windows
+    for w in wlist:
+        proc = str(w.get("proc") or "").lower()
+        if proc not in allowed:
+            continue
+        tab = _TAB_SUFFIX_RE.sub("", str(w.get("title") or "")).strip()
+        if tab and _MEDIA_TITLE_RE.search(tab):
+            return {**w, "tab": tab}
+    return None
+
+
 def focus_and_restore(hwnd: int) -> bool:
     """Restore a minimized window and bring it to foreground safely."""
     if os.name != "nt" or not hwnd:

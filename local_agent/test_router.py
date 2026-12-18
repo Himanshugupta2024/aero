@@ -528,7 +528,17 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertTrue(is_noise_hallucination(""))
         self.assertFalse(is_noise_hallucination("open notepad"))
 
-        for bad in ("오픈 크로.", "打开浏览器", "오픈 크로 1a", "...", "1234", "krrr", "zzzz", "uh huh"):
+        for bad in (
+            "오픈 크로.",
+            "打开浏览器",
+            "오픈 크로 1a",
+            "...",
+            "1234",
+            "krrr",
+            "zzzz",
+            "uh huh",
+            "जबूत्तिनाउंखर Vijayan Pala तबसबगषquir Kal болद़े बाजմदूछη",
+        ):
             self.assertTrue(is_unclear_transcript(bad), bad)
             self.assertEqual(self.router.route(bad), [], bad)
 
@@ -2799,6 +2809,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 return BrainReply(False, "", "openrouter", "m", "HTTP 404: model missing")
 
             with (
+                mock.patch("local_agent.brain.resources.can_run_local_llm", return_value=(True, "ok")),
                 mock.patch.object(b_cd, "_call_groq", side_effect=_fake_groq),
                 mock.patch.object(b_cd, "_call_gemini", side_effect=_fake_gem),
                 mock.patch.object(b_cd, "_call_openrouter", side_effect=_fake_or),
@@ -2938,14 +2949,24 @@ class TestLocalAgentRouter(unittest.TestCase):
 
         args = build_parser().parse_args(["status", "--json"])
         buf = io.StringIO()
+        from local_agent.resources import ResourceSnapshot
+
+        fake_snap = ResourceSnapshot(
+            ram_total_mb=16000,
+            ram_avail_mb=5000,
+            ram_used_pct=68.8,
+            commit_avail_mb=4200,
+            vram_total_mb=4096,
+            vram_free_mb=3600,
+            ts=1.0,
+        )
         with (
             mock.patch("local_agent.cli._probe_http", return_value=True),
             mock.patch("local_agent.cli._probe_port", return_value=False),
             mock.patch("local_agent.cdp_client.probe_cdp", return_value=None),
             mock.patch("local_agent.cli._running_aero_processes", return_value={"whisper-server": 1, "ollama": 1, "llama-server": 0, "python": 2}),
             mock.patch("local_agent.cli._collect_model_availability", return_value={"ollama_installed": ["qwen3.5:2b"], "ollama_loaded": [], "whisper_models": ["ggml-small-q5_1.bin"]}),
-            mock.patch("local_agent.cli._memory_headroom", return_value={"ram_free_mb": 5000.0, "ram_total_mb": 16000.0, "commit_free_mb": 4200.0, "commit_total_mb": 20000.0}),
-            mock.patch("local_agent.cli._vram_headroom", return_value={"gpu": "GTX 1650", "vram_free_mb": 3600, "vram_total_mb": 4096}),
+            mock.patch("local_agent.resources.get_resource_snapshot", return_value=fake_snap),
             contextlib.redirect_stdout(buf),
         ):
             rc = _cmd_status(args)

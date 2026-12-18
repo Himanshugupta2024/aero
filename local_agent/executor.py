@@ -392,6 +392,9 @@ def _goal_system_prompt(reply_lang: str = "en") -> str:
         "Allowed actions: "
         "open_app (target=app name, optional profile=Chrome profile name); "
         "open_url (target=full URL, optional profile=Chrome profile name); "
+        "cdp_click (target=numeric CDP element ID from 'CDP DOM elements' when active on Chrome); "
+        "cdp_fill (target=numeric CDP element ID, text=string to fill; never passwords/OTPs); "
+        "cdp_navigate (target=http(s) URL in active CDP Chrome tab); "
         "click_target (target=exact visible button/link/tab/video title copied verbatim from UIA elements or OCR); "
         "fill_field (target=visible input box label, text=string to type); "
         "type_text (text=string to type into focused input); "
@@ -551,7 +554,7 @@ class WindowsExecutor:
         elif k == "open_folder" and t:
             name = Path(t).name or t
             msg = f"{name} फ़ोल्डर खोल दिया है।" if reply_lang == "hi" else f"{name} folder khol diya hai."
-        elif k == "open_url":
+        elif k == "open_url" and res.action_taken not in {"await_tab_choice", "tab_reuse"}:
             lbl = str(intent.args.get("label") or t)
             prof = str(intent.args.get("profile_name") or "").strip()
             prof_tag = f" ({prof})" if prof else ""
@@ -588,6 +591,33 @@ class WindowsExecutor:
                     duration_ms=duration_ms,
                     detail=res.message,
                 )
+                if not res.ok and intent.kind not in {"wait_ms", "answer", "control", "learn"}:
+                    from .audit import classify_action_permission
+                    from .learning import LearningEngine
+
+                    perm = classify_action_permission(intent.kind, intent.target or "")
+                    f_ctx = {
+                        "source": str(intent.args.get("caller_mode") or "executor"),
+                        "action": intent.kind,
+                        "permission": perm,
+                        "verifier": "verified" if res.verified else "unverified",
+                    }
+                    if intent.kind in {"open_app", "focus_app", "close_app"} and intent.target:
+                        f_ctx["app"] = intent.target[:60]
+                    rec = LearningEngine(self.memory).record_failure(
+                        intent.raw_text or intent.describe(),
+                        res.message,
+                        task_name=intent.kind,
+                        context=f_ctx,
+                        actor="executor",
+                        origin="executor",
+                    )
+                    sugs = list(rec.get("suggested_solutions") or []) if isinstance(rec, dict) else []
+                    if sugs:
+                        top = sugs[0]
+                        gate = "approval required" if top.get("requires_approval") else "verified"
+                        hint = f" (Suggested fix {top['item_id']}, conf={float(top.get('confidence') or 0.0):.2f}, {gate}: '{top['fix_command']}')"
+                        res = ExecutionResult(res.ok, f"{res.message}{hint}", verified=res.verified, action_taken=res.action_taken)
             except Exception:
                 pass
         return res
@@ -614,7 +644,7 @@ class WindowsExecutor:
             return self._play_media(intent)
 
         if k == "open_url":
-            return self._open_url(intent)
+            return self._open_url(intent, reply_lang=reply_lang)
 
         if k == "hotkey":
             return self._press_combo(intent.target)
@@ -704,6 +734,15 @@ class WindowsExecutor:
 
         if k == "office_ops":
             return self._office_ops(intent)
+
+        if k == "learn":
+            return self._learn_op(intent)
+
+        if k == "email_draft":
+            return self._email_draft(intent, reply_lang=reply_lang)
+
+        if k == "job_search":
+            return self._job_search(intent)
 
         return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
 
@@ -889,13 +928,15 @@ class WindowsExecutor:
         self._status(f"Playing {label[:28]}", "#22c55e")
         return ExecutionResult(True, f"Playing {media_path}", verified=True, action_taken="play_media")
 
-    def _open_url(self, intent: Intent) -> ExecutionResult:
+    def _open_url(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         url = intent.target
         label = intent.args.get("label", url)
         browser = intent.args.get("browser")
         browser_exe = intent.args.get("browser_exe")
         profile_dir = str(intent.args.get("profile_dir") or "").strip()
         profile_name = str(intent.args.get("profile_name") or "").strip()
+        tab_choice = str(intent.args.get("tab_choice") or "").strip().lower()
+        caller_mode = str(intent.args.get("caller_mode") or "").strip().lower()
         use_exe = bool(browser_exe and os.path.isfile(browser_exe))
         prof_tag = f" ({profile_name})" if profile_name else ""
         self._status(
@@ -905,13 +946,69 @@ class WindowsExecutor:
         self._pulse_here(f"Opening {label[:16]}", pulse=False)
         before_hwnd, before_title = _foreground_info()
 
-        # Reuse matching YouTube/Google browser tab when no explicit Chrome profile is requested.
+        # Smart media-tab handling when no explicit Chrome profile is requested:
+        # if music/video is already open in Chrome, ask whether to play/resume it or open a new tab.
         if not profile_dir:
-            from .window_reuse import find_matching_browser_tab, focus_and_restore
+            from .window_reuse import (
+                find_matching_browser_tab,
+                find_media_browser_window,
+                focus_and_restore,
+                is_media_url,
+            )
 
             b_procs = {os.path.basename(browser_exe).lower()} if use_exe else None
-            # Only reuse bare site homepages (preserve explicit search query URLs!).
-            if url.rstrip("/") in {"https://www.youtube.com", "https://youtube.com", "https://www.google.com", "https://google.com"}:
+            media_target = is_media_url(url)
+            if media_target and tab_choice == "reuse":
+                media_win = find_media_browser_window(browser_procs=b_procs)
+                if media_win and focus_and_restore(int(media_win["hwnd"])):
+                    resumed_note = ""
+                    try:
+                        from .cdp_client import check_media_cdp
+
+                        m_info = check_media_cdp(resume=True)
+                        if m_info and m_info.get("resumed"):
+                            resumed_note = " and resumed playback"
+                    except Exception:
+                        pass
+                    time.sleep(0.15)
+                    ax, ay = _foreground_anchor()
+                    self._glide_overlay(ax, ay, label=f"Switched {label[:14]}")
+                    tab_lbl = str(media_win.get("tab") or media_win.get("title") or label)
+                    self._status(f"Switched to {tab_lbl[:28]}", "#22c55e")
+                    return ExecutionResult(
+                        True,
+                        f"Switched to '{tab_lbl}'{resumed_note}.",
+                        verified=True,
+                        action_taken="tab_reuse",
+                    )
+
+            if media_target and not tab_choice and (caller_mode == "voice" or bool(intent.args.get("ask_tab_choice"))):
+                media_win = find_media_browser_window(browser_procs=b_procs)
+                if media_win is not None:
+                    tab_lbl = str(media_win.get("tab") or media_win.get("title") or "current video")[:48]
+                    playing_now = False
+                    try:
+                        from .cdp_client import check_media_cdp
+
+                        m_info = check_media_cdp(resume=False)
+                        if m_info and m_info.get("playing"):
+                            playing_now = True
+                    except Exception:
+                        pass
+                    state_hi = "चल रहा है" if playing_now else "पहले से खुला है"
+                    state_hg = "chal raha hai" if playing_now else "pehle se khula hai"
+                    state_en = "is already playing" if playing_now else "is already open"
+                    if reply_lang == "hi":
+                        q_msg = f"Chrome पर '{tab_lbl}' {state_hi}। इसे ही चलाऊँ या नए टैब में खोलूँ?"
+                    elif reply_lang == "hinglish":
+                        q_msg = f"Chrome par '{tab_lbl}' {state_hg}. Isko play karu ya naye tab me kholu?"
+                    else:
+                        q_msg = f"'{tab_lbl}' {state_en} in Chrome. Should I play that tab or open a new tab?"
+                    self._status("Play existing or new tab?", "#f59e0b")
+                    return ExecutionResult(True, q_msg, verified=True, action_taken="await_tab_choice")
+
+            # Only reuse bare site homepages when tab_choice != 'new_tab' (preserve explicit search query URLs!).
+            if tab_choice != "new_tab" and url.rstrip("/") in {"https://www.youtube.com", "https://youtube.com", "https://www.google.com", "https://google.com"}:
                 tab_win = find_matching_browser_tab(url, browser_procs=b_procs)
                 if tab_win and focus_and_restore(int(tab_win["hwnd"])):
                     time.sleep(0.15)
@@ -1365,19 +1462,22 @@ class WindowsExecutor:
         match = store.resolve(intent.target)
 
         if channel == "email":
-            addr = match[1] if (match and "@" in match[1]) else (intent.target if "@" in intent.target else "")
-            if not addr:
-                self._status(f"Add email for {intent.target}", "#f59e0b")
-                return ExecutionResult(
-                    False,
-                    f"No email saved for '{intent.target}'. Run: add contact {intent.target} user@example.com",
-                    verified=True,
-                )
-            uri = f"mailto:{addr}?body={quote(text)}"
-            os.startfile(uri)  # noqa: S606
-            self._status(f"Email draft ready: {addr}", "#22c55e")
-            self._pulse_here(f"Email -> {intent.target[:16]}", pulse=True)
-            return ExecutionResult(True, f"Opened email draft for {addr} (review and send manually)", verified=True, action_taken="send_message")
+            from .email_drafter import open_email_draft
+
+            res = open_email_draft(
+                intent.target,
+                text,
+                subject=str(intent.args.get("subject") or ""),
+                mode=str(intent.args.get("mode") or "mailto"),
+                brain=self.brain,
+                reply_lang=reply_lang,
+                contact_store=store,
+            )
+            ok = bool(res.get("ok"))
+            self._status(f"Email draft {'ready' if ok else 'failed'}", "#22c55e" if ok else "#f59e0b")
+            if ok:
+                self._pulse_here(f"Email -> {intent.target[:16]}", pulse=True)
+            return ExecutionResult(ok, str(res.get("message") or res.get("error") or ""), verified=True, action_taken="email_draft")
 
         def _confirm_prompt(recipient: str) -> str:
             snippet = (text[:45] + "...") if len(text) > 45 else text
@@ -1990,12 +2090,34 @@ class WindowsExecutor:
                     args["browser_exe"] = entry.launch_target
         return Intent("open_app", target=target_label, args=args, raw_text=f"open {app_name}")
 
+    def _goal_cdp_snapshot(self, fg_title: str) -> dict[str, Any] | None:
+        """Return compact DOM snapshot when foreground is Chrome and loopback CDP (127.0.0.1:9222) is alive."""
+        if "chrome" not in (fg_title or "").lower():
+            return None
+        try:
+            from . import cdp_client
+
+            targets = cdp_client.probe_cdp(timeout_s=0.2)
+            if not targets:
+                return None
+            listed = cdp_client.list_elements(max_items=24)
+            if not listed.get("ok"):
+                return None
+            return {
+                "url": str(listed.get("url") or ""),
+                "title": str(listed.get("title") or ""),
+                "elements": list(listed.get("elements") or []),
+            }
+        except Exception:
+            return None
+
     def _goal_exec_step(
         self,
         step: dict[str, Any],
         parent_intent: Intent,
         *,
         reply_lang: str = "en",
+        cdp_active: bool = False,
     ) -> tuple[str, ExecutionResult]:
         act = str(step.get("action") or "").strip().lower()
         target = str(step.get("target") or "").strip()
@@ -2028,6 +2150,53 @@ class WindowsExecutor:
                 return ("step", ExecutionResult(False, f"Could not resolve app '{target}'", verified=True))
             return ("step", self.run_one(app_intent, reply_lang=reply_lang))
 
+        if act == "cdp_click" and target:
+            from . import cdp_client
+
+            try:
+                eid = int(target.lstrip("#"))
+            except ValueError:
+                match = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"button", "a"}))
+                if match is None:
+                    return ("step", ExecutionResult(False, f"No CDP element matched '{target}'", verified=True, action_taken="cdp_click_miss"))
+                eid = int(match["id"])
+            res = cdp_client.click_element(eid)
+            if res.get("confirm_required"):
+                return (
+                    "ask_user",
+                    ExecutionResult(False, str(res.get("error") or "Blocked irreversible CDP click."), verified=True, action_taken="goal_confirm"),
+                )
+            ok = bool(res.get("ok"))
+            lbl = str(res.get("label") or f"#{eid}")
+            return ("step", ExecutionResult(ok, f"Clicked DOM element #{eid} '{lbl}'" if ok else str(res.get("error") or "CDP click failed"), verified=True, action_taken="cdp_click"))
+
+        if act == "cdp_fill" and target:
+            from . import cdp_client
+
+            try:
+                eid = int(target.lstrip("#"))
+            except ValueError:
+                match = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"input", "textarea"}))
+                if match is None:
+                    return ("step", ExecutionResult(False, f"No CDP input matched '{target}'", verified=True, action_taken="cdp_fill_miss"))
+                eid = int(match["id"])
+            res = cdp_client.fill_element(eid, text)
+            if not res.get("ok") and "password/secret" in str(res.get("error") or "").lower():
+                return (
+                    "ask_user",
+                    ExecutionResult(False, str(res.get("error")), verified=True, action_taken="goal_confirm"),
+                )
+            ok = bool(res.get("ok"))
+            lbl = str(res.get("label") or f"#{eid}")
+            return ("step", ExecutionResult(ok, f"Filled DOM element #{eid} '{lbl}'" if ok else str(res.get("error") or "CDP fill failed"), verified=True, action_taken="cdp_fill"))
+
+        if act == "cdp_navigate" and target:
+            from . import cdp_client
+
+            res = cdp_client.navigate(target)
+            ok = bool(res.get("ok"))
+            return ("step", ExecutionResult(ok, f"Navigated CDP tab to {target}" if ok else str(res.get("error") or "CDP navigate failed"), verified=True, action_taken="cdp_navigate"))
+
         if act == "open_url" and target:
             url = target
             if re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
@@ -2037,6 +2206,13 @@ class WindowsExecutor:
                 if " " in url or "." not in url:
                     return ("step", ExecutionResult(False, f"Invalid URL target '{url}'", verified=True))
                 url = f"https://{url}"
+            # When CDP is active and no explicit normal Chrome profile is requested, navigate directly in-tab.
+            if cdp_active and not profile:
+                from . import cdp_client
+
+                nav = cdp_client.navigate(url)
+                if nav.get("ok"):
+                    return ("step", ExecutionResult(True, f"Navigated CDP tab to {url}", verified=True, action_taken="cdp_navigate"))
             u_args: dict[str, Any] = {"label": url[:40]}
             if profile:
                 if self._app_index is None:
@@ -2051,10 +2227,36 @@ class WindowsExecutor:
             return ("step", self.run_one(Intent("open_url", target=url, args=u_args, raw_text=url), reply_lang=reply_lang))
 
         if act == "click_target" and target:
+            if cdp_active:
+                from . import cdp_client
+
+                dom_hit = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"button", "a"}))
+                if dom_hit is not None:
+                    c_res = cdp_client.click_element(int(dom_hit["id"]))
+                    if c_res.get("confirm_required"):
+                        return (
+                            "ask_user",
+                            ExecutionResult(False, str(c_res.get("error") or "Blocked irreversible CDP click."), verified=True, action_taken="goal_confirm"),
+                        )
+                    if c_res.get("ok"):
+                        return ("step", ExecutionResult(True, f"Clicked DOM element #{dom_hit['id']} '{c_res.get('label', target)}'", verified=True, action_taken="cdp_click"))
             res = self._click_target(Intent("click_target", target=target, raw_text=target), allow_vision_fallback=False)
             return ("step", res)
 
         if act == "fill_field" and target:
+            if cdp_active:
+                from . import cdp_client
+
+                dom_hit = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"input", "textarea"}))
+                if dom_hit is not None:
+                    f_res = cdp_client.fill_element(int(dom_hit["id"]), text)
+                    if not f_res.get("ok") and "password/secret" in str(f_res.get("error") or "").lower():
+                        return (
+                            "ask_user",
+                            ExecutionResult(False, str(f_res.get("error")), verified=True, action_taken="goal_confirm"),
+                        )
+                    if f_res.get("ok"):
+                        return ("step", ExecutionResult(True, f"Filled DOM element #{dom_hit['id']} '{f_res.get('label', target)}'", verified=True, action_taken="cdp_fill"))
             return ("step", self._fill_field(Intent("fill_field", target=target, args={"text": text}, raw_text=target)))
 
         if act == "type_text" and text:
@@ -2133,7 +2335,10 @@ class WindowsExecutor:
                 need_png = stuck_count >= 1 or ((fg_uia or fg_ocr or "Desktop") in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)
                 img_png = capture_screen_png(max_width=960) if need_png else None
             fg = fg_uia or fg_ocr or "Desktop"
-            obs_sig = f"{fg}|{'/'.join(ui_labels[:6])}|{ocr_text[:140]}"
+            cdp_snap = self._goal_cdp_snapshot(fg)
+            cdp_active = cdp_snap is not None
+            cdp_sig = f"|{cdp_snap['url']}|{cdp_snap['title']}" if cdp_snap is not None else ""
+            obs_sig = f"{fg}{cdp_sig}|{'/'.join(ui_labels[:6])}|{ocr_text[:140]}"
             if prev_obs_sig and obs_sig != prev_obs_sig:
                 stuck_count = 0
             prev_obs_sig = obs_sig
@@ -2144,6 +2349,17 @@ class WindowsExecutor:
             if mem_ctx:
                 parts.append(mem_ctx)
             parts.append(f"Foreground window: {fg}")
+            if cdp_snap is not None:
+                from .audit import fence_untrusted_text
+
+                el_lines = [
+                    f"#{e['id']} [{e.get('tag', '')}] {str(e.get('label') or '').strip()}"
+                    for e in cdp_snap["elements"][:24]
+                    if str(e.get("label") or "").strip()
+                ]
+                dom_block = f"URL: {cdp_snap['url']}\nTitle: {cdp_snap['title']}\n" + "\n".join(el_lines)
+                parts.append("CDP active — prefer cdp_click/cdp_fill/cdp_navigate with element #ID:")
+                parts.append(fence_untrusted_text("CDP DOM", dom_block, max_chars=1800))
             parts.append("UIA elements: " + (", ".join(ui_labels) if ui_labels else "(none)"))
             parts.append(f"Visible screen text:\n{ocr_text or '(no OCR text)'}")
             if history:
@@ -2201,7 +2417,7 @@ class WindowsExecutor:
                 return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
 
             self._status(f"Goal {turn}/{max_turns}: {act}...", "#38bdf8")
-            status_kind, step_res = self._goal_exec_step(parsed, intent, reply_lang=reply_lang)
+            status_kind, step_res = self._goal_exec_step(parsed, intent, reply_lang=reply_lang, cdp_active=cdp_active)
             if status_kind == "done":
                 self._pulse_here("Goal done", pulse=True)
                 self._status(step_res.message[:36], "#22c55e")
@@ -2219,7 +2435,12 @@ class WindowsExecutor:
             _, fg_after = _foreground_info()
             mad_after = frame_mad(roi_rect)
             diff_val = mean_abs_diff(mad_before, mad_after) if (mad_before is not None and mad_after is not None) else 0.0
-            screen_changed = (fg_after and fg_after != fg) or diff_val >= 1.5
+            screen_changed = (
+                (fg_after and fg_after != fg)
+                or diff_val >= 1.5
+                or act in {"cdp_navigate", "cdp_click", "cdp_fill"}
+                and step_res.ok
+            )
             if not step_res.ok or (
                 mad_before is not None
                 and mad_after is not None
@@ -2243,6 +2464,71 @@ class WindowsExecutor:
             verified=True,
             action_taken="goal_max_turns",
         )
+
+    def _email_draft(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        from .email_drafter import open_email_draft
+
+        self._status(f"Drafting email -> {intent.target[:18]}...", "#38bdf8")
+        res = open_email_draft(
+            intent.target,
+            str(intent.args.get("topic") or intent.args.get("text") or ""),
+            subject=str(intent.args.get("subject") or ""),
+            mode=str(intent.args.get("mode") or "mailto"),
+            brain=self.brain,
+            reply_lang=reply_lang,
+        )
+        ok = bool(res.get("ok"))
+        self._status(f"Email draft {'ready' if ok else 'failed'}", "#22c55e" if ok else "#f59e0b")
+        return ExecutionResult(ok, str(res.get("message") or res.get("error") or ""), verified=True, action_taken="email_draft")
+
+    def _job_search(self, intent: Intent) -> ExecutionResult:
+        from .job_assistant import search_jobs
+
+        role = str(intent.target or "").strip()
+        loc = str(intent.args.get("location") or "India").strip()
+        plats = list(intent.args.get("platforms") or ["linkedin", "naukri", "indeed"])
+        self._status(f"Searching jobs: {role[:20]}...", "#38bdf8")
+        res = search_jobs(role, location=loc, platforms=plats, open_browser=True, save_report=True)
+        ok = bool(res.get("ok"))
+        self._status("Job shortlist ready" if ok else "Job search failed", "#22c55e" if ok else "#ef4444")
+        return ExecutionResult(ok, str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_search")
+
+    def _learn_op(self, intent: Intent) -> ExecutionResult:
+        from .learning import LearningEngine
+
+        eng = LearningEngine(self.memory)
+        act = (intent.target or "").strip().lower()
+        if act == "propose_correction":
+            res = eng.propose_correction(
+                str(intent.args.get("source") or ""),
+                str(intent.args.get("target") or ""),
+                source="voice_correction",
+                actor="voice",
+            )
+            if res.get("ok"):
+                return ExecutionResult(
+                    True,
+                    f"Saved correction proposal {res['item_id']} (pending). Run 'aero learn approve {res['item_id']}' to activate.",
+                    verified=True,
+                    action_taken="learn_proposed",
+                )
+            return ExecutionResult(False, str(res.get("error") or "Correction rejected."), verified=True, action_taken="learn_blocked")
+        if act == "feedback":
+            res = eng.record_feedback(
+                int(intent.args.get("rating") or 1),
+                str(intent.args.get("task") or ""),
+                outcome=str(intent.args.get("outcome") or ""),
+                actor="voice",
+            )
+            if res.get("ok"):
+                return ExecutionResult(
+                    True,
+                    f"Recorded feedback {res['item_id']} (pending approval via 'aero learn approve {res['item_id']}').",
+                    verified=True,
+                    action_taken="learn_feedback",
+                )
+            return ExecutionResult(False, str(res.get("error") or "Feedback rejected."), verified=True, action_taken="learn_blocked")
+        return ExecutionResult(False, f"Unsupported learn action: '{act}'.", verified=True)
 
     def _office_ops(self, intent: Intent) -> ExecutionResult:
         from .office_ops import create_docx, create_pptx, create_xlsx, merge_pdfs, read_pdf

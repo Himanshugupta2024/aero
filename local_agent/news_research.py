@@ -137,6 +137,9 @@ def _safe_save_report(save_dir: Path | str, topic: str, markdown: str) -> tuple[
         return "", "Refused to write report into protected directory"
     try:
         base = Path(raw_dir).expanduser().resolve()
+        resolved_check = str(base).lower()
+        if any(marker in resolved_check for marker in _BLOCKED_SAVE_MARKERS):
+            return "", "Refused to write report into protected directory"
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         fname = f"{stamp}_{_safe_slug(topic)}.md"
         out_path = (base / fname).resolve()
