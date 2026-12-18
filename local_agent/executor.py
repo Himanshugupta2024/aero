@@ -893,8 +893,8 @@ class WindowsExecutor:
 
         # Contact missing from local book: open/focus WhatsApp Desktop, search by name, and draft text safely.
         before_hwnd, before_title = _foreground_info()
-        os.startfile("whatsapp:")  # noqa: S606
         if "whatsapp" not in before_title.lower():
+            os.startfile("whatsapp:")  # noqa: S606
             changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=4.0)
         else:
             changed, new_title = True, before_title
@@ -1219,7 +1219,7 @@ class WindowsExecutor:
                     environ=self.brain.environ,
                 )
                 cfg = self.brain.load_config()
-                if prov in {"gemini", "openrouter"}:
+                if prov in {"gemini", "groq", "openrouter"}:
                     if cfg["mode"] == "ollama":
                         self.brain.set_mode(prov)
                     else:

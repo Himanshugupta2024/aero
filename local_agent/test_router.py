@@ -1196,9 +1196,31 @@ class TestLocalAgentRouter(unittest.TestCase):
                 self.assertEqual(json_obj, {"tool": "system_info", "arg": "time", "extra": ""})
                 self.assertTrue(used.startswith("openrouter:"))
 
-            scrubbed = scrub_secrets(f"Error {fake_gem} and {fake_key}")
+            scrubbed = scrub_secrets(f"Error {fake_gem} and {fake_key} and " + "gsk_" + "DummySecretGroqKeyForUnitTest987654")
             self.assertNotIn("AIza", scrubbed)
             self.assertNotIn("sk-or-v1-", scrubbed)
+            self.assertNotIn("gsk_", scrubbed)
+
+            # Groq STT preferred over Gemini/fallback in HybridSTT; Gemini 429 falls back cleanly to Groq LLM
+            fake_groq = "gsk_" + "DummySecretGroqKeyForUnitTest987654"
+            ex.run_one(r.route(f"set key groq {fake_groq}")[0])
+            ex.run_one(r.route("use gemini")[0])
+            ex.run_one(r.route("use auto")[0])
+            g_calls: list[str] = []
+
+            def _fake_groq_llm(url, headers, payload, *, timeout_s=12.0, secrets=()):
+                g_calls.append(url)
+                if "googleapis.com" in url:
+                    return 429, None, "HTTP 429: quota exceeded"
+                if "api.groq.com" in url:
+                    return 200, {"choices": [{"message": {"content": "Groq reply ok"}}]}, ""
+                return 200, {"message": {"content": "Ollama"}} , ""
+
+            with mock.patch("local_agent.brain._http_post_json", side_effect=_fake_groq_llm):
+                g_rep = brain.ask_text("hi groq")
+                self.assertTrue(g_rep.ok)
+                self.assertEqual(g_rep.provider, "groq")
+                self.assertTrue(any("api.groq.com" in u for u in g_calls))
 
     def test_screen_qa_clipboard_ai_find_file_snap_math_and_memory(self) -> None:
         from local_agent import screen_find
@@ -1348,7 +1370,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 self.calls += 1
                 return "open notepad fallback"
 
-        async def _hybrid_scenario() -> tuple[str, str, int]:
+        async def _hybrid_scenario() -> tuple[str, str, str, int]:
             with tempfile.TemporaryDirectory() as tmp:
                 env: dict[str, str] = {"GEMINI_API_KEY": "AIza" + "DummyHybridSttTest1234567890"}
                 b = AeroBrain(env_path=Path(tmp) / ".env", config_path=Path(tmp) / "brain.json", environ=env, mode="auto")
@@ -1358,12 +1380,66 @@ class TestLocalAgentRouter(unittest.TestCase):
                     r1 = await hstt.transcribe(b"\x00\x00" * 800, 16000)
                 with mock.patch.object(b, "transcribe_audio", return_value=BrainReply(False, "", "gemini", "gemini-2.5-flash-lite", "HTTP 429: quota exceeded")):
                     r2 = await hstt.transcribe(b"\x00\x00" * 800, 16000)
-                return r1, r2, fb.calls
+                env["GROQ_API_KEY"] = "gsk_" + "DummyHybridSttGroqKey987654"
+                with mock.patch.object(b, "transcribe_audio_groq", return_value=BrainReply(True, "WhatsApp open karo", "groq", "whisper-large-v3-turbo")):
+                    r0 = await hstt.transcribe(b"\x00\x00" * 800, 16000)
+                return r0, r1, r2, fb.calls
 
-        r1, r2, fb_calls = asyncio.run(_hybrid_scenario())
+        r0, r1, r2, fb_calls = asyncio.run(_hybrid_scenario())
+        self.assertEqual(r0, "WhatsApp open karo")
         self.assertEqual(r1, "स्क्रीन समझाओ")
         self.assertEqual(r2, "open notepad fallback")
         self.assertEqual(fb_calls, 1)
+
+    def test_whatsapp_compound_and_contact_placeholder_guard(self) -> None:
+        # 1) Compound "Open WhatsApp and send message to Akash Hello." splits & extracts 'Akash' + 'Hello'
+        for phrase in (
+            "Open WhatsApp and send message to Akash Hello.",
+            "Open WhatsApp, send message to Akash Hello.",
+            "Open WhatsApp and send a WhatsApp message to Akash saying Hello",
+            "Open WhatsApp and send message to contact Akash, Hello",
+        ):
+            intents = self.router.route(phrase)
+            self.assertEqual([i.kind for i in intents], ["open_app", "wait_ms", "send_message"], phrase)
+            self.assertEqual(intents[0].target, "whatsapp", phrase)
+            self.assertEqual(intents[2].target, "Akash", phrase)
+            self.assertEqual(intents[2].args["text"], "Hello", phrase)
+            self.assertEqual(intents[2].args["channel"], "whatsapp", phrase)
+
+        # 2) Hinglish "whatsapp par Akash ko message bhejo Hello" extracts 'Akash' (not 'par Akash')
+        h1 = self.router.route("whatsapp par Akash ko message bhejo Hello")
+        self.assertEqual(len(h1), 1)
+        self.assertEqual((h1[0].kind, h1[0].target, h1[0].args["text"]), ("send_message", "Akash", "Hello"))
+
+        # 3) Placeholder 'contact' / 'friend' must be stripped or rejected in both deterministic & LLM paths
+        c_det = self.router.route("send message to contact Akash Hello")
+        self.assertEqual((c_det[0].kind, c_det[0].target, c_det[0].args["text"]), ("send_message", "Akash", "Hello"))
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
+            return_value={"tool": "send_message", "arg": "contact", "extra": "Akash Hello"},
+        ):
+            self.assertEqual(self.router.route_with_llm("please send it to someone"), [])
+
+        # 4) Executor skips duplicate whatsapp: protocol activation when WhatsApp is already foregrounded
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_contacts = Path(tmp) / "contacts.json"
+            empty_contacts.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch("local_agent.app_index._CONTACTS_PATH", empty_contacts),
+                mock.patch("os.startfile") as st_mock,
+                mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
+                mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
+                mock.patch("time.sleep"),
+                mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "ok")),
+                mock.patch.object(ex, "_post_safe", return_value=None),
+            ):
+                res = ex.run_one(Intent("send_message", target="Akash", args={"text": "Hello", "channel": "whatsapp"}))
+        self.assertTrue(res.ok)
+        st_mock.assert_not_called()
+        self.assertIn("'Akash'", res.message)
 
 
 if __name__ == "__main__":
