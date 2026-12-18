@@ -430,16 +430,19 @@ def frame_mad(rect: tuple[int, int, int, int] | None = None):
         from PIL import Image
     except Exception:
         return None
-    mss_cls = getattr(mss, "MSS", mss.mss)
-    with mss_cls() as sct:
-        if rect is None:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            region = mon
-        else:
-            x, y, w, h = rect
-            region = {"left": x, "top": y, "width": max(8, w), "height": max(8, h)}
-        raw = sct.grab(region)
-        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").convert("L")
+    try:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
+            if rect is None:
+                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                region = mon
+            else:
+                x, y, w, h = rect
+                region = {"left": x, "top": y, "width": max(8, w), "height": max(8, h)}
+            raw = sct.grab(region)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").convert("L")
+    except Exception:
+        return None
 
 
 def mean_abs_diff(img_a, img_b) -> float:

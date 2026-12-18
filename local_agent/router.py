@@ -21,8 +21,9 @@ from .models import Intent
 from .screen_find import get_screen_context
 
 _POLITE_PREFIX = re.compile(
-    r"^(?:please\s+|(?:hey|hi|hello)\s+aero[,\s]+|aero[,\s]+|jarvis[,\s]+|"
-    r"ok(?:ay)?[,\s]+|can you\s+|could you\s+|would you\s+|will you\s+|just\s+|kindly\s+|"
+    r"^(?:please\s+|(?:hey|hi|hello)\s+aero[,\s]+|aero[,\s]+(?!band\s+(?:karo?|kar\s+do)\b|exit\b|quit\b|close\b|stop\b)|jarvis[,\s]+|"
+    r"ok(?:ay)?[,\s]+|alright[,\s]+|well[,\s]+|and\s+(?:now|then)[,\s]+|so\s+now[,\s]+|now[,\s]+|accha[,\s]+|achha[,\s]+|"
+    r"can you\s+|could you\s+|would you\s+|will you\s+|just\s+|kindly\s+|"
     r"zara\s+|kripya\s+|bhai\s+|yaar\s+|ek\s+kaam\s+karo[,\s]+)+",
     re.I,
 )
@@ -51,6 +52,12 @@ _HINDI_WORD_MAP: dict[str, str] = {
     "मैनेजर": "manager",
     "टर्मिनल": "terminal",
     "जीमेल": "gmail",
+    "एग्जिट": "exit",
+    "एग्ज़िट": "exit",
+    "एजिट": "exit",
+    "जिट": "jit",
+    "एरो": "aero",
+    "ऐरो": "aero",
     "खोलो": "kholo",
     "खोल": "khol",
     "खोलिए": "kholo",
@@ -442,8 +449,9 @@ _CHAIN_SPLIT_RE = re.compile(
 )
 
 _EXIT_VOICE_RE = re.compile(
-    r"^(?:exit|quit|close|stop)\s+(?:voice|listening|aero|agent)$|^stop listening$|"
-    r"^(?:voice|listening|sunna)\s+(?:band\s+karo|band\s+kar\s+do|rok\s+do)$",
+    r"^(?:exit|egj[iu]t|egz[iu]t|ek\s*j[iu]t|quit|close|stop)\s+(?:voice|listening|aero|arrow|airo|agent)$|"
+    r"^(?:aero|arrow|airo)\s+(?:exit|quit|close|stop|band\s+karo?|band\s+kar\s+do)$|"
+    r"^stop listening$|^(?:voice|listening|sunna)\s+(?:band\s+karo|band\s+kar\s+do|rok\s+do)$",
     re.I,
 )
 
@@ -581,6 +589,7 @@ def normalize_spoken(text: str) -> str:
     s = hindi_to_hinglish(text or "")
     s = " ".join(s.replace("’", "'").split())
     s = re.sub(r"\b(?:o\s+pin\s*(?:colo|karo)|opin\s*(?:colo|karo))\b", "open karo", s, flags=re.I)
+    s = re.sub(r"(?:\bek\s+jit|एक\s+jit|\bekjit|\begjut|\begjit|\begzit)\s+(?=(?:aero|arrow|airo|voice|agent)\b)", "exit ", s, flags=re.I)
     s = _VERB_COMMA.sub(r"\1 ", s)
     s = s.strip(" .,!?;:")
     s = _POLITE_PREFIX.sub("", s).strip()
@@ -720,6 +729,212 @@ def _eval_quick_math(text: str) -> str | None:
     return _format_number(res)
 
 
+_ALLOWED_LLM_TOOLS = frozenset({
+    "open_app", "close_app", "focus_app", "open_folder", "play_media", "open_url",
+    "youtube_search", "google_search", "media_key", "volume", "brightness",
+    "click_target", "fill_field", "scroll", "hotkey", "type_text", "send_message",
+    "screen_qa", "clipboard_ai", "find_file", "system_info", "memory", "goal_task",
+    "mcp_call", "answer", "lock", "none",
+})
+_BAD_ANSWER_PLACEHOLDERS = frozenset({
+    "concise", "reply", "answer", "response", "text",
+    "short reply", "helpful reply", "1-2 sentence reply", "none",
+})
+_FAST_PATH_KINDS = frozenset({
+    "open_app", "close_app", "focus_app", "open_folder", "open_url",
+    "volume", "brightness", "media_key", "scroll", "hotkey", "system_info",
+    "control", "answer", "type_text",
+})
+
+
+def _coerce_plan_step(item: object) -> dict[str, str] | None:
+    """Validate and normalize one LLM step from {action, params} or legacy {tool, arg, extra}."""
+    if not isinstance(item, dict):
+        return None
+    raw_action = item.get("action") if "action" in item else item.get("tool")
+    if not isinstance(raw_action, str):
+        return None
+    action = raw_action.strip().lower()
+    if action not in _ALLOWED_LLM_TOOLS:
+        return None
+    if action == "none":
+        return {"tool": "none", "arg": "", "extra": ""}
+
+    if "params" in item:
+        params = item.get("params")
+        if not isinstance(params, dict):
+            return None
+
+        def _p(*keys: str) -> str:
+            for k in keys:
+                if k in params and params[k] is not None:
+                    v = params[k]
+                    if isinstance(v, (dict, list)):
+                        return ""
+                    return str(v).strip()
+            return ""
+
+        if action in {"open_app"}:
+            arg, extra = _p("app", "name", "target"), _p("profile", "browser_profile", "extra")
+        elif action in {"close_app", "focus_app"}:
+            arg, extra = _p("app", "name", "target"), ""
+        elif action in {"open_folder", "play_media", "open_url", "youtube_search", "google_search"}:
+            arg, extra = _p("target", "query", "url", "folder", "name", "media"), ""
+        elif action in {"volume", "brightness"}:
+            arg, extra = _p("level", "value", "action", "direction", "target"), ""
+        elif action == "media_key":
+            arg, extra = _p("key", "action", "target"), ""
+        elif action == "scroll":
+            arg, extra = _p("direction", "target"), ""
+        elif action == "hotkey":
+            arg, extra = _p("combo", "hotkey", "key", "keys", "target"), ""
+        elif action == "click_target":
+            arg, extra = _p("label", "target", "name"), ""
+        elif action == "fill_field":
+            arg, extra = _p("field", "label", "target"), _p("text", "value")
+        elif action == "type_text":
+            arg, extra = _p("text", "value", "target"), ""
+        elif action == "send_message":
+            arg, extra = _p("to", "recipient", "contact", "name", "target"), _p("text", "message", "body")
+        elif action == "screen_qa":
+            arg = _p("question", "prompt", "mode", "target")
+            extra = _p("extra")
+        elif action == "clipboard_ai":
+            arg = _p("task", "mode", "action", "target")
+            lang = _p("lang", "language", "extra")
+            if params.get("paste") is True and "paste" not in lang.lower():
+                lang = f"{lang} paste".strip()
+            extra = lang
+        elif action == "find_file":
+            arg = _p("keywords", "query", "folder", "target")
+            extra = _p("ext", "extension")
+        elif action == "system_info":
+            arg, extra = _p("metric", "target"), ""
+        elif action == "memory":
+            op = _p("op", "mode").lower()
+            k = _p("key", "target")
+            v = _p("value", "text", "extra")
+            arg = f"get:{k}" if (op == "get" and k and not k.startswith("get:")) else k
+            extra = "" if op == "get" else v
+        elif action == "goal_task":
+            arg, extra = _p("goal", "task", "target"), _p("context", "extra")
+        elif action == "mcp_call":
+            srv = _p("server")
+            tname = _p("tool")
+            raw_mcp_args = params.get("args")
+            if raw_mcp_args is None:
+                raw_mcp_args = {}
+            if not srv or not tname or not isinstance(raw_mcp_args, dict):
+                return None
+            arg, extra = f"{srv}:{tname}", json.dumps(raw_mcp_args, ensure_ascii=False)
+        elif action == "answer":
+            arg, extra = _p("text", "reply", "answer", "target"), ""
+        elif action == "lock":
+            arg, extra = "", ""
+        else:
+            arg, extra = _p("target", "arg"), _p("extra")
+    else:
+        raw_arg = item.get("arg", "")
+        raw_extra = item.get("extra", "")
+        if isinstance(raw_arg, (dict, list)) or isinstance(raw_extra, (dict, list)):
+            return None
+        arg = str(raw_arg or "").strip()
+        extra = str(raw_extra or "").strip()
+
+    # Action-specific schema validation so malformed values trigger safe fallback to the old router.
+    if action in {"open_app", "close_app", "focus_app", "open_folder", "play_media", "open_url", "youtube_search", "google_search", "click_target", "type_text", "goal_task"} and not arg:
+        return None
+    if action in {"fill_field", "send_message"} and (not arg or not extra):
+        return None
+    if action == "send_message" and arg.strip(" .!\"'<>").lower() in _PLACEHOLDER_CONTACTS:
+        return None
+    if action == "media_key" and arg.lower() not in {"play_pause", "next", "prev", "stop"}:
+        return None
+    if action == "volume":
+        if not (re.match(r"^\d{1,3}\s*%?$", arg) or arg.lower() in {"up", "down", "mute"}):
+            return None
+    if action == "brightness":
+        if not (re.match(r"^\d{1,3}\s*%?$", arg) or arg.lower() in {"up", "down"}):
+            return None
+    if action == "scroll" and arg.lower() not in {"up", "down"}:
+        return None
+    if action == "hotkey" and arg.lower() not in _SAFE_LLM_HOTKEYS:
+        return None
+    if action == "system_info" and arg.lower() not in {"time", "date", "battery"}:
+        return None
+    if action == "mcp_call" and ":" not in arg:
+        return None
+    if action == "answer":
+        ans = (arg or extra).lower().strip(" .!\"'<>")
+        if not ans or ans in _BAD_ANSWER_PLACEHOLDERS:
+            return None
+    return {"tool": action, "arg": arg, "extra": extra}
+
+
+def validate_llm_plan(obj: object) -> tuple[bool, list[dict[str, str]]]:
+    """Validate structured JSON plan ({steps: [{action, params}]} or single/legacy) against strict schema."""
+    if not isinstance(obj, dict):
+        return False, []
+    if "steps" in obj:
+        raw_steps = obj.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps or len(raw_steps) > 10:
+            return False, []
+        out: list[dict[str, str]] = []
+        for entry in raw_steps:
+            norm = _coerce_plan_step(entry)
+            if norm is None or norm["tool"] == "none":
+                return False, []
+            out.append(norm)
+        return True, out
+    norm = _coerce_plan_step(obj)
+    if norm is None or norm["tool"] == "none":
+        return False, []
+    return True, [norm]
+
+
+def _match_mic_config(text: str) -> Intent | None:
+    """Match microphone listing, active-mic query, and earbud/device switching commands."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:")
+    if not s:
+        return None
+    low = s.lower()
+
+    if re.match(
+        r"^(?:list|show|available|check)\s+(?:my\s+|all\s+)?(?:mic|mics|microphones?)$|"
+        r"^(?:mere|all)?\s*(?:mic|mics|microphones?)\s+(?:dikhao|list\s+karo)$",
+        low,
+    ):
+        return Intent("mic_config", target="list", raw_text=s)
+
+    if re.match(
+        r"^(?:which|what)(?:\s+is|\s+are|'s)?\s+(?:my\s+|the\s+)?(?:active\s+|current\s+)?(?:mic|microphone|input\s+device)(?:\s+am\s+i\s+using|\s+are\s+you\s+using|\s+is\s+active)?$|"
+        r"^(?:kaun\s+sa|konsa)\s+mic\s+(?:use\s+ho\s+raha\s+hai|chal\s+raha\s+hai|hai)$|"
+        r"^mic\s+status$",
+        low,
+    ):
+        return Intent("mic_config", target="status", raw_text=s)
+
+    if re.match(r"^(?:use|switch(?:\s+to)?|set)\s+(?:the\s+|my\s+)?(?:default|system|auto)\s+(?:mic|microphone)$|^reset\s+(?:mic|microphone)$|^default\s+mic\s+(?:use\s+karo|lagao|set\s+karo)$", low):
+        return Intent("mic_config", target="reset", raw_text=s)
+
+    m_set = re.match(
+        r"^(?:use|switch(?:\s+(?:mic|microphone))?\s+to|change\s+(?:mic|microphone)\s+to|set\s+(?:mic|microphone)(?:\s+to)?|select\s+(?:mic|microphone))\s+(?:my\s+|the\s+)?(.+?)(?:\s+(?:mic|microphone))?$",
+        s,
+        re.I,
+    ) or re.match(
+        r"^(?:my\s+)?(earbuds?|buds|bluetooth(?:\s+mic)?|headset|realme\s+buds[^\s]*|laptop\s+mic|intel\s+mic)\s+(?:mic\s+)?(?:use\s+karo|lagao|connect\s+karo|set\s+karo)$",
+        s,
+        re.I,
+    )
+    if m_set:
+        dev = m_set.group(1).strip()
+        if any(k in low for k in ("mic", "microphone", "earbud", "buds", "headset", "bluetooth", "realme", "intel")):
+            # Avoid stealing "use gemini" / "use groq" / "use ollama" / "use chrome"
+            if dev.lower() not in {"gemini", "groq", "ollama", "openrouter", "auto", "local", "offline", "chrome", "brave", "edge"}:
+                return Intent("mic_config", target="set", args={"device": dev}, raw_text=s)
+    return None
+
+
 def _match_brain_config(text: str) -> Intent | None:
     s = (text or "").strip()
     if not s:
@@ -784,6 +999,8 @@ def _match_screen_qa(text: str) -> Intent | None:
     if re.match(
         r"^(?:(?:explain|fix|solve|debug)\s+(?:this|the)\s+(?:error|bug|issue|popup)|"
         r"what(?:'s|\s+is)\s+(?:this|the)\s+error|why\s+did\s+this\s+fail|"
+        r"(?:check|tell\s+me|see|find\s+out|investigate|batao|dekho)\s+why\b.+|"
+        r"why\s+(?:is|are|did|does|am)\b.*?\b(?:not\s+working|crash(?:ing)?|auto[-\s]?crash|fail(?:ing)?|broken|error|issue|problem|freeze|stuck)\b.*|"
         r"(?:ye|yeh)\s+error\s+(?:kya\s+hai|samjhao)|error\s+samjhao)$",
         low,
     ):
@@ -866,6 +1083,26 @@ _ORDINAL_CLICK_GOAL_RE = re.compile(
     r"(?:trending|video|song|track|result|link|post|item|reel|short|mail|email)\b",
     re.I,
 )
+
+
+_YOUTUBE_UI_SPLIT_RE = re.compile(
+    r"\b(youtube)\s+(?:par|pe|me|mein)\s+(.+)$",
+    re.I,
+)
+
+
+def _split_youtube_action_clauses(parts: list[str]) -> list[str]:
+    out: list[str] = []
+    for part in parts:
+        m = _YOUTUBE_UI_SPLIT_RE.match(part)
+        if m:
+            tail = m.group(2).strip()
+            if _ORDINAL_CLICK_GOAL_RE.search(tail) or re.search(r"\b(?:click|scroll)\b", tail, re.I):
+                out.append(m.group(1).strip())
+                out.append(tail)
+                continue
+        out.append(part)
+    return out
 
 
 def _match_memory_intent(text: str, memory: MemoryStore) -> Intent | None:
@@ -984,6 +1221,14 @@ class IntentRouter:
         if self._history:
             hist = " | ".join(f"{u} -> {o}" for u, o in self._history)
             parts.append(f"Session turns: {hist[:220]}")
+        try:
+            from .mcp_client import compact_tool_prompt
+
+            mcp_ctx = compact_tool_prompt(max_chars=1000)
+            if mcp_ctx:
+                parts.append("MCP tools (cached):\n" + mcp_ctx)
+        except Exception:
+            pass
         return "\n".join(parts)
 
     def route(self, text: str, *, _macro_depth: int = 0) -> list[Intent]:
@@ -1042,9 +1287,13 @@ class IntentRouter:
         parts = self._split_compound(cleaned)
         if len(parts) > 1:
             sub_lists: list[list[Intent]] = []
-            for part in parts:
+            for idx, part in enumerate(parts):
                 sub = self._route_single(part)
                 if not sub or any(i.kind == "vision_task" for i in sub):
+                    if sub_lists:
+                        tail = ", ".join(parts[idx:])
+                        if _ORDINAL_CLICK_GOAL_RE.search(tail) or re.search(r"\b(?:click|scroll)\b", tail, re.I):
+                            return self._build_hybrid_prefix_goal(parts, cleaned)
                     return self._vision_or_empty(cleaned)
                 sub_lists.append(sub)
 
@@ -1137,39 +1386,105 @@ class IntentRouter:
             raw_text=raw_text,
         )
 
-    def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
-        """Try fast deterministic routing first, then hybrid prefix+goal chaining, then AI planner."""
-        intents = self.route(text)
-        if intents or is_unclear_transcript(text):
-            return intents
+    def _build_hybrid_prefix_goal(self, parts: list[str], cleaned: str) -> list[Intent]:
+        """Run leading deterministic clauses and hand remaining dynamic UI clauses to goal_task."""
+        prefix_subs: list[list[Intent]] = []
+        split_idx = 0
+        for idx, part in enumerate(parts):
+            sub = self._route_single(part)
+            if not sub or any(i.kind == "vision_task" for i in sub):
+                break
+            prefix_subs.append(sub)
+            split_idx = idx + 1
+        if not prefix_subs or split_idx >= len(parts):
+            return []
+        merged = self._merge_browser_steps(prefix_subs)
+        hybrid_out: list[Intent] = []
+        for sub in merged:
+            hybrid_out.extend(sub)
+            if any(i.kind in {"open_app", "open_url", "open_folder"} for i in sub):
+                hybrid_out.append(Intent("wait_ms", args={"ms": 1400}, raw_text=cleaned))
+        tail_goal = ", ".join(parts[split_idx:])
+        hybrid_out.append(
+            Intent("goal_task", target=tail_goal, args={"max_turns": 12, "context": cleaned}, raw_text=cleaned)
+        )
+        return hybrid_out
+
+    def _fast_path(self, text: str) -> list[Intent]:
+        """Exact short deterministic commands that skip LLM latency (<1 ms)."""
         cleaned = normalize_spoken(text)
-        if len(cleaned.split()) < 2:
+        if not cleaned or is_unclear_transcript(cleaned):
+            return []
+        low = cleaned.lower().strip()
+        if _SLEEP_VOICE_RE.match(cleaned) and low not in {"stop listening"} and "band" not in low and "rok" not in low:
+            return [Intent("control", target="sleep_voice", raw_text=cleaned)]
+        if _EXIT_VOICE_RE.match(cleaned):
+            return [Intent("control", target="exit_voice", raw_text=cleaned)]
+        if low in {"shutdown", "shut down", "shutdown pc", "turn off computer"}:
+            return [Intent("control", target="shutdown", confirm=True, raw_text=cleaned)]
+        if low in {"restart", "restart pc", "reboot", "reboot pc"}:
+            return [Intent("control", target="restart", confirm=True, raw_text=cleaned)]
+        if low in {"lock screen", "lock pc", "lock computer", "lock windows", "screen lock karo", "pc lock karo"}:
+            return [Intent("control", target="lock", raw_text=cleaned)]
+        if low in {"mute voice", "mute assistant", "silent mode", "stop speaking", "bolna band karo", "chup ho jao"}:
+            return [Intent("control", target="tts_off", raw_text=cleaned)]
+        if low in {"unmute voice", "unmute assistant", "speak replies", "assistant voice on", "bolna shuru karo", "awaz shuru karo"}:
+            return [Intent("control", target="tts_on", raw_text=cleaned)]
+
+        # Only short single-clause exact commands bypass the LLM; everything else goes LLM-first.
+        if len(cleaned.split()) > 5 or len(self._split_compound(cleaned)) > 1:
+            return []
+        if re.search(r"\b(?:and|aur|karke|kar\s+ke|kholkar|then|profile|why|how|check|explain|what\s+is)\b", low):
+            return []
+        if _DEVANAGARI_WORD_RE.search(text or "") and len(cleaned.split()) > 3:
+            return []
+        # Never fast-path conversational "write code" / "write prompt" into literal typing.
+        if re.match(r"^(?:write|type)\s+", low) and not re.search(r"['\"]", cleaned):
+            return []
+        # Never fast-path Hinglish WhatsApp/message sentences or YouTube UI click goals.
+        if _ORDINAL_CLICK_GOAL_RE.search(low) or "message" in low or "whatsapp" in low:
+            if not re.match(r"^(?:open|close|focus)\s+whatsapp$", low):
+                return []
+        sub = self._route_single(cleaned)
+        if len(sub) == 1 and sub[0].kind in _FAST_PATH_KINDS:
+            if sub[0].kind == "answer" and not re.match(r"^(?:calculate|calc|\d)", low):
+                return []
+            return sub
+        return []
+
+    def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
+        """LLM-first routing: exact short fast path -> structured JSON plan (schema validated) -> fallback router."""
+        self.last_reply_lang = detect_reply_language(text)
+        woke, trailing_cmd = match_wake_phrase(text)
+        if woke:
+            if not trailing_cmd:
+                return [Intent("control", target="wake_voice", raw_text="wake")]
+            text = trailing_cmd
+
+        brain_cfg = _match_brain_config(text)
+        if brain_cfg is not None:
+            return [brain_cfg]
+        mem_it = _match_memory_intent(text, self.memory)
+        if mem_it is not None:
+            return [mem_it]
+        if is_unclear_transcript(text):
             return []
 
-        # Hybrid partial chain: if leading clauses are deterministic (e.g. Chrome + profile + YouTube)
-        # and trailing clauses require live screen observation/interaction, execute prefix then GoalAgent!
-        parts = self._split_compound(cleaned)
-        if len(parts) > 1:
-            prefix_subs: list[list[Intent]] = []
-            split_idx = 0
-            for idx, part in enumerate(parts):
-                sub = self._route_single(part)
-                if not sub or any(i.kind == "vision_task" for i in sub):
-                    break
-                prefix_subs.append(sub)
-                split_idx = idx + 1
-            if prefix_subs and split_idx < len(parts):
-                merged = self._merge_browser_steps(prefix_subs)
-                hybrid_out: list[Intent] = []
-                for idx, sub in enumerate(merged):
-                    hybrid_out.extend(sub)
-                    if any(i.kind in {"open_app", "open_url", "open_folder"} for i in sub):
-                        hybrid_out.append(Intent("wait_ms", args={"ms": 1400}, raw_text=cleaned))
-                tail_goal = ", ".join(parts[split_idx:])
-                hybrid_out.append(
-                    Intent("goal_task", target=tail_goal, args={"max_turns": 12, "context": cleaned}, raw_text=cleaned)
-                )
-                return hybrid_out
+        cleaned = normalize_spoken(text)
+        if not cleaned or is_unclear_transcript(cleaned):
+            return []
+
+        # Custom voice shortcut/macro expansion stays deterministic before LLM calls.
+        macro_hit = self.memory.resolve_macro(cleaned)
+        if macro_hit is not None:
+            return self.route(macro_hit[1], _macro_depth=1)
+
+        fast = self._fast_path(text)
+        if fast:
+            return fast
+
+        if len(cleaned.split()) < 2:
+            return self.route(text)
 
         raw_clean = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:")
         raw_clean = _POLITE_PREFIX.sub("", raw_clean).strip()
@@ -1183,11 +1498,22 @@ class IntentRouter:
             prompt,
             system=system_msg,
             max_tokens=700,
-            ollama_fn=lambda: self._ollama_classify(llm_text, llm_url=llm_url, model=model),
+            ollama_fn=lambda: self._ollama_classify(prompt, llm_url=llm_url, model=model, reply_lang=reply_lang),
         )
-        if not picked:
-            return []
-        return self._resolve_llm_pick(picked, raw_text=cleaned)
+        ok_schema, plan_steps = validate_llm_plan(picked)
+        if ok_schema:
+            resolved = self._resolve_llm_pick({"steps": plan_steps}, raw_text=cleaned)
+            if resolved:
+                return resolved
+        # Schema invalid, empty, or LLM unavailable -> fall back safely to deterministic regex router,
+        # then hybrid prefix+goal chaining for compound commands whose leading clause is deterministic.
+        fallback = self.route(text)
+        if fallback:
+            return fallback
+        parts = self._split_compound(cleaned)
+        if len(parts) > 1:
+            return self._build_hybrid_prefix_goal(parts, cleaned)
+        return []
 
     def _llm_system_prompt(self, reply_lang: str = "en") -> str:
         if reply_lang == "hi":
@@ -1196,30 +1522,50 @@ class IntentRouter:
             lang_rule = "For tool='answer', write your actual 1-2 sentence reply in natural Indian Hinglish (spoken Hindi in Roman letters, e.g. 'Haan, main bilkul madad kar sakta hoon')."
         else:
             lang_rule = "For tool='answer', write your actual 1-2 sentence reply concisely in natural English."
+        mcp_line = ""
+        try:
+            from .mcp_client import compact_tool_prompt
+
+            if compact_tool_prompt(max_chars=200):
+                mcp_line = (
+                    " Use mcp_call ONLY for listed cached MCP tools with "
+                    'params={"server":"<server>","tool":"<tool>","args":{...}}.'
+                )
+        except Exception:
+            mcp_line = ""
         return (
             "You are Aero, a smart Windows desktop assistant with memory. The user may speak English, Hindi (Devanagari), or Hinglish. "
-            "Return EITHER ONE JSON object {\"tool\":...,\"arg\":...,\"extra\":...} OR multi-step {\"steps\":[{\"tool\":...,\"arg\":...,\"extra\":...}]} (max 10 steps). "
-            "Allowed tools ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
+            "Return a structured JSON plan: {\"steps\":[{\"action\":\"<action>\",\"params\":{...}}]} (1-10 steps). "
+            "Allowed actions ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, memory, goal_task, answer, lock, none. "
-            "Use screen_qa when user asks about text/errors/content visible on screen (arg=summarize|explain|read|question). "
-            "Use clipboard_ai when user asks to summarize/translate/fix grammar/draft reply for copied text (arg=summarize|grammar|translate|reply, extra=target language or 'paste'). "
-            "Use find_file to open latest downloads, screenshots, PDFs or named files (arg=keywords or 'latest download'|'latest screenshot', extra=extension). "
-            "Use memory with arg=<fact key> and extra=<value> to save user info, or arg='get:<key>' to recall. "
-            "Use goal_task with arg=<multi-step dynamic UI/browser goal> when the workflow needs observing newly loaded pages and clicking/filling across multiple screens (max 12 turns). "
-            "Use media_key with arg=play_pause|next|prev|stop; volume/brightness with up|down|mute or integer 0-100; "
-            "scroll with up|down; system_info with time|date|battery; "
-            "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
-            "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; "
-            "send_message with arg=<person name or phone, e.g. 'Akash'> and extra=<message body, e.g. 'Hello'> (NEVER output placeholder 'contact'). "
-            "For Chrome profiles, set open_app with arg=chrome and extra=<profile name, e.g. 'Himanshu'>. "
-            "For multi-step Hinglish ('chrome open karke himanshu profile kholkar youtube par video chalao'), emit steps in order. "
+            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, lock, none. "
+            "Use screen_qa when user asks about text/errors/content visible on screen (params={\"mode\":\"summarize|explain|read|question\",\"question\":\"...\"}). "
+            "Use clipboard_ai when user asks to summarize/translate/fix grammar/draft reply for copied text (params={\"task\":\"summarize|grammar|translate|reply\",\"lang\":\"hindi\",\"paste\":false}). "
+            "Use find_file to open latest downloads, screenshots, PDFs or named files (params={\"query\":\"latest download\",\"ext\":\"pdf\"}). "
+            "Use memory with params={\"op\":\"set\",\"key\":\"...\",\"value\":\"...\"} or {\"op\":\"get\",\"key\":\"...\"}. "
+            "Use goal_task with params={\"goal\":\"<multi-step dynamic UI/browser goal>\"} when observing newly loaded pages across turns. "
+            "Use media_key with params={\"key\":\"play_pause|next|prev|stop\"}; volume/brightness with params={\"level\":\"up|down|mute|0-100\"}; "
+            "scroll with params={\"direction\":\"up|down\"}; system_info with params={\"metric\":\"time|date|battery\"}; "
+            "hotkey with params={\"combo\":\"control+t|control+w|control+c|control+v|control+z|control+s|control+f|control+r|cmd+d|cmd+down|cmd+up|cmd+left|cmd+right|cmd+shift+s|control+shift+n|option+tab|f11\"}; "
+            "click_target with params={\"label\":\"<visible UI label>\"}; fill_field with params={\"field\":\"...\",\"text\":\"...\"}; "
+            "send_message with params={\"to\":\"<person or phone>\",\"text\":\"<message body>\"} (NEVER output placeholder 'contact'). "
+            "For Chrome profiles, use open_app with params={\"app\":\"chrome\",\"profile\":\"Himanshu\"}. "
+            "For multi-step Hinglish ('chrome open karke himanshu profile kholkar youtube par pehle video par click karo'), emit ordered steps."
+            f"{mcp_line} "
             f"{lang_rule} (NEVER output placeholder words like 'concise' or 'reply'.) "
-            "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
+            "Return {\"steps\":[{\"action\":\"none\",\"params\":{}}]} only for unintelligible noise."
         )
 
-    def _ollama_classify(self, text: str, *, llm_url: str, model: str) -> dict | None:
-        system_msg = self._llm_system_prompt()
+    def _ollama_classify(
+        self,
+        text: str,
+        *,
+        llm_url: str,
+        model: str,
+        reply_lang: str | None = None,
+    ) -> dict | None:
+        lang = reply_lang or self.last_reply_lang or "en"
+        system_msg = self._llm_system_prompt(reply_lang=lang)
         body = json.dumps(
             {
                 "model": model,
@@ -1227,8 +1573,8 @@ class IntentRouter:
                 "stream": False,
                 "think": False,
                 "format": "json",
-                "keep_alive": "30m",
-                "options": {"temperature": 0.1, "num_predict": 450},
+                "keep_alive": "5m",
+                "options": {"temperature": 0.1, "num_predict": 450, "num_ctx": 1024},
             }
         ).encode("utf-8")
         req = urllib.request.Request(llm_url, data=body, headers={"Content-Type": "application/json"})
@@ -1314,6 +1660,17 @@ class IntentRouter:
         if tool == "hotkey" and arg.lower() in _SAFE_LLM_HOTKEYS:
             return [Intent("hotkey", target=arg.lower(), raw_text=raw_text)]
         if tool == "type_text" and arg:
+            _GEN_WRITE_NOUNS = {
+                "code", "prompt", "script", "email", "letter", "essay", "story", "poem",
+                "paragraph", "summary", "caption", "function", "program", "query", "sql",
+                "regex", "report", "bio", "resume", "presentation", "slides", "ppt", "post", "tweet",
+            }
+            low_raw = (raw_text or "").lower().strip()
+            if arg.strip().lower() in _GEN_WRITE_NOUNS and not re.search(r"['\"]", raw_text or "") and (
+                re.search(r"\b(?:write|can\s+you\s+write|could\s+you\s+write|generate|draft)\b", low_raw)
+                and not low_raw.startswith("type ")
+            ):
+                return []
             return [Intent("type_text", target=arg, raw_text=raw_text)]
         if tool == "system_info" and arg.lower() in {"time", "date", "battery"}:
             return [Intent("system_info", target=arg.lower(), raw_text=raw_text)]
@@ -1352,6 +1709,25 @@ class IntentRouter:
                 return [Intent("memory", target="get", args={"key": arg}, raw_text=raw_text)]
         if tool == "goal_task" and (arg or raw_text):
             return [Intent("goal_task", target=arg or raw_text, args={"max_turns": 12, "context": extra}, raw_text=raw_text)]
+        if tool == "mcp_call" and ":" in arg:
+            server, tname = arg.split(":", 1)
+            server, tname = server.strip(), tname.strip()
+            if not server or not tname:
+                return []
+            try:
+                parsed_args = json.loads(extra) if extra else {}
+            except Exception:
+                return []
+            if not isinstance(parsed_args, dict):
+                return []
+            return [
+                Intent(
+                    "mcp_call",
+                    target=f"{server}.{tname}",
+                    args={"server": server, "tool": tname, "args": parsed_args},
+                    raw_text=raw_text,
+                )
+            ]
         if tool == "lock":
             return [Intent("control", target="lock", raw_text=raw_text)]
         return []
@@ -1368,6 +1744,7 @@ class IntentRouter:
     def _split_compound(self, text: str) -> list[str]:
         norm_hi = _HINGLISH_KARKE_SPLIT_RE.sub(r"\1 ;", text)
         parts = [p.strip(" ,") for p in _CHAIN_SPLIT_RE.split(norm_hi) if p and p.strip(" ,")]
+        parts = _split_youtube_action_clauses(parts)
         if len(parts) <= 1 or len(parts) > 12:
             return [text]
         return parts
@@ -1375,7 +1752,7 @@ class IntentRouter:
     def _route_single(self, text: str) -> list[Intent]:
         low = text.lower().strip()
 
-        for matcher in (_match_brain_config, _match_screen_qa, _match_clipboard_ai, _match_find_file):
+        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_find_file):
             hit = matcher(text)
             if hit is not None:
                 return [hit]
@@ -1513,6 +1890,7 @@ class IntentRouter:
                     "schedule",
                     target="daily",
                     args={"time": m_sched.group(1).strip(), "task": m_sched.group(2).strip()},
+                    confirm=True,
                     raw_text=text,
                 )
             ]
@@ -1542,7 +1920,7 @@ class IntentRouter:
             return [Intent("wait_ms", args={"ms": max(100, min(15000, ms))}, raw_text=text)]
 
         # System info queries (time / date / battery — instant 0ms local read)
-        if re.match(r"^(?:what\s+time(?:\s+is\s+it)?|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+(?:the\s+)?time|(?:check|show)\s+(?:the\s+)?(?:current\s+)?time|current\s+time|time|kitna\s+baja(?:\s+hai)?|time\s+kya\s+hua(?:\s+hai)?)$", low):
+        if re.match(r"^(?:what\s+time(?:\s+is\s+it)?|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+(?:the\s+)?time|(?:check|show)\s+(?:the\s+)?(?:current\s+)?time|current\s+time|time|kitna\s+baja(?:\s+hai)?|time\s+kya\s+hua(?:\s+hai)?|(?:time|samay)\s+batao)$", low):
             return [Intent("system_info", target="time", raw_text=text)]
         if re.match(r"^(?:what(?:'s|\s+is)\s+(?:today'?s\s+|the\s+)?date|(?:check|show)\s+(?:today'?s\s+|the\s+)?date|today'?s\s+date|date\s+today|date|aaj\s+ki\s+(?:date|tarikh)(?:\s+kya\s+hai)?)$", low):
             return [Intent("system_info", target="date", raw_text=text)]
@@ -1556,9 +1934,9 @@ class IntentRouter:
             "pause karo", "video roko", "gaana roko", "music roko", "song roko",
         }:
             return [Intent("media_key", target="play_pause", raw_text=text)]
-        if low in {"next song", "next track", "next video", "next music", "agla song", "agla video", "next song chalao"}:
+        if low in {"next song", "next track", "next video", "next music", "agla song", "agla gaana", "agla video", "next song chalao"}:
             return [Intent("media_key", target="next", raw_text=text)]
-        if low in {"previous song", "prev song", "previous track", "previous video", "prev track", "prev song chalao"}:
+        if low in {"previous song", "prev song", "previous track", "previous video", "prev track", "pichla gaana", "pichla song", "pichla video", "prev song chalao"}:
             return [Intent("media_key", target="prev", raw_text=text)]
         if low in {"stop media", "stop music", "stop video"}:
             return [Intent("media_key", target="stop", raw_text=text)]
@@ -1658,6 +2036,10 @@ class IntentRouter:
             return [Intent("hotkey", target="control+c", raw_text=text)]
         if low in {"paste karo", "paste kar do"}:
             return [Intent("hotkey", target="control+v", raw_text=text)]
+        if low in {"undo karo", "undo kar do"}:
+            return [Intent("hotkey", target="control+z", raw_text=text)]
+        if low in {"save karo", "save kar do"}:
+            return [Intent("hotkey", target="control+s", raw_text=text)]
         if low in {"screenshot lo", "screenshot le lo"}:
             return [Intent("hotkey", target="cmd+shift+s", raw_text=text)]
 
@@ -1773,7 +2155,7 @@ class IntentRouter:
             payload = m.group(1).strip()
             quoted = len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {"'", '"'}
             if not quoted and text.lower().startswith("write ") and re.match(
-                r"^(?:a|an|me\s+a|me\s+an)\s+(?:prompt|paragraph|essay|story|poem|code|script|email|letter|summary|caption)\b",
+                r"^(?:(?:a|an|me\s+a|me\s+an)\s+)?(?:prompt|paragraph|essay|story|poem|code|script|email|letter|summary|caption|function|program|query|sql|regex|report|resume|bio|slides?|presentation|ppt|post|tweet)\b",
                 payload,
                 re.I,
             ):
@@ -1815,6 +2197,10 @@ class IntentRouter:
         )
         if m_hi:
             hi_target = m_hi.group(1).strip()
+            hi_folder_q = re.sub(r"\s+folder$", "", hi_target, flags=re.I).strip()
+            folder = self.app_index.resolve_folder(hi_folder_q)
+            if folder:
+                return [Intent("open_folder", target=folder, raw_text=text)]
             url = self.app_index.resolve_url(hi_target)
             if url:
                 return [Intent("open_url", target=url, args={"label": hi_target}, raw_text=text)]
@@ -1841,16 +2227,23 @@ class IntentRouter:
             text,
             re.I,
         )
+        m_via_prefix = False
         if not m:
             m = re.match(r"^(?:search|play|find|watch)\s+(.+?)\s+(?:on|in)\s+youtube$", text, re.I)
         if not m:
             m = re.match(r"^(?:search\s+(?:on\s+)?youtube(?:\s+for)?|youtube(?:\s+search)?)\s+(.+)$", text, re.I)
+            m_via_prefix = m is not None
         if m:
             query = m.group(1).strip()
-            if query.lower() in {"video", "videos", "koi video", "a video", "youtube", "youtube video"}:
-                return [Intent("open_url", target="https://www.youtube.com", args={"label": "YouTube"}, raw_text=text)]
-            url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
-            return [Intent("open_url", target=url, args={"label": f"YouTube: {query}"}, raw_text=text)]
+            if m_via_prefix and re.match(r"^(?:par|pe|me|mein)\b", query, re.I) and (
+                _ORDINAL_CLICK_GOAL_RE.search(query) or re.search(r"\b(?:click|scroll)\b", query, re.I)
+            ):
+                query = ""
+            if query:
+                if query.lower() in {"video", "videos", "koi video", "a video", "youtube", "youtube video"}:
+                    return [Intent("open_url", target="https://www.youtube.com", args={"label": "YouTube"}, raw_text=text)]
+                url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+                return [Intent("open_url", target=url, args={"label": f"YouTube: {query}"}, raw_text=text)]
 
         m = re.match(r"^(?:play|search)\s+(.+?)\s+on\s+spotify$", text, re.I)
         if m:
@@ -1925,6 +2318,17 @@ class IntentRouter:
                         raw_text=text,
                     )
                 ]
+            if not re.search(r"\b(?:screenshot|download|pdf|docx?|xlsx?|csv|pptx?|txt|file|resume)\b", target_name, re.I):
+                local_media = self.app_index.resolve_media(target_name)
+                if local_media:
+                    return [
+                        Intent(
+                            "play_media",
+                            target=local_media,
+                            args={"player_exe": self.app_index.resolve_vlc_exe(), "label": Path(local_media).name},
+                            raw_text=text,
+                        )
+                    ]
 
         # Explicit visual/screen commands take priority over bare <=3-word fuzzy app matching.
         if low in {"vision", "screen", "vision task"}:
@@ -1932,9 +2336,9 @@ class IntentRouter:
         if _VISION_COMMAND_RE.match(low):
             return self._vision_or_empty(text)
 
-        # Never treat negative/destructive verb phrases as bare app-open shortcuts.
+        # Never treat negative/destructive/exit verb phrases as bare app-open shortcuts.
         first_word = low.split()[0] if low.split() else ""
-        if first_word in {"close", "quit", "exit", "kill", "stop", "delete", "remove", "uninstall", "disable", "block"}:
+        if first_word in {"close", "quit", "exit", "egjut", "egjit", "egzit", "ekjit", "kill", "stop", "delete", "remove", "uninstall", "disable", "block"} or re.match(r"^ek\s*j[iu]t\b", low):
             return []
 
         # Even bare single app/site name ("notepad", "nodepad", "chrome", "youtube")

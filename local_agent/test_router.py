@@ -17,8 +17,9 @@ from unittest import mock
 
 from freefall.safety.killswitch import KillSwitch
 
+from local_agent import mcp_server as _mcp_server, memory as memory_mod
 from local_agent.app_index import AppIndex, ContactStore
-from local_agent.brain import AeroBrain, BrainReply, load_dotenv, save_env_key, scrub_secrets
+from local_agent.brain import AeroBrain, BrainReply, DEFAULT_HOME_DIR, load_dotenv, save_env_key, scrub_secrets
 from local_agent.executor import WindowsExecutor
 from local_agent.memory import MemoryStore
 from local_agent.models import ExecutionResult, Intent
@@ -33,11 +34,14 @@ from local_agent.router import (
     match_wake_phrase,
 )
 from local_agent.runner import (
+    DEFAULT_UTTERANCE_LOG,
     _VAD_MAX_UTTERANCE_S,
     HybridSTT,
+    _run_text,
     _run_voice,
     acquire_voice_mutex,
     install_startup_shortcut,
+    log_utterance,
     make_voice_vad,
     release_voice_mutex,
     remove_startup_shortcut,
@@ -97,20 +101,54 @@ class TestLocalAgentRouter(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp_dir = tempfile.TemporaryDirectory()
+        tmp_root = Path(cls._tmp_dir.name)
+        cls._real_memory_path = DEFAULT_HOME_DIR / "memory.sqlite"
+        cls._real_utterance_log = DEFAULT_HOME_DIR / "utterances.jsonl"
+        cls._mem_patcher = mock.patch("local_agent.memory.DEFAULT_MEMORY_PATH", tmp_root / "fallback_memory.sqlite")
+        cls._contacts_patcher = mock.patch("local_agent.app_index._CONTACTS_PATH", tmp_root / "fallback_contacts.json")
+        cls._utt_patcher = mock.patch("local_agent.runner.DEFAULT_UTTERANCE_LOG", tmp_root / "suite_utterances.jsonl")
+        cls._mem_patcher.start()
+        cls._contacts_patcher.start()
+        cls._utt_patcher.start()
+        _mcp_server._ROUTER = None
+        _mcp_server._EXECUTOR = None
+        cls._test_seq = 0
         cls.index = AppIndex()
         cls.brain = AeroBrain(
-            env_path=Path(cls._tmp_dir.name) / ".env",
-            config_path=Path(cls._tmp_dir.name) / "brain.json",
+            env_path=tmp_root / ".env",
+            config_path=tmp_root / "brain.json",
             environ={},
             mode="ollama",
         )
+        cls.memory = MemoryStore(path=tmp_root / "suite_memory.sqlite")
         cls._ctx_patcher = mock.patch("local_agent.router.get_screen_context", return_value=("", []))
         cls._ctx_patcher.start()
-        cls.router = IntentRouter(cls.index, brain=cls.brain)
+        cls.router = IntentRouter(cls.index, brain=cls.brain, memory=cls.memory)
+
+    def setUp(self) -> None:
+        TestLocalAgentRouter._test_seq += 1
+        mem_path = Path(self._tmp_dir.name) / f"test_mem_{self._test_seq}.sqlite"
+        self.memory = MemoryStore(path=mem_path)
+        self.router.memory = self.memory
+        self.router._history.clear()
+        _mcp_server._stop_monitor()
+        _mcp_server._ROUTER = None
+        _mcp_server._EXECUTOR = None
+
+    def tearDown(self) -> None:
+        _mcp_server._stop_monitor()
+        _mcp_server._ROUTER = None
+        _mcp_server._EXECUTOR = None
 
     @classmethod
     def tearDownClass(cls) -> None:
+        _mcp_server._stop_monitor()
+        _mcp_server._ROUTER = None
+        _mcp_server._EXECUTOR = None
         cls._ctx_patcher.stop()
+        cls._utt_patcher.stop()
+        cls._contacts_patcher.stop()
+        cls._mem_patcher.stop()
         cls._tmp_dir.cleanup()
 
     def test_unsafe_shortcuts_excluded(self) -> None:
@@ -757,7 +795,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         import ctypes
 
         fake = _FakeOverlay()
-        ex = WindowsExecutor(overlay=fake, killswitch=KillSwitch())
+        ex = WindowsExecutor(overlay=fake, killswitch=KillSwitch(), memory=self.memory)
         with (
             mock.patch.object(ex, "_post_safe", return_value=None),
             mock.patch.object(ex, "_tap_vk", return_value=None),
@@ -830,9 +868,9 @@ class TestLocalAgentRouter(unittest.TestCase):
         m2 = self.router.route("rahul ko message bhejo I am coming")[0]
         self.assertEqual((m2.kind, m2.target, m2.args["text"]), ("send_message", "rahul", "I am coming"))
 
-        # Unsaved WhatsApp contact triggers in-app Ctrl+F search + draft typing (without auto-sending Enter).
+        # Unsaved WhatsApp contact triggers in-app UIA search first, falling back cleanly to Ctrl+F + draft typing.
         fake = _FakeOverlay()
-        ex = WindowsExecutor(overlay=fake, killswitch=KillSwitch())
+        ex = WindowsExecutor(overlay=fake, killswitch=KillSwitch(), memory=self.memory)
         posted_events: list[tuple[str, str]] = []
         combos: list[str] = []
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,6 +879,8 @@ class TestLocalAgentRouter(unittest.TestCase):
             with (
                 mock.patch("local_agent.app_index._CONTACTS_PATH", empty_contacts),
                 mock.patch("os.startfile"),
+                mock.patch("local_agent.executor.uia_act", return_value=None),
+                mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Rahul (Text)", "Type a message (Edit)"])),
                 mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
                 mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
                 mock.patch("time.sleep"),
@@ -852,6 +892,29 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertTrue(res.verified)
         self.assertEqual(combos, ["control+f", "control+a", "return"])
         self.assertEqual(posted_events, [("unicode", "Rahul"), ("unicode", "Hello")])
+
+        # UIA ValuePattern hit avoids blind Ctrl+F
+        posted_uia: list[tuple[str, str]] = []
+        combos_uia: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_contacts = Path(tmp) / "contacts.json"
+            empty_contacts.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch("local_agent.app_index._CONTACTS_PATH", empty_contacts),
+                mock.patch("os.startfile"),
+                mock.patch("local_agent.executor.uia_act", return_value=(True, 220, 110, "Search or start a new chat (ValuePattern)")) as uia_m,
+                mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Akash (Text)", "Type a message (Edit)"])),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
+                mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
+                mock.patch("time.sleep"),
+                mock.patch.object(ex, "_press_combo", side_effect=lambda c: combos_uia.append(c) or ExecutionResult(True, c)),
+                mock.patch.object(ex, "_post_safe", side_effect=lambda ev: posted_uia.append((ev.kind, str(ev.text or ""))) or None),
+            ):
+                res_uia = ex.run_one(Intent("send_message", target="Akash", args={"text": "Hi", "channel": "whatsapp"}))
+        self.assertTrue(res_uia.ok)
+        uia_m.assert_called_once()
+        self.assertEqual(combos_uia, ["return"])
+        self.assertEqual(posted_uia, [("unicode", "Hi")])
 
     def test_startapps_spotify_settings_system_info_and_llm_tools(self) -> None:
         # Windows StartApps / Store apps (Spotify, Camera, Snipping Tool) + Settings subpages
@@ -881,7 +944,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         b_info = self.router.route("check battery")
         self.assertEqual((b_info[0].kind, b_info[0].target), ("system_info", "battery"))
 
-        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), memory=self.memory)
         self.assertEqual(self.router.route("hey aero, open notepad")[0].target, "notepad")
         self.assertEqual(self.router.route("exit aero")[0].target, "exit_voice")
         self.assertIn("The time is", ex.run_one(t_info[0]).message)
@@ -958,7 +1021,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         # 4) RepeatGuard + UIA fill_field execution + live in-process reminder timer
         fired: list[str] = []
         sched = ScheduleManager(on_reminder=fired.append)
-        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), scheduler=sched)
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), scheduler=sched, memory=self.memory)
         rep = [Intent("system_info", target="time", raw_text="time") for _ in range(5)]
         rep_res = ex.run_all(rep)
         self.assertEqual(len(rep_res), 4)
@@ -1150,8 +1213,8 @@ class TestLocalAgentRouter(unittest.TestCase):
 
             fake_key = "sk-or-v1-" + "secretkey1234567890abcdef"
             brain = AeroBrain(env_path=env_file, config_path=cfg_file, environ=env)
-            r = IntentRouter(self.index, brain=brain)
-            ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=brain)
+            r = IntentRouter(self.index, brain=brain, memory=self.memory)
+            ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=brain, memory=self.memory)
 
             save_intent = r.route(f"set key openrouter {fake_key}")
             self.assertEqual(len(save_intent), 1)
@@ -1246,9 +1309,10 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(self.router.route("__import__('os').system('calc')"), [])
 
         # 2) Screen QA execution (WinRT OCR + AI brain, 0-VRAM text path)
-        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain)
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain, memory=self.memory)
         with (
             mock.patch("local_agent.executor.read_screen_text", return_value=("PowerShell", "npm ERR! code ECONNREFUSED")),
+            mock.patch("local_agent.executor.capture_screen_png", return_value=None),
             mock.patch.object(self.brain, "ask_text", return_value=BrainReply(True, "The local server port is not running.", "ollama", "qwen3.5:2b")),
         ):
             qa_res = ex.run_one(self.router.route("explain this error")[0])
@@ -1299,7 +1363,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 self.assertIn("Send (Button)", ctrls)
 
         captured_prompts: list[str] = []
-        r_mem = IntentRouter(self.index, brain=self.brain)
+        r_mem = IntentRouter(self.index, brain=self.brain, memory=self.memory)
         r_mem.remember("open notepad", "Opened Notepad")
 
         def _cap_json(prompt, **kwargs):
@@ -1339,7 +1403,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertIn("Main ", self.router.route("kya kya kar sakte ho")[0].target)
         self.assertIn("Theek", self.router.route("kaise ho")[0].target.title())
 
-        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain)
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain, memory=self.memory)
         t_hi = ex.run_one(self.router.route("time")[0], reply_lang="hi")
         self.assertIn("अभी समय", t_hi.message)
         t_hing = ex.run_one(self.router.route("time")[0], reply_lang="hinglish")
@@ -1427,7 +1491,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(self.router.route_with_llm("please send it to someone"), [])
 
         # 4) Executor skips duplicate whatsapp: protocol activation when WhatsApp is already foregrounded
-        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), memory=self.memory)
         with tempfile.TemporaryDirectory() as tmp:
             empty_contacts = Path(tmp) / "contacts.json"
             empty_contacts.write_text("{}", encoding="utf-8")
@@ -1436,12 +1500,15 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch("os.startfile") as st_mock,
                 mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
                 mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
+                mock.patch("local_agent.executor.uia_act", return_value=(True, 150, 90, "Search or start a new chat")),
+                mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Akash (Text)", "Type a message (Edit)"])),
                 mock.patch("time.sleep"),
                 mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "ok")),
                 mock.patch.object(ex, "_post_safe", return_value=None),
             ):
                 res = ex.run_one(Intent("send_message", target="Akash", args={"text": "Hello", "channel": "whatsapp"}))
         self.assertTrue(res.ok)
+        self.assertEqual(res.action_taken, "await_send_confirm")
         st_mock.assert_not_called()
         self.assertIn("'Akash'", res.message)
 
@@ -1501,7 +1568,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 self.assertEqual(p_only[0].args.get("profile_dir"), "Profile 1")
 
                 # Executor passes --profile-directory flag cleanly to chrome.exe
-                ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+                ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), memory=self.memory)
                 with mock.patch("subprocess.Popen") as popen_mock, mock.patch("time.sleep"):
                     u_res = ex.run_one(q_int[0], reply_lang="hinglish")
                 self.assertTrue(u_res.ok)
@@ -1522,7 +1589,7 @@ class TestLocalAgentRouter(unittest.TestCase):
 
         # Devanagari chat preserves natural Hindi words ('से' is not mangled into 'from') when routed to LLM
         seen_prompts: list[str] = []
-        r_hi = IntentRouter(self.index, brain=self.brain)
+        r_hi = IntentRouter(self.index, brain=self.brain, memory=self.memory)
 
         def _cap_hi(prompt, **kwargs):
             seen_prompts.append(prompt)
@@ -1555,7 +1622,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertIsNone(match_send_confirmation(other), other)
 
         # 2) confirm_whatsapp_send refuses to press Enter when WhatsApp cannot be focused, and presses Return when focused
-        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch())
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), memory=self.memory)
         with (
             mock.patch("local_agent.executor._foreground_info", return_value=(10, "Windows PowerShell")),
             mock.patch.object(ex, "_focus_app", return_value=ExecutionResult(False, "not open")),
@@ -1818,6 +1885,29 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(hybrid[-1].kind, "goal_task")
             self.assertIn("trending", hybrid[-1].target.lower())
 
+            # 3b) Direct "youtube par pehle video par click karo" (without 'aur') also splits into Chrome Profile + YouTube + goal_task
+            with (
+                mock.patch.dict(self.index.entries, {**self.index.entries, "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu")}),
+                mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
+            ):
+                hybrid_par = router.route_with_llm(
+                    "chrome open kar ke himanshu profile khol kar youtube par pehle video par click karo"
+                )
+            self.assertGreaterEqual(len(hybrid_par), 2)
+            self.assertEqual(hybrid_par[0].kind, "open_url")
+            self.assertEqual(hybrid_par[0].target, "https://www.youtube.com")
+            self.assertEqual(hybrid_par[0].args.get("profile_dir"), "Profile 1")
+            self.assertEqual(hybrid_par[-1].kind, "goal_task")
+            self.assertIn("pehle video", hybrid_par[-1].target.lower())
+
+            # 3c) "Okay, and now open my anti-gravity / camera and check why ..." routes deterministically
+            ag_chain = router.route("Okay, and now open my anti-gravity and check why auto-crash.")
+            self.assertEqual([i.kind for i in ag_chain], ["open_app", "wait_ms", "screen_qa"])
+            self.assertEqual(ag_chain[0].target, "Antigravity")
+            cam_chain = router.route("Can you open camera and check why my camera is not working.")
+            self.assertEqual([i.kind for i in cam_chain], ["open_app", "wait_ms", "screen_qa"])
+            self.assertEqual(cam_chain[0].target, "Camera")
+
             # 4) Closed-loop _run_goal step-by-step Observe -> Act -> Verify -> Done
             scripted_steps = [
                 {"action": "click_target", "target": "Trending", "thought": "open trending"},
@@ -1893,6 +1983,635 @@ class TestLocalAgentRouter(unittest.TestCase):
             k_res = ex_ks.run_one(Intent("goal_task", target="anything"))
             self.assertFalse(k_res.ok)
             self.assertEqual(ks_brain.calls, 0)
+
+            # 8) ask_json exposes real failure reason (never empty ''), and _run_goal keeps Turn 1 text-only + falls back from image timeout
+            b_err = AeroBrain(env_path=Path(tmp) / "no.env", config_path=Path(tmp) / "no.json", environ={}, mode="ollama")
+            with mock.patch.object(b_err, "_call_ollama", return_value=BrainReply(False, "", "ollama", "qwen3.5:2b", "timed out")):
+                obj_err, err_str = b_err.ask_json("hi")
+            self.assertIsNone(obj_err)
+            self.assertIn("timed out", err_str)
+
+            seen_imgs: list[bool] = []
+
+            class _VisionTimeoutBrain:
+                def ask_json(self, prompt, **kwargs):
+                    has_img = kwargs.get("image_png") is not None
+                    seen_imgs.append(has_img)
+                    if has_img:
+                        return None, "timed out"
+                    return {"action": "done", "text": "Recovered via Groq text-only."}, "groq:qwen/qwen3.8-27b"
+
+            ex_rec = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=_VisionTimeoutBrain(), memory=mem)  # type: ignore[arg-type]
+            with (
+                mock.patch("local_agent.executor.get_screen_context", return_value=("New tab - Google Chrome", [])),
+                mock.patch("local_agent.executor.read_screen_text", return_value=("New tab - Google Chrome", "New Tab")),
+                mock.patch("local_agent.executor.frame_mad", return_value=None),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1, "New tab - Google Chrome")),
+                mock.patch("local_agent.executor.capture_screen_png", return_value=b"PNG") as png_m,
+                mock.patch.object(ex_rec, "_pulse_here"),
+            ):
+                rec_res = ex_rec.run_one(Intent("goal_task", target="open LinkedIn jobs", args={"max_turns": 4}))
+            self.assertTrue(rec_res.ok)
+            self.assertEqual(seen_imgs, [False])
+            png_m.assert_not_called()
+
+            # 9) "open welcome to Daemon School" plays local media match when folder exists
+            vid_dir = Path(tmp) / "vid"
+            vid_dir.mkdir()
+            ep_file = vid_dir / "[Toonworld4all] Welcome to Demon School! Iruma-kun S03E01.mkv"
+            ep_file.write_bytes(b"")
+            with mock.patch.object(self.index, "resolve_media", return_value=str(ep_file)):
+                m_play = router.route("Now open welcome to Daemon School.")
+            self.assertEqual(len(m_play), 1)
+            self.assertEqual(m_play[0].kind, "play_media")
+            self.assertEqual(m_play[0].target, str(ep_file))
+
+    def test_isolation_and_utterance_jsonl_logging(self) -> None:
+        # 1) Default MemoryStore / Router / Executor / MCP never point at real ~/.freefall/memory.sqlite during tests
+        real_mem = self._real_memory_path
+        before_stat = (real_mem.stat().st_mtime_ns, real_mem.stat().st_size) if real_mem.exists() else None
+        self.assertNotEqual(MemoryStore().path, real_mem)
+        self.assertNotEqual(IntentRouter().memory.path, real_mem)
+        self.assertNotEqual(WindowsExecutor(overlay=None, killswitch=KillSwitch()).memory.path, real_mem)
+        self.assertNotEqual(_mcp_server._get_router().memory.path, real_mem)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t_root = Path(tmp)
+            iso_mem = MemoryStore(path=t_root / "iso_mem.sqlite")
+            iso_log = t_root / "utterances.jsonl"
+            iso_brain = AeroBrain(env_path=t_root / ".env", config_path=t_root / "brain.json", environ={}, mode="ollama")
+            iso_router = IntentRouter(self.index, brain=iso_brain, memory=iso_mem)
+
+            # 2) _run_text logs dry_run, ok, not_understood, exec_failed, and masks secrets cleanly
+            with (
+                mock.patch("local_agent.runner.get_foreground_title", return_value="PowerShell"),
+                mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mon_cls.return_value.start.return_value = mon_cls.return_value
+                rc_dry = asyncio.run(
+                    _run_text("open notepad", dry_run=True, use_overlay=False, router=iso_router, use_llm=False, utterance_log=iso_log)
+                )
+                rc_nu = asyncio.run(
+                    _run_text("zzxqzv unknown", dry_run=False, use_overlay=False, router=iso_router, use_llm=False, utterance_log=iso_log)
+                )
+                rc_ok = asyncio.run(
+                    _run_text("what time is it", dry_run=False, use_overlay=False, router=iso_router, utterance_log=iso_log)
+                )
+                rc_key = asyncio.run(
+                    _run_text(
+                        "set key groq gsk_SecretShouldNeverBeLogged123456",
+                        dry_run=False,
+                        use_overlay=False,
+                        router=iso_router,
+                        use_llm=False,
+                        utterance_log=iso_log,
+                    )
+                )
+            self.assertEqual((rc_dry, rc_nu, rc_ok, rc_key), (0, 1, 0, 0))
+
+            # 3) _run_voice logs active voice utterances (unclear, confirm_blocked, ok) without leaking secrets
+            q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+
+            async def _v_stream():
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            stt = _SequenceSTT(["check time", "shutdown pc", "exit voice"])
+
+            class _QuietExec:
+                def __init__(self, ov) -> None:
+                    self.killswitch = KillSwitch()
+                    self.overlay = ov
+                    self.scheduler = None
+
+                def run_all(self, intents, **kwargs):
+                    it = intents[-1]
+                    act = it.target if it.kind == "control" else it.kind
+                    return [ExecutionResult(True, f"ran {it.target}", verified=True, action_taken=act)]
+
+            async def _voice_log_case() -> None:
+                overlay = _FakeOverlay()
+
+                async def _feed() -> None:
+                    for idx in range(3):
+                        prev_len = len(overlay.statuses)
+                        for c in _chunk_pcm(_tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
+                            await q.put((c, 16000))
+                        while stt.calls < idx + 1:
+                            await asyncio.sleep(0.01)
+                        if idx < 2:
+                            while not (len(overlay.statuses) > prev_len and overlay.statuses[-1][0] == "Listening..."):
+                                await asyncio.sleep(0.01)
+                    await q.put(None)
+
+                feeder = asyncio.create_task(_feed())
+                with (
+                    mock.patch("local_agent.runner.get_foreground_title", return_value="Chrome"),
+                    mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    mon_cls.return_value.start.return_value = mon_cls.return_value
+                    rc_v = await _run_voice(
+                        use_overlay=False,
+                        audio_source=_v_stream(),
+                        stt=stt,
+                        router=iso_router,
+                        executor=_QuietExec(overlay),  # type: ignore[arg-type]
+                        overlay=overlay,  # type: ignore[arg-type]
+                        use_llm=False,
+                        use_tts=False,
+                        utterance_log=iso_log,
+                    )
+                await feeder
+                self.assertEqual(rc_v, 0)
+
+            asyncio.run(_voice_log_case())
+
+            lines = [json.loads(ln) for ln in iso_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            statuses = [r["status"] for r in lines]
+            self.assertEqual(statuses, ["dry_run", "not_understood", "ok", "ok", "ok", "confirm_blocked", "exit"])
+            raw_dump = iso_log.read_text(encoding="utf-8")
+            self.assertNotIn("gsk_SecretShouldNeverBeLogged123456", raw_dump)
+            self.assertEqual(lines[0]["routed"][0]["kind"], "open_app")
+            self.assertEqual(lines[4]["source"], "voice")
+            self.assertEqual(lines[5]["status"], "confirm_blocked")
+
+        # 4) Verify real memory.sqlite on disk had zero modifications
+        after_stat = (real_mem.stat().st_mtime_ns, real_mem.stat().st_size) if real_mem.exists() else None
+        self.assertEqual(before_stat, after_stat)
+
+    def test_phase2_stability_and_guardrails(self) -> None:
+        from local_agent.runner import ensure_local_servers, warm_ollama_async
+        from local_agent.scheduler import ScheduleManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t_root = Path(tmp)
+
+            # 2.1) Skip warm_ollama_async when cloud key active; enforce keep_alive=5m and num_ctx=2048 offline
+            cloud_brain = AeroBrain(
+                env_path=t_root / ".env",
+                config_path=t_root / "brain.json",
+                environ={"GROQ_API_KEY": "gsk_test_cloud_key_123456"},
+                mode="auto",
+            )
+            local_brain = AeroBrain(
+                env_path=t_root / ".env2",
+                config_path=t_root / "brain2.json",
+                environ={},
+                mode="ollama",
+            )
+            self.assertTrue(cloud_brain.has_active_cloud_key())
+            self.assertFalse(local_brain.has_active_cloud_key())
+
+            with mock.patch("local_agent.runner.threading.Thread") as th_mock:
+                warm_ollama_async(brain=cloud_brain)
+                th_mock.assert_not_called()
+
+            sent_payloads: list[dict] = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return b'{"message":{"content":"{\\"tool\\":\\"none\\"}"}}'
+
+            def _cap_urlopen(req, timeout=0):
+                sent_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            with (
+                mock.patch("local_agent.runner.urllib.request.urlopen", side_effect=_cap_urlopen),
+                mock.patch("local_agent.runner.threading.Thread", side_effect=lambda target, **kw: mock.Mock(start=target)),
+            ):
+                warm_ollama_async(brain=local_brain)
+            self.assertEqual(sent_payloads[-1]["keep_alive"], "5m")
+            self.assertEqual(sent_payloads[-1]["options"]["num_ctx"], 2048)
+
+            ollama_bodies: list[dict] = []
+            with mock.patch(
+                "local_agent.brain._http_post_json",
+                side_effect=lambda u, h, p, **kw: (ollama_bodies.append(p), (200, {"message": {"content": "ok"}}, ""))[1],
+            ):
+                rep = local_brain._call_ollama("hello", cfg=local_brain.load_config())
+            self.assertTrue(rep.ok)
+            self.assertEqual(ollama_bodies[-1]["keep_alive"], "5m")
+            self.assertEqual(ollama_bodies[-1]["options"]["num_ctx"], 2048)
+
+            # 2.2) ensure_local_servers launches Whisper with -t 4 and multilingual model when stt_language=""
+            fake_home = t_root / "home"
+            w_exe = fake_home / "whisper.cpp" / "Release" / "whisper-server.exe"
+            w_mod_multi = fake_home / "whisper.cpp" / "models" / "ggml-small-q5_1.bin"
+            w_exe.parent.mkdir(parents=True)
+            w_mod_multi.parent.mkdir(parents=True)
+            w_exe.write_bytes(b"")
+            w_mod_multi.write_bytes(b"")
+            cfg_stub = mock.Mock(stt_language="")
+            popen_calls: list[list[str]] = []
+            with (
+                mock.patch("local_agent.runner.load_config", return_value=cfg_stub),
+                mock.patch("local_agent.runner._probe_http", side_effect=[False, True, True]),
+                mock.patch("local_agent.runner.subprocess.Popen", side_effect=lambda cmd, **kw: popen_calls.append(cmd)),
+            ):
+                ensure_local_servers(aero_home=fake_home, wait_s=1.0)
+            self.assertEqual(len(popen_calls), 1)
+            self.assertIn("-t", popen_calls[0])
+            self.assertEqual(popen_calls[0][popen_calls[0].index("-t") + 1], "4")
+            self.assertIn(str(w_mod_multi), popen_calls[0])
+
+            # 2.3) _ollama_classify receives built prompt (UIA + memory + history) and real reply_lang + num_ctx=1024
+            r_off = IntentRouter(self.index, brain=local_brain, memory=self.memory)
+            r_off.memory.remember_fact("editor", "VS Code")
+            r_off.remember("open notepad", "Opened Notepad")
+            off_bodies: list[dict] = []
+
+            def _cap_ollama(req, timeout=0):
+                off_bodies.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            with (
+                mock.patch("local_agent.router.get_screen_context", return_value=("WhatsApp", ["Send (Button)"])),
+                mock.patch("local_agent.router.urllib.request.urlopen", side_effect=_cap_ollama),
+            ):
+                r_off.route_with_llm("mera kaam batao yaar")
+            self.assertTrue(off_bodies)
+            self.assertEqual(off_bodies[-1]["keep_alive"], "5m")
+            self.assertEqual(off_bodies[-1]["options"]["num_ctx"], 1024)
+            sys_msg = off_bodies[-1]["messages"][0]["content"]
+            usr_msg = off_bodies[-1]["messages"][1]["content"]
+            self.assertIn("Hinglish", sys_msg)
+            self.assertIn("Active window: WhatsApp", usr_msg)
+            self.assertIn("Send (Button)", usr_msg)
+            self.assertIn("editor=VS Code", usr_msg)
+            self.assertIn("Reply language: hinglish", usr_msg)
+
+        # 2.4a) goal_task open_url allows only http/https; unindexed app_name rejected
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain, memory=self.memory)
+        parent = Intent("goal_task", target="test goal")
+        for bad_url in ("file:///C:/Windows/win.ini", "javascript://alert(1)", "ftp://example.com/a", "data:text/html,hi"):
+            with mock.patch.object(ex, "run_one") as run_mock:
+                kind, res = ex._goal_exec_step({"action": "open_url", "target": bad_url}, parent)
+            self.assertEqual(kind, "step")
+            self.assertFalse(res.ok, bad_url)
+            self.assertIn("non-http(s)", res.message)
+            run_mock.assert_not_called()
+        with mock.patch.object(ex, "run_one", return_value=ExecutionResult(True, "ok")) as run_ok:
+            _, ok_url = ex._goal_exec_step({"action": "open_url", "target": "https://example.com"}, parent)
+        self.assertTrue(ok_url.ok)
+        run_ok.assert_called_once()
+
+        with mock.patch.object(self.index, "resolve_app", return_value=None):
+            ex._app_index = self.index
+            self.assertIsNone(ex._goal_resolve_app("definitely_not_indexed_xyz"))
+
+        # 2.4b) _GOAL_IRREVERSIBLE_RE pauses click_target on Send/Delete/Pay/Submit/Publish/bhejo/hatao
+        for risky_label in ("Send", "Delete", "Pay ₹500", "Submit", "Publish", "bhejo", "hatao"):
+            with mock.patch.object(ex, "_click_target") as clk_mock:
+                st, r_res = ex._goal_exec_step({"action": "click_target", "target": risky_label}, parent)
+            self.assertEqual(st, "ask_user", risky_label)
+            self.assertEqual(r_res.action_taken, "goal_confirm", risky_label)
+            clk_mock.assert_not_called()
+
+        # 2.4c) scheduler.create_daily_task blocks goal_task, send_message, hotkey, click_target, and shell metachars; avoids cmd /c
+        sched = ScheduleManager()
+        for bad_cmd in (
+            "goal open chrome and check mail",
+            "message rahul hello",
+            "press ctrl+t",
+            "click Submit",
+            "open notepad & calc",
+            "open notepad | more",
+            "open notepad %TEMP%",
+        ):
+            with mock.patch("local_agent.scheduler.subprocess.run") as sub_mock:
+                ok_s, _ = sched.create_daily_task("09:00", bad_cmd)
+            self.assertFalse(ok_s, bad_cmd)
+            sub_mock.assert_not_called()
+
+        sch_cmds: list[list[str]] = []
+        ok_proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch("local_agent.scheduler.subprocess.run", side_effect=lambda cmd, **kw: (sch_cmds.append(cmd), ok_proc)[1]):
+            ok_good, _ = sched.create_daily_task("09:00", "open notepad")
+        self.assertTrue(ok_good)
+        tr_val = sch_cmds[0][sch_cmds[0].index("/TR") + 1]
+        self.assertNotIn("cmd /c", tr_val.lower())
+        self.assertIn("runner.py", tr_val)
+
+        # 2.4d) mcp_server attaches UserInputMonitor and refuses desktop_schedule("daily", ...)
+        with mock.patch("local_agent.mcp_server.UserInputMonitor") as mon_cls:
+            mon_cls.return_value.start.return_value = mon_cls.return_value
+            _mcp_server._get_executor()
+            mon_cls.assert_called_once()
+            mon_cls.return_value.start.assert_called_once()
+            daily_ref = _mcp_server.desktop_schedule("daily", "09:00", "open notepad")
+        self.assertIn("Refused over MCP (-32001)", daily_ref)
+
+    def test_phase3_real_usage_regressions(self) -> None:
+        # 3.1) YouTube Hinglish greedy parse -> goal_task (NOT search_query URL) in both route() and route_with_llm()
+        with tempfile.TemporaryDirectory() as tmp:
+            t_root = Path(tmp)
+            fake_chrome = str(t_root / "chrome.exe")
+            Path(fake_chrome).write_bytes(b"")
+            ls_path = t_root / "Local State"
+            ls_path.write_text(
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Work"}, "Profile 1": {"name": "Himanshu"}}}}),
+                encoding="utf-8",
+            )
+            orig_resolve_prof = self.index.resolve_chrome_profile
+            with (
+                mock.patch.dict(
+                    self.index.entries,
+                    {**self.index.entries, "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu")},
+                ),
+                mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
+            ):
+                yt_full = self.router.route(
+                    "chrome open kar ke himanshu profile khol kar youtube par pehle video par click karo"
+                )
+                yt_short = self.router.route("youtube par pehle video par click karo")
+            self.assertGreaterEqual(len(yt_full), 2)
+            self.assertEqual(yt_full[0].kind, "open_url")
+            self.assertEqual(yt_full[0].target, "https://www.youtube.com")
+            self.assertNotIn("search_query", yt_full[0].target)
+            self.assertEqual(yt_full[0].args.get("profile_dir"), "Profile 1")
+            self.assertEqual(yt_full[-1].kind, "goal_task")
+            self.assertIn("pehle video", yt_full[-1].target.lower())
+
+            self.assertGreaterEqual(len(yt_short), 2)
+            self.assertEqual(yt_short[0].kind, "open_url")
+            self.assertEqual(yt_short[0].target, "https://www.youtube.com")
+            self.assertEqual(yt_short[-1].kind, "goal_task")
+            self.assertIn("pehle video", yt_short[-1].target.lower())
+
+        # 3.2) Tail-drop regression: strip filler ("Okay, and now"), run open_app -> wait foreground -> screen_qa
+        anti_chain = self.router.route("Okay, and now open my anti-gravity and check why auto-crash")
+        self.assertEqual([i.kind for i in anti_chain], ["open_app", "wait_ms", "screen_qa"])
+        self.assertIn("antigravity", anti_chain[0].target.lower())
+        self.assertIn("auto-crash", anti_chain[2].args["prompt"].lower())
+
+        ex = WindowsExecutor(overlay=_FakeOverlay(), killswitch=KillSwitch(), brain=self.brain, memory=self.memory)
+        order: list[str] = []
+        with (
+            mock.patch.object(ex, "_open_app", side_effect=lambda it: (order.append("open_app"), ExecutionResult(True, "Opened Antigravity", verified=True, action_taken="open_app"))[1]),
+            mock.patch.object(ex, "_wait_foreground_for", side_effect=lambda tgt, **kw: (order.append(f"wait_fg:{tgt}"), True)[1]),
+            mock.patch.object(ex, "_screen_qa", side_effect=lambda it, **kw: (order.append("screen_qa"), ExecutionResult(True, "Found crash cause", verified=True, action_taken="screen_qa"))[1]),
+            mock.patch("time.sleep"),
+        ):
+            r_anti = ex.run_all(anti_chain)
+        self.assertTrue(all(r.ok for r in r_anti))
+        self.assertEqual(order[0], "open_app")
+        self.assertTrue(order[1].startswith("wait_fg:"))
+        self.assertEqual(order[-1], "screen_qa")
+
+        # 3.3) WhatsApp UIA search box + chat header verification before drafting or confirming
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_contacts = Path(tmp) / "contacts.json"
+            empty_contacts.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch("local_agent.app_index._CONTACTS_PATH", empty_contacts),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
+                mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
+                mock.patch("local_agent.executor.uia_act", return_value=(True, 150, 90, "Search or start a new chat")) as uia_mock,
+                mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Random Group (Text)", "Type a message (Edit)"])),
+                mock.patch("local_agent.executor.read_screen_text", return_value=("WhatsApp", "Random Group\nhello")),
+                mock.patch("time.sleep"),
+                mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "ok")),
+                mock.patch.object(ex, "_post_safe", return_value=None) as post_mock,
+            ):
+                bad_res = ex.run_one(Intent("send_message", target="Himanshu", args={"text": "Hi buddy", "channel": "whatsapp"}))
+        self.assertFalse(bad_res.ok)
+        self.assertEqual(bad_res.action_taken, "send_abort")
+        uia_mock.assert_called_once_with("Search or start a new chat", action="value", value="Himanshu", timeout_s=1.5)
+        post_mock.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_contacts = Path(tmp) / "contacts.json"
+            empty_contacts.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch("local_agent.app_index._CONTACTS_PATH", empty_contacts),
+                mock.patch("local_agent.executor._foreground_info", return_value=(1001, "WhatsApp")),
+                mock.patch("local_agent.executor._foreground_anchor", return_value=(500, 300)),
+                mock.patch("local_agent.executor.uia_act", return_value=(True, 150, 90, "Search or start a new chat")),
+                mock.patch("local_agent.executor.get_screen_context", return_value=("WhatsApp", ["Himanshu (Text)", "Type a message (Edit)"])),
+                mock.patch("time.sleep"),
+                mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "ok")),
+                mock.patch.object(ex, "_post_safe", return_value=None) as post_ok,
+            ):
+                ok_res = ex.run_one(Intent("send_message", target="Himanshu", args={"text": "Hi buddy", "channel": "whatsapp"}))
+        self.assertTrue(ok_res.ok)
+        self.assertEqual(ok_res.action_taken, "await_send_confirm")
+        post_ok.assert_called_once()
+
+    def test_phase4_llm_first_schema_fuzzy_aliases_and_regression_suite(self) -> None:
+        from local_agent.router import validate_llm_plan
+
+        # 1) Schema validator accepts new {steps:[{action,params}]} + legacy {tool,arg,extra} and rejects invalid shapes
+        ok_new, steps_new = validate_llm_plan({
+            "steps": [
+                {"action": "open_app", "params": {"app": "chrome", "profile": "Himanshu"}},
+                {"action": "send_message", "params": {"to": "Rahul", "text": "Hi buddy"}},
+            ]
+        })
+        self.assertTrue(ok_new)
+        self.assertEqual(steps_new, [
+            {"tool": "open_app", "arg": "chrome", "extra": "Himanshu"},
+            {"tool": "send_message", "arg": "Rahul", "extra": "Hi buddy"},
+        ])
+        ok_leg, steps_leg = validate_llm_plan({"tool": "volume", "arg": "60%", "extra": ""})
+        self.assertTrue(ok_leg)
+        self.assertEqual(steps_leg, [{"tool": "volume", "arg": "60%", "extra": ""}])
+
+        for bad_plan in (
+            None,
+            "not a dict",
+            {"steps": []},
+            {"steps": "bad"},
+            {"steps": [{"action": "unknown_tool", "params": {}}]},
+            {"steps": [{"action": "open_app", "params": "not-a-dict"}]},
+            {"steps": [{"action": "send_message", "params": {"to": "contact", "text": "hi"}}]},
+            {"steps": [{"action": "send_message", "params": {"to": "Rahul"}}]},
+            {"steps": [{"action": "hotkey", "params": {"combo": "option+f4"}}]},
+            {"steps": [{"action": "volume", "params": {"level": "superloud"}}]},
+            {"steps": [{"action": "answer", "params": {"text": "concise"}}]},
+            {"tool": "none", "arg": "", "extra": ""},
+        ):
+            bad_ok, _ = validate_llm_plan(bad_plan)
+            self.assertFalse(bad_ok, bad_plan)
+
+        # 2) LLM-first routing: exact short fast-path skips LLM; complex commands hit LLM; invalid JSON falls back to regex router
+        class _SpyBrain:
+            def __init__(self, payload):
+                self.payload = payload
+                self.calls = 0
+
+            def ask_json(self, prompt, **kwargs):
+                self.calls += 1
+                return self.payload, "spy"
+
+        spy_fast = _SpyBrain({"steps": [{"action": "answer", "params": {"text": "should not be called"}}]})
+        r_fast = IntentRouter(self.index, brain=spy_fast, memory=self.memory)  # type: ignore[arg-type]
+        self.assertEqual(r_fast.route_with_llm("volume 60%")[0].kind, "volume")
+        self.assertEqual(r_fast.route_with_llm("open chrome")[0].kind, "open_app")
+        self.assertEqual(r_fast.route_with_llm("pause")[0].kind, "media_key")
+        self.assertEqual(spy_fast.calls, 0)
+
+        spy_plan = _SpyBrain({
+            "steps": [
+                {"action": "open_app", "params": {"app": "notepad"}},
+                {"action": "type_text", "params": {"text": "hello aero"}},
+            ]
+        })
+        r_plan = IntentRouter(self.index, brain=spy_plan, memory=self.memory)  # type: ignore[arg-type]
+        llm_res = r_plan.route_with_llm("can you open notepad and write hello aero please")
+        self.assertEqual(spy_plan.calls, 1)
+        self.assertEqual([i.kind for i in llm_res], ["open_app", "wait_ms", "type_text"])
+
+        spy_bad = _SpyBrain({"steps": [{"action": "bogus_op", "params": {}}]})
+        r_fb = IntentRouter(self.index, brain=spy_bad, memory=self.memory)  # type: ignore[arg-type]
+        fb_res = r_fb.route_with_llm("Okay, and now open my anti-gravity and check why auto-crash.")
+        self.assertEqual(spy_bad.calls, 1)
+        self.assertEqual([i.kind for i in fb_res], ["open_app", "wait_ms", "screen_qa"])
+
+        # "write code" / "can you write code" must not literally type "code"
+        self.assertEqual(self.router.route("write code"), [])
+        self.assertEqual(self.router.route("can you write code"), [])
+
+        # 3) Fuzzy compact app matching ("anti gravity" -> Antigravity, "what sapp" -> WhatsApp)
+        idx_fake = AppIndex.__new__(AppIndex)
+        app_cls = self.index.entries["notepad"].__class__
+        idx_fake.entries = {
+            "antigravity": app_cls("Antigravity", r"C:\Apps\Antigravity.exe", "start_menu"),
+            "whatsapp": app_cls("WhatsApp", "whatsapp:", "builtin"),
+            "powerpoint": app_cls("PowerPoint", r"C:\Apps\POWERPNT.EXE", "start_menu"),
+        }
+        self.assertEqual(idx_fake.resolve_app("anti gravity").name, "Antigravity")
+        self.assertEqual(idx_fake.resolve_app("what sapp").name, "WhatsApp")
+        self.assertEqual(idx_fake.resolve_app("power point").name, "PowerPoint")
+        self.assertEqual(idx_fake.resolve_app("antigrvty").name, "Antigravity")
+
+        # 4) ContactStore Hinglish alias support (backward compatible with plain string entries)
+        with tempfile.TemporaryDirectory() as tmp:
+            cs = ContactStore(Path(tmp) / "contacts.json")
+            cs.save_contact("Rahul", "919876543210", aliases=["rahul bhai", "rahl"])
+            cs.save_contact("Akash", "919111222333")
+            ok_al, _ = cs.add_alias("Akash", "aakash")
+            self.assertTrue(ok_al)
+            self.assertEqual(cs.load(), {"rahul": "919876543210", "akash": "919111222333"})
+            self.assertEqual(cs.resolve("rahl"), ("rahul", "919876543210"))
+            self.assertEqual(cs.resolve("rahul bhai"), ("rahul", "919876543210"))
+            self.assertEqual(cs.resolve("rahulbhai"), ("rahul", "919876543210"))
+            self.assertEqual(cs.resolve("aakash"), ("akash", "919111222333"))
+
+        # 5) 100+ real Hinglish/Hindi regression phrases suite
+        reg_path = Path(__file__).resolve().parent / "hinglish_regression.json"
+        cases = json.loads(reg_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t_root = Path(tmp)
+            fake_chrome = str(t_root / "chrome.exe")
+            Path(fake_chrome).write_bytes(b"")
+            ls_path = t_root / "Local State"
+            ls_path.write_text(
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Work"}, "Profile 1": {"name": "Himanshu"}}}}),
+                encoding="utf-8",
+            )
+            orig_resolve_prof = self.index.resolve_chrome_profile
+            with (
+                mock.patch.dict(
+                    self.index.entries,
+                    {**self.index.entries, "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu")},
+                ),
+                mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
+            ):
+                for case in cases:
+                    phrase = case["phrase"]
+                    if case.get("via_llm_fallback"):
+                        r_off = IntentRouter(self.index, brain=_SpyBrain(None), memory=self.memory)  # type: ignore[arg-type]
+                        got = r_off.route_with_llm(phrase)
+                    else:
+                        got = self.router.route(phrase)
+                    if case.get("allow_empty"):
+                        self.assertEqual(got, [], f"expected empty for {phrase!r}")
+                        continue
+                    self.assertEqual([i.kind for i in got], case["expect_kinds"], f"phrase={phrase!r} got={got}")
+                    if "profile_dir" in case:
+                        self.assertEqual(got[0].args.get("profile_dir"), case["profile_dir"], f"phrase={phrase!r}")
+                    if "not_url_substr" in case:
+                        self.assertNotIn(case["not_url_substr"], got[0].target, f"phrase={phrase!r}")
+                    if "target_substr" in case:
+                        self.assertIn(case["target_substr"].lower(), got[0].target.lower(), f"phrase={phrase!r} target={got[0].target!r}")
+                    if case.get("confirm"):
+                        self.assertTrue(any(i.confirm for i in got), f"expected confirm=True for {phrase!r}")
+
+    def test_quick_fix_write_guard_exit_aliases_and_mic_picker(self) -> None:
+        from local_agent.mic_config import (
+            list_input_devices,
+            load_preferred_mic,
+            resolve_input_device,
+            save_preferred_mic,
+        )
+
+        # 1) "can you write code" / "write email" never trigger literal typing (even if LLM emits type_text)
+        self.assertEqual(self.router.route("can you write code"), [])
+        self.assertEqual(self.router.route("write code"), [])
+        self.assertEqual(self.router.route("write sql"), [])
+        self.assertEqual(self.router.route("write \"code\"")[0].kind, "type_text")
+        with mock.patch.object(self.brain, "ask_json", return_value=({"tool": "type_text", "arg": "code", "extra": ""}, "groq:stub")):
+            self.assertEqual(self.router.route_with_llm("can you write code"), [])
+
+        # 2) Whisper English/Hindi exit typos route to exit_voice and NEVER launch Aero app
+        for phrase in ("Egjut Aero.", "egjit aero", "एक जिट एरो.", "exit aero", "aero band karo"):
+            res = self.router.route(phrase)
+            self.assertEqual(len(res), 1, phrase)
+            self.assertEqual(res[0].kind, "control", phrase)
+            self.assertEqual(res[0].target, "exit_voice", phrase)
+
+        # 3) Mic config routing & device resolution (prefers MME over WASAPI for 16 kHz stability)
+        fake_devs = [
+            {"index": 1, "name": "Microphone Array (Intel® Smart ", "host": "MME", "rate": 44100, "channels": 4},
+            {"index": 2, "name": "Headset (realme Buds Air7)", "host": "MME", "rate": 44100, "channels": 1},
+            {"index": 17, "name": "Headset (realme Buds Air7)", "host": "Windows WASAPI", "rate": 16000, "channels": 1},
+            {"index": 18, "name": "Microphone Array (Intel® Smart Sound)", "host": "Windows WASAPI", "rate": 48000, "channels": 2},
+            {"index": 20, "name": "Stereo Mix (Realtek)", "host": "Windows WDM-KS", "rate": 48000, "channels": 2},
+        ]
+        deduped = list_input_devices(devices=fake_devs)
+        self.assertEqual([d["index"] for d in deduped], [1, 2])
+        self.assertEqual(resolve_input_device("earbud", devices=fake_devs)[0], 2)
+        self.assertEqual(resolve_input_device("realme", devices=fake_devs)[0], 2)
+        self.assertEqual(resolve_input_device("laptop", devices=fake_devs)[0], 1)
+        self.assertEqual(resolve_input_device("17", devices=fake_devs)[0], 17)
+
+        # 4) Router mic commands never collide with AI brain switching ("use groq", "use ollama")
+        self.assertEqual(self.router.route("list mics")[0].kind, "mic_config")
+        self.assertEqual(self.router.route("which microphone are you using")[0].target, "status")
+        set_eb = self.router.route("use earbud mic")[0]
+        self.assertEqual((set_eb.kind, set_eb.target, set_eb.args["device"]), ("mic_config", "set", "earbud"))
+        self.assertEqual(self.router.route("use default mic")[0].target, "reset")
+        self.assertEqual(self.router.route("use groq")[0].kind, "brain_config")
+        self.assertEqual(self.router.route("use ollama")[0].kind, "brain_config")
+
+        # 5) Persist & execute via executor with isolated temp mic.json
+        with tempfile.TemporaryDirectory() as tmp:
+            mic_p = Path(tmp) / "mic.json"
+            ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), memory=self.memory)
+            with (
+                mock.patch("local_agent.mic_config.DEFAULT_MIC_CONFIG_PATH", mic_p),
+                mock.patch("local_agent.mic_config._query_raw_inputs", return_value=fake_devs),
+            ):
+                r_set = ex.run_one(set_eb, reply_lang="hinglish")
+                self.assertTrue(r_set.ok)
+                self.assertEqual(r_set.action_taken, "mic_changed")
+                self.assertIn("realme Buds Air7", load_preferred_mic(mic_p))
+                save_preferred_mic("default", mic_p)
+                self.assertEqual(load_preferred_mic(mic_p), "")
 
 
 if __name__ == "__main__":

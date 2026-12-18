@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+_SENSITIVE_ARG_KEYS = frozenset({"key", "api_key", "token", "secret", "password", "authorization", "header"})
+
+
 @dataclass(frozen=True)
 class Intent:
     """Structured command emitted by the Intent Router worker."""
 
-    kind: str  # open_app | close_app | focus_app | open_folder | play_media | open_url | hotkey | type_text | scroll | click | click_target | fill_field | move | volume | media_key | brightness | send_message | add_contact | system_info | answer | screen_qa | clipboard_ai | find_file | brain_config | memory | goal_task | schedule | wait_ms | control | vision_task
+    kind: str  # open_app | close_app | focus_app | open_folder | play_media | open_url | hotkey | type_text | scroll | click | click_target | fill_field | move | volume | media_key | brightness | send_message | add_contact | system_info | answer | screen_qa | clipboard_ai | find_file | brain_config | memory | goal_task | schedule | wait_ms | control | vision_task | mcp_call
     target: str = ""
     args: dict[str, Any] = field(default_factory=dict)
     confirm: bool = False
@@ -19,7 +22,7 @@ class Intent:
     def describe(self) -> str:
         base = f"{self.kind}({self.target})" if self.target else self.kind
         if self.args:
-            safe = {k: ("***" if k in {"key", "api_key", "token"} else v) for k, v in self.args.items()}
+            safe = {k: ("***" if k.lower() in _SENSITIVE_ARG_KEYS else v) for k, v in self.args.items()}
             return f"{base} {safe}"
         return base
 

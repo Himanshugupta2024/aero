@@ -101,17 +101,20 @@ class ScheduleManager:
         clean_cmd = " ".join((task_cmd or "").split()).strip()
         if not clean_cmd:
             return False, "Missing command to schedule."
+        # Reject shell metacharacters so Task Scheduler cannot interpret command chaining or env expansion.
+        if any(ch in clean_cmd for ch in '\r\n&|<>^%;"'):
+            return False, f"Unsafe characters in scheduled command: '{clean_cmd}'."
         # Validate command with local IntentRouter before registering in Windows Task Scheduler.
         from .router import IntentRouter
 
+        blocked_kinds = {"control", "schedule", "vision_task", "goal_task", "send_message", "hotkey", "click_target"}
         intents = IntentRouter().route(clean_cmd)
-        if not intents or any(i.confirm or i.kind in {"control", "schedule", "vision_task"} for i in intents):
+        if not intents or any(i.confirm or i.kind in blocked_kinds for i in intents):
             return False, f"Only safe deterministic tasks can be scheduled automatically (got '{clean_cmd}')."
 
         task_name = f"{_TASK_PREFIX}{_sanitize_slug(clean_cmd)}_{hhmm.replace(':', '')}"
-        safe_arg = clean_cmd.replace('"', "")
-        work_dir = str(Path(__file__).resolve().parent.parent)
-        tr = f'cmd /c cd /d "{work_dir}" && "{sys.executable}" -m local_agent.runner --no-overlay --text "{safe_arg}"'
+        runner_py = str(Path(__file__).resolve().parent / "runner.py")
+        tr = f'"{sys.executable}" "{runner_py}" --no-overlay --text "{clean_cmd}"'
         res = subprocess.run(
             ["schtasks", "/Create", "/SC", "DAILY", "/TN", task_name, "/ST", hhmm, "/TR", tr, "/F"],
             capture_output=True,

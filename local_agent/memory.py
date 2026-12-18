@@ -11,16 +11,13 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from .brain import DEFAULT_HOME_DIR, scrub_secrets
+from .brain import DEFAULT_HOME_DIR, _SECRET_RE, scrub_secrets
 
 DEFAULT_MEMORY_PATH = DEFAULT_HOME_DIR / "memory.sqlite"
 
 _SENSITIVE_KEY_RE = re.compile(
     r"\b(?:password|passcode|passphrase|pin|otp|cvv|secret|api[\s_-]*key|token|bearer)\b",
     re.I,
-)
-_SECRET_VAL_RE = re.compile(
-    r"(?:AIza[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z]{16,}|sk-or-v1-[0-9A-Za-z\-_]{12,}|sk-[0-9A-Za-z\-_]{16,})"
 )
 _NORM_WS = re.compile(r"\s+")
 
@@ -33,7 +30,7 @@ def _norm_key(text: str) -> str:
 
 def is_sensitive_memory(key: str, value: str) -> bool:
     """Block secrets, passwords, OTPs, and API keys from entering plain memory."""
-    return bool(_SENSITIVE_KEY_RE.search(key or "") or _SECRET_VAL_RE.search(value or ""))
+    return bool(_SENSITIVE_KEY_RE.search(key or "") or _SECRET_RE.search(value or ""))
 
 
 class MemoryStore:
@@ -83,9 +80,9 @@ class MemoryStore:
         raw_v = _NORM_WS.sub(" ", (value or "").strip())
         if not k or not raw_v:
             return False, "Missing memory key or value."
-        v = scrub_secrets(raw_v)
-        if is_sensitive_memory(k, raw_v) or is_sensitive_memory(k, v) or "[REDACTED]" in v:
+        if is_sensitive_memory(k, raw_v):
             return False, "Refused to store password or API key in plain memory."
+        v = scrub_secrets(raw_v)
         now = time.time()
         with self._lock:
             try:
@@ -207,7 +204,7 @@ class MemoryStore:
         if not cmd or not out:
             return
         low = cmd.lower()
-        if low.startswith(("set key ", "save key ")) or is_sensitive_memory(raw_cmd, raw_out) or "[REDACTED]" in (cmd + out):
+        if low.startswith(("set key ", "save key ")) or is_sensitive_memory(raw_cmd, raw_out):
             return
         now = time.time()
         with self._lock:

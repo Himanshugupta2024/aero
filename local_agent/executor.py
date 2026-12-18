@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import difflib
 import os
 import re
 import subprocess
@@ -11,7 +12,7 @@ import time
 import webbrowser
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 from freefall.act.events import OSEvent
@@ -22,6 +23,7 @@ from freefall.safety.killswitch import KillSwitch
 from .app_index import AppIndex, ContactStore
 from .brain import AeroBrain, save_env_key
 from .memory import MemoryStore
+from .mic_config import list_input_devices, load_preferred_mic, resolve_input_device, save_preferred_mic
 from .models import ExecutionResult, Intent
 from .overlay import OverlayUI
 from .scheduler import ScheduleManager
@@ -113,7 +115,7 @@ def _default_file_roots(folder_hint: str) -> list[Path]:
     if folder_hint == "screenshots":
         cands = [home / "Pictures" / "Screenshots", onedrive / "Pictures" / "Screenshots", home / "Desktop"]
     elif folder_hint == "downloads":
-        cands = [home / "Downloads", onedrive / "Downloads"]
+        cands = [home / "Downloads", onedrive / "Downloads", Path(r"E:\Downloads"), Path(r"E:\Downloads\Video")]
     else:
         cands = [
             home / "Downloads",
@@ -122,6 +124,9 @@ def _default_file_roots(folder_hint: str) -> list[Path]:
             onedrive / "Desktop",
             onedrive / "Documents",
             home / "Pictures" / "Screenshots",
+            Path(r"E:\Downloads\Video"),
+            Path(r"E:\Downloads"),
+            home / "Videos",
         ]
     seen: set[str] = set()
     out: list[Path] = []
@@ -146,6 +151,99 @@ _EXT_ALIASES: dict[str, set[str]] = {
     "image": {".png", ".jpg", ".jpeg", ".webp", ".bmp"},
 }
 _TEMP_FILE_SUFFIXES = frozenset({".tmp", ".crdownload", ".part", ".partial", ".ini", ".lnk"})
+_SECRET_FILE_RE = re.compile(
+    r"(?:^\.env(?:\..*)?$|\.pem$|\.key$|\.p12$|\.pfx$|^id_rsa|^id_ed25519|^credentials(?:\.json)?$|^secrets?\.)",
+    re.I,
+)
+_PASSWORD_FIELD_RE = re.compile(
+    r"\b(?:password|passwd|passcode|passphrase|pin|otp|cvv|secret|api[\s_-]*key|token)\b",
+    re.I,
+)
+
+
+def _readonly_file_roots(folder_hint: str) -> list[Path]:
+    home = Path.home()
+    onedrive = home / "OneDrive"
+    hint = (folder_hint or "all").lower()
+    if hint == "screenshots":
+        cands = [home / "Pictures" / "Screenshots", onedrive / "Pictures" / "Screenshots", home / "Desktop"]
+    elif hint == "downloads":
+        cands = [home / "Downloads", onedrive / "Downloads"]
+    elif hint == "desktop":
+        cands = [home / "Desktop", onedrive / "Desktop"]
+    elif hint == "documents":
+        cands = [home / "Documents", onedrive / "Documents"]
+    else:
+        cands = [home / "Downloads", home / "Desktop", home / "Documents", onedrive / "Desktop", onedrive / "Documents"]
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in cands:
+        key = str(p).lower()
+        if p.exists() and key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def find_files_readonly(
+    query: str = "",
+    folder: str = "all",
+    ext: str = "",
+    limit: int = 10,
+    *,
+    search_roots: list[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """List matching recent files under Downloads/Desktop/Documents (skips dotfiles/secrets, never opens)."""
+    roots = search_roots if search_roots is not None else _readonly_file_roots(folder)
+    ext_hint = (ext or "").lower().lstrip(".")
+    allowed_exts = _EXT_ALIASES.get(ext_hint, {f".{ext_hint}"} if ext_hint else set())
+    if (folder or "").lower() == "screenshots" and not allowed_exts:
+        allowed_exts = _EXT_ALIASES["image"]
+    kw = (query or "").lower().strip()
+    kw_tokens = [t for t in re.split(r"[\s_\-.]+", kw) if len(t) >= 2]
+    cap = max(1, min(50, int(limit)))
+
+    candidates: list[tuple[int, float, Path, int]] = []
+    scanned = 0
+    for root in roots:
+        if not root.exists():
+            continue
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack and scanned < 1500:
+            cur, depth = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        scanned += 1
+                        name = entry.name
+                        if name.startswith(".") or _SECRET_FILE_RE.search(name):
+                            continue
+                        p = Path(entry.path)
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < 2 and name.lower() not in {"node_modules", ".git", "__pycache__"}:
+                                stack.append((p, depth + 1))
+                            continue
+                        if p.suffix.lower() in _TEMP_FILE_SUFFIXES:
+                            continue
+                        if allowed_exts and p.suffix.lower() not in allowed_exts:
+                            continue
+                        low_name = name.lower()
+                        if kw_tokens and not all(tok in low_name for tok in kw_tokens):
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        exact_bonus = 1 if (kw and kw in low_name) else 0
+                        candidates.append((exact_bonus, st.st_mtime, p, int(st.st_size)))
+            except OSError:
+                continue
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [
+        {"name": p.name, "path": str(p), "size": sz, "mtime": round(mt, 2)}
+        for _, mt, p, sz in candidates[:cap]
+    ]
 
 _GOAL_SAFE_HOTKEYS = frozenset({
     "control+t",
@@ -184,8 +282,11 @@ _GOAL_SAFE_HOTKEYS = frozenset({
 })
 
 _GOAL_IRREVERSIBLE_RE = re.compile(
-    r"\b(send\s+(?:email|message|mail|whatsapp)|pay\s+now|place\s+order|checkout|confirm\s+purchase|"
-    r"delete\s+(?:account|file|forever)|permanent\s+delete|shutdown|restart\s+pc|format\s+drive)\b",
+    r"\b(?:send(?:\s+(?:email|message|mail|whatsapp|now))?|pay(?:\s+now)?|payment|buy|purchase|"
+    r"place\s+order|checkout|confirm(?:\s+purchase)?|submit|publish|transfer|"
+    r"delete(?:\s+(?:account|file|forever))?|permanent\s+delete|remove|erase|uninstall|"
+    r"shutdown|restart\s+pc|format(?:\s+drive)?|"
+    r"bhejo|bhej\s+do|hatao|hata\s+do|mita\s+do|khareedo|kharido)\b",
     re.I,
 )
 
@@ -232,6 +333,8 @@ class WindowsExecutor:
         scheduler: ScheduleManager | None = None,
         brain: AeroBrain | None = None,
         memory: MemoryStore | None = None,
+        confirm_fn: Callable[[Intent], bool] | None = None,
+        auto_confirm: bool = False,
     ) -> None:
         self.backend = WindowsBackend()
         self.overlay = overlay
@@ -239,6 +342,8 @@ class WindowsExecutor:
         self.scheduler = scheduler or ScheduleManager()
         self.brain = brain or AeroBrain()
         self.memory = memory or MemoryStore()
+        self.confirm_fn = confirm_fn
+        self.auto_confirm = bool(auto_confirm)
         self._app_index: AppIndex | None = None
         self.freefall_exe = os.path.join(sys.prefix, "Scripts", "freefall.exe")
 
@@ -294,7 +399,7 @@ class WindowsExecutor:
         results: list[ExecutionResult] = []
         last_sig: tuple[str, str] | None = None
         repeat_count = 0
-        for intent in intents:
+        for idx, intent in enumerate(intents):
             if self.killswitch.stopped:
                 results.append(ExecutionResult(False, "Stopped by user (Esc x2)", verified=True))
                 break
@@ -312,9 +417,31 @@ class WindowsExecutor:
             results.append(res)
             if not res.ok:
                 break
+            # Before running a follow-up step (e.g. screen_qa/type_text), ensure the launched app actually reached foreground.
+            if intent.kind == "open_app" and idx < len(intents) - 1:
+                self._wait_foreground_for(intent.target, timeout_s=4.0)
         return results
 
+    def _wait_foreground_for(self, target_app: str, *, timeout_s: float = 4.0) -> bool:
+        """Poll briefly until foreground window title matches target_app (non-blocking if already there)."""
+        norm_target = re.sub(r"[^a-z0-9]", "", (target_app or "").lower())
+        if not norm_target:
+            return False
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            _, title = _foreground_info()
+            norm_title = re.sub(r"[^a-z0-9]", "", (title or "").lower())
+            if norm_target in norm_title or (len(norm_target) >= 4 and norm_target[:4] in norm_title and "aero" not in norm_title):
+                return True
+            if time.monotonic() >= deadline or self.killswitch.stopped:
+                return False
+            time.sleep(0.15)
+
     def _confirm(self, intent: Intent) -> bool:
+        if self.auto_confirm:
+            return True
+        if self.confirm_fn is not None:
+            return bool(self.confirm_fn(intent))
         self._status(f"Confirm: {intent.raw_text}?", "#f59e0b")
         try:
             ans = input(f"[confirm] Run '{intent.raw_text}'? [y/N]: ").strip().lower()
@@ -450,11 +577,17 @@ class WindowsExecutor:
         if k == "brain_config":
             return self._brain_config(intent)
 
+        if k == "mic_config":
+            return self._mic_config(intent, reply_lang=reply_lang)
+
         if k == "memory":
             return self._memory_op(intent, reply_lang=reply_lang)
 
         if k == "goal_task":
             return self._run_goal(intent, reply_lang=reply_lang)
+
+        if k == "mcp_call":
+            return self._mcp_call(intent)
 
         return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
 
@@ -781,21 +914,71 @@ class WindowsExecutor:
         label_name = source.split(":", 1)[1] if ":" in source else intent.target
         return self._click_at(tx, ty, button, count, detail=f"'{label_name}' ({source.split(':', 1)[0]})")
 
+    def _mcp_call(self, intent: Intent) -> ExecutionResult:
+        from .mcp_client import call_tool
+
+        server = str(intent.args.get("server") or "").strip()
+        tool = str(intent.args.get("tool") or "").strip()
+        if (not server or not tool) and "." in (intent.target or ""):
+            server, tool = intent.target.split(".", 1)
+        if not server or not tool:
+            return ExecutionResult(False, "Missing MCP server or tool name.", verified=True, action_taken="mcp_call")
+        call_args = intent.args.get("args") if isinstance(intent.args.get("args"), dict) else {}
+        caller_mode = str(intent.args.get("caller_mode") or "cli_interactive")
+        if self.auto_confirm and caller_mode == "cli_interactive":
+            caller_mode = "cli_yes"
+        approved = bool(intent.args.get("approved"))
+
+        self._status(f"MCP: {server}.{tool[:18]}", "#38bdf8")
+        res = call_tool(server, tool, call_args, caller_mode=caller_mode, approved=approved)
+        if res.get("confirm_required"):
+            if caller_mode == "voice":
+                return ExecutionResult(
+                    False,
+                    f"MCP tool '{server}.{tool}' requires terminal confirmation ({res.get('reason')}).",
+                    verified=True,
+                    action_taken="mcp_confirm_blocked",
+                )
+            conf_it = Intent(
+                "mcp_call",
+                target=f"{server}.{tool}",
+                args={"server": server, "tool": tool, "args": call_args},
+                confirm=True,
+                raw_text=intent.raw_text or f"mcp call {server} {tool}",
+            )
+            if not self._confirm(conf_it):
+                return ExecutionResult(False, f"Cancelled MCP call {server}.{tool}.", verified=True, action_taken="mcp_cancelled")
+            res = call_tool(server, tool, call_args, caller_mode=caller_mode, approved=True)
+
+        msg = str(res.get("text") or res.get("error") or ("OK" if res.get("ok") else "MCP call failed"))
+        self._status(f"MCP {'OK' if res.get('ok') else 'FAIL'}: {tool[:18]}", "#22c55e" if res.get("ok") else "#ef4444")
+        return ExecutionResult(bool(res.get("ok")), msg, verified=True, action_taken="mcp_call")
+
     def _fill_field(self, intent: Intent) -> ExecutionResult:
         val = str(intent.args.get("text") or "")
         self._status(f"Filling {intent.target[:20]}...", "#38bdf8")
         u_res = uia_act(intent.target, action="value", value=val)
         if u_res is not None:
             ok_pat, tx, ty, detail = u_res
+            if "(blocked)" in detail.lower():
+                self._status("Password field blocked", "#ef4444")
+                return ExecutionResult(False, f"Refused to fill password/protected field '{intent.target}'.", verified=True)
             self._glide_overlay(tx, ty, label=f"Fill {intent.target[:16]}")
             if ok_pat:
                 self._status(f"Filled {intent.target[:22]}", "#22c55e")
                 return ExecutionResult(True, f"Set '{detail}' to {len(val)} chars via UIA", verified=True, action_taken="fill_field")
         else:
+            if _PASSWORD_FIELD_RE.search(intent.target or ""):
+                self._status("Password field blocked", "#ef4444")
+                return ExecutionResult(False, f"Refused password/secret field '{intent.target}' via OCR fallback.", verified=True)
             hit = find_target_xy(intent.target)
             if hit is None:
                 return ExecutionResult(False, f"Could not locate field '{intent.target}' on screen", verified=True)
             tx, ty, detail = hit
+
+        if _PASSWORD_FIELD_RE.search(intent.target or ""):
+            self._status("Password field blocked", "#ef4444")
+            return ExecutionResult(False, f"Refused password/secret field '{intent.target}' via fallback paste.", verified=True)
 
         # Focus field via click -> select existing text -> paste/type cleanly.
         self.smooth_move_to(tx, ty, label=f"Fill {intent.target[:16]}")
@@ -1024,16 +1207,41 @@ class WindowsExecutor:
         if "whatsapp" in (fg_title or new_title).lower():
             ax, ay = _foreground_anchor()
             self._glide_overlay(ax, ay, label=f"Search WhatsApp: {intent.target[:14]}")
-            # Focus WhatsApp search box -> filter contact name -> select first chat -> type message (wait on confirm).
-            for combo_or_step in ("control+f", "control+a"):
-                if self._press_combo(combo_or_step).ok:
-                    time.sleep(0.18)
-            err = self._post_safe(OSEvent("unicode", text=intent.target))
-            if err:
-                return ExecutionResult(False, err, verified=True)
+            # Prefer native UIA search box ("Search or start a new chat") before blind Ctrl+F fallback.
+            u_search = uia_act("Search or start a new chat", action="value", value=intent.target, timeout_s=1.5)
+            if u_search is not None:
+                ok_pat, sx, sy, _s_detail = u_search
+                self._glide_overlay(sx, sy, label=f"Search: {intent.target[:14]}")
+                if not ok_pat:
+                    self.smooth_move_to(sx, sy, label=f"Search: {intent.target[:14]}")
+                    clk = self._click_at(sx, sy, "left", 1, detail="WhatsApp search")
+                    if not clk.ok:
+                        return clk
+                    time.sleep(0.08)
+                    if self._press_combo("control+a").ok:
+                        time.sleep(0.08)
+                    err = self._post_safe(OSEvent("unicode", text=intent.target))
+                    if err:
+                        return ExecutionResult(False, err, verified=True)
+            else:
+                for combo_or_step in ("control+f", "control+a"):
+                    if self._press_combo(combo_or_step).ok:
+                        time.sleep(0.18)
+                err = self._post_safe(OSEvent("unicode", text=intent.target))
+                if err:
+                    return ExecutionResult(False, err, verified=True)
             time.sleep(0.85)
             self._press_combo("return")
             time.sleep(0.35)
+            if not self._whatsapp_header_matches(intent.target):
+                self._status(f"Chat mismatch: {intent.target[:16]}", "#ef4444")
+                if reply_lang == "hi":
+                    ab_msg = f"व्हाट्सएप में '{intent.target}' की चैट कन्फर्म नहीं हुई, इसलिए मैसेज टाइप या भेजा नहीं गया।"
+                elif reply_lang == "hinglish":
+                    ab_msg = f"WhatsApp me '{intent.target}' ki chat verify nahi hui, isliye message type ya send nahi kiya."
+                else:
+                    ab_msg = f"Could not verify WhatsApp chat header for '{intent.target}' — did not type or send message."
+                return ExecutionResult(False, ab_msg, verified=True, action_taken="send_abort")
             if text:
                 err = self._post_safe(OSEvent("unicode", text=text))
                 if err:
@@ -1055,6 +1263,42 @@ class WindowsExecutor:
             verified=False,
             action_taken="send_message",
         )
+
+    def _whatsapp_header_matches(self, target: str) -> bool:
+        """Verify the opened WhatsApp chat header (UIA labels, then OCR top lines) contains target before drafting."""
+        tokens = [t for t in re.findall(r"[a-z0-9]+", (target or "").lower()) if len(t) >= 2]
+        if not tokens:
+            return False
+
+        def _text_matches(candidate: str) -> bool:
+            c_low = candidate.lower()
+            if any(skip in c_low for skip in ("search or start", "start a new chat", "type a message", "message box")):
+                return False
+            c_words = re.findall(r"[a-z0-9]+", c_low)
+            for tok in tokens:
+                if tok in c_low:
+                    continue
+                if not any(difflib.SequenceMatcher(None, tok, w).ratio() >= 0.78 for w in c_words):
+                    return False
+            return True
+
+        try:
+            _, ui_labels = get_screen_context(max_labels=18, timeout_s=1.2)
+            for lbl in ui_labels:
+                if "(edit)" in lbl.lower():
+                    continue
+                if _text_matches(lbl):
+                    return True
+        except Exception:
+            pass
+        try:
+            _, ocr_text = read_screen_text(max_chars=450)
+            for line in (ocr_text or "").splitlines()[:8]:
+                if _text_matches(line):
+                    return True
+        except Exception:
+            pass
+        return False
 
     def confirm_whatsapp_send(self, recipient: str = "", *, reply_lang: str = "en") -> ExecutionResult:
         """Press Enter ONLY after confirming WhatsApp Desktop is the active foreground window."""
@@ -1400,6 +1644,56 @@ class WindowsExecutor:
             return ExecutionResult(True, msg, verified=True, action_taken="brain_config")
         return ExecutionResult(False, f"Unknown brain config action: {act}", verified=True)
 
+    def _mic_config(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        act = intent.target
+        if act == "list":
+            devs = list_input_devices()
+            if not devs:
+                return ExecutionResult(False, "No input microphones found.", verified=True, action_taken="mic_config")
+            cur_idx, cur_lbl = resolve_input_device(load_preferred_mic())
+            items = [
+                f"[{d['index']}] {d['name']}" + (" (active)" if cur_idx == d["index"] else "")
+                for d in devs[:6]
+            ]
+            msg = f"Active: {cur_lbl} | Available: " + "; ".join(items)
+            self._status("Listed microphones", "#38bdf8")
+            return ExecutionResult(True, msg, verified=True, action_taken="mic_config")
+
+        if act == "status":
+            _, lbl = resolve_input_device(load_preferred_mic())
+            msg = f"Active microphone: {lbl}"
+            self._status(msg[:38], "#38bdf8")
+            return ExecutionResult(True, msg, verified=True, action_taken="mic_config")
+
+        if act == "reset":
+            save_preferred_mic("")
+            _, lbl = resolve_input_device("")
+            self._status("Mic: OS default", "#22c55e")
+            return ExecutionResult(True, f"Switched microphone back to OS default ({lbl}).", verified=True, action_taken="mic_changed")
+
+        if act == "set":
+            req = str(intent.args.get("device") or "").strip()
+            idx, lbl = resolve_input_device(req, allow_fallback=False)
+            if idx is None or not lbl:
+                avail = ", ".join(f"[{d['index']}] {d['name']}" for d in list_input_devices()[:4])
+                self._status("Mic not found", "#f59e0b")
+                return ExecutionResult(
+                    False,
+                    f"Microphone '{req}' not found. Available: {avail or 'none'}",
+                    verified=True,
+                    action_taken="mic_config",
+                )
+            save_preferred_mic(str(lbl.split(" ", 1)[1]) if " " in lbl else req)
+            self._status(f"Mic: {lbl[:30]}", "#22c55e")
+            msg = (
+                f"माइक्रोफ़ोन {lbl} पर सेट कर दिया है।"
+                if reply_lang == "hi"
+                else (f"Mic {lbl} par switch kar diya hai." if reply_lang == "hinglish" else f"Switched microphone to {lbl}.")
+            )
+            return ExecutionResult(True, msg, verified=True, action_taken="mic_changed")
+
+        return ExecutionResult(False, f"Unknown mic action: {act}", verified=True)
+
     def _memory_op(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         """Read, store, list, or delete persistent user facts and voice shortcuts."""
         act = intent.target
@@ -1464,27 +1758,22 @@ class WindowsExecutor:
         if self._app_index is None:
             self._app_index = AppIndex()
         entry = self._app_index.resolve_app(app_name)
-        args: dict[str, Any] = {}
-        target_label = app_name
-        if entry is not None:
-            target_label = entry.name or app_name
-            args = {
-                "launch_target": entry.launch_target,
-                "source": entry.source,
-                "process_names": self._app_index.resolve_process_names(entry),
-            }
-        else:
-            args = {"launch_target": app_name, "source": "goal"}
+        if entry is None:
+            return None
+        target_label = entry.name or app_name
+        args: dict[str, Any] = {
+            "launch_target": entry.launch_target,
+            "source": entry.source,
+            "process_names": self._app_index.resolve_process_names(entry),
+        }
         if profile_hint and ("chrome" in app_name.lower() or "chrome" in target_label.lower()):
             prof = self._app_index.resolve_chrome_profile(profile_hint)
             if prof is not None:
                 p_dir, p_name = prof
                 args["profile_dir"] = p_dir
                 args["profile_name"] = p_name
-                if entry is not None and entry.launch_target.lower().endswith(".exe"):
+                if entry.launch_target.lower().endswith(".exe"):
                     args["browser_exe"] = entry.launch_target
-        if entry is None and " " in app_name.strip():
-            return None
         return Intent("open_app", target=target_label, args=args, raw_text=f"open {app_name}")
 
     def _goal_exec_step(
@@ -1527,7 +1816,10 @@ class WindowsExecutor:
 
         if act == "open_url" and target:
             url = target
-            if not re.match(r"^[a-z]+://", url, re.I):
+            if re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
+                if not re.match(r"^https?://", url, re.I):
+                    return ("step", ExecutionResult(False, f"Blocked non-http(s) URL scheme in goal mode: '{url}'", verified=True))
+            else:
                 if " " in url or "." not in url:
                     return ("step", ExecutionResult(False, f"Invalid URL target '{url}'", verified=True))
                 url = f"https://{url}"
@@ -1619,7 +1911,8 @@ class WindowsExecutor:
                 stuck_count = 0
             prev_obs_sig = obs_sig
             mad_before = frame_mad()
-            img_png = capture_screen_png(max_width=960) if ((not ui_labels and len(ocr_text) < 40) or stuck_count >= 1) else None
+            # Keep normal browser/app turns fast (text + UIA + OCR -> Groq <1s); only attach PNG if stuck or truly blind Desktop.
+            img_png = capture_screen_png(max_width=960) if (stuck_count >= 1 or (fg in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)) else None
 
             parts = [f"Goal: {goal}", f"Turn: {turn}/{max_turns}"]
             if context_hint and turn == 1:
@@ -1644,8 +1937,17 @@ class WindowsExecutor:
                 system=_goal_system_prompt(reply_lang),
                 image_png=img_png,
                 max_tokens=500,
-                timeout_s=16.0,
+                timeout_s=30.0 if img_png else 16.0,
             )
+            if (not isinstance(parsed, dict) or not parsed.get("action")) and img_png is not None:
+                # If vision fallback (Ollama/Gemini) timed out or failed, retry text-only via Groq using UIA/OCR + window title.
+                parsed, provider_used = self.brain.ask_json(
+                    prompt + "\nNote: screenshot vision unavailable; choose next action using Foreground window, UIA elements, OCR, open_url, or hotkey.",
+                    system=_goal_system_prompt(reply_lang),
+                    image_png=None,
+                    max_tokens=500,
+                    timeout_s=16.0,
+                )
             if not isinstance(parsed, dict) or not parsed.get("action"):
                 self._status("Goal planner unavailable", "#ef4444")
                 return ExecutionResult(
