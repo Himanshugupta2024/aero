@@ -552,6 +552,25 @@ def match_wake_phrase(text: str) -> tuple[bool, str]:
     return True, trailing
 
 
+_BARGE_IN_STOP_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|hi)[\s,]+)?(?:aero|aro|arrow|airo|ero)[\s,]+(?:stop|halt|cancel|abort|quiet|hush|shut\s*up|ruko|ruk\s+jao|bas|chup)$"
+    r"|^(?:stop|cancel|abort|ruko|ruk\s+jao)[\s,]+(?:aero|aro|arrow|airo|ero)$"
+    r"|^(?:एरो|ऐरो|अरो)[\s,]*(?:स्टॉप|रुको|रुक\s+जाओ|कैंसल|बस|चुप)$",
+    re.I,
+)
+
+
+def is_barge_in_stop(text: str) -> bool:
+    """Return True for explicit 'Aero stop' barge-in phrases in English, Hinglish, or Hindi."""
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:-")
+    if not raw:
+        return False
+    if _BARGE_IN_STOP_RE.match(raw):
+        return True
+    s = normalize_spoken(raw)
+    return bool(s and _BARGE_IN_STOP_RE.match(s))
+
+
 def is_sleep_phrase(text: str) -> bool:
     """Return True when transcript instructs Active voice mode to return to Standby."""
     s = normalize_spoken(text)

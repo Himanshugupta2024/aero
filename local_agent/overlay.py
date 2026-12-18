@@ -77,25 +77,96 @@ def _load_sprite(name: str, size: int):
         return None
 
 
-def _draw_glass_capsule(im, box: tuple[int, int, int, int], *, radius: int, accent: tuple[int, int, int], fill_alpha: int = 204):
-    """Composite soft ambient drop shadow and frosted dark-glass capsule with top specular rim."""
+@functools.lru_cache(maxsize=48)
+def _render_glass_capsule_layer(
+    width: int,
+    height: int,
+    box: tuple[int, int, int, int],
+    radius: int,
+    accent: tuple[int, int, int],
+    fill_alpha: int,
+):
+    """Cache blurred drop-shadow + frosted glass capsule bitmap so animation frames skip GaussianBlur."""
     from PIL import Image, ImageDraw, ImageFilter
 
     x0, y0, x1, y1 = box
-    w, h = im.size
-    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     sd = ImageDraw.Draw(shadow)
     sd.rounded_rectangle((x0, y0 + 2, x1, y1 + 2), radius=radius, fill=(0, 0, 0, 120))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=4))
-    out = Image.alpha_composite(im, shadow)
+    out = shadow.filter(ImageFilter.GaussianBlur(radius=4))
 
     d = ImageDraw.Draw(out)
     d.rounded_rectangle(box, radius=radius, fill=(13, 17, 29, fill_alpha), outline=(255, 255, 255, 48), width=1)
-    # Soft top hairline highlight + tiny state accent glow line
     if x1 - x0 > radius * 2:
         d.line([(x0 + radius, y0 + 1), (x1 - radius, y0 + 1)], fill=(255, 255, 255, 58), width=1)
     d.rounded_rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), radius=max(1, radius - 1), outline=(*accent, 42), width=1)
     return out
+
+
+def _draw_glass_capsule(im, box: tuple[int, int, int, int], *, radius: int, accent: tuple[int, int, int], fill_alpha: int = 204):
+    """Composite cached frosted dark-glass capsule layer onto im."""
+    from PIL import Image
+
+    layer = _render_glass_capsule_layer(im.size[0], im.size[1], tuple(box), int(radius), tuple(accent), int(fill_alpha))
+    return Image.alpha_composite(im, layer)
+
+
+@functools.lru_cache(maxsize=32)
+def _render_orb_aura_layer(width: int, height: int, orb_cx: int, cy: int, rgb: tuple[int, int, int]):
+    """Cache blurred ambient color aura around the status orb."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    aura = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aura)
+    ad.ellipse((orb_cx - 14, cy - 14, orb_cx + 14, cy + 14), fill=(*rgb, 90))
+    return aura.filter(ImageFilter.GaussianBlur(radius=5))
+
+
+@functools.lru_cache(maxsize=32)
+def _render_pointer_glow_layer(width: int, height: int, gcx: int, gcy: int, primary: tuple[int, int, int], pulse: bool):
+    """Cache blurred radial glow behind pointer so 33 ms animation ticks perform zero blurs."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((gcx - 20, gcy - 20, gcx + 20, gcy + 20), fill=(*primary, 110 if pulse else 75))
+    return glow.filter(ImageFilter.GaussianBlur(radius=7))
+
+
+def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Return Windows virtual desktop bounds (x, y, width, height) covering all monitors."""
+    try:
+        u32 = ctypes.windll.user32
+        vx = int(u32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(u32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(u32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(u32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, max(640, vw), max(480, vh)
+        return 0, 0, max(640, int(u32.GetSystemMetrics(0))), max(480, int(u32.GetSystemMetrics(1)))
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+def clamp_pointer_origin(
+    px: int,
+    py: int,
+    *,
+    ptr_w: int,
+    ptr_h: int,
+    ptr_cx: int,
+    ptr_cy: int,
+    bounds: tuple[int, int, int, int],
+) -> tuple[int, int, int, bool]:
+    """Clamp pointer overlay top-left inside virtual multi-monitor bounds (supports negative coords)."""
+    vx, vy, vw, vh = bounds
+    v_right = vx + vw
+    v_bottom = vy + vh
+    flip = px > (v_right - ptr_w + ptr_cx)
+    cx_use = (ptr_w - ptr_cx) if flip else ptr_cx
+    wx = max(vx, min(max(vx, v_right - ptr_w), int(px) - cx_use))
+    wy = max(vy, min(max(vy, v_bottom - ptr_h), int(py) - ptr_cy))
+    return wx, wy, cx_use, flip
 
 
 def render_status_pill(text: str, color: str = "#38bdf8", width: int = 380, height: int = 52):
@@ -123,12 +194,8 @@ def render_status_pill(text: str, color: str = "#38bdf8", width: int = 380, heig
 
     im = _draw_glass_capsule(im, (x0, y0, x1, y1), radius=pill_h // 2, accent=rgb)
 
-    # Subtle ambient color aura around orb edge (inside translucent glass)
-    aura = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    ad.ellipse((orb_cx - 14, cy - 14, orb_cx + 14, cy + 14), fill=(*rgb, 90))
-    aura = aura.filter(ImageFilter.GaussianBlur(radius=5))
-    im = Image.alpha_composite(im, aura)
+    # Cached ambient color aura around orb edge (inside translucent glass)
+    im = Image.alpha_composite(im, _render_orb_aura_layer(width, height, orb_cx, cy, rgb))
 
     orb = _load_sprite("aero_orb.png", 28)
     d = ImageDraw.Draw(im)
@@ -145,6 +212,54 @@ def render_status_pill(text: str, color: str = "#38bdf8", width: int = 380, heig
     return im
 
 
+@functools.lru_cache(maxsize=48)
+def _render_pointer_static_layers(
+    width: int,
+    height: int,
+    cx: int,
+    cy: int,
+    pulse: bool,
+    tag: str,
+    flip_left: bool,
+):
+    """Build and cache static pointer glow + glass dart + frosted label pill (zero blur per frame)."""
+    from PIL import Image, ImageDraw
+
+    primary = (249, 115, 22) if pulse else (56, 189, 248)
+    secondary = (34, 197, 94) if pulse else (168, 85, 247)
+    gcx, gcy = cx + 6, cy + 6
+
+    glow = _render_pointer_glow_layer(width, height, gcx, gcy, primary, pulse).copy()
+    fg = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    d = ImageDraw.Draw(fg)
+    sprite = _load_sprite("aero_cursor.png", 44)
+    if sprite is not None:
+        sx = max(0, min(width - 44, cx - 10))
+        sy = max(0, min(height - 44, cy - 9))
+        fg.alpha_composite(sprite, (sx, sy))
+    else:
+        d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), fill=(*primary, 235), outline=(255, 255, 255, 210))
+
+    if tag:
+        font = _load_ui_font(13)
+        tb = ImageDraw.Draw(fg).textbbox((0, 0), tag, font=font)
+        tw = max(36, int(tb[2] - tb[0]))
+        y0 = max(4, min(height - 34, cy - 7))
+        y1 = y0 + 30
+        tag_cy = (y0 + y1) // 2
+        if flip_left:
+            x1 = cx - 18
+            x0 = max(6, x1 - tw - 32)
+        else:
+            x0 = cx + 38
+            x1 = min(width - 6, x0 + tw + 32)
+        fg = _draw_glass_capsule(fg, (x0, y0, x1, y1), radius=15, accent=primary, fill_alpha=212)
+        d = ImageDraw.Draw(fg)
+        d.ellipse((x0 + 10, tag_cy - 4, x0 + 18, tag_cy + 4), fill=(*secondary, 255))
+        d.text((x0 + 23, tag_cy), tag, fill=(244, 247, 254, 252), font=font, anchor="lm")
+    return glow, fg
+
+
 def render_prism_pointer(
     *,
     pulse: bool = False,
@@ -156,21 +271,16 @@ def render_prism_pointer(
     center: tuple[int, int] = (42, 42),
     flip_left: bool = False,
 ):
-    """Render Aero pointer using Nano Banana 3D glass dart + matching frosted tag pill."""
-    from PIL import Image, ImageDraw, ImageFilter
+    """Render Aero pointer using cached Nano Banana 3D glass dart + frosted tag pill (0 blurs/frame)."""
+    from PIL import Image, ImageDraw
 
     cx, cy = center
-    im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    tag = (label or "").strip()[:26]
     primary = (249, 115, 22) if pulse else (56, 189, 248)
-    secondary = (34, 197, 94) if pulse else (168, 85, 247)
-
     gcx, gcy = cx + 6, cy + 6
-    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse((gcx - 20, gcy - 20, gcx + 20, gcy + 20), fill=(*primary, 110 if pulse else 75))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=7))
-    im = Image.alpha_composite(im, glow)
 
+    glow, fg = _render_pointer_static_layers(width, height, cx, cy, bool(pulse), tag, bool(flip_left))
+    im = glow.copy()
     d = ImageDraw.Draw(im)
     if pulse:
         rr = 14.0 + 18.0 * ripple_phase
@@ -179,37 +289,7 @@ def render_prism_pointer(
     else:
         br = 21.0 + 1.5 * math.sin(math.radians(angle_deg))
         d.ellipse((gcx - br, gcy - br, gcx + br, gcy + br), outline=(125, 211, 252, 65), width=1)
-
-    sprite = _load_sprite("aero_cursor.png", 44)
-    if sprite is not None:
-        # Align glowing glass dart tip tightly with hotspot (cx, cy)
-        sx = max(0, min(width - 44, cx - 10))
-        sy = max(0, min(height - 44, cy - 9))
-        im.alpha_composite(sprite, (sx, sy))
-    else:
-        d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), fill=(*primary, 235), outline=(255, 255, 255, 210))
-
-    tag = (label or "").strip()[:26]
-    if tag:
-        font = _load_ui_font(13)
-        tb = ImageDraw.Draw(im).textbbox((0, 0), tag, font=font)
-        tw = max(36, int(tb[2] - tb[0]))
-        y0 = max(4, min(height - 34, cy - 7))
-        y1 = y0 + 30
-        tag_cy = (y0 + y1) // 2
-        if flip_left:
-            x1 = cx - 18
-            x0 = max(6, x1 - tw - 32)
-        else:
-            x0 = cx + 38
-            x1 = min(width - 6, x0 + tw + 32)
-
-        im = _draw_glass_capsule(im, (x0, y0, x1, y1), radius=15, accent=primary, fill_alpha=212)
-        d = ImageDraw.Draw(im)
-        d.ellipse((x0 + 10, tag_cy - 4, x0 + 18, tag_cy + 4), fill=(*secondary, 255))
-        d.text((x0 + 23, tag_cy), tag, fill=(244, 247, 254, 252), font=font, anchor="lm")
-
-    return im
+    return Image.alpha_composite(im, fg)
 
 
 class OverlayUI:
@@ -440,10 +520,18 @@ def _serve_stdin() -> int:
                     py = int(item.get("y", 0))
                     pulse = bool(item.get("pulse", False))
                     tag = str(item.get("label") or "").strip()
-                    flip = px > (sw - ptr_w + ptr_cx)
-                    cx_use = (ptr_w - ptr_cx) if flip else ptr_cx
-                    ptr_state["wx"] = max(0, min(max(0, sw - ptr_w), px - cx_use))
-                    ptr_state["wy"] = max(0, min(max(0, sh - ptr_h), py - ptr_cy))
+                    vbounds = get_virtual_screen_bounds()
+                    wx, wy, cx_use, flip = clamp_pointer_origin(
+                        px,
+                        py,
+                        ptr_w=ptr_w,
+                        ptr_h=ptr_h,
+                        ptr_cx=ptr_cx,
+                        ptr_cy=ptr_cy,
+                        bounds=vbounds,
+                    )
+                    ptr_state["wx"] = wx
+                    ptr_state["wy"] = wy
                     ptr_state["cx"] = cx_use
                     ptr_state["flip"] = flip
                     ptr_state["pulse"] = pulse
