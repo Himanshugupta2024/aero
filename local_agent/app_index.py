@@ -420,6 +420,114 @@ class AppIndex:
         _, exe_name, rel_paths = _BROWSER_SPECS[canon]
         return _find_browser_exe_on_disk(exe_name, rel_paths)
 
+    def _chrome_local_state(self, local_state_path: Path | None = None) -> Path:
+        if local_state_path is not None:
+            return local_state_path
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local_app) / "Google" / "Chrome" / "User Data" / "Local State"
+
+    def list_chrome_profiles(self, *, local_state_path: Path | None = None) -> list[tuple[str, str]]:
+        """Return [(profile_dir, display_name)] from Chrome Local State safely."""
+        p = self._chrome_local_state(local_state_path)
+        if not p.is_file():
+            return []
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            return []
+        cache = (data.get("profile") or {}).get("info_cache") or {}
+        if not isinstance(cache, dict):
+            return []
+        out: list[tuple[str, str]] = []
+        for pdir, info in cache.items():
+            if not isinstance(pdir, str) or not isinstance(info, dict):
+                continue
+            clean_dir = pdir.strip()
+            if not re.match(r"^(?:Default|Profile \d+|Guest Profile)$", clean_dir):
+                continue
+            disp = str(info.get("name") or info.get("shortcut_name") or info.get("gaia_name") or clean_dir).strip()
+            out.append((clean_dir, disp))
+        return out
+
+    def resolve_chrome_profile(
+        self,
+        raw_query: str,
+        *,
+        local_state_path: Path | None = None,
+    ) -> tuple[str, str] | None:
+        """Resolve a Chrome profile name, Gaia name, or email prefix to (profile_dir, display_name)."""
+        q = _norm(raw_query)
+        q = re.sub(
+            r"^(?:(?:my|the|in|with|using|from|on|open|launch|chrome(?:\s+browser)?|google\s+chrome)\s+)+",
+            "",
+            q,
+        ).strip()
+        q = re.sub(r"(?:'s)?\s*(?:chrome\s+)?profile$", "", q).strip()
+        if not q or len(q) < 2:
+            return None
+
+        p = self._chrome_local_state(local_state_path)
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            return None
+        cache = (data.get("profile") or {}).get("info_cache") or {}
+        if not isinstance(cache, dict):
+            return None
+
+        best: tuple[float, int, str, str] | None = None
+        fuzzy_pool: list[tuple[str, str, str]] = []
+        for pdir, info in cache.items():
+            if not isinstance(pdir, str) or not isinstance(info, dict):
+                continue
+            clean_dir = pdir.strip()
+            if not re.match(r"^(?:Default|Profile \d+|Guest Profile)$", clean_dir):
+                continue
+            p_name = str(info.get("name") or "").strip()
+            s_name = str(info.get("shortcut_name") or "").strip()
+            g_name = str(info.get("gaia_name") or "").strip()
+            u_name = str(info.get("user_name") or "").split("@", 1)[0].strip()
+            disp = p_name or g_name or s_name or clean_dir
+
+            cands = [
+                (_norm(p_name), 1.00),
+                (_norm(clean_dir), 0.99),
+                (_norm(s_name), 0.96),
+                (_norm(g_name), 0.92),
+                (_norm(u_name), 0.90),
+            ]
+            score = 0.0
+            for label, base in cands:
+                if not label:
+                    continue
+                fuzzy_pool.append((label, clean_dir, disp))
+                if label == q:
+                    score = max(score, base)
+                elif label.startswith(q + " ") or f" {q} " in f" {label} ":
+                    score = max(score, base - 0.12)
+                elif len(q) >= 3 and q in label:
+                    score = max(score, base - 0.18)
+            if score > 0.0:
+                cand = (score, -len(disp), clean_dir, disp)
+                if best is None or cand > best:
+                    best = cand
+
+        if best is not None:
+            return best[2], best[3]
+
+        if len(q) >= 3 and fuzzy_pool:
+            best_r = 0.0
+            best_hit: tuple[str, str] | None = None
+            for label, clean_dir, disp in fuzzy_pool:
+                ratio = difflib.SequenceMatcher(None, q, label).ratio()
+                if ratio >= 0.72 and ratio > best_r:
+                    best_r = ratio
+                    best_hit = (clean_dir, disp)
+            return best_hit
+        return None
+
     def resolve_process_names(self, entry: AppEntry) -> list[str]:
         """Return candidate Windows process exe names for safely closing an app."""
         key = _norm(entry.name)

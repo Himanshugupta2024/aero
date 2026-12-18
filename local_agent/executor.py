@@ -252,7 +252,9 @@ class WindowsExecutor:
             msg = f"{name} फ़ोल्डर खोल दिया है।" if reply_lang == "hi" else f"{name} folder khol diya hai."
         elif k == "open_url":
             lbl = str(intent.args.get("label") or t)
-            msg = f"{lbl} खोल दिया है।" if reply_lang == "hi" else f"{lbl} khol diya hai."
+            prof = str(intent.args.get("profile_name") or "").strip()
+            prof_tag = f" ({prof})" if prof else ""
+            msg = f"{lbl}{prof_tag} खोल दिया है।" if reply_lang == "hi" else f"{lbl}{prof_tag} khol diya hai."
         elif k == "find_file":
             fname = res.message.removeprefix("Opened ")
             msg = f"{fname} खोल दिया है।" if reply_lang == "hi" else f"{fname} khol diya hai."
@@ -419,10 +421,14 @@ class WindowsExecutor:
         target = intent.args.get("launch_target", intent.target)
         label = intent.target.title()
         before_hwnd, before_title = _foreground_info()
+        profile_dir = str(intent.args.get("profile_dir") or "").strip()
         self._status(f"Opening {label}...", "#38bdf8")
         self._pulse_here(f"Opening {label[:18]}", pulse=False)
         try:
-            if intent.args.get("source") == "start_apps" or str(target).startswith("shell:AppsFolder\\"):
+            if profile_dir:
+                exe = str(intent.args.get("browser_exe") or target)
+                subprocess.Popen([exe, f"--profile-directory={profile_dir}"])
+            elif intent.args.get("source") == "start_apps" or str(target).startswith("shell:AppsFolder\\"):
                 subprocess.Popen(["explorer.exe", str(target)])
             else:
                 os.startfile(target)  # noqa: S606 - resolved from safe Start Menu / PATH / UWP whitelist
@@ -542,9 +548,12 @@ class WindowsExecutor:
         label = intent.args.get("label", url)
         browser = intent.args.get("browser")
         browser_exe = intent.args.get("browser_exe")
+        profile_dir = str(intent.args.get("profile_dir") or "").strip()
+        profile_name = str(intent.args.get("profile_name") or "").strip()
         use_exe = bool(browser_exe and os.path.isfile(browser_exe))
+        prof_tag = f" ({profile_name})" if profile_name else ""
         self._status(
-            f"Opening {label[:24]} in {browser}..." if (use_exe and browser) else f"Opening {label[:32]}...",
+            f"Opening {label[:20]} in {browser}{prof_tag}..." if (use_exe and browser) else f"Opening {label[:32]}...",
             "#38bdf8",
         )
         self._pulse_here(f"Opening {label[:16]}", pulse=False)
@@ -553,7 +562,8 @@ class WindowsExecutor:
         launched_via_exe = False
         if use_exe:
             try:
-                subprocess.Popen([browser_exe, url])
+                cmd = [browser_exe, f"--profile-directory={profile_dir}", url] if profile_dir else [browser_exe, url]
+                subprocess.Popen(cmd)
                 launched_via_exe = True
             except Exception:
                 launched_via_exe = False
@@ -571,8 +581,8 @@ class WindowsExecutor:
 
         if launched_via_exe:
             browser_name = browser or os.path.splitext(os.path.basename(browser_exe))[0]
-            self._status(f"Opened {label[:28]} in {browser_name}", "#22c55e")
-            return ExecutionResult(True, f"Opened {label} in {browser_name}", verified=True, action_taken="open_url")
+            self._status(f"Opened {label[:22]} in {browser_name}{prof_tag}", "#22c55e")
+            return ExecutionResult(True, f"Opened {label} in {browser_name}{prof_tag}", verified=True, action_taken="open_url")
 
         self._status(f"Opened {label[:32]}", "#22c55e")
         return ExecutionResult(True, f"Opened {url}", verified=True, action_taken="open_url")

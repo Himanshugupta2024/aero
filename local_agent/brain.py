@@ -38,7 +38,7 @@ DEFAULT_CONFIG: dict[str, str] = {
     "ollama_model": "qwen3.5:2b",
     "gemini_model": "gemini-2.5-flash-lite",
     "openrouter_model": "openrouter/free",
-    "groq_model": "openai/gpt-oss-20b",
+    "groq_model": "qwen/qwen3.8-27b",
     "groq_stt_model": "whisper-large-v3-turbo",
     "ollama_url": "http://127.0.0.1:11434/api/chat",
 }
@@ -510,8 +510,13 @@ class AeroBrain:
         if image_png:
             return BrainReply(False, "", "groq", cfg["groq_model"], "Groq chat model is text-only")
         model = cfg["groq_model"]
-        extra_payload: dict[str, Any] | None = {"reasoning_effort": "low"} if "gpt-oss" in model else None
-        tokens = max(max_tokens, 512) if "gpt-oss" in model else max_tokens
+        extra_payload: dict[str, Any] | None = None
+        tokens = max_tokens
+        if "qwen" in model:
+            extra_payload = {"reasoning_effort": "none"}
+        elif "gpt-oss" in model:
+            extra_payload = {"reasoning_effort": "low"}
+            tokens = max(max_tokens, 512)
         return self._call_openai_chat(
             provider="groq",
             url=_GROQ_CHAT_URL,
@@ -654,8 +659,9 @@ class AeroBrain:
             "response_format": "json",
             "temperature": "0",
             "prompt": (
-                "Aero, Himanshu here. Open Chrome, Close Chrome, Open WhatsApp, Notepad, YouTube, "
-                "Chrome band karo, WhatsApp open karo, awaz kam karo, niche scroll karo, स्क्रीन पढ़ो."
+                "Aero, Himanshu here. Open Chrome, Himanshu profile, Close Chrome, Open WhatsApp, Notepad, "
+                "YouTube par video chalao, Chrome open karke Himanshu profile kholkar YouTube chalao, "
+                "awaz kam karo, niche scroll karo, स्क्रीन पढ़ो."
             ),
         }
         code, data, err = _http_post_multipart(

@@ -178,8 +178,17 @@ _HINDI_WORD_MAP: dict[str, str] = {
     "बताओ": "batao",
     "दिखाओ": "dikhao",
     "खोलना": "kholo",
+    "खोलकर": "kholkar",
+    "खोलके": "kholke",
+    "खोलें": "kholo",
+    "ओपन": "open",
+    "करके": "karke",
     "करना": "karo",
+    "प्रोफाइल": "profile",
     "चलाना": "chalao",
+    "चलो": "chalao",
+    "लगाओ": "chalao",
+    "बजाओ": "chalao",
     "मेरा": "mera",
     "मेरी": "meri",
     "मेरे": "mere",
@@ -255,6 +264,8 @@ _NOISE_HALLUCINATIONS = {
     "like and subscribe",
     "ok",
     "okay",
+    "all right",
+    "alright",
     "hmm",
     "mm",
     "mmm",
@@ -413,8 +424,14 @@ _VERB_COMMA = re.compile(
     rf"\b(open|launch|start|close|quit|play|pause|type|write|likho|message|whatsapp|email)\s*,(?!\s*(?:{_STEP_VERBS})\b)\s*",
     re.I,
 )
+_HINGLISH_KARKE_SPLIT_RE = re.compile(
+    r"\b(khol|open|launch|start|chala|band|likh|type|click|press|search|ja|dekh)\s*"
+    r"(?:kar(?:\s*ke)?|ke)(?:\s+ke\s+baad)?\b"
+    r"(?!\s*(?:do|de|dena|diya|lo|le|lena|raha|rahi|rahe)\b)(?=\s+\S)",
+    re.I,
+)
 _CHAIN_SPLIT_RE = re.compile(
-    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir)\s+|"
+    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir|uske\s+baad)\s+|"
     rf"\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS})\b)|"
     rf"\s*,\s+(?=(?:{_STEP_VERBS})\b))",
     re.I,
@@ -878,7 +895,7 @@ class IntentRouter:
         if cleaned.lower() in {"unmute voice", "unmute assistant", "speak replies", "assistant voice on", "bolna shuru karo", "awaz shuru karo"}:
             return [Intent("control", target="tts_on", raw_text=cleaned)]
 
-        # Split compound "open X and type Y" / "open, BLC and play my movie" safely.
+        # Split compound "open X and type Y" / "crome open kar ke himanshu profile khol kar youtube par video chalo" safely.
         parts = self._split_compound(cleaned)
         if len(parts) > 1:
             sub_lists: list[list[Intent]] = []
@@ -890,27 +907,8 @@ class IntentRouter:
 
             if len(sub_lists) == 2 and len(sub_lists[0]) == 1 and len(sub_lists[1]) == 1:
                 first, second = sub_lists[0][0], sub_lists[1][0]
-                launch_target = str(first.args.get("launch_target") or "")
-                if (
-                    first.kind == "open_app"
-                    and second.kind == "open_url"
-                    and (
-                        self.app_index.canonical_browser(first.target)
-                        or self.app_index.canonical_browser(launch_target)
-                    )
-                ):
-                    browser_exe = (
-                        self.app_index.resolve_browser_exe(launch_target)
-                        or self.app_index.resolve_browser_exe(first.target)
-                    )
-                    merged_args = dict(second.args)
-                    merged_args["browser"] = first.target
-                    merged_args["browser_exe"] = browser_exe
-                    return [Intent("open_url", target=second.target, args=merged_args, raw_text=cleaned)]
-
                 if first.kind == "open_app" and "vlc" in first.target.lower() and second.kind == "play_media":
                     return [second]
-
                 if first.kind == "open_folder" and second.kind == "play_media":
                     folder_media = self.app_index.resolve_media(parts[1].removeprefix("play ").strip(), folder=first.target)
                     if folder_media:
@@ -922,31 +920,100 @@ class IntentRouter:
                         )
                     return [first, Intent("wait_ms", args={"ms": 400}, raw_text=parts[0]), second]
 
+            merged = self._merge_browser_steps(sub_lists)
             intents: list[Intent] = []
-            for idx, sub in enumerate(sub_lists):
+            for idx, sub in enumerate(merged):
                 intents.extend(sub)
-                if idx < len(sub_lists) - 1 and any(i.kind in {"open_app", "open_url", "open_folder"} for i in sub):
-                    intents.append(Intent("wait_ms", args={"ms": 1100}, raw_text=parts[idx]))
+                if idx < len(merged) - 1 and any(i.kind in {"open_app", "open_url", "open_folder"} for i in sub):
+                    intents.append(Intent("wait_ms", args={"ms": 1100}, raw_text=cleaned))
             return intents
 
         return self._route_single(cleaned)
 
+    def _is_browser_open(self, intent: Intent) -> str | None:
+        if intent.kind != "open_app":
+            return None
+        return (
+            self.app_index.canonical_browser(str(intent.args.get("browser") or ""))
+            or self.app_index.canonical_browser(str(intent.args.get("launch_target") or ""))
+            or self.app_index.canonical_browser(intent.target)
+        )
+
+    def _merge_browser_steps(self, sub_lists: list[list[Intent]]) -> list[list[Intent]]:
+        """Collapse adjacent browser launch + Chrome profile + open_url steps into one clean launch."""
+        out: list[list[Intent]] = []
+        i = 0
+        while i < len(sub_lists):
+            cur = sub_lists[i]
+            if len(cur) == 1 and cur[0].kind == "open_app":
+                c0 = cur[0]
+                b0 = self._is_browser_open(c0)
+                if b0 and i + 1 < len(sub_lists) and len(sub_lists[i + 1]) == 1:
+                    nxt = sub_lists[i + 1][0]
+                    if nxt.kind == "open_app" and nxt.args.get("profile_dir") and not c0.args.get("profile_dir"):
+                        sub_lists[i + 1] = [nxt]
+                        i += 1
+                        continue
+                    if nxt.kind == "open_url":
+                        browser_exe = (
+                            str(c0.args.get("browser_exe") or "")
+                            or self.app_index.resolve_browser_exe(str(c0.args.get("launch_target") or ""))
+                            or self.app_index.resolve_browser_exe(b0)
+                        )
+                        merged_args = dict(nxt.args)
+                        merged_args["browser"] = c0.args.get("browser") or c0.target
+                        if browser_exe:
+                            merged_args["browser_exe"] = browser_exe
+                        if c0.args.get("profile_dir"):
+                            merged_args["profile_dir"] = c0.args["profile_dir"]
+                            merged_args["profile_name"] = c0.args.get("profile_name", "")
+                        out.append([Intent("open_url", target=nxt.target, args=merged_args, raw_text=nxt.raw_text)])
+                        i += 2
+                        continue
+            out.append(cur)
+            i += 1
+        return out
+
+    def _chrome_profile_intent(self, raw_profile_query: str, raw_text: str) -> Intent | None:
+        hit = self.app_index.resolve_chrome_profile(raw_profile_query)
+        chrome_exe = self.app_index.resolve_browser_exe("google chrome")
+        if hit is None or not chrome_exe:
+            return None
+        pdir, disp = hit
+        return Intent(
+            "open_app",
+            target=f"Google Chrome ({disp})",
+            args={
+                "launch_target": chrome_exe,
+                "source": "chrome_profile",
+                "browser": "Google Chrome",
+                "browser_exe": chrome_exe,
+                "profile_dir": pdir,
+                "profile_name": disp,
+            },
+            raw_text=raw_text,
+        )
+
     def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
-        """Try fast deterministic routing first; fall back to context-aware Gemini/OpenRouter/Ollama AI brain."""
+        """Try fast deterministic routing first; fall back to context-aware Groq/Gemini/OpenRouter/Ollama AI brain."""
         intents = self.route(text)
         if intents or is_unclear_transcript(text):
             return intents
         cleaned = normalize_spoken(text)
         if len(cleaned.split()) < 2:
             return []
+        raw_clean = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:")
+        raw_clean = _POLITE_PREFIX.sub("", raw_clean).strip()
+        raw_clean = _TRAILING_PLEASE.sub("", raw_clean).strip(" .,!?;:")
+        llm_text = raw_clean if (_DEVANAGARI_WORD_RE.search(text or "") and raw_clean) else cleaned
         ctx = self._build_llm_context()
         reply_lang = self.last_reply_lang
         system_msg = self._llm_system_prompt(reply_lang=reply_lang)
-        prompt = f"{ctx}\nReply language: {reply_lang}\nUser request: {cleaned}" if ctx else f"Reply language: {reply_lang}\nUser request: {cleaned}"
+        prompt = f"{ctx}\nReply language: {reply_lang}\nUser request: {llm_text}" if ctx else f"Reply language: {reply_lang}\nUser request: {llm_text}"
         picked, _used = self.brain.ask_json(
             prompt,
             system=system_msg,
-            ollama_fn=lambda: self._ollama_classify(cleaned, llm_url=llm_url, model=model),
+            ollama_fn=lambda: self._ollama_classify(llm_text, llm_url=llm_url, model=model),
         )
         if not picked:
             return []
@@ -973,6 +1040,8 @@ class IntentRouter:
             "hotkey in {control+t,control+w,control+c,control+v,control+z,control+s,control+f,control+r,cmd+d,cmd+down,cmd+up,cmd+left,cmd+right,cmd+shift+s,control+shift+n,option+tab,f11}. "
             "Use click_target with exact visible UI button/label; fill_field with arg=field and extra=value; "
             "send_message with arg=<person name or phone, e.g. 'Akash'> and extra=<message body, e.g. 'Hello'> (NEVER output placeholder 'contact'). "
+            "For Chrome profiles, set open_app with arg=chrome and extra=<profile name, e.g. 'Himanshu'>. "
+            "For multi-step Hinglish ('chrome open karke himanshu profile kholkar youtube par video chalao'), emit steps in order. "
             f"{lang_rule} (NEVER output placeholder words like 'concise' or 'reply'.) "
             "Return {\"tool\":\"none\",\"arg\":\"\",\"extra\":\"\"} only for unintelligible noise."
         )
@@ -1003,18 +1072,20 @@ class IntentRouter:
     def _resolve_llm_pick(self, picked: dict, *, raw_text: str) -> list[Intent]:
         steps = picked.get("steps")
         if isinstance(steps, list) and steps:
-            out: list[Intent] = []
+            out_lists: list[list[Intent]] = []
             for item in steps[:4]:
                 if not isinstance(item, dict):
                     continue
                 sub = self._resolve_single_llm_pick(item, raw_text=raw_text)
                 if not sub:
                     return []
+                out_lists.append(sub)
+            out: list[Intent] = []
+            merged = self._merge_browser_steps(out_lists)
+            for idx, sub in enumerate(merged):
                 out.extend(sub)
-                if any(s.kind in {"open_app", "open_url", "open_folder"} for s in sub):
+                if idx < len(merged) - 1 and any(s.kind in {"open_app", "open_url", "open_folder"} for s in sub):
                     out.append(Intent("wait_ms", args={"ms": 1100}, raw_text=raw_text))
-            if out and out[-1].kind == "wait_ms":
-                out.pop()
             return out
         return self._resolve_single_llm_pick(picked, raw_text=raw_text)
 
@@ -1025,6 +1096,11 @@ class IntentRouter:
         if not tool or tool == "none":
             return []
         if tool == "open_app" and arg:
+            prof = extra.strip()
+            if prof and self.app_index.canonical_browser(arg) == "google chrome":
+                prof_it = self._chrome_profile_intent(prof, raw_text)
+                if prof_it is not None:
+                    return [prof_it]
             return self._route_single(f"open {arg}")
         if tool == "close_app" and arg:
             return self._route_single(f"close {arg}")
@@ -1069,11 +1145,14 @@ class IntentRouter:
             return [Intent("type_text", target=arg, raw_text=raw_text)]
         if tool == "system_info" and arg.lower() in {"time", "date", "battery"}:
             return [Intent("system_info", target=arg.lower(), raw_text=raw_text)]
-        if tool == "answer" and arg:
-            low_ans = arg.lower().strip(" .!\"'<>")
+        if tool == "answer":
+            ans_text = arg or extra
+            if not ans_text:
+                return []
+            low_ans = ans_text.lower().strip(" .!\"'<>")
             if low_ans in {"concise", "reply", "answer", "response", "text", "short reply", "helpful reply", "1-2 sentence reply", "none"}:
                 return []
-            return [Intent("answer", target=arg[:240], raw_text=raw_text)]
+            return [Intent("answer", target=ans_text[:280], raw_text=raw_text)]
         if tool == "send_message" and arg and extra:
             clean_arg = arg.strip(" .!\"'<>")
             if clean_arg.lower() in _PLACEHOLDER_CONTACTS:
@@ -1106,7 +1185,8 @@ class IntentRouter:
         return [Intent("vision_task", target=target, raw_text=text)]
 
     def _split_compound(self, text: str) -> list[str]:
-        parts = [p.strip(" ,") for p in _CHAIN_SPLIT_RE.split(text) if p and p.strip(" ,")]
+        norm_hi = _HINGLISH_KARKE_SPLIT_RE.sub(r"\1 ;", text)
+        parts = [p.strip(" ,") for p in _CHAIN_SPLIT_RE.split(norm_hi) if p and p.strip(" ,")]
         if len(parts) <= 1 or len(parts) > 5:
             return [text]
         return parts
@@ -1434,7 +1514,7 @@ class IntentRouter:
         if m_close:
             close_target = m_close.group(1).strip()
         else:
-            m_close_hi = re.match(r"^(.+?)\s+(?:band\s+karo|close\s+karo)$", text, re.I)
+            m_close_hi = re.match(r"^(.+?)\s+(?:band\s+(?:karo?|kar\s+do)|close\s+(?:karo?|kar\s+do))$", text, re.I)
             if m_close_hi:
                 close_target = m_close_hi.group(1).strip()
         if close_target:
@@ -1506,7 +1586,7 @@ class IntentRouter:
                     )
                 ]
 
-        # Direct dictation: "type hello world" / "write ..." / "likho ..."
+        # Direct dictation: "type hello world" / "write ..." / "likho ..." / "hello likho"
         m = re.match(r"^(?:type|write|likho)\s+(.+)$", text, re.I)
         if m:
             payload = m.group(1).strip()
@@ -1514,9 +1594,33 @@ class IntentRouter:
                 payload = payload[1:-1]
             return [Intent("type_text", target=payload, raw_text=text)]
 
-        # Hinglish open/launch suffixes first so "youtube chala do" / "google kholo" open the site rather than searching for "kholo".
+        m_hi_type = re.match(r"^(.+?)\s+(?:likho|likh\s+do|type\s+karo|type\s+kar\s+do)$", text, re.I)
+        if m_hi_type:
+            payload = m_hi_type.group(1).strip()
+            if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {"'", '"'}:
+                payload = payload[1:-1]
+            if payload:
+                return [Intent("type_text", target=payload, raw_text=text)]
+
+        # Chrome Profile routes: "himanshu profile khol", "open chrome browser, himanshu profile", "chrome me himanshu profile"
+        if "profile" in low and not any(bad in low for bad in ("instagram", "facebook", "linkedin", "twitter", "github", "snapchat", "settings")):
+            for pat in (
+                r"^(?:open|launch|start|use|switch(?:\s+to)?|kholo|khol|chalao)?\s*(?:(?:google\s+)?chrome(?:\s+browser)?|crome|krome)\s*(?:,\s*|\s+(?:with|in|using|on|me|mein|par)\s+)(.+?)\s+profile(?:\s+(?:kholo|khol(?:\s+do)?|open(?:\s+karo?)?|chala(?:o)?))?$",
+                r"^(?:open|launch|start|use|switch(?:\s+to)?|kholo|khol|chalao)?\s*(?:(?:google\s+)?chrome(?:\s+browser)?|crome|krome)?\s*(?:me|mein|par|with|in)?\s*(.+?)(?:'s)?\s+(?:chrome\s+)?profile(?:\s+(?:kholo|khol(?:\s+do)?|open(?:\s+karo?)?|chala(?:o)?))?$",
+                r"^(?:open|launch|start|kholo|khol)\s+profile\s+(.+?)(?:\s+(?:in|with|on)\s+(?:google\s+)?chrome)?$",
+            ):
+                m_prof = re.match(pat, text, re.I)
+                if m_prof:
+                    cand_prof = re.sub(r"\b(?:my|the|chrome|browser|crome|krome|open|kholo|khol|ka|ki|ke|with|in|using)\b", " ", m_prof.group(1), flags=re.I)
+                    cand_prof = " ".join(cand_prof.replace(",", " ").split())
+                    if cand_prof:
+                        prof_it = self._chrome_profile_intent(cand_prof, text)
+                        if prof_it is not None:
+                            return [prof_it]
+
+        # Hinglish open/launch suffixes first so "youtube chala do" / "google kholo" / "crome open" work cleanly.
         m_hi = re.match(
-            r"^(.+?)\s+(?:kholo|khol\s+do|chalao|chala\s+do|open\s+karo|start\s+karo|launch\s+karo)$",
+            r"^(.+?)\s+(?:kholo|khol(?:\s+(?:do|karo?|le))?|chala(?:o)?(?:\s+do)?|chalo|open(?:\s+(?:karo?|do))?|start(?:\s+karo?)?|launch(?:\s+karo?)?)$",
             text,
             re.I,
         )
@@ -1542,14 +1646,20 @@ class IntentRouter:
         if direct_url:
             return [Intent("open_url", target=direct_url, args={"label": text}, raw_text=text)]
 
-        # YouTube / Google search (English & Hinglish)
-        m = re.match(r"^(?:search\s+(?:on\s+)?youtube(?:\s+for)?|youtube(?:\s+search)?)\s+(.+)$", text, re.I)
+        # YouTube / Google search (English & Hinglish — check Hinglish/suffix forms BEFORE greedy `youtube <query>`)
+        m = re.match(
+            r"^youtube\s+(?:par|pe|me|mein)\s+(.+?)\s+(?:chalao|chala\s+do|chalo|search(?:\s+karo?)?|play(?:\s+karo?)?|lagao|laga\s+do|bajao|baja\s+do|dikhao|dikha\s+do)$",
+            text,
+            re.I,
+        )
         if not m:
-            m = re.match(r"^(?:search|play|find)\s+(.+?)\s+on\s+youtube$", text, re.I)
+            m = re.match(r"^(?:search|play|find|watch)\s+(.+?)\s+(?:on|in)\s+youtube$", text, re.I)
         if not m:
-            m = re.match(r"^youtube\s+(?:par|pe)\s+(.+?)\s+(?:chalao|chala\s+do|search\s+karo|play\s+karo)$", text, re.I)
+            m = re.match(r"^(?:search\s+(?:on\s+)?youtube(?:\s+for)?|youtube(?:\s+search)?)\s+(.+)$", text, re.I)
         if m:
             query = m.group(1).strip()
+            if query.lower() in {"video", "videos", "koi video", "a video", "youtube", "youtube video"}:
+                return [Intent("open_url", target="https://www.youtube.com", args={"label": "YouTube"}, raw_text=text)]
             url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
             return [Intent("open_url", target=url, args={"label": f"YouTube: {query}"}, raw_text=text)]
 
