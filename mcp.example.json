@@ -1,10 +1,10 @@
 {
-  "servers": {
+  "mcpServers": {
     "sequential-thinking": {
       "enabled": true,
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
-      "env_refs": {},
+      "env": {},
       "cwd": "",
       "allowed_roots": [],
       "confirm_policy": "mutating"
@@ -13,7 +13,7 @@
       "enabled": false,
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\YOUR_NAME\\Downloads"],
-      "env_refs": {},
+      "env": {},
       "cwd": "",
       "allowed_roots": ["C:\\Users\\YOUR_NAME\\Downloads"],
       "confirm_policy": "mutating"
@@ -22,7 +22,7 @@
       "enabled": false,
       "command": "uvx",
       "args": ["mcp-server-fetch"],
-      "env_refs": {},
+      "env": {},
       "cwd": "",
       "allowed_roots": [],
       "confirm_policy": "mutating"

@@ -1526,7 +1526,7 @@ class IntentRouter:
         try:
             from .mcp_client import compact_tool_prompt
 
-            if compact_tool_prompt(max_chars=200):
+            if compact_tool_prompt(max_chars=1000):
                 mcp_line = (
                     " Use mcp_call ONLY for listed cached MCP tools with "
                     'params={"server":"<server>","tool":"<tool>","args":{...}}.'
