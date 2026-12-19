@@ -2052,6 +2052,77 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
         _emit(json_mode=args.json, ok=ok, command="jobs", status=st, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("message") or res.get("error") or ""))
         return 0 if ok else 1
 
+    if first == "autoapply":
+        from .auto_apply_engine import build_auto_apply_reports, run_auto_apply_cycle
+        from .auto_apply_policy import disable_auto_apply, load_auto_apply_policy, save_auto_apply_policy, set_auto_apply_paused
+
+        mem = MemoryStore()
+        sub = toks[1].strip().lower() if len(toks) > 1 else "status"
+        if sub in {"status", "report"}:
+            rep = build_auto_apply_reports(mem)
+            m = rep.get("metrics") or {}
+            p = rep.get("policy") or {}
+            txt = (
+                f"AutoApply: enabled={p.get('enabled')} paused={p.get('paused')} standing_auth={p.get('standing_auth_enabled')} "
+                f"cap={m.get('submitted_today', 0)}/{p.get('max_daily_applications', 10)}\n"
+                f"  discovered={m.get('jobs_discovered', 0)} shortlisted={m.get('jobs_shortlisted', 0)} "
+                f"prepared={m.get('applications_prepared', 0)} submitted={m.get('applications_submitted', 0)} "
+                f"delivered={m.get('applications_delivered', 0)} confirmed={m.get('applications_confirmed', 0)} "
+                f"recruiter_emails={m.get('recruiter_emails_sent', 0)} failed={m.get('failed_applications', 0)} "
+                f"interviews={m.get('interview_invitations', 0)}"
+            )
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data=rep, human_text=txt)
+            return 0
+        if sub == "policy":
+            pol = load_auto_apply_policy()
+            lines = [f"  {k}: {v}" for k, v in pol.items()]
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"policy": pol}, human_text="\n".join(lines))
+            return 0
+        if sub == "set":
+            updates: dict[str, Any] = {}
+            for pair in toks[2:]:
+                if "=" not in pair:
+                    _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs autoapply set key=value ...")
+                    return 2
+                k, v = pair.split("=", 1)
+                updates[k.strip()] = v.strip()
+            if not updates:
+                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs autoapply set key=value ...")
+                return 2
+            res = save_auto_apply_policy(updates)
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "blocked", data=res, human_text=f"Updated AutoApply policy (hash={res.get('policy_hash')})." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+            return 0 if res.get("ok") else 1
+        if sub == "enable":
+            res = save_auto_apply_policy({"enabled": True, "paused": False, "standing_auth_enabled": True})
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply enabled with standing authorization on permitted channels." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+            return 0 if res.get("ok") else 1
+        if sub == "pause":
+            res = set_auto_apply_paused(True)
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply paused immediately.")
+            return 0 if res.get("ok") else 1
+        if sub == "resume":
+            res = set_auto_apply_paused(False)
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply resumed.")
+            return 0 if res.get("ok") else 1
+        if sub == "disable":
+            res = disable_auto_apply()
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply disabled immediately.")
+            return 0 if res.get("ok") else 1
+        if sub == "audit":
+            rows = mem.list_application_audit(limit=50)
+            lines = [f"  [{r['day_key']}] {r['state']} {r['company']} — {r['role']} ({r['channel']}) ref={r['confirmation_id'] or r['message_id'] or '-'}" for r in rows]
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"audit": rows}, human_text="\n".join(lines) if lines else "No application audit entries yet.")
+            return 0
+        if sub == "run":
+            jobs = mem.list_discovered_jobs(limit=50)
+            res = run_auto_apply_cycle(jobs, memory=mem, dry_run=bool(args.dry_run))
+            c = res.get("counts") or {}
+            txt = f"AutoApply cycle ({'dry-run' if args.dry_run else 'live'}): prepared={c.get('prepared', 0)} submitted={c.get('submitted', 0)} delivered={c.get('delivered', 0)} confirmed={c.get('confirmed', 0)} failed={c.get('failed', 0)} blocked_policy={c.get('blocked_policy', 0)} blocked_scam={c.get('blocked_scam', 0)}"
+            _emit(json_mode=args.json, ok=True, command="jobs", status="dry_run" if args.dry_run else "ok", data=res, human_text=txt)
+            return 0
+        _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs autoapply [status|policy|set key=val|enable|pause|resume|disable|run|audit|report]")
+        return 2
+
     if first == "track":
         import datetime as _dt
         from .job_assistant import format_job_stats, format_job_tracker_table

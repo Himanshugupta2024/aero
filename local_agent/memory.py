@@ -407,6 +407,70 @@ class MemoryStore:
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_job_applications_status ON job_applications(status, next_followup_ts)"
                     )
+                    # Safe additive migration for resume_version, email_status, dedupe_key, application_state, confirmation_id, cover_letter_path, answers_json.
+                    ja_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(job_applications)").fetchall()}
+                    for col_name, col_def in (
+                        ("resume_version", "TEXT NOT NULL DEFAULT ''"),
+                        ("email_status", "TEXT NOT NULL DEFAULT 'none'"),
+                        ("dedupe_key", "TEXT NOT NULL DEFAULT ''"),
+                        ("application_state", "TEXT NOT NULL DEFAULT 'none'"),
+                        ("confirmation_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("cover_letter_path", "TEXT NOT NULL DEFAULT ''"),
+                        ("answers_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ):
+                        if col_name not in ja_cols:
+                            conn.execute(f"ALTER TABLE job_applications ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS application_audit_log ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "ts REAL NOT NULL, "
+                        "day_key TEXT NOT NULL, "
+                        "job_id INTEGER, "
+                        "dedupe_key TEXT NOT NULL DEFAULT '', "
+                        "company TEXT NOT NULL DEFAULT '', "
+                        "role TEXT NOT NULL DEFAULT '', "
+                        "channel TEXT NOT NULL DEFAULT '', "
+                        "source TEXT NOT NULL DEFAULT '', "
+                        "url TEXT NOT NULL DEFAULT '', "
+                        "state TEXT NOT NULL, "
+                        "resume_version TEXT NOT NULL DEFAULT '', "
+                        "cover_letter_path TEXT NOT NULL DEFAULT '', "
+                        "recipient TEXT NOT NULL DEFAULT '', "
+                        "confirmation_id TEXT NOT NULL DEFAULT '', "
+                        "message_id TEXT NOT NULL DEFAULT '', "
+                        "policy_hash TEXT NOT NULL DEFAULT '', "
+                        "error_detail TEXT NOT NULL DEFAULT '', "
+                        "evidence_json TEXT NOT NULL DEFAULT '{}')"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_app_audit_day_state ON application_audit_log(day_key, state, ts DESC)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS discovered_jobs ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "dedupe_key TEXT UNIQUE NOT NULL, "
+                        "title TEXT NOT NULL, "
+                        "company TEXT NOT NULL DEFAULT '', "
+                        "location TEXT NOT NULL DEFAULT '', "
+                        "experience TEXT NOT NULL DEFAULT '', "
+                        "salary TEXT NOT NULL DEFAULT '', "
+                        "est_monthly_inr INTEGER, "
+                        "required_skills_json TEXT NOT NULL DEFAULT '[]', "
+                        "date_posted TEXT NOT NULL DEFAULT '', "
+                        "url TEXT NOT NULL DEFAULT '', "
+                        "application_method TEXT NOT NULL DEFAULT 'manual_portal', "
+                        "source TEXT NOT NULL DEFAULT 'user_url', "
+                        "category TEXT NOT NULL DEFAULT 'general', "
+                        "description TEXT NOT NULL DEFAULT '', "
+                        "match_score REAL NOT NULL DEFAULT 0.0, "
+                        "missing_skills_json TEXT NOT NULL DEFAULT '[]', "
+                        "scam_flags_json TEXT NOT NULL DEFAULT '[]', "
+                        "recommendation_reason TEXT NOT NULL DEFAULT '', "
+                        "discovered_ts REAL NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_discovered_jobs_score ON discovered_jobs(match_score DESC, discovered_ts DESC)"
+                    )
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS credential_bindings ("
                         "binding_id TEXT PRIMARY KEY, "
@@ -1395,7 +1459,23 @@ class MemoryStore:
                 return False, f"Calendar update failed: {type(exc).__name__}"
 
     # --- Aero 3.0 Phase 4A: Job Application Tracker (manual apply only) ---
-    _JOB_STATUSES = frozenset({"shortlisted", "applied", "interview", "offer", "rejected", "withdrawn"})
+    _JOB_STATUSES = frozenset({
+        "discovered",
+        "shortlisted",
+        "resume_ready",
+        "awaiting_approval",
+        "submitted",
+        "followup_due",
+        "interview_scheduled",
+        "rejected",
+        "offer_received",
+        # Legacy aliases preserved for backward compatibility:
+        "applied",
+        "interview",
+        "offer",
+        "withdrawn",
+    })
+    _SUBMITTED_EQUIV_STATUSES = frozenset({"submitted", "applied", "followup_due", "interview", "interview_scheduled", "offer", "offer_received"})
 
     @staticmethod
     def _validate_job_url(url: str) -> tuple[bool, str]:
@@ -1418,6 +1498,10 @@ class MemoryStore:
         status: str = "shortlisted",
         next_followup_ts: float | None = None,
         notes: str = "",
+        resume_version: str = "",
+        email_status: str = "",
+        dedupe_key: str = "",
+        prevent_duplicate_submission: bool = True,
     ) -> tuple[bool, int | None, str]:
         comp = scrub_secrets(_NORM_WS.sub(" ", (company or "").strip()))[:120]
         r_txt = scrub_secrets(_NORM_WS.sub(" ", (role or "").strip()))[:160]
@@ -1432,28 +1516,43 @@ class MemoryStore:
         clean_loc = scrub_secrets(_NORM_WS.sub(" ", (location or "").strip()))[:120]
         clean_plat = _NORM_WS.sub(" ", (platform or "").strip().lower())[:40]
         clean_notes = scrub_secrets((notes or "").strip())[:500]
+        clean_rv = scrub_secrets((resume_version or "").strip())[:120]
+        clean_es = scrub_secrets((email_status or "none").strip().lower())[:40] or "none"
+        clean_dk = (dedupe_key or "").strip()[:64]
         now = time.time()
-        applied_ts = now if st in {"applied", "interview", "offer"} else None
+        applied_ts = now if st in self._SUBMITTED_EQUIV_STATUSES else None
         with self._lock:
             try:
                 with self._db() as conn:
-                    existing = conn.execute(
-                        "SELECT id, applied_ts FROM job_applications WHERE LOWER(company)=LOWER(?) AND LOWER(role)=LOWER(?) LIMIT 1",
-                        (comp, r_txt),
-                    ).fetchone()
+                    existing = None
+                    if clean_dk:
+                        existing = conn.execute(
+                            "SELECT id, applied_ts, status, resume_version, email_status FROM job_applications WHERE dedupe_key=? LIMIT 1",
+                            (clean_dk,),
+                        ).fetchone()
+                    if existing is None:
+                        existing = conn.execute(
+                            "SELECT id, applied_ts, status, resume_version, email_status FROM job_applications WHERE LOWER(company)=LOWER(?) AND LOWER(role)=LOWER(?) LIMIT 1",
+                            (comp, r_txt),
+                        ).fetchone()
                     if existing:
                         jid = int(existing[0])
+                        prev_st = str(existing[2] or "")
+                        if prevent_duplicate_submission and st in {"submitted", "applied"} and prev_st in self._SUBMITTED_EQUIV_STATUSES:
+                            return False, jid, f"Duplicate application prevented: job #{jid} ({comp} — {r_txt}) is already '{prev_st}'."
                         eff_applied = existing[1] if existing[1] is not None else applied_ts
+                        eff_rv = clean_rv or str(existing[3] or "")
+                        eff_es = clean_es if email_status else str(existing[4] or "none")
                         conn.execute(
                             "UPDATE job_applications SET location=?, platform=?, url=?, status=?, applied_ts=?, "
-                            "next_followup_ts=?, notes=?, updated_ts=? WHERE id=?",
-                            (clean_loc, clean_plat, clean_url, st, eff_applied, next_followup_ts, clean_notes, now, jid),
+                            "next_followup_ts=?, notes=?, resume_version=?, email_status=?, dedupe_key=COALESCE(NULLIF(?, ''), dedupe_key), updated_ts=? WHERE id=?",
+                            (clean_loc, clean_plat, clean_url, st, eff_applied, next_followup_ts, clean_notes, eff_rv, eff_es, clean_dk, now, jid),
                         )
                         return True, jid, f"Updated job #{jid}: {comp} — {r_txt} ({st})"
                     cur = conn.execute(
-                        "INSERT INTO job_applications(company, role, location, platform, url, status, applied_ts, next_followup_ts, notes, updated_ts) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (comp, r_txt, clean_loc, clean_plat, clean_url, st, applied_ts, next_followup_ts, clean_notes, now),
+                        "INSERT INTO job_applications(company, role, location, platform, url, status, applied_ts, next_followup_ts, notes, resume_version, email_status, dedupe_key, updated_ts) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (comp, r_txt, clean_loc, clean_plat, clean_url, st, applied_ts, next_followup_ts, clean_notes, clean_rv, clean_es, clean_dk, now),
                     )
                     jid = int(cur.lastrowid or 0)
                     return True, jid, f"Tracked job #{jid}: {comp} — {r_txt} ({st})"
@@ -1467,6 +1566,8 @@ class MemoryStore:
         *,
         next_followup_ts: float | None = None,
         notes: str | None = None,
+        resume_version: str | None = None,
+        email_status: str | None = None,
     ) -> tuple[bool, str]:
         st = (status or "").strip().lower()
         if st not in self._JOB_STATUSES:
@@ -1476,17 +1577,19 @@ class MemoryStore:
             try:
                 with self._db() as conn:
                     row = conn.execute(
-                        "SELECT applied_ts, next_followup_ts, notes FROM job_applications WHERE id=?",
+                        "SELECT applied_ts, next_followup_ts, notes, resume_version, email_status FROM job_applications WHERE id=?",
                         (int(job_id),),
                     ).fetchone()
                     if not row:
                         return False, f"Job application #{job_id} not found."
-                    eff_applied = row[0] if row[0] is not None else (now if st in {"applied", "interview", "offer"} else None)
+                    eff_applied = row[0] if row[0] is not None else (now if st in self._SUBMITTED_EQUIV_STATUSES else None)
                     eff_fu = row[1] if next_followup_ts is None else float(next_followup_ts)
                     eff_notes = str(row[2]) if notes is None else scrub_secrets(notes.strip())[:500]
+                    eff_rv = str(row[3] or "") if resume_version is None else scrub_secrets(resume_version.strip())[:120]
+                    eff_es = str(row[4] or "none") if email_status is None else scrub_secrets(email_status.strip().lower())[:40]
                     conn.execute(
-                        "UPDATE job_applications SET status=?, applied_ts=?, next_followup_ts=?, notes=?, updated_ts=? WHERE id=?",
-                        (st, eff_applied, eff_fu, eff_notes, now, int(job_id)),
+                        "UPDATE job_applications SET status=?, applied_ts=?, next_followup_ts=?, notes=?, resume_version=?, email_status=?, updated_ts=? WHERE id=?",
+                        (st, eff_applied, eff_fu, eff_notes, eff_rv, eff_es, now, int(job_id)),
                     )
                 return True, f"Job #{job_id} updated to {st}."
             except Exception as exc:
@@ -1505,7 +1608,7 @@ class MemoryStore:
             clauses.append("status = ?")
             params.append(status.strip().lower())
         if due_before is not None:
-            clauses.append("next_followup_ts IS NOT NULL AND next_followup_ts <= ? AND status NOT IN ('rejected','withdrawn','offer')")
+            clauses.append("next_followup_ts IS NOT NULL AND next_followup_ts <= ? AND status NOT IN ('rejected','withdrawn','offer','offer_received')")
             params.append(float(due_before))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = max(1, min(200, int(limit)))
@@ -1513,7 +1616,7 @@ class MemoryStore:
             try:
                 with self._db() as conn:
                     rows = conn.execute(
-                        f"SELECT id, company, role, location, platform, url, status, applied_ts, next_followup_ts, notes, updated_ts "
+                        f"SELECT id, company, role, location, platform, url, status, applied_ts, next_followup_ts, notes, updated_ts, resume_version, email_status, dedupe_key "
                         f"FROM job_applications {where} ORDER BY updated_ts DESC LIMIT ?",
                         (*params, lim),
                     ).fetchall()
@@ -1530,6 +1633,109 @@ class MemoryStore:
                         "next_followup_ts": float(r[8]) if r[8] is not None else None,
                         "notes": str(r[9]),
                         "updated_ts": float(r[10]),
+                        "resume_version": str(r[11] or ""),
+                        "email_status": str(r[12] or "none"),
+                        "dedupe_key": str(r[13] or ""),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def upsert_discovered_job(self, job: dict[str, object]) -> tuple[bool, int | None, str]:
+        """Persist a scored, deduplicated discovered job record cleanly."""
+        dk = str(job.get("dedupe_key") or "").strip()[:64]
+        title = scrub_secrets(str(job.get("title") or "").strip())[:160]
+        if not dk or not title:
+            return False, None, "dedupe_key and title are required."
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO discovered_jobs(
+                            dedupe_key, title, company, location, experience, salary, est_monthly_inr,
+                            required_skills_json, date_posted, url, application_method, source, category,
+                            description, match_score, missing_skills_json, scam_flags_json,
+                            recommendation_reason, discovered_ts
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(dedupe_key) DO UPDATE SET
+                            match_score=excluded.match_score,
+                            missing_skills_json=excluded.missing_skills_json,
+                            scam_flags_json=excluded.scam_flags_json,
+                            recommendation_reason=excluded.recommendation_reason,
+                            salary=COALESCE(NULLIF(excluded.salary, ''), discovered_jobs.salary),
+                            discovered_ts=excluded.discovered_ts
+                        """,
+                        (
+                            dk,
+                            title,
+                            scrub_secrets(str(job.get("company") or ""))[:120],
+                            scrub_secrets(str(job.get("location") or ""))[:120],
+                            scrub_secrets(str(job.get("experience") or ""))[:80],
+                            scrub_secrets(str(job.get("salary") or ""))[:80],
+                            int(job["est_monthly_inr"]) if job.get("est_monthly_inr") is not None else None,
+                            json.dumps(list(job.get("required_skills") or []), ensure_ascii=False),
+                            str(job.get("date_posted") or "")[:40],
+                            str(job.get("url") or "")[:400],
+                            str(job.get("application_method") or "manual_portal")[:40],
+                            str(job.get("source") or "user_url")[:40],
+                            str(job.get("category") or "general")[:40],
+                            scrub_secrets(str(job.get("description") or ""))[:4000],
+                            float(job.get("match_score") or 0.0),
+                            json.dumps(list(job.get("missing_skills") or []), ensure_ascii=False),
+                            json.dumps(list(job.get("scam_flags") or []), ensure_ascii=False),
+                            scrub_secrets(str(job.get("recommendation_reason") or ""))[:400],
+                            float(job.get("discovered_ts") or now),
+                        ),
+                    )
+                    row = conn.execute("SELECT id FROM discovered_jobs WHERE dedupe_key=?", (dk,)).fetchone()
+                    jid = int(row[0]) if row else None
+                return True, jid, f"Saved discovered job #{jid}: {title}"
+            except Exception as exc:
+                return False, None, f"Discovered job save failed: {type(exc).__name__}"
+
+    def list_discovered_jobs(self, *, category: str = "", limit: int = 50) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        f"SELECT id, dedupe_key, title, company, location, experience, salary, est_monthly_inr, "
+                        f"required_skills_json, date_posted, url, application_method, source, category, description, "
+                        f"match_score, missing_skills_json, scam_flags_json, recommendation_reason, discovered_ts "
+                        f"FROM discovered_jobs {where} ORDER BY match_score DESC, discovered_ts DESC LIMIT ?",
+                        (*params, lim),
+                    ).fetchall()
+                return [
+                    {
+                        "id": int(r[0]),
+                        "dedupe_key": str(r[1]),
+                        "title": str(r[2]),
+                        "company": str(r[3]),
+                        "location": str(r[4]),
+                        "experience": str(r[5]),
+                        "salary": str(r[6]),
+                        "est_monthly_inr": int(r[7]) if r[7] is not None else None,
+                        "required_skills": json.loads(str(r[8] or "[]")),
+                        "date_posted": str(r[9]),
+                        "url": str(r[10]),
+                        "application_method": str(r[11]),
+                        "source": str(r[12]),
+                        "category": str(r[13]),
+                        "description": str(r[14]),
+                        "match_score": float(r[15]),
+                        "missing_skills": json.loads(str(r[16] or "[]")),
+                        "scam_flags": json.loads(str(r[17] or "[]")),
+                        "recommendation_reason": str(r[18]),
+                        "discovered_ts": float(r[19]),
                     }
                     for r in rows
                 ]
@@ -1538,7 +1744,7 @@ class MemoryStore:
 
     def job_application_stats(self, *, now_ts: float | None = None) -> dict[str, int]:
         now = time.time() if now_ts is None else float(now_ts)
-        counts: dict[str, int] = {"total": 0, "due_followups": 0}
+        counts: dict[str, int] = {"total": 0, "due_followups": 0, "discovered_total": 0}
         for s in sorted(self._JOB_STATUSES):
             counts[s] = 0
         with self._lock:
@@ -1551,13 +1757,315 @@ class MemoryStore:
                         counts["total"] += c
                     due = conn.execute(
                         "SELECT COUNT(*) FROM job_applications WHERE next_followup_ts IS NOT NULL AND next_followup_ts <= ? "
-                        "AND status NOT IN ('rejected','withdrawn','offer')",
+                        "AND status NOT IN ('rejected','withdrawn','offer','offer_received')",
                         (now,),
                     ).fetchone()
                     counts["due_followups"] = int(due[0] or 0) if due else 0
+                    disc = conn.execute("SELECT COUNT(*) FROM discovered_jobs").fetchone()
+                    counts["discovered_total"] = int(disc[0] or 0) if disc else 0
             except Exception:
                 pass
         return counts
+
+    # --- Permanent AutoApply Application Audit Log & Reporting ---
+
+    _APP_AUDIT_STATES = frozenset({
+        "discovered",
+        "shortlisted",
+        "prepared",
+        "submitted",
+        "delivered",
+        "confirmed",
+        "failed",
+        "blocked_policy",
+        "blocked_security",
+        "blocked_scam",
+        "skipped_duplicate",
+        "skipped_filter",
+        "daily_cap_reached",
+        "interview_scheduled",
+    })
+
+    def has_applied_dedupe_key(self, dedupe_key: str, *, company: str = "", role: str = "") -> bool:
+        """True if this job already has a submitted/delivered/confirmed application (never double-apply)."""
+        dk = (dedupe_key or "").strip()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    if dk:
+                        r1 = conn.execute(
+                            "SELECT 1 FROM application_audit_log WHERE dedupe_key=? AND state IN ('submitted','delivered','confirmed') LIMIT 1",
+                            (dk,),
+                        ).fetchone()
+                        if r1:
+                            return True
+                        r2 = conn.execute(
+                            "SELECT 1 FROM job_applications WHERE dedupe_key=? AND status IN ('submitted','applied','followup_due','interview','interview_scheduled','offer','offer_received') LIMIT 1",
+                            (dk,),
+                        ).fetchone()
+                        if r2:
+                            return True
+                    if company.strip() and role.strip():
+                        r3 = conn.execute(
+                            "SELECT 1 FROM job_applications WHERE LOWER(company)=LOWER(?) AND LOWER(role)=LOWER(?) "
+                            "AND status IN ('submitted','applied','followup_due','interview','interview_scheduled','offer','offer_received') LIMIT 1",
+                            (company.strip(), role.strip()),
+                        ).fetchone()
+                        if r3:
+                            return True
+                return False
+            except Exception:
+                return False
+
+    def log_application_audit(
+        self,
+        *,
+        state: str,
+        company: str = "",
+        role: str = "",
+        dedupe_key: str = "",
+        job_id: int | None = None,
+        channel: str = "",
+        source: str = "",
+        url: str = "",
+        resume_version: str = "",
+        cover_letter_path: str = "",
+        recipient: str = "",
+        confirmation_id: str = "",
+        message_id: str = "",
+        policy_hash: str = "",
+        error_detail: str = "",
+        evidence: dict[str, object] | None = None,
+        ts: float | None = None,
+    ) -> tuple[bool, int | None]:
+        """Append one permanent, secret-scrubbed record to application_audit_log."""
+        st = (state or "").strip().lower()
+        if st not in self._APP_AUDIT_STATES:
+            return False, None
+        now = time.time() if ts is None else float(ts)
+        day_key = time.strftime("%Y-%m-%d", time.localtime(now))
+        safe_ev = json.dumps(
+            {str(k): (scrub_secrets(v)[:240] if isinstance(v, str) else v) for k, v in (evidence or {}).items()},
+            ensure_ascii=False,
+        )[:1500]
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO application_audit_log("
+                        "ts, day_key, job_id, dedupe_key, company, role, channel, source, url, state, "
+                        "resume_version, cover_letter_path, recipient, confirmation_id, message_id, "
+                        "policy_hash, error_detail, evidence_json"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            now,
+                            day_key,
+                            int(job_id) if job_id is not None else None,
+                            str(dedupe_key or "")[:64],
+                            scrub_secrets(str(company or ""))[:120],
+                            scrub_secrets(str(role or ""))[:160],
+                            str(channel or "")[:40],
+                            str(source or "")[:40],
+                            scrub_secrets(str(url or ""))[:400],
+                            st,
+                            scrub_secrets(str(resume_version or ""))[:120],
+                            scrub_secrets(str(cover_letter_path or ""))[:300],
+                            scrub_secrets(str(recipient or ""))[:160],
+                            scrub_secrets(str(confirmation_id or ""))[:120],
+                            scrub_secrets(str(message_id or ""))[:160],
+                            str(policy_hash or "")[:32],
+                            scrub_secrets(str(error_detail or ""))[:400],
+                            safe_ev,
+                        ),
+                    )
+                    return True, int(cur.lastrowid or 0)
+            except Exception:
+                return False, None
+
+    def list_application_audit(
+        self,
+        *,
+        limit: int = 50,
+        day_key: str = "",
+        state: str = "",
+    ) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if day_key:
+            clauses.append("day_key = ?")
+            params.append(day_key.strip()[:16])
+        if state:
+            clauses.append("state = ?")
+            params.append(state.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(300, int(limit)))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        f"SELECT id, ts, day_key, job_id, dedupe_key, company, role, channel, source, url, state, "
+                        f"resume_version, cover_letter_path, recipient, confirmation_id, message_id, "
+                        f"policy_hash, error_detail, evidence_json FROM application_audit_log {where} "
+                        f"ORDER BY ts DESC, id DESC LIMIT ?",
+                        (*params, lim),
+                    ).fetchall()
+                return [
+                    {
+                        "id": int(r[0]),
+                        "ts": float(r[1]),
+                        "day_key": str(r[2]),
+                        "job_id": int(r[3]) if r[3] is not None else None,
+                        "dedupe_key": str(r[4]),
+                        "company": str(r[5]),
+                        "role": str(r[6]),
+                        "channel": str(r[7]),
+                        "source": str(r[8]),
+                        "url": str(r[9]),
+                        "state": str(r[10]),
+                        "resume_version": str(r[11]),
+                        "cover_letter_path": str(r[12]),
+                        "recipient": str(r[13]),
+                        "confirmation_id": str(r[14]),
+                        "message_id": str(r[15]),
+                        "policy_hash": str(r[16]),
+                        "error_detail": str(r[17]),
+                        "evidence": json.loads(str(r[18] or "{}")),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def count_applications_sent_today(self, *, day_key: str = "") -> int:
+        """Persistent daily counter across submitted/delivered/confirmed distinct dedupe_keys."""
+        dk = (day_key or time.strftime("%Y-%m-%d", time.localtime())).strip()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(DISTINCT COALESCE(NULLIF(dedupe_key,''), CAST(id AS TEXT))) "
+                        "FROM application_audit_log WHERE day_key=? AND state IN ('submitted','delivered','confirmed')",
+                        (dk,),
+                    ).fetchone()
+                return int(row[0] or 0) if row else 0
+            except Exception:
+                return 0
+
+    def update_job_application_meta(
+        self,
+        job_id: int,
+        *,
+        application_state: str | None = None,
+        confirmation_id: str | None = None,
+        cover_letter_path: str | None = None,
+        answers_json: str | None = None,
+    ) -> tuple[bool, str]:
+        sets: list[str] = ["updated_ts=?"]
+        vals: list[object] = [time.time()]
+        if application_state is not None:
+            sets.append("application_state=?")
+            vals.append(str(application_state).strip().lower()[:40])
+        if confirmation_id is not None:
+            sets.append("confirmation_id=?")
+            vals.append(scrub_secrets(str(confirmation_id).strip())[:120])
+        if cover_letter_path is not None:
+            sets.append("cover_letter_path=?")
+            vals.append(scrub_secrets(str(cover_letter_path).strip())[:300])
+        if answers_json is not None:
+            sets.append("answers_json=?")
+            vals.append(scrub_secrets(str(answers_json))[:4000])
+        vals.append(int(job_id))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        f"UPDATE job_applications SET {', '.join(sets)} WHERE id=?",
+                        tuple(vals),
+                    )
+                    if cur.rowcount == 0:
+                        return False, f"Job application #{job_id} not found."
+                return True, f"Updated metadata for job #{job_id}."
+            except Exception as exc:
+                return False, f"Job metadata update failed: {type(exc).__name__}"
+
+    def build_application_metrics(self, *, now_ts: float | None = None) -> dict[str, object]:
+        """Aggregate funnel KPIs plus daily (today) and weekly (last 7 days) reports."""
+        now = time.time() if now_ts is None else float(now_ts)
+        today_key = time.strftime("%Y-%m-%d", time.localtime(now))
+        week_start = now - 7 * 86400.0
+        base_stats = self.job_application_stats(now_ts=now)
+
+        def _window_counts(conn: sqlite3.Connection, where_sql: str, params: tuple[object, ...]) -> dict[str, int]:
+            rows = conn.execute(
+                f"SELECT state, channel, COUNT(*) FROM application_audit_log {where_sql} GROUP BY state, channel",
+                params,
+            ).fetchall()
+            out = {
+                "prepared": 0,
+                "submitted": 0,
+                "delivered": 0,
+                "confirmed": 0,
+                "recruiter_emails_sent": 0,
+                "failed": 0,
+                "blocked_policy": 0,
+                "blocked_security": 0,
+                "blocked_scam": 0,
+                "skipped_duplicate": 0,
+                "interviews": 0,
+            }
+            for st_raw, ch_raw, cnt_raw in rows:
+                st = str(st_raw)
+                ch = str(ch_raw)
+                c = int(cnt_raw)
+                if st in out:
+                    out[st] += c
+                if st == "interview_scheduled":
+                    out["interviews"] += c
+                if ch == "recruiter_email" and st in {"submitted", "delivered", "confirmed"}:
+                    out["recruiter_emails_sent"] += c
+            return out
+
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    all_w = _window_counts(conn, "", ())
+                    day_w = _window_counts(conn, "WHERE day_key=?", (today_key,))
+                    wk_w = _window_counts(conn, "WHERE ts >= ?", (week_start,))
+                    disc_day = int((conn.execute("SELECT COUNT(*) FROM discovered_jobs WHERE discovered_ts >= ?", (now - 86400.0,)).fetchone() or (0,))[0] or 0)
+                    disc_wk = int((conn.execute("SELECT COUNT(*) FROM discovered_jobs WHERE discovered_ts >= ?", (week_start,)).fetchone() or (0,))[0] or 0)
+            except Exception:
+                all_w = {"prepared": 0, "submitted": 0, "delivered": 0, "confirmed": 0, "recruiter_emails_sent": 0, "failed": 0, "blocked_policy": 0, "blocked_security": 0, "blocked_scam": 0, "skipped_duplicate": 0, "interviews": 0}
+                day_w = dict(all_w)
+                wk_w = dict(all_w)
+                disc_day = 0
+                disc_wk = 0
+
+        submitted_total = max(
+            all_w["submitted"] + all_w["delivered"] + all_w["confirmed"],
+            base_stats.get("submitted", 0) + base_stats.get("applied", 0),
+        )
+        interviews_total = max(
+            all_w["interviews"],
+            base_stats.get("interview_scheduled", 0) + base_stats.get("interview", 0),
+        )
+        return {
+            "jobs_discovered": int(base_stats.get("discovered_total", 0)),
+            "jobs_shortlisted": int(base_stats.get("shortlisted", 0)),
+            "applications_prepared": max(all_w["prepared"], base_stats.get("resume_ready", 0)),
+            "applications_submitted": submitted_total,
+            "applications_delivered": all_w["delivered"],
+            "applications_confirmed": all_w["confirmed"],
+            "recruiter_emails_sent": all_w["recruiter_emails_sent"],
+            "failed_applications": all_w["failed"],
+            "blocked_policy": all_w["blocked_policy"],
+            "blocked_security": all_w["blocked_security"],
+            "blocked_scam": all_w["blocked_scam"],
+            "interview_invitations": interviews_total,
+            "due_followups": int(base_stats.get("due_followups", 0)),
+            "submitted_today": self.count_applications_sent_today(day_key=today_key),
+            "daily_report": {"day": today_key, "discovered": disc_day, **day_w},
+            "weekly_report": {"window_days": 7, "discovered": disc_wk, **wk_w},
+        }
 
     # --- Metadata-only credential bindings (ZERO secrets ever stored here) ---
 

@@ -271,6 +271,15 @@ PROFILE_FIELDS = (
     "expected_ctc_inr",
     "notice_period",
     "skills",
+    "current_employer",
+    "education",
+    "graduation_year",
+    "monthly_take_home_min_inr",
+    "monthly_take_home_max_inr",
+    "relocation_allowed",
+    "resume_verified_domains",
+    "projects_verified",
+    "certifications_verified",
 )
 _BLOCKED_PROFILE_KEY_RE = re.compile(r"(?:password|passwd|secret|token|otp|pin|api[_-]?key|aadhaar|pan[_-]?no|ssn)", re.I)
 _SENSITIVE_VAL_RE = re.compile(r"\b(?:password|passcode|otp|api[_-]?key|bearer\s+\S+)\b", re.I)
@@ -981,4 +990,245 @@ def verify_submission_evidence(
             "matched_text": has_text,
         },
         "message": "Application submission verified with concrete confirmation evidence.",
+    }
+
+
+_PORTAL_CHALLENGE_RE = re.compile(r"\b(?:captcha|recaptcha|hcaptcha|verify you are human|otp|one[- ]time password|mfa|two[- ]factor|2fa)\b", re.I)
+
+
+def check_portal_security_block(page_text: str) -> dict[str, Any]:
+    """Detect CAPTCHA/OTP/MFA challenges and refuse bypass attempts."""
+    hit = _PORTAL_CHALLENGE_RE.search(page_text or "")
+    if hit:
+        return {
+            "blocked": True,
+            "challenge": hit.group(0).lower(),
+            "message": f"Detected '{hit.group(0)}' security check — paused for manual completion (never bypassed).",
+        }
+    return {"blocked": False, "challenge": "", "message": "No security challenge detected."}
+
+
+def generate_ats_resume(
+    job: dict[str, Any],
+    *,
+    profile: dict[str, Any] | None = None,
+    profile_path: Path | None = None,
+    out_dir: Path | None = None,
+    allowed_roots: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Generate a strictly truthful ATS-friendly Markdown resume (zero fabricated facts)."""
+    from .brain import scrub_secrets
+
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    role = " ".join(str(job.get("title") or job.get("role") or "Target Role").split()).strip()
+    company = " ".join(str(job.get("company") or "").split()).strip()
+    desc = str(job.get("description") or "")
+
+    suit = assess_job_suitability(desc, profile=prof)
+    verified_skills = [s.strip() for s in re.split(r"[,;/|\n]+", str(prof.get("skills") or "")) if s.strip()]
+    verified_domains = {d.strip().lower() for d in re.split(r"[,;/|\n]+", str(prof.get("resume_verified_domains") or "")) if d.strip()}
+    missing_info: list[str] = []
+    for req_k in ("full_name", "email", "phone", "city", "education", "skills"):
+        if not str(prof.get(req_k) or "").strip():
+            missing_info.append(req_k)
+
+    # Strict domain gate: only include Solar/AutoCAD when verified on candidate's resume/profile.
+    solar_cad_requested = bool(re.search(r"\b(?:solar|autocad|cad|pvsyst)\b", f"{role} {desc}", re.I))
+    solar_cad_verified = any(t in verified_domains or any(t in vs.lower() for vs in verified_skills) for t in ("solar", "autocad", "cad"))
+    included_notes: list[str] = []
+    if solar_cad_requested and not solar_cad_verified:
+        missing_info.append("resume_verified_domains (solar/autocad)")
+        included_notes.append("Solar/AutoCAD omitted because it is not listed as verified in candidate_profile.json.")
+
+    contact_line = " | ".join(
+        x for x in (prof.get("city"), prof.get("email"), prof.get("phone"), prof.get("linkedin_url"), prof.get("github_url")) if x
+    ) or "[USER INPUT NEEDED: contact details]"
+
+    lines = [
+        f"# {prof.get('full_name') or '[USER INPUT NEEDED: full_name]'}",
+        contact_line,
+        "",
+        f"## Target Role: {role}" + (f" — {company}" if company else ""),
+        "",
+        "## Verified Skills",
+        ", ".join(verified_skills) if verified_skills else "[USER INPUT NEEDED: verified skills]",
+    ]
+    if suit.get("matched_skills"):
+        lines.append(f"- Relevant to this JD: {', '.join(suit['matched_skills'])}")
+    if prof.get("current_employer"):
+        lines.extend(["", "## Experience", f"- Current employer: {prof['current_employer']}"])
+        if prof.get("years_exp"):
+            lines.append(f"- Experience: {prof['years_exp']}")
+        lines.append("- [USER INPUT NEEDED: add verified role responsibilities & measurable outcomes]")
+    else:
+        lines.extend(["", "## Experience", "- [USER INPUT NEEDED: verified employer/experience]"])
+    if prof.get("education") or prof.get("graduation_year"):
+        edu_line = f"{prof.get('education') or '[USER INPUT NEEDED: degree]'}"
+        if prof.get("graduation_year"):
+            edu_line += f" ({prof['graduation_year']})"
+        lines.extend(["", "## Education", f"- {edu_line}"])
+    if prof.get("projects_verified"):
+        lines.extend(["", "## Verified Projects", f"- {prof['projects_verified']}"])
+    if prof.get("certifications_verified"):
+        lines.extend(["", "## Verified Certifications", f"- {prof['certifications_verified']}"])
+    if included_notes:
+        lines.extend(["", "## Notes for Review", *[f"- {n}" for n in included_notes]])
+    if missing_info:
+        lines.extend(["", "## Missing or Uncertain Information", *[f"- {m}" for m in missing_info]])
+
+    content = scrub_secrets("\n".join(lines) + "\n")
+    stamp = time.strftime("%Y-%m-%d")
+    ver_tag = f"ats_{_slugify(role)}_{stamp}"
+    fname = f"resume_{ver_tag}.md"
+    dest, err = _prepare_output_path(fname, out_dir=out_dir, allowed_roots=allowed_roots)
+    if err or dest is None:
+        return {"ok": False, "error": err or "Could not prepare ATS resume path."}
+    if not dry_run:
+        dest.write_text(content, encoding="utf-8")
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "path": str(dest),
+        "resume_version": ver_tag,
+        "content": content,
+        "missing_info": missing_info,
+        "solar_autocad_included": bool(solar_cad_requested and solar_cad_verified),
+        "truthful_only": True,
+    }
+
+
+def prepare_application_answers(
+    job: dict[str, Any],
+    *,
+    profile: dict[str, Any] | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Prepare application answers strictly from verified profile fields plus explicit missing list."""
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    answers: dict[str, str] = {}
+    missing: list[str] = []
+
+    mapping = (
+        ("full_name", "Full name"),
+        ("email", "Email address"),
+        ("phone", "Phone number"),
+        ("city", "Current base location"),
+        ("current_employer", "Current employer"),
+        ("education", "Education"),
+        ("graduation_year", "Graduation year"),
+        ("years_exp", "Total experience"),
+        ("notice_period", "Notice period"),
+        ("relocation_allowed", "Open to relocation"),
+        ("monthly_take_home_min_inr", "Minimum expected monthly take-home (INR)"),
+        ("monthly_take_home_max_inr", "Maximum expected monthly take-home (INR)"),
+        ("skills", "Verified core skills"),
+    )
+    for key, label in mapping:
+        val = str(prof.get(key) or "").strip()
+        if val:
+            answers[label] = val
+        else:
+            missing.append(key)
+
+    role = str(job.get("title") or job.get("role") or "")
+    if re.search(r"\b(?:solar|autocad|cad)\b", f"{role} {job.get('description') or ''}", re.I):
+        if not str(prof.get("resume_verified_domains") or "").strip():
+            missing.append("verified_solar_autocad_experience")
+
+    return {
+        "ok": True,
+        "answers": answers,
+        "missing_or_uncertain": missing,
+        "note": "Review every answer before manual submission; Aero never invents missing details.",
+    }
+
+
+def draft_recruiter_email(
+    job: dict[str, Any],
+    recruiter_email: str,
+    *,
+    profile: dict[str, Any] | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Prepare one secret-safe recruiter email draft requiring explicit approval before sending."""
+    from .email_drafter import verify_recipient
+
+    raw_to = str(recruiter_email or "").strip()
+    if any(sep in raw_to for sep in (",", ";")):
+        return {
+            "ok": False,
+            "error": "Bulk unsolicited emails are blocked — provide exactly one legitimate recruiter email address.",
+        }
+    v_rec = verify_recipient(raw_to)
+    if not v_rec.get("valid"):
+        return {"ok": False, "error": str(v_rec.get("error") or "Invalid recruiter email address.")}
+
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    role = " ".join(str(job.get("title") or job.get("role") or "Open Role").split()).strip()
+    company = " ".join(str(job.get("company") or "your team").split()).strip()
+    name = prof.get("full_name") or "[USER INPUT NEEDED: full_name]"
+    skills = prof.get("skills") or "[USER INPUT NEEDED: verified skills]"
+    loc = prof.get("city") or "[USER INPUT NEEDED: city]"
+    edu = prof.get("education") or ""
+    yr = prof.get("graduation_year") or ""
+    edu_line = f"Education: {edu}" + (f" ({yr})" if yr else "") + ".\n" if edu else ""
+    url_line = f"Job reference: {job['url']}\n" if str(job.get("url") or "").startswith("https://") else ""
+
+    subject = f"Application for {role} — {name}"
+    body = (
+        f"Hello {company} Hiring Team,\n\n"
+        f"I am writing to express my interest in the {role} position.\n"
+        f"{url_line}"
+        f"Verified skills: {skills}.\n"
+        f"{edu_line}"
+        f"Base location: {loc}.\n\n"
+        f"Please let me know if my profile aligns with the role so I can share my updated resume.\n\n"
+        f"Best regards,\n{name}\n"
+        + (f"{prof.get('phone')}\n" if prof.get("phone") else "")
+        + (f"{prof.get('email')}\n" if prof.get("email") else "")
+    )
+    return {
+        "ok": True,
+        "draft_only": True,
+        "auto_sent": False,
+        "requires_explicit_approval": True,
+        "approval_fields_required": ["recipient", "subject", "complete_body"],
+        "to": v_rec["email"],
+        "subject": subject,
+        "body": body,
+        "email_status": "draft_awaiting_approval",
+        "message": f"Draft prepared for {v_rec['email']}. Review recipient, subject, and complete message before sending manually.",
+    }
+
+
+def build_daily_job_summary(memory: Any, *, now_ts: float | None = None) -> dict[str, Any]:
+    """Build daily tracker summary covering all 9 workflow statuses, due follow-ups, and discoveries."""
+    now = time.time() if now_ts is None else float(now_ts)
+    if memory is None or not hasattr(memory, "job_application_stats"):
+        return {"ok": False, "error": "MemoryStore tracker unavailable."}
+    stats = memory.job_application_stats(now_ts=now)
+    due = memory.list_job_applications(due_before=now, limit=15)
+    disc = memory.list_discovered_jobs(limit=10) if hasattr(memory, "list_discovered_jobs") else []
+    status_order = (
+        "discovered", "shortlisted", "resume_ready", "awaiting_approval",
+        "submitted", "followup_due", "interview_scheduled", "rejected", "offer_received",
+    )
+    counts = {s: int(stats.get(s, 0)) for s in status_order}
+    lines = [
+        f"Daily Job Summary — total tracked={stats.get('total', 0)}, discovered={stats.get('discovered_total', 0)}, due follow-ups={len(due)}",
+        "  " + " | ".join(f"{s}={counts[s]}" for s in status_order),
+    ]
+    if due:
+        lines.append("Follow-ups due:")
+        for r in due[:5]:
+            lines.append(f"  - [#{r['id']}] {r['company']} — {r['role']} ({r['status']})")
+    return {
+        "ok": True,
+        "counts": counts,
+        "total_tracked": int(stats.get("total", 0)),
+        "discovered_total": int(stats.get("discovered_total", 0)),
+        "due_followups": due,
+        "top_discovered": disc[:5],
+        "summary_text": "\n".join(lines),
     }

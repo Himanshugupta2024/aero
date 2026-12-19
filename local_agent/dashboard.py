@@ -94,6 +94,29 @@ def collect_dashboard_status(
     failures = mem.list_audit(limit=10, ok=False)
     cal_today = mem.list_calendar_events(limit=20)
     job_stats = mem.job_application_stats()
+    job_daily_summary: dict[str, Any] = {}
+    try:
+        from .job_assistant import build_daily_job_summary
+
+        job_daily_summary = build_daily_job_summary(mem)
+    except Exception:
+        job_daily_summary = {}
+    autoapply_snap: dict[str, Any] = {}
+    try:
+        from .auto_apply_engine import build_auto_apply_reports
+
+        autoapply_snap = build_auto_apply_reports(mem)
+    except Exception:
+        autoapply_snap = {}
+    coding_proj: dict[str, Any] = {}
+    try:
+        from .dev_copilot import get_active_project
+
+        ap = get_active_project(mem)
+        if ap:
+            coding_proj = ap
+    except Exception:
+        coding_proj = {}
     missions_list: list[dict[str, Any]] = []
     artifacts_list: list[dict[str, Any]] = []
     cred_status: dict[str, Any] = {"available": False, "auto_fill_enabled": False, "vault_entry_count": 0, "bindings": []}
@@ -152,6 +175,9 @@ def collect_dashboard_status(
         "recent_failures": failures,
         "calendar_upcoming": len(cal_today),
         "jobs": job_stats,
+        "job_tracker_summary": job_daily_summary,
+        "autoapply": autoapply_snap,
+        "active_coding_project": coding_proj,
         "credentials": cred_status,
         "missions": [
             {
@@ -246,6 +272,7 @@ button:hover{border-color:var(--acc)}button.ok{border-color:var(--ok);color:#bbf
   <section class="card wide"><h2>Active Missions (Aero 3.0)</h2><div id="missions"></div></section>
   <section class="card wide"><h2>Generated Artifacts &amp; Lineage</h2><div id="artifacts"></div></section>
   <section class="card wide"><h2>Authorized Credentials (Vault Metadata Only)</h2><div id="creds"></div></section>
+  <section class="card wide"><h2>Automatic Job Application Engine (AutoApply Policy &amp; Reports)</h2><div id="autoapply"></div></section>
   <section class="card"><h2>MCP Servers</h2><div id="mcp"></div></section>
   <section class="card"><h2>Recent Failures</h2><div id="fails"></div></section>
   <section class="card wide" id="replayBox" style="display:none"><h2>Offline Trace Replay (0 Side Effects)</h2><div id="replayOut"></div></section>
@@ -255,8 +282,14 @@ const QS = new URLSearchParams(location.search);
 const TOKEN = QS.get("t") || "";
 if (QS.has("t")) history.replaceState(null, "", location.pathname);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const api = async (path, method="GET") => {
-  const r = await fetch(path, {method, headers: {"X-Aero-Token": TOKEN}});
+const api = async (path, method="GET", body=null) => {
+  const headers = {"X-Aero-Token": TOKEN};
+  const opts = {method, headers};
+  if (body !== null) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
   const d = await r.json().catch(() => ({error: "Invalid JSON"}));
   if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
   return d;
@@ -316,6 +349,52 @@ async function refresh() {
         ? `<table><tr><th>ID</th><th>Target</th><th>Origin / Exe</th><th>Stored</th><th>Remember</th><th>Risk</th><th>Controls</th></tr>${cbs.map(b=>`<tr><td class="mono">${esc(b.binding_id)}</td><td>${esc(b.display_name)} (${esc(b.target_kind)})</td><td class="mono">${esc(b.exact_origin||b.exe_path||'-')}</td><td>${b.vault_stored?'yes':'no'}</td><td><span class="pill ${b.remember_authorized&&!b.disabled?'warn':'ok'}">${b.disabled?'revoked':(b.remember_authorized?'active':'off')}</span></td><td>${esc(b.risk_tier)}</td><td class="row"><button onclick="credAct('${esc(b.binding_id)}','revoke')">Revoke</button><button class="err" onclick="credAct('${esc(b.binding_id)}','delete')">Remove</button></td></tr>`).join("")}</table>`
         : `<div class="empty">No authorized credentials stored. Secrets are never shown here.</div>`);
 
+    const aa = d.autoapply || {};
+    const ap = aa.policy || {};
+    const am = aa.metrics || {};
+    const ad = am.daily_report || {};
+    const aw = am.weekly_report || {};
+    const aStatus = ap.enabled ? (ap.paused ? "PAUSED" : (ap.standing_auth_enabled ? "ACTIVE" : "ENABLED (AUTH OFF)")) : "DISABLED";
+    const aPill = ap.enabled && !ap.paused && ap.standing_auth_enabled ? "ok" : (ap.paused ? "warn" : "err");
+    const aChans = (ap.allowed_channels || []).join(", ");
+    const aLocs = (ap.locations || []).join(", ");
+    const aProfs = (ap.job_profiles || []).join(", ");
+    const aExcC = (ap.excluded_companies || []).join(", ");
+    const aExcT = (ap.excluded_job_types || []).join(", ");
+    const aDoms = (ap.allowed_domains || []).join(", ");
+    document.getElementById("autoapply").innerHTML =
+      `<div class="row" style="margin-bottom:8px">` +
+        `<span class="pill ${aPill}">${esc(aStatus)}</span>` +
+        `<span class="pill">Sent today: ${esc(am.submitted_today||0)}/${esc(ap.max_daily_applications||10)}</span>` +
+        `<button class="ok" onclick="aaAct('resume')">Resume</button>` +
+        `<button onclick="aaAct('pause')">Pause</button>` +
+        `<button class="err" onclick="aaAct('disable')">Disable Immediately</button>` +
+        `<button onclick="aaDryRun()">Dry-Run Cycle</button>` +
+      `</div>` +
+      `<table><tr><th>Discovered</th><th>Shortlisted</th><th>Prepared</th><th>Submitted</th><th>Delivered / Confirmed</th><th>Recruiter Emails</th><th>Failed</th><th>Interviews</th></tr>` +
+      `<tr><td>${esc(am.jobs_discovered||0)}</td><td>${esc(am.jobs_shortlisted||0)}</td><td>${esc(am.applications_prepared||0)}</td><td>${esc(am.applications_submitted||0)}</td><td>${esc(am.applications_delivered||0)} / ${esc(am.applications_confirmed||0)}</td><td>${esc(am.recruiter_emails_sent||0)}</td><td>${esc(am.failed_applications||0)}</td><td>${esc(am.interview_invitations||0)}</td></tr></table>` +
+      `<div class="row" style="margin:8px 0;font-size:12px;color:var(--mut)">` +
+        `<span><b>Daily (${esc(ad.day||'-')}):</b> disc=${esc(ad.discovered||0)}, prep=${esc(ad.prepared||0)}, sub=${esc(ad.submitted||0)}, email=${esc(ad.recruiter_emails_sent||0)}, fail=${esc(ad.failed||0)}, int=${esc(ad.interviews||0)}</span>` +
+        `<span><b>Weekly (7d):</b> disc=${esc(aw.discovered||0)}, prep=${esc(aw.prepared||0)}, sub=${esc(aw.submitted||0)}, email=${esc(aw.recruiter_emails_sent||0)}, fail=${esc(aw.failed||0)}, int=${esc(aw.interviews||0)}</span>` +
+      `</div>` +
+      `<form onsubmit="return saveAaPolicy(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:6px;margin-top:8px;font-size:12px">` +
+        `<label><input id="aa_en" type="checkbox" ${ap.enabled?'checked':''}> Enabled</label>` +
+        `<label><input id="aa_sa" type="checkbox" ${ap.standing_auth_enabled?'checked':''}> One-Time Standing Auth</label>` +
+        `<label><input id="aa_reloc" type="checkbox" ${ap.relocation_allowed?'checked':''}> Relocation Allowed</label>` +
+        `<label>Min Score <input id="aa_score" type="number" min="0" max="100" value="${esc(ap.min_match_score??65)}" style="width:70px"></label>` +
+        `<label>Max Daily <input id="aa_maxd" type="number" min="1" max="100" value="${esc(ap.max_daily_applications??10)}" style="width:70px"></label>` +
+        `<label>Min Salary INR/mo <input id="aa_smin" type="number" min="0" value="${esc(ap.min_monthly_salary_inr??0)}" style="width:95px"></label>` +
+        `<label>Max Salary INR/mo <input id="aa_smax" type="number" min="0" value="${esc(ap.max_monthly_salary_inr??0)}" style="width:95px"></label>` +
+        `<label>Max Exp Yrs <input id="aa_emax" type="number" step="0.5" min="0" max="30" value="${esc(ap.max_exp_years??2)}" style="width:70px"></label>` +
+        `<label style="grid-column:span 2">Locations <input id="aa_locs" value="${esc(aLocs)}" placeholder="City A, City B" style="width:100%"></label>` +
+        `<label style="grid-column:span 2">Job Profiles <input id="aa_profs" value="${esc(aProfs)}" style="width:100%"></label>` +
+        `<label style="grid-column:span 2">Allowed Channels <input id="aa_chans" value="${esc(aChans)}" style="width:100%"></label>` +
+        `<label style="grid-column:span 2">Allowed Portal Domains <input id="aa_doms" value="${esc(aDoms)}" placeholder="careers.example.com" style="width:100%"></label>` +
+        `<label style="grid-column:span 2">Excluded Companies <input id="aa_excc" value="${esc(aExcC)}" style="width:100%"></label>` +
+        `<label style="grid-column:span 2">Excluded Job Types <input id="aa_exct" value="${esc(aExcT)}" style="width:100%"></label>` +
+        `<div style="grid-column:1/-1" class="row"><button type="submit" class="ok">Save AutoApply Policy</button><span class="empty">Scam rejection &amp; verified-facts-only are permanently locked ON. LinkedIn/Indeed/Naukri bots stay blocked.</span></div>` +
+      `</form>`;
+
     const fails = d.recent_failures || [];
     document.getElementById("fails").innerHTML = fails.length
       ? fails.map(f=>`<div class="kv"><span class="mono">${esc(f.action)}</span><span class="mono">${esc(String(f.detail||"").slice(0,70))}</span></div>`).join("")
@@ -358,6 +437,39 @@ async function probeMcp() {
 async function unloadOllama() {
   try { const r = await api("/api/ollama/unload", "POST"); setMsg(r.ok ? "Ollama model unloaded." : "Unload returned false."); refresh(); }
   catch (e) { setMsg("Error: " + e.message); }
+}
+async function aaAct(act) {
+  try { const r = await api(`/api/autoapply/${act}`, "POST"); setMsg(r.message || `AutoApply ${act}`); refresh(); }
+  catch (e) { setMsg("Error: " + e.message); }
+}
+async function aaDryRun() {
+  try { const r = await api("/api/autoapply/run", "POST", {dry_run: true}); setMsg(`AutoApply dry-run: prepared=${(r.counts||{}).prepared||0}, blocked=${(r.counts||{}).blocked_policy||0}`); refresh(); }
+  catch (e) { setMsg("Error: " + e.message); }
+}
+async function saveAaPolicy(ev) {
+  ev.preventDefault();
+  try {
+    const payload = {
+      enabled: document.getElementById("aa_en").checked,
+      standing_auth_enabled: document.getElementById("aa_sa").checked,
+      relocation_allowed: document.getElementById("aa_reloc").checked,
+      min_match_score: Number(document.getElementById("aa_score").value),
+      max_daily_applications: Number(document.getElementById("aa_maxd").value),
+      min_monthly_salary_inr: Number(document.getElementById("aa_smin").value),
+      max_monthly_salary_inr: Number(document.getElementById("aa_smax").value),
+      max_exp_years: Number(document.getElementById("aa_emax").value),
+      locations: document.getElementById("aa_locs").value,
+      job_profiles: document.getElementById("aa_profs").value,
+      allowed_channels: document.getElementById("aa_chans").value,
+      allowed_domains: document.getElementById("aa_doms").value,
+      excluded_companies: document.getElementById("aa_excc").value,
+      excluded_job_types: document.getElementById("aa_exct").value,
+    };
+    const r = await api("/api/autoapply/policy", "POST", payload);
+    setMsg(`Policy saved (hash=${r.policy_hash||'-'})`);
+    refresh();
+  } catch (e) { setMsg("Error: " + e.message); }
+  return false;
 }
 refresh();
 </script>
@@ -444,6 +556,13 @@ def create_dashboard_server(
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Status failed: {type(exc).__name__}"})
                 return
+            if parsed.path == "/api/autoapply/status":
+                if not self._check_host_and_token(require_token=True):
+                    return
+                from .auto_apply_engine import build_auto_apply_reports
+
+                self._send_json(HTTPStatus.OK, build_auto_apply_reports(mem))
+                return
             if not self._check_host_and_token(require_token=True):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
@@ -455,9 +574,48 @@ def create_dashboard_server(
             if length > _MAX_POST_BYTES:
                 self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "Body too large."})
                 return
-            if length > 0:
-                _ = self.rfile.read(length)
+            raw_body = self.rfile.read(length) if length > 0 else b""
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/autoapply/policy":
+                from .auto_apply_policy import save_auto_apply_policy
+
+                try:
+                    updates = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                res = save_auto_apply_policy(updates)
+                ok_p = bool(res.get("ok"))
+                mem.log_audit(source="dashboard", action="autoapply_policy_save", target="global", permission="sensitive", ok=ok_p, verifier="result_ok", detail=str(res.get("policy_hash") or res.get("error") or ""))
+                self._send_json(HTTPStatus.OK if ok_p else HTTPStatus.BAD_REQUEST, res)
+                return
+            if parsed.path in {"/api/autoapply/pause", "/api/autoapply/resume", "/api/autoapply/disable"}:
+                from .auto_apply_policy import disable_auto_apply, set_auto_apply_paused
+
+                if parsed.path.endswith("/disable"):
+                    res = disable_auto_apply()
+                    msg = "AutoApply disabled immediately."
+                elif parsed.path.endswith("/pause"):
+                    res = set_auto_apply_paused(True)
+                    msg = "AutoApply paused."
+                else:
+                    res = set_auto_apply_paused(False)
+                    msg = "AutoApply resumed."
+                mem.log_audit(source="dashboard", action="autoapply_toggle", target=parsed.path.rsplit("/", 1)[-1], permission="reversible", ok=bool(res.get("ok")), verifier="result_ok", detail=msg)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR, {**res, "message": msg})
+                return
+            if parsed.path == "/api/autoapply/run":
+                from .auto_apply_engine import run_auto_apply_cycle
+
+                try:
+                    req_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    req_obj = {}
+                dry = bool(req_obj.get("dry_run", True)) if isinstance(req_obj, dict) else True
+                jobs = mem.list_discovered_jobs(limit=50)
+                res = run_auto_apply_cycle(jobs, memory=mem, dry_run=dry)
+                self._send_json(HTTPStatus.OK, res)
+                return
             if parsed.path == "/api/replay":
                 self._send_json(HTTPStatus.OK, do_replay())
                 return

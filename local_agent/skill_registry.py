@@ -921,6 +921,135 @@ def _adapt_ide_activity_inspect(params: dict[str, Any], ctx: dict[str, Any]) -> 
     )
 
 
+def _adapt_coding_detect_project(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .coding_agent import detect_active_ide_and_project
+
+    return detect_active_ide_and_project(memory=ctx.get("memory"), project_hint=str(params.get("project_hint") or ""))
+
+
+def _adapt_coding_inspect_project(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .coding_agent import inspect_project_context
+
+    return inspect_project_context(str(params["repo_path"]))
+
+
+def _adapt_coding_plan(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .coding_agent import build_coding_plan, inspect_project_context
+
+    ctx_p = inspect_project_context(str(params["repo_path"]))
+    if not ctx_p.get("ok"):
+        return ctx_p
+    return build_coding_plan(str(params["request"]), ctx_p, target_files=list(params.get("target_files") or ()))
+
+
+def _adapt_coding_worktree(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .coding_agent import prepare_git_worktree
+
+    return prepare_git_worktree(
+        str(params["repo_path"]),
+        str(params.get("task_id") or ctx.get("task_id") or "mission"),
+        dry_run=bool(ctx.get("dry_run", False)),
+    )
+
+
+def _adapt_jobs_profiles(_params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_profiles import load_job_profiles
+
+    profs = load_job_profiles()
+    return {"ok": True, "profiles": profs, "count": len(profs)}
+
+
+def _adapt_jobs_discover(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_assistant import load_candidate_profile
+    from .job_discovery import deduplicate_and_rank_jobs, score_and_enrich_job
+
+    prof = load_candidate_profile()
+    mem = ctx.get("memory")
+    raw_items = list(params.get("jobs") or [])
+    if raw_items:
+        enriched = [score_and_enrich_job(j, profile=prof) for j in raw_items if isinstance(j, dict)]
+        if mem is not None and hasattr(mem, "upsert_discovered_job") and not ctx.get("dry_run"):
+            for rec in enriched:
+                mem.upsert_discovered_job(rec)
+    elif mem is not None and hasattr(mem, "list_discovered_jobs"):
+        enriched = mem.list_discovered_jobs(limit=100)
+    else:
+        enriched = []
+    ranked = deduplicate_and_rank_jobs(
+        enriched,
+        category=str(params.get("category") or ""),
+        location=str(params.get("location") or ""),
+        min_salary_inr=int(params["min_salary_inr"]) if params.get("min_salary_inr") is not None else None,
+        max_exp_years=float(params["max_exp_years"]) if params.get("max_exp_years") is not None else None,
+        hide_scams=bool(params.get("hide_scams", False)),
+    )
+    return {"ok": True, "jobs": ranked[:30], "count": len(ranked)}
+
+
+def _adapt_jobs_ats_resume(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_assistant import generate_ats_resume
+
+    job = dict(params.get("job") or {"title": str(params.get("role") or "Target Role"), "company": str(params.get("company") or ""), "description": str(params.get("description") or "")})
+    return generate_ats_resume(job, dry_run=bool(ctx.get("dry_run", False)))
+
+
+def _adapt_jobs_answers(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_assistant import prepare_application_answers
+
+    job = dict(params.get("job") or {"title": str(params.get("role") or ""), "description": str(params.get("description") or "")})
+    return prepare_application_answers(job)
+
+
+def _adapt_jobs_recruiter_email(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_assistant import draft_recruiter_email
+
+    job = dict(params.get("job") or {"title": str(params.get("role") or "Open Role"), "company": str(params.get("company") or ""), "url": str(params.get("url") or "")})
+    return draft_recruiter_email(job, str(params.get("recruiter_email") or ""))
+
+
+def _adapt_jobs_tracker_summary(_params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_assistant import build_daily_job_summary
+
+    res = build_daily_job_summary(ctx.get("memory"))
+    if res.get("ok"):
+        res["summary"] = str(res.get("summary_text") or "")
+        res["count"] = int(res.get("total_tracked") or 0)
+    return res
+
+
+def _adapt_jobs_check_policy(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .job_discovery import check_platform_action
+
+    res = check_platform_action(
+        str(params.get("platform") or "user_url"),
+        str(params.get("action") or "read_user_provided"),
+        official_api_authorized=bool(params.get("official_api_authorized", False)),
+        standing_auth_enabled=bool(params.get("standing_auth_enabled", False)),
+        automation_permitted=bool(params.get("automation_permitted", False)),
+    )
+    return {"ok": True, **res}
+
+
+def _adapt_jobs_autoapply_status(_params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .auto_apply_engine import build_auto_apply_reports
+
+    rep = build_auto_apply_reports(ctx.get("memory"))
+    m = rep.get("metrics") or {}
+    rep["summary"] = f"discovered={m.get('jobs_discovered', 0)}, prepared={m.get('applications_prepared', 0)}, submitted={m.get('applications_submitted', 0)}"
+    return rep
+
+
+def _adapt_jobs_autoapply_run(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .auto_apply_engine import run_auto_apply_cycle
+
+    mem = ctx.get("memory")
+    jobs = list(params.get("jobs") or []) if isinstance(params.get("jobs"), list) else (
+        mem.list_discovered_jobs(limit=50) if (mem is not None and hasattr(mem, "list_discovered_jobs")) else []
+    )
+    dry = bool(ctx.get("dry_run") or params.get("dry_run", False))
+    return run_auto_apply_cycle(jobs, memory=mem, dry_run=dry)
+
+
 def _adapt_auth_login_bound(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     from .login_flow import attempt_web_login
     from .memory import MemoryStore
@@ -1003,6 +1132,19 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("auth.status", "browser", "Check Windows Credential Manager status & metadata bindings (never secrets)", {}, {"ok": "bool", "available": "bool", "auto_fill_enabled": "bool", "vault_entry_count": "int"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_auth_status),
         SkillSpec("auth.revoke", "browser", "Revoke remembered auto-fill permission for a binding_id", {"binding_id": "str", "delete_secret": "bool"}, {"ok": "bool", "message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_auth_revoke, ("binding_id",)),
         SkillSpec("auth.login_bound", "browser", "Attempt verified HTTPS web login via Windows vault binding (never accepts password strings)", {"display_name": "str", "url_hint": "str"}, {"ok": "bool", "authenticated": "bool", "mode": "str"}, "financial_destructive", True, "light", 30.0, False, "login_state", _adapt_auth_login_bound, ("display_name",), adapter_mode="gated_manual_handoff"),
+        SkillSpec("coding.detect_project", "coding", "Detect active IDE window and linked safe project", {"project_hint": "str"}, {"ide": "str", "project": "dict"}, "readonly", False, "light", 6.0, True, "result_ok", _adapt_coding_detect_project),
+        SkillSpec("coding.inspect_project", "coding", "Inspect project structure, languages, manifests, and recommended checks", {"repo_path": "path"}, {"languages": "dict", "recommended_checks": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_coding_inspect_project, ("repo_path",)),
+        SkillSpec("coding.plan", "coding", "Build scoped, risk-classified coding plan for English/Hinglish requests", {"repo_path": "path", "request": "str", "target_files": "list"}, {"steps": "list", "requires_approval": "bool"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_coding_plan, ("repo_path", "request"), adapter_mode="proposal_only"),
+        SkillSpec("coding.worktree", "coding", "Create isolated git worktree on aero/<task_id> branch", {"repo_path": "path", "task_id": "str"}, {"branch": "str", "worktree_path": "str"}, "reversible_local", False, "light", 15.0, True, "result_ok", _adapt_coding_worktree, ("repo_path",)),
+        SkillSpec("jobs.profiles", "jobs", "List configurable job-search profiles (Profiles A-D)", {}, {"profiles": "dict", "count": "int"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_jobs_profiles),
+        SkillSpec("jobs.discover", "jobs", "Deduplicate, scam-check, filter, and rank discovered jobs truthfully", {"jobs": "list", "category": "str", "location": "str", "min_salary_inr": "int", "max_exp_years": "float", "hide_scams": "bool"}, {"jobs": "list", "count": "int"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_jobs_discover),
+        SkillSpec("jobs.ats_resume", "jobs", "Generate strictly truthful ATS Markdown resume tailored to JD", {"role": "str", "company": "str", "description": "str", "job": "dict"}, {"path": "str", "resume_version": "str", "missing_info": "list"}, "reversible_local", False, "light", 15.0, True, "file_exists", _adapt_jobs_ats_resume, adapter_mode="draft_only"),
+        SkillSpec("jobs.answers", "jobs", "Prepare verified application answers with explicit missing list", {"role": "str", "description": "str", "job": "dict"}, {"answers": "dict", "missing_or_uncertain": "list"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_jobs_answers, adapter_mode="proposal_only"),
+        SkillSpec("jobs.recruiter_email", "jobs", "Draft single-recipient recruiter email (explicit approval required to send)", {"recruiter_email": "str", "role": "str", "company": "str", "url": "str", "job": "dict"}, {"to": "str", "subject": "str", "body": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_jobs_recruiter_email, ("recruiter_email",), adapter_mode="draft_only"),
+        SkillSpec("jobs.tracker_summary", "jobs", "Build daily 9-status job tracker summary and due follow-ups", {}, {"counts": "dict", "total_tracked": "int", "summary_text": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_jobs_tracker_summary),
+        SkillSpec("jobs.check_policy", "jobs", "Check platform ToS automation/scraping restriction", {"platform": "str", "action": "str", "official_api_authorized": "bool"}, {"allowed": "bool", "reason": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_jobs_check_policy, ("platform", "action")),
+        SkillSpec("jobs.autoapply_status", "jobs", "Show AutoApply policy, adapter readiness, daily/weekly metrics", {}, {"policy": "dict", "metrics": "dict", "adapters": "dict"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_jobs_autoapply_status),
+        SkillSpec("jobs.autoapply_run", "jobs", "Run standing-authorized AutoApply cycle on permitted channels only", {"jobs": "list", "dry_run": "bool"}, {"counts": "dict", "results": "list"}, "job_submit", True, "light", 60.0, False, "result_ok", _adapt_jobs_autoapply_run, adapter_mode="gated_manual_handoff"),
     )
     for sp in specs:
         reg.register(sp)

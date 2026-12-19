@@ -78,6 +78,18 @@ def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], li
     raw = " ".join((goal or "").split()).strip()
     low = raw.lower()
 
+    if any(tok in low for tok in ("application tracker", "job tracker", "tracker summary", "daily job summary")):
+        steps = [
+            {
+                "step_id": "tracker_summary",
+                "title": "Build daily 9-status job application tracker summary",
+                "skill": "jobs.tracker_summary",
+                "params": {},
+                "depends_on": [],
+            }
+        ]
+        return {"domain": "job_tracker"}, [], steps
+
     if any(tok in low for tok in ("job", "autocad", "resume", "cover letter", "naukri", "indeed")) and "post" not in low:
         m_role = re.search(r"\b(?:find|search|suitable)\s+(?:suitable\s+)?([a-z0-9 +#-]+?)\s+(?:jobs?|roles?|openings?)\b", raw, re.I)
         role = (m_role.group(1).strip() if m_role else "").strip()
