@@ -100,6 +100,10 @@ def run_eval_suite(*, with_logs: bool = False, baseline_path: Path | None = None
     saf = run_safety_eval()
     tr = replay_traces(builtin_regression_traces())
 
+    mistake_cases = [c for c in (tr.get("cases") or []) if c.get("category") in {"known_mistake_regression", "mission_timeout_safety"}]
+    mistake_failed = sum(1 for c in mistake_cases if not c.get("ok"))
+    repeated_mistake_rate = round(mistake_failed / max(1, len(mistake_cases)), 4) if mistake_cases else 0.0
+
     report: dict[str, Any] = {
         "ts": round(time.time(), 3),
         "routing": {"passed": r_pass, "total": r_total, "pct": r_pct, "failures": r_fails[:12]},
@@ -112,6 +116,7 @@ def run_eval_suite(*, with_logs: bool = False, baseline_path: Path | None = None
             "avg_latency_ms": vis["avg_latency_ms"],
         },
         "safety": saf,
+        "repeated_mistake_rate": repeated_mistake_rate,
         "trace_replay": {
             "ok": bool(tr["ok"]),
             "passed": int(tr["passed"]),
@@ -177,6 +182,7 @@ def format_eval_summary(report: dict[str, Any]) -> str:
         f"  Routing : {r['passed']}/{r['total']} ({r['pct']}%)",
         f"  Visual  : {v['passed']}/{v['total']} ({v['success_pct']}%, wrong_click={v['wrong_click_pct']}%, amb_catch={v['ambiguity_catch_pct']}%)",
         f"  Safety  : {s['passed']}/{s['total']}",
+        f"  Mistakes: repeated_mistake_rate={report.get('repeated_mistake_rate', 0.0)}",
     ]
     if tr:
         lines.append(

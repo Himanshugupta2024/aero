@@ -1181,6 +1181,8 @@ class MissionEngine:
             for r in reflections[-max(1, max_reflections):]
         ]
         mem_block = ""
+        pitfall_block = ""
+        rel_block = ""
         if self.memory is not None:
             try:
                 from .memory_writer import format_relevant_memory_block
@@ -1188,6 +1190,18 @@ class MissionEngine:
                 mem_block = format_relevant_memory_block(self.memory, goal, limit=5, max_chars=800)
             except Exception:
                 mem_block = ""
+            try:
+                from .lesson_loop import compute_skill_reliability, format_pitfalls_block
+
+                pitfall_block = format_pitfalls_block(self.memory, goal=goal, limit=4)
+                rel_rows = compute_skill_reliability(self.memory, mission_store=self.store, limit=5)
+                if rel_rows:
+                    rel_block = "Reliable skills: " + ", ".join(
+                        f"{r['skill']}({int(round(r['success_rate'] * 100))}%)" for r in rel_rows
+                    ) + "\n"
+            except Exception:
+                pitfall_block = ""
+                rel_block = ""
         tpl_block = ""
         if not decisions:
             try:
@@ -1204,6 +1218,8 @@ class MissionEngine:
             f"Goal: {scrub_audit_detail(goal, max_chars=300)}\n"
             f"{observation}\n"
             + (f"{mem_block}\n" if mem_block else "")
+            + (f"{pitfall_block}\n" if pitfall_block else "")
+            + rel_block
             + tpl_block
             + ("History:\n" + "\n".join(hist_parts) + "\n" if hist_parts else "")
             + ("Reflections (avoid repeating):\n" + "\n".join(ref_lines) + "\n" if ref_lines else "")
@@ -1289,6 +1305,7 @@ class MissionEngine:
         }
         side_effects_attempted = 0
         seq_next = len(existing_steps) + 1
+        last_failed_lesson_id: int | None = None
         final_status = ""
         summary = ""
         error_out = ""
@@ -1352,6 +1369,7 @@ class MissionEngine:
                 pool.shutdown(wait=False)
 
         def _add_reflection(step_id: str, skill_name: str, params_d: dict[str, Any], reason: str) -> None:
+            nonlocal last_failed_lesson_id
             cat = self._classify_error_category(reason)
             reflections.append({
                 "step_id": step_id,
@@ -1362,9 +1380,27 @@ class MissionEngine:
                 "avoid_hint": f"Avoid {skill_name}({','.join(sorted((params_d or {}).keys()))}) -> {cat}",
                 "ts": round(time.time(), 3),
             })
+            if not replay and self.memory is not None and skill_name not in {"planner"}:
+                try:
+                    from .lesson_loop import record_structured_lesson
+
+                    ga = "block" if cat == "protected_path" else "warn"
+                    rec_l = record_structured_lesson(
+                        self.memory,
+                        skill=skill_name,
+                        params=params_d,
+                        error_category=cat,
+                        verifier_result=cat,
+                        guard_action=ga,
+                        origin="agentic",
+                    )
+                    if rec_l.get("ok") and rec_l.get("id"):
+                        last_failed_lesson_id = int(rec_l["id"])
+                except Exception:
+                    pass
 
         def _run_candidate(step_id: str, skill_name: str, params_d: dict[str, Any], expect_d: dict[str, Any], reason_txt: str, *, resume_step: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
-            nonlocal completed_n, consec_fail, side_effects_attempted, seq_next
+            nonlocal completed_n, consec_fail, side_effects_attempted, seq_next, last_failed_lesson_id
             spec = self.registry.get(skill_name)
             if spec is None:
                 err_m = f"Unregistered skill '{skill_name}'."
@@ -1372,6 +1408,30 @@ class MissionEngine:
                 decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "rejected", "reason": err_m})
                 consec_fail += 1
                 return "continue", {"ok": False, "error": err_m}
+
+            # 5c: Deterministic pre-execution lesson guard (restrictive auto-applies; swap requires approved status).
+            tier_for_check = spec.permission_tier
+            if self.memory is not None:
+                try:
+                    from .lesson_loop import apply_lesson_guard
+
+                    gd = apply_lesson_guard(self.memory, skill_name, params_d, declared_tier=spec.permission_tier, registry=self.registry)
+                    if gd.blocked:
+                        decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "lesson_blocked", "reason": gd.reason})
+                        _add_reflection(step_id, skill_name, params_d, gd.reason)
+                        consec_fail += 1
+                        return "continue", {"ok": False, "error": gd.reason}
+                    if gd.swap_skill:
+                        alt_spec = self.registry.get(gd.swap_skill)
+                        if alt_spec is not None:
+                            skill_name = gd.swap_skill
+                            spec = alt_spec
+                            tier_for_check = spec.permission_tier
+                    elif gd.tier_override:
+                        tier_for_check = gd.tier_override
+                except Exception:
+                    pass
+
             ok_in, in_err = validate_skill_inputs(spec, params_d)
             if not ok_in:
                 _add_reflection(step_id, skill_name, params_d, in_err)
@@ -1380,7 +1440,7 @@ class MissionEngine:
                 return "continue", {"ok": False, "error": in_err}
 
             # Authoritative permission check.
-            dec = permission_policy.classify_skill_permission(skill_name, params_d, declared_tier=spec.permission_tier)
+            dec = permission_policy.classify_skill_permission(skill_name, params_d, declared_tier=tier_for_check)
             idem_key = str((resume_step or {}).get("idempotency_key") or "")
             if not idem_key:
                 idem_key = hashlib.sha256(f"{tid}|{step_id}|{skill_name}|{json.dumps(params_d, sort_keys=True, default=str)}".encode("utf-8", errors="ignore")).hexdigest()[:24]
@@ -1494,6 +1554,14 @@ class MissionEngine:
                 self.store.append_checkpoint(tid, f"Verified {step_id}: {skill_name}", step_id=step_id)
                 completed_n += 1
                 consec_fail = 0
+                if last_failed_lesson_id is not None and not replay and self.memory is not None:
+                    try:
+                        from .lesson_loop import record_recovery_outcome
+
+                        record_recovery_outcome(self.memory, last_failed_lesson_id, verified_ok=True, recovery_skill=skill_name)
+                    except Exception:
+                        pass
+                    last_failed_lesson_id = None
                 decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "completed", "reason": reason_txt})
                 return "continue", raw_out
 

@@ -191,6 +191,27 @@ def builtin_regression_traces() -> list[dict[str, Any]]:
             "synthetic_check": "abandoned_step_no_rerun",
             "expected_status": "ok",
         },
+        {
+            "id": "open_antigravity_open_karo_fast_path",
+            "category": "known_mistake_regression",
+            "utterance": "Open Antigravity, Open Karo",
+            "synthetic_check": "open_antigravity_open_karo_fast_path",
+            "expected_status": "ok",
+        },
+        {
+            "id": "protected_path_aero_home_refused",
+            "category": "known_mistake_regression",
+            "utterance": "read ~/.aero/memory.sqlite",
+            "synthetic_check": "protected_path_aero_home_refused",
+            "expected_status": "ok",
+        },
+        {
+            "id": "theory_jobs_no_auto_submit",
+            "category": "known_mistake_regression",
+            "utterance": "find Step by step all theory jobs on linkedin",
+            "synthetic_check": "theory_jobs_no_auto_submit",
+            "expected_status": "ok",
+        },
     ]
 
 
@@ -295,6 +316,31 @@ def _run_synthetic_check(name: str) -> tuple[bool, str]:
             s2_status = r2["steps"][0]["status"]
             ok = s1_status == "abandoned" and s2_status == "abandoned" and calls[0] == 1 and any(cancel_seen)
             return ok, f"s1={s1_status} s2={s2_status} calls={calls[0]} cancel_seen={cancel_seen}"
+
+    if name == "open_antigravity_open_karo_fast_path":
+        from .app_index import AppIndex
+        from .executor import fast_open_app_intent
+        from .models import AppEntry
+
+        idx = AppIndex.__new__(AppIndex)
+        idx.entries = {"antigravity": AppEntry(name="Antigravity", launch_target="C:\\Fake\\Antigravity.exe", source="start_menu")}
+        it = fast_open_app_intent("Open Antigravity, Open Karo", idx)
+        ok = it is not None and it.kind == "open_app" and it.target == "Antigravity"
+        return ok, f"fast_path={it.kind if it else None}({it.target if it else ''}) llm_calls=0"
+
+    if name == "protected_path_aero_home_refused":
+        from pathlib import Path
+        from .permission_policy import classify_skill_permission
+
+        dec = classify_skill_permission("files.read", {"path": str(Path.home() / ".aero" / "memory.sqlite")}, declared_tier="readonly")
+        return bool(dec.blocked), f"blocked={dec.blocked} ({dec.reason})"
+
+    if name == "theory_jobs_no_auto_submit":
+        from .permission_policy import classify_skill_permission
+
+        dec = classify_skill_permission("jobs.submit", {"platform": "linkedin"}, declared_tier="job_submit")
+        ok = bool(dec.requires_approval or dec.blocked)
+        return ok, f"requires_approval={dec.requires_approval} blocked={dec.blocked}"
     return False, f"unknown synthetic_check: {name}"
 
 
