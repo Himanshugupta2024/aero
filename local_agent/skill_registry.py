@@ -1150,7 +1150,36 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("jobs.autoapply_status", "jobs", "Show AutoApply policy, adapter readiness, daily/weekly metrics", {}, {"policy": "dict", "metrics": "dict", "adapters": "dict"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_jobs_autoapply_status),
         SkillSpec("jobs.autoapply_run", "jobs", "Run standing-authorized AutoApply cycle on permitted channels only", {"jobs": "list", "dry_run": "bool"}, {"counts": "dict", "results": "list"}, "job_submit", True, "light", 60.0, False, "result_ok", _adapt_jobs_autoapply_run, adapter_mode="gated_manual_handoff"),
     )
-    for sp in specs:
+    from . import pc_skills
+
+    pc_specs = (
+        SkillSpec("files.list", "files", "List non-protected files/folders in a directory", {"path": "path", "folder": "str", "pattern": "str", "recursive": "bool", "limit": "int"}, {"items": "list", "count": "int"}, "readonly", False, "light", 10.0, True, "result_ok", pc_skills.skill_files_list),
+        SkillSpec("files.stat", "files", "Inspect metadata (size, mtime, type) of a path", {"path": "path"}, {"size_bytes": "int", "is_dir": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", pc_skills.skill_files_stat, ("path",)),
+        SkillSpec("files.find_largest", "files", "Find largest non-protected files under a directory/drive", {"path": "path", "root": "path", "limit": "int", "max_files": "int", "max_seconds": "float"}, {"items": "list", "count": "int", "scanned": "int"}, "readonly", False, "light", 20.0, True, "result_ok", pc_skills.skill_files_find_largest),
+        SkillSpec("files.read", "files", "Read bounded UTF-8 text file (secret-scrubbed, fenced)", {"path": "path", "max_chars": "int"}, {"content": "str", "size_bytes": "int"}, "readonly", False, "light", 5.0, True, "result_ok", pc_skills.skill_files_read, ("path",)),
+        SkillSpec("files.write", "files", "Atomically write text file inside allowed non-protected path", {"path": "path", "content": "str", "overwrite": "bool"}, {"path": "str", "size": "int"}, "reversible_local", False, "light", 5.0, False, "file_written_nonempty", pc_skills.skill_files_write, ("path", "content")),
+        SkillSpec("files.mkdir", "files", "Create directory inside allowed non-protected path", {"path": "path"}, {"path": "str"}, "reversible_local", False, "light", 5.0, True, "dir_exists", pc_skills.skill_files_mkdir, ("path",)),
+        SkillSpec("files.copy", "files", "Copy file safely without overwriting by default", {"src": "path", "dst": "path", "overwrite": "bool"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 15.0, False, "file_moved_or_copied", pc_skills.skill_files_copy, ("src", "dst")),
+        SkillSpec("files.move", "files", "Move file safely with undo record", {"src": "path", "dst": "path"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 15.0, False, "file_moved_or_copied", pc_skills.skill_files_move, ("src", "dst")),
+        SkillSpec("files.rename", "files", "Rename file in place with undo record", {"src": "path", "new_name": "str"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 10.0, False, "file_moved_or_copied", pc_skills.skill_files_rename, ("src", "new_name")),
+        SkillSpec("files.trash", "files", "Move file/folder to Recycle Bin via send2trash (never permanent delete)", {"path": "path"}, {"src": "str", "recycle_bin": "bool"}, "reversible_local", False, "light", 10.0, False, "file_trashed", pc_skills.skill_files_trash, ("path",)),
+        SkillSpec("files.apply_sort", "files", "Organize top-level files by type with undo record", {"folder": "str", "path": "path"}, {"folder": "str", "moved": "int", "destinations": "list"}, "reversible_local", False, "light", 20.0, False, "folder_sorted", pc_skills.skill_files_apply_sort),
+        SkillSpec("desktop.open_app", "desktop", "Launch or focus an installed application", {"app": "str", "name": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 10.0, True, "window_present", pc_skills.skill_desktop_open_app),
+        SkillSpec("desktop.focus_app", "desktop", "Bring an open application window to the foreground", {"app": "str", "name": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 6.0, True, "window_present", pc_skills.skill_desktop_focus_app),
+        SkillSpec("desktop.close_app", "desktop", "Close an application cleanly", {"app": "str", "name": "str"}, {"message": "str"}, "reversible_local", False, "light", 8.0, False, "result_ok", pc_skills.skill_desktop_close_app),
+        SkillSpec("desktop.open_folder", "desktop", "Open a non-protected folder in Explorer", {"path": "path", "folder": "str"}, {"path": "str", "message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", pc_skills.skill_desktop_open_folder),
+        SkillSpec("desktop.hotkey", "desktop", "Send a safe keyboard shortcut combo", {"combo": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, False, "result_ok", pc_skills.skill_desktop_hotkey, ("combo",)),
+        SkillSpec("desktop.type_text", "desktop", "Type text into the active non-sensitive window", {"text": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok", pc_skills.skill_desktop_type_text, ("text",)),
+        SkillSpec("desktop.fill_field", "desktop", "Fill a non-secret named UI field", {"field": "str", "text": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok", pc_skills.skill_desktop_fill_field, ("field",)),
+        SkillSpec("desktop.scroll", "desktop", "Scroll the active window up/down/left/right", {"direction": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, False, "result_ok", pc_skills.skill_desktop_scroll),
+        SkillSpec("desktop.click_target", "desktop", "Click a visible UIA/OCR target label", {"target": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok", pc_skills.skill_desktop_click_target, ("target",)),
+        SkillSpec("desktop.window_list", "desktop", "List visible top-level windows (sensitive titles masked)", {}, {"items": "list", "count": "int"}, "readonly", False, "light", 5.0, True, "result_ok", pc_skills.skill_desktop_window_list),
+        SkillSpec("desktop.clipboard_read", "desktop", "Read secret-scrubbed clipboard text", {}, {"content": "str"}, "readonly", False, "light", 4.0, True, "result_ok", pc_skills.skill_desktop_clipboard_read),
+        SkillSpec("desktop.clipboard_write", "desktop", "Write bounded text to clipboard", {"text": "str"}, {"count": "int"}, "reversible_local", False, "light", 4.0, True, "result_ok", pc_skills.skill_desktop_clipboard_write, ("text",)),
+        SkillSpec("desktop.volume", "desktop", "Get/set/mute system volume (pycaw on Windows with Win32 fallback)", {"level": "int", "direction": "str", "step": "int"}, {"level": "int", "muted": "bool"}, "reversible_local", False, "light", 5.0, True, "volume_changed", pc_skills.skill_desktop_volume),
+        SkillSpec("desktop.brightness", "desktop", "Adjust display brightness (run_tracked WMI)", {"level": "int", "direction": "str"}, {"message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", pc_skills.skill_desktop_brightness),
+    )
+    for sp in specs + pc_specs:
         reg.register(sp)
     return reg
 
