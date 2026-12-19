@@ -697,10 +697,19 @@ def execute_plan(
     dry_run: bool = False,
     source: str = "planner",
     reply_lang: str = "en",
+    max_seconds: float = 120.0,
+    budget: Any = None,
 ) -> dict[str, Any]:
-    """Execute a validated TaskPlan in topological order with permission gates, verification, retries, and checkpoints."""
+    """Execute a validated TaskPlan in topological order with permission gates, verification, retries, and budget bounds."""
+    from .resources import ExecutionBudget
+
     ordered = _topo_order(plan.steps)
     plan.status = "running" if not dry_run else "dry_run"
+    eff_budget = budget if isinstance(budget, ExecutionBudget) else ExecutionBudget(
+        max_steps=max(1, len(ordered)),
+        max_seconds=max(5.0, float(max_seconds)),
+        max_llm_calls=15,
+    )
 
     completed = 0
     failed = 0
@@ -713,6 +722,29 @@ def execute_plan(
 
     for step in ordered:
         t0 = time.monotonic()
+        if not dry_run:
+            ok_b, b_why = eff_budget.check(killswitch=getattr(executor, "killswitch", None))
+            if not ok_b:
+                step.status = "skipped"
+                step.error = f"Execution budget halted: {b_why}"
+                status_by_id[step.id] = "skipped"
+                skipped += 1
+                failure_notes.append(f"{step.id}: {step.error}")
+                if not next_step_hint:
+                    next_step_hint = f"{step.id}: {step.title}"
+                _log_audit(
+                    memory,
+                    source=source,
+                    action=step.action,
+                    target=_step_target_hint(step.action, step.params),
+                    permission=_step_permission(step.action, step.params),
+                    ok=False,
+                    verifier="budget",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    detail=step.error,
+                )
+                break
+            eff_budget.steps_used += 1
         # Re-evaluate permission authoritatively in case caller mutated Subtask after validation.
         perm = _step_permission(step.action, step.params)
         step.permission = perm

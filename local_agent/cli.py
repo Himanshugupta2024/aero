@@ -61,15 +61,20 @@ _REPL_HELP = (
     "  /mcp [list|tools|test|call|config|add|remove|serve]  Manage MCP servers\n"
     "  /files [sort|mkdir|move|rename|copy|trash|undo]  Organize local files safely\n"
     "  /office [pptx|docx|xlsx|pdf-read|pdf-merge]  Create Office docs or read/merge PDFs\n"
-    "  /learn [status|review|corrections|patterns|failures [review|show|approve|reject|undo]|preferences|feedback|approve|reject|undo|export]\n"
+    "  /learn [status|review|corrections|patterns|habits [review|show|approve|reject|stats|edit|delete]|failures|preferences|feedback|approve|reject|undo|export]\n"
     "  /email <to> <topic|body> [--subject S] [--gmail]  Draft email (manual send)\n"
-    "  /jobs <role> [--location L] [--platform P]  Search jobs & save shortlist\n"
+    "  /jobs <role> [--location L] [--platform P]  Search jobs | profile | prefill | track\n"
+    "  /calendar [today|list|add|done|cancel|conflicts]  Local calendar & conflicts\n"
+    "  /dashboard [--port 8787]     Open loopback-only Aero Control Dashboard\n"
+    "  /task [goal|list|status|report|pause|resume|cancel|approve|skills]  Mission Engine\n"
+    "  /resume [video|list]         Resume yesterday's or last watched video\n"
+    "  /bar [--dry-run]             Open floating quick-command bar\n"
     "  /memory [list|add|macro|recall|forget|history]  Manage local memory\n"
     "  /playbook [list|show|run|seed]  Run declarative multi-step playbooks\n"
     "  /inbox [list|approve|deny]   Review queued Approval Inbox items\n"
     "  /briefing                    Show concise read-only morning briefing\n"
-    "  /web [status|launch|read|elements|click|fill|open]  Dedicated-profile Chrome CDP\n"
-    "  /dev [status|explain]        Read-only git status and error explainer\n"
+    "  /web [status|launch|read|elements|click|fill|open|search]  Dedicated-profile Chrome CDP\n"
+    "  /dev [status|explain|project|check|open-error]  Coding copilot (read-only by default)\n"
     "  /contacts [list|add|alias|resolve]  Manage WhatsApp contacts\n"
     "  /goal <task>                 Run closed-loop multi-step goal\n"
     "  /plan <goal> [--project P]   Create & run structured DAG plan (queues sensitive steps)\n"
@@ -250,7 +255,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_goal.add_argument("--max-turns", type=int, default=12, help="Turn budget (clamped to 3..15)")
     p_goal.add_argument("task", nargs="*", help="Goal description (or use --stdin / '-')")
 
-    p_voice = subs.add_parser("voice", help="Run continuous active voice mode", parents=[common])
+    p_voice = subs.add_parser("voice", help="Run continuous active voice mode or diagnose mic/VAD/STT", parents=[common])
+    p_voice.add_argument("action", nargs="?", default="run", choices=("run", "diagnose"))
+    p_voice.add_argument("--seconds", type=float, default=3.0, help="Capture window in seconds for 'voice diagnose'")
     p_voice.add_argument("--no-ptt", action="store_true", help="Disable Ctrl+Alt+Space global hotkey")
     p_voice.add_argument("--double-space", action="store_true", help="Enable opt-in Double-Space toggle")
 
@@ -261,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_standby.add_argument("--double-space", action="store_true", help="Enable opt-in Double-Space toggle")
 
     p_mic = subs.add_parser("mic", help="Inspect or select microphone input", parents=[common])
-    p_mic.add_argument("action", nargs="?", default="check", choices=("check", "list", "select", "use", "reset"))
+    p_mic.add_argument("action", nargs="?", default="check", choices=("check", "status", "test", "list", "select", "use", "reset"))
     p_mic.add_argument("spec", nargs="*", help="Device index or name alias for 'use'")
 
     p_mem = subs.add_parser("memory", help="Manage persistent local SQLite memory", parents=[common])
@@ -306,18 +313,25 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="status",
-        choices=("status", "review", "corrections", "patterns", "failures", "preferences", "feedback", "approve", "reject", "undo", "export"),
+        choices=("status", "review", "suggest", "corrections", "patterns", "habits", "failures", "preferences", "feedback", "approve", "reject", "undo", "export"),
     )
     p_learn.add_argument("items", nargs="*", help="Item ID (AL-1/PT-1/FL-1/PR-1/FB-1) or arguments")
     p_learn.add_argument("--propose", nargs="+", default=None, help="Propose correction (<heard> <target>) or preference (<type> <key> <value>)")
     p_learn.add_argument("--recover", nargs=2, default=None, metavar=("FL_ID", "CMD"), help="Propose recovery command for a failure ID")
     p_learn.add_argument("--verify", default="", metavar="FL_ID", help="Mark a proposed failure recovery as verified")
     p_learn.add_argument("--scan", action="store_true", help="Scan episodes for repeated 3+ habit sequences")
+    p_learn.add_argument("--name", default=None, help="New macro name for 'learn habits edit <PT-ID>'")
+    p_learn.add_argument("--desc", default=None, help="New description for 'learn habits edit <PT-ID>'")
+    p_learn.add_argument("--steps", default=None, help="Semicolon-separated steps for 'learn habits edit <PT-ID>'")
+    p_learn.add_argument("--value", default=None, help="New value for 'learn preferences edit <PR-ID>'")
+    p_learn.add_argument("--category", default="general", help="Feedback category (accuracy|speed|style|safety|workflow|general)")
+    p_learn.add_argument("--ref", default="", help="Optional linked learning ID (AL-N/PT-N/FL-N/PR-N) for feedback")
     p_learn.add_argument("--status", dest="filter_status", default="", choices=("", "pending", "approved", "rejected", "rolled_back"))
     p_learn.add_argument("--rate", type=int, choices=(-1, 1), default=0, help="Explicit feedback rating (+1 or -1)")
     p_learn.add_argument("--task", default="", help="Task text for feedback")
     p_learn.add_argument("--note", default="", help="Optional note for feedback")
     p_learn.add_argument("--out", default="", help="Output JSON path for export")
+    p_learn.add_argument("--limit", type=int, default=3, help="Max suggestions for 'learn suggest'")
 
     p_email = subs.add_parser("email", help="Draft an email via mailto: or Gmail compose (never auto-sends)", parents=[common])
     p_email.add_argument("to", help="Recipient email or saved contact name")
@@ -325,12 +339,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_email.add_argument("--subject", default="", help="Explicit email subject")
     p_email.add_argument("--gmail", action="store_true", help="Open Gmail web compose draft instead of mailto:")
 
-    p_jobs = subs.add_parser("jobs", help="Search jobs (LinkedIn/Naukri/Indeed) and save shortlist (manual apply)", parents=[common])
-    p_jobs.add_argument("role", nargs="+", help="Job role/keywords (e.g. Python developer)")
+    p_jobs = subs.add_parser("jobs", help="Search jobs (LinkedIn/Naukri/Indeed), save shortlist, and track applications", parents=[common])
+    p_jobs.add_argument("role", nargs="+", help="Job role/keywords, or: profile | prefill | track ...")
     p_jobs.add_argument("--location", default="India", help="Location (default: India)")
     p_jobs.add_argument("--platform", default="", help="Comma-separated: linkedin,naukri,indeed")
     p_jobs.add_argument("--no-open", action="store_true", help="Do not open browser tabs")
     p_jobs.add_argument("--no-save", action="store_true", help="Do not save Markdown shortlist report")
+    p_jobs.add_argument("--track", action="store_true", help="Save searched job entries to SQLite tracker")
+    p_jobs.add_argument("--company", default="", help="Company name for 'jobs track add'")
+    p_jobs.add_argument("--status", default="", help="Status filter/value (shortlisted|applied|interview|offer|rejected|withdrawn)")
+    p_jobs.add_argument("--url", default="", help="HTTPS job URL for 'jobs track add'")
+    p_jobs.add_argument("--followup", default="", help="Follow-up date YYYY-MM-DD for 'jobs track'")
+    p_jobs.add_argument("--notes", default="", help="Notes for 'jobs track'")
 
     p_mcp = subs.add_parser("mcp", help="Manage local MCP server and external MCP clients", parents=[common])
     mcp_subs = p_mcp.add_subparsers(dest="mcp_action")
@@ -362,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_subs.add_parser("serve", help="Run aero-local stdio MCP server", parents=[common])
     p_m_health = mcp_subs.add_parser("health", help="Check MCP server health (read-only unless --live)", parents=[common])
     p_m_health.add_argument("--live", action="store_true", help="Probe enabled servers with bounded timeout")
-    p_m_health.add_argument("--timeout", type=float, default=5.0)
+    p_m_health.add_argument("--timeout", type=float, default=15.0)
 
     p_res = subs.add_parser("resources", help="Show host RAM/VRAM headroom or unload Ollama", parents=[common])
     p_res.add_argument("--unload", action="store_true", help="Unload active Ollama model (keep_alive=0)")
@@ -425,26 +445,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--no-save", action="store_true", help="Do not write markdown card to ~/.aero/briefings/")
     p_br.add_argument("--speak", action="store_true", help="Speak the briefing summary via TTS")
 
+    p_resv = subs.add_parser("resume", help="Resume yesterday's or last watched video/file", parents=[common])
+    p_resv.add_argument("action", nargs="?", default="video", choices=("video", "list"))
+    p_resv.add_argument("--yesterday", action="store_true", help="Prefer yesterday's calendar day")
+    p_resv.add_argument("--query", default="", help="Optional title keyword filter")
+    p_resv.add_argument("--limit", type=int, default=15)
+
     p_web = subs.add_parser("web", help="Dedicated-profile Chrome CDP actions (UIA/OCR fallback when closed)", parents=[common])
-    p_web.add_argument("action", nargs="?", default="status", choices=("status", "launch", "read", "elements", "click", "fill", "open"))
-    p_web.add_argument("items", nargs="*", help="Target element ID / URL / text")
+    p_web.add_argument("action", nargs="?", default="status", choices=("status", "launch", "read", "elements", "click", "fill", "open", "search"))
+    p_web.add_argument("items", nargs="*", help="Target element ID / URL / site + query / text")
     p_web.add_argument("--port", type=int, default=9222)
     p_web.add_argument("--url-hint", default="")
 
-    p_dev = subs.add_parser("dev", help="Read-only git status and error-explanation copilot", parents=[common])
-    p_dev.add_argument("action", nargs="?", default="status", choices=("status", "explain"))
-    p_dev.add_argument("items", nargs="*", help="Repo path or error text (or use --stdin)")
+    p_dev = subs.add_parser("dev", help="Read-only git status, checks, active project, and error copilot", parents=[common])
+    p_dev.add_argument("action", nargs="?", default="status", choices=("status", "context", "explain", "project", "check", "open-error"))
+    p_dev.add_argument("items", nargs="*", help="Repo path, project args, or error text (or use --stdin)")
     p_dev.add_argument("--repo", default="", help="Optional repo path for git context")
+    p_dev.add_argument("--project", default="", help="Optional project name for 'dev context'")
+    p_dev.add_argument("--preset", default="status", choices=("status", "diff", "pytest", "unittest", "npm_test"))
     p_dev.add_argument("--lang", choices=("en", "hinglish", "hi"), default="hinglish")
 
     subs.add_parser("tray", help="Launch zero-bloat Win32 System Tray host", parents=[common])
+    subs.add_parser("bar", help="Open lightweight floating quick-command bar (Enter=run, Esc=close)", parents=[common])
 
-    subs.add_parser("doctor", help="Run read-only local health checks", parents=[common])
+    p_doc = subs.add_parser("doctor", help="Run read-only local health checks (--deep for full snapshot)", parents=[common])
+    p_doc.add_argument("--deep", action="store_true", help="Include mic variants, Ollama /api/ps, PDH GPU, MCP, failures, and latency")
+    p_doc.add_argument("--live", action="store_true", help="With --deep, run live probes on enabled MCP servers")
+
+    p_rep = subs.add_parser("replay", help="Replay sanitized traces offline (zero desktop side effects)", parents=[common])
+    p_rep.add_argument("trace_file", nargs="?", default="", help="Optional JSONL/JSON trace file (defaults to built-in 7-class suite)")
+    p_rep.add_argument("--export-from", default="", help="Export scrubbed traces from utterances.jsonl")
+    p_rep.add_argument("--out", default="", help="Destination JSONL path for --export-from")
+    p_rep.add_argument("--only-failures", action="store_true", help="Export only ok=False entries")
+    p_rep.add_argument("--limit", type=int, default=50, help="Max entries to export")
+
     subs.add_parser("status", help="Show compact Aero status snapshot", parents=[common])
 
-    p_logs = subs.add_parser("logs", help="Tail recent scrubbed logs", parents=[common])
+    p_int = subs.add_parser("integrations", help="Probe zero-OAuth local app integrations or open safe deep-links", parents=[common])
+    p_int.add_argument("action", nargs="?", default="status", choices=("status", "open"))
+    p_int.add_argument("name", nargs="?", default="", help="Integration name (vscode, chrome, whatsapp, spotify, explorer, github, notion, linear)")
+    p_int.add_argument("--query", default="", help="Optional search/folder argument")
+
+    p_task = subs.add_parser("task", help="Aero 3.0 autonomous mission engine (plan, run, pause, resume, approve, cancel, report, skills)", parents=[common])
+    p_task.add_argument("action", nargs="?", default="list", help="Subcommand (status|list|pause|resume|cancel|approve|report|skills) or a natural-language goal")
+    p_task.add_argument("items", nargs="*", help="Mission ID or goal words")
+    p_task.add_argument("--status", dest="filter_status", default="", help="Optional status filter for 'task list'")
+    p_task.add_argument("--step", default="", help="Optional step_id for 'task approve <id>'")
+    p_task.add_argument("--replay", action="store_true", help="Zero-side-effect replay simulation")
+    p_task.add_argument("--live", action="store_true", help="With 'task skills', probe live reachability")
+
+    p_eval = subs.add_parser("eval", help="Run unified offline routing + visual + safety evaluation suite", parents=[common])
+    p_eval.add_argument("--save", action="store_true", help="Save JSON report under ~/.aero/runs/")
+    p_eval.add_argument("--baseline", default="", help="Optional baseline JSON path for regression diffing")
+    p_eval.add_argument("--with-logs", action="store_true", help="Include aggregate latency summary from utterances.jsonl")
+
+    p_logs = subs.add_parser("logs", help="Tail recent scrubbed logs or summarize voice latency", parents=[common])
     p_logs.add_argument("--source", choices=("utterances", "whisper", "ollama", "runs"), default="utterances")
     p_logs.add_argument("-n", "--lines", type=int, default=20)
+    p_logs.add_argument("--latency", action="store_true", help="Summarize p50/p95 voice latency from utterances.jsonl")
+
+    p_cal = subs.add_parser("calendar", help="Smart local calendar (events, conflict detection, briefing sync)", parents=[common])
+    p_cal.add_argument("action", nargs="?", default="today", choices=("today", "list", "add", "done", "cancel", "conflicts"))
+    p_cal.add_argument("items", nargs="*", help="Event title/time for 'add', or event ID for 'done'/'cancel'")
+    p_cal.add_argument("--when", default="", help="Explicit time expression (e.g. 'tomorrow 10am', '2026-12-20 14:30')")
+    p_cal.add_argument("--location", default="", help="Optional event location")
+    p_cal.add_argument("--notes", default="", help="Optional event notes")
+    p_cal.add_argument("--days", type=int, default=14, help="Lookahead window for list/conflicts")
+    p_cal.add_argument("--include-done", action="store_true", help="Include done/cancelled events")
+
+    p_dash = subs.add_parser("dashboard", help="Open loopback-only token-gated Aero Control Dashboard", parents=[common])
+    p_dash.add_argument("--port", type=int, default=8787, help="Loopback port (default: 8787)")
+    p_dash.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")
     return root
 
 
@@ -481,6 +552,16 @@ async def _execute_intents_cli(
 ) -> int:
     src = "dry" if dry_run else ("repl" if interactive else "cli")
     if not intents:
+        if router.last_llm_unavailable:
+            reason = router.brain.format_unavailable_reason(router.last_reply_lang)
+            err = f"[AI unavailable] {reason}"
+            log_utterance(
+                text, source=src, intents=[], ok=False, status="ai_unavailable",
+                message=err, reply_lang=router.last_reply_lang, app=get_foreground_title(),
+                path=utterance_log, brain=router.brain,
+            )
+            _emit(json_mode=json_mode, ok=False, command=command_name, status="ai_unavailable", error=err)
+            return 1
         err = f"[Not understood] '{text}'"
         log_utterance(
             text, source=src, intents=[], ok=False, status="not_understood",
@@ -489,6 +570,64 @@ async def _execute_intents_cli(
         )
         _emit(json_mode=json_mode, ok=False, command=command_name, status="not_understood", error=err)
         return 1
+
+    from .router import split_executable_and_clarify
+
+    exec_intents, ask_it, rejected_kinds = split_executable_and_clarify(intents)
+    if rejected_kinds:
+        print(f"[Validator] Rejected unsupported intent(s): {', '.join(rejected_kinds)}", file=sys.stderr, flush=True)
+    if ask_it is not None and not exec_intents:
+        question = ask_it.target.strip() or "Could you clarify?"
+        if json_mode or not interactive or not getattr(sys.stdin, "isatty", lambda: False)():
+            log_utterance(
+                text, source=src, intents=[ask_it], ok=False, status="needs_input",
+                message=question, reply_lang=router.last_reply_lang,
+                app=get_foreground_title(), path=utterance_log, brain=router.brain,
+            )
+            _emit(
+                json_mode=json_mode, ok=False, command=command_name,
+                status="needs_input", intents=[ask_it], error=question,
+                human_text=f"[Ask] {question}",
+            )
+            return 1
+        # One bounded interactive clarification turn in REPL/TTY (never enters WindowsExecutor).
+        print(f"[Ask] {question}", file=sys.stdout, flush=True)
+        print("Aero (reply)> ", end="", file=sys.stdout, flush=True)
+        try:
+            reply = (await asyncio.to_thread(sys.stdin.readline)).strip()
+        except (EOFError, KeyboardInterrupt):
+            reply = ""
+        if not reply or reply.lower() in {"cancel", "nevermind", "skip", "stop", "exit", "quit"}:
+            log_utterance(
+                text, source=src, intents=[ask_it], ok=False, status="cancelled",
+                message=question, reply_lang=router.last_reply_lang,
+                app=get_foreground_title(), path=utterance_log, brain=router.brain,
+            )
+            _emit(json_mode=False, ok=False, command=command_name, status="cancelled", human_text="Cancelled.")
+            return 1
+        from .router import combine_clarification_reply
+
+        slot = str(ask_it.args.get("slot") or "detail")
+        orig = str(ask_it.args.get("original_text") or text)
+        merged = combine_clarification_reply(orig, slot, reply)
+        re_exec, re_ask, _re_rej = split_executable_and_clarify(await asyncio.to_thread(router.route, merged))
+        if not re_exec:
+            next_q = re_ask.target.strip() if re_ask else f"Still unclear: '{merged}'"
+            log_utterance(
+                merged, source=src, intents=[re_ask] if re_ask else [], ok=False, status="needs_input",
+                message=next_q, reply_lang=router.last_reply_lang,
+                app=get_foreground_title(), path=utterance_log, brain=router.brain,
+            )
+            _emit(json_mode=False, ok=False, command=command_name, status="needs_input", human_text=f"[Ask] {next_q}")
+            return 1
+        intents = re_exec
+        text = merged
+    else:
+        intents = exec_intents
+        if not intents:
+            err = f"[Not understood] '{text}'"
+            _emit(json_mode=json_mode, ok=False, command=command_name, status="not_understood", error=err)
+            return 1
 
     if dry_run:
         log_utterance(
@@ -649,6 +788,17 @@ def _cmd_goal(args: argparse.Namespace) -> int:
 
 
 def _cmd_voice(args: argparse.Namespace, *, standby: bool) -> int:
+    if not standby and getattr(args, "action", "run") == "diagnose":
+        from .runner import run_voice_diagnose
+
+        rep = run_voice_diagnose(
+            duration_s=float(getattr(args, "seconds", 3.0) or 3.0),
+            brain=_make_brain(args),
+            json_mode=bool(getattr(args, "json", False)),
+        )
+        if getattr(args, "json", False):
+            _emit(json_mode=True, ok=not rep.get("capture_error"), command="voice diagnose", status="ok" if not rep.get("capture_error") else "error", data=rep)
+        return 0 if not rep.get("capture_error") else 1
     mutex_h = acquire_voice_mutex()
     if mutex_h is None:
         if standby and getattr(args, "startup", False):
@@ -708,6 +858,38 @@ def _save_resolved_mic(idx: int | None, lbl: str, *, json_mode: bool, command: s
 
 def _cmd_mic(args: argparse.Namespace) -> int:
     act = args.action
+    if act == "status":
+        from .mic_config import inspect_input_selection
+
+        pref = load_preferred_mic()
+        info = inspect_input_selection(pref)
+        lines = [
+            f"Preferred : {info['requested']}",
+            f"Resolved  : {info['resolved_label']}",
+            f"Host API  : {info['resolved_host'] or 'default'} | Native rate: {info['resolved_native_rate']} Hz",
+            f"Fallback  : {'yes (preferred offline)' if info['fallback_to_default'] else 'no'}",
+        ]
+        _emit(json_mode=args.json, ok=True, command="mic", status="ok", data=info, human_text="\n".join(lines))
+        return 0
+    if act == "test":
+        from .mic_config import run_mic_test
+
+        res = run_mic_test()
+        if res.get("ok"):
+            fb_note = " [fallback to OS default]" if res.get("fallback_used") else ""
+            human = f"Mic test OK: {res['device']}{fb_note} | {res['rate']} Hz | RMS: {res['rms_dbfs']} dBFS"
+        else:
+            human = None
+        _emit(
+            json_mode=args.json,
+            ok=bool(res.get("ok")),
+            command="mic",
+            status="ok" if res.get("ok") else "error",
+            data=res,
+            human_text=human,
+            error=None if res.get("ok") else str(res.get("error")),
+        )
+        return 0 if res.get("ok") else 1
     if act == "list":
         devs = list_input_devices()
         cur_idx, cur_lbl = resolve_input_device(load_preferred_mic())
@@ -1149,11 +1331,60 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_replay(args: argparse.Namespace) -> int:
+    from .trace_replay import (
+        builtin_regression_traces,
+        export_traces_from_jsonl,
+        load_trace_file,
+        replay_traces,
+    )
+
+    exp_from = str(getattr(args, "export_from", "") or "").strip()
+    if exp_from:
+        out_path = str(getattr(args, "out", "") or "").strip()
+        if not out_path:
+            _emit(json_mode=args.json, ok=False, command="replay", status="usage_error", error="Pass --out <path> with --export-from.")
+            return 2
+        brain = _make_brain(args)
+        rep = export_traces_from_jsonl(
+            Path(exp_from),
+            Path(out_path),
+            limit=int(getattr(args, "limit", 50) or 50),
+            only_failures=bool(getattr(args, "only_failures", False)),
+            secrets=brain._active_secrets(),
+        )
+        human = f"Exported {rep.get('exported', 0)} scrubbed trace(s) to {rep.get('path')}." if rep.get("ok") else str(rep.get("error"))
+        _emit(json_mode=args.json, ok=bool(rep.get("ok")), command="replay", status="ok" if rep.get("ok") else "error", data=rep, human_text=human, error=rep.get("error") or None)
+        return 0 if rep.get("ok") else 1
+
+    tf = str(getattr(args, "trace_file", "") or "").strip()
+    cases = load_trace_file(Path(tf)) if tf else builtin_regression_traces()
+    if not cases:
+        _emit(json_mode=args.json, ok=False, command="replay", status="empty", error="No replay cases found.")
+        return 1
+    summary = replay_traces(cases)
+    lines = [f"Offline replay: {summary['passed']}/{summary['total']} passed | side_effects_attempted={summary['side_effects_attempted']}"]
+    for c in summary["cases"]:
+        mark = "PASS" if c["ok"] else "FAIL"
+        lines.append(f"  [{mark}] {c['id']} ({c['category']}): {c['detail']}")
+    _emit(
+        json_mode=args.json,
+        ok=bool(summary["ok"]),
+        command="replay",
+        status="ok" if summary["ok"] else "failed",
+        data=summary,
+        human_text="\n".join(lines),
+    )
+    return 0 if summary["ok"] else 1
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     import importlib.util
 
     brain = _make_brain(args)
     cfg = brain.load_config()
+    deep = bool(getattr(args, "deep", False))
+    live_mcp = bool(getattr(args, "live", False))
     whisper_ok = _probe_http(_WHISPER_PROBE_URL)
     ollama_ok = _probe_http(_OLLAMA_PROBE_URL)
     aero_core_ok = importlib.util.find_spec("aero_core") is not None
@@ -1166,7 +1397,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     warnings: list[str] = []
     if not ollama_ok and cfg["mode"] == "auto":
         warnings.append("Ollama :11434 offline (using cloud fallback)." if cloud_active else "Ollama :11434 offline and no cloud key set.")
-    data = {
+    data: dict[str, Any] = {
         "whisper_ok": whisper_ok,
         "ollama_ok": ollama_ok,
         "aero_core_ok": aero_core_ok,
@@ -1188,6 +1419,71 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"Standby listener  : {'running' if mutex_active else 'stopped'}",
         f"Startup shortcut  : {'installed' if startup_lnk else 'absent'}",
     ]
+    if deep:
+        from . import resources
+        from .health_ptt import check_mcp_health
+        from .mic_config import inspect_input_selection
+        from .voice_metrics import summarize_voice_latency
+
+        snap = resources.get_resource_snapshot(cache_ttl_s=0.0, vram_ttl_s=0.0)
+        gpu_procs = resources.probe_gpu_process_memory(limit=8)
+        ollama_info = resources.probe_ollama_models_info(cfg.get("ollama_url", _OLLAMA_PROBE_URL))
+        mic_info = inspect_input_selection(load_preferred_mic())
+        mcp_health = check_mcp_health(live_probe=live_mcp, timeout_s=15.0)
+        latency = summarize_voice_latency(DEFAULT_UTTERANCE_LOG, limit=50)
+        recent_failures: list[dict[str, Any]] = []
+        try:
+            mem = MemoryStore()
+            for row in mem.list_audit(limit=5, ok=False):
+                recent_failures.append(
+                    {
+                        "action": row.get("action"),
+                        "target": scrub_secrets(str(row.get("target") or ""), brain._active_secrets())[:80],
+                        "verifier": row.get("verifier"),
+                        "detail": scrub_secrets(str(row.get("detail") or ""), brain._active_secrets())[:120],
+                    }
+                )
+        except Exception:
+            recent_failures = []
+        data["deep"] = {
+            "mic": mic_info,
+            "stt": {
+                "whisper_ok": whisper_ok,
+                "groq_key_set": bool(brain.get_key("groq")),
+                "gemini_key_set": bool(brain.get_key("gemini")),
+            },
+            "providers": {
+                "mode": cfg["mode"],
+                "chain": brain.provider_chain(),
+                "cooldowns": brain.active_cooldowns(),
+            },
+            "ollama": ollama_info,
+            "resources": {
+                "summary": resources.format_resource_summary(snap),
+                "ram_avail_mb": snap.ram_avail_mb,
+                "ram_total_mb": snap.ram_total_mb,
+                "commit_avail_mb": snap.commit_avail_mb,
+                "vram_free_mb": snap.vram_free_mb,
+                "vram_total_mb": snap.vram_total_mb,
+                "gpu_processes": gpu_procs,
+            },
+            "mcp": mcp_health,
+            "recent_failures": recent_failures,
+            "voice_latency": latency,
+        }
+        lines.extend(
+            [
+                f"Resources         : {resources.format_resource_summary(snap)}",
+                f"Provider chain    : {' -> '.join(brain.provider_chain())}",
+                f"Cooldowns         : {brain.active_cooldowns() or 'none'}",
+                f"Ollama loaded     : {[m['name'] for m in ollama_info.get('loaded', [])] or 'none'}",
+                f"GPU procs (PDH)   : {len(gpu_procs.get('processes', []))} active (ok={gpu_procs.get('ok')})",
+                f"Mic host/rate     : {mic_info.get('resolved_host') or '?'} / {mic_info.get('resolved_native_rate')} Hz (variants={len(mic_info.get('variants', []))})",
+                f"MCP servers       : {len(mcp_health) if isinstance(mcp_health, list) else mcp_health.get('total', '?')} (live={live_mcp})",
+                f"Voice latency p50 : stt={latency['stt_p50_ms']}ms total={latency['total_p50_ms']}ms (n={latency['count']})",
+                f"Recent failures   : {len(recent_failures)}",
+            ]
+        )
     lines.extend(f"WARN: {w}" for w in warnings)
     _emit(
         json_mode=args.json,
@@ -1238,62 +1534,28 @@ def _fetch_json_get(url: str, timeout: float = 1.0) -> dict[str, Any] | None:
 
 
 def _memory_headroom() -> dict[str, float]:
-    """Read RAM and pagefile/commit headroom via Win32 GlobalMemoryStatusEx (zero deps)."""
-    if os.name != "nt":
-        return {}
-    try:
-        import ctypes
+    """Read RAM and pagefile/commit headroom via shared resources.get_resource_snapshot()."""
+    from .resources import get_resource_snapshot
 
-        class _MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        st = _MEMORYSTATUSEX()
-        st.dwLength = ctypes.sizeof(st)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-            return {}
-        mb = 1024.0 * 1024.0
-        return {
-            "ram_free_mb": round(st.ullAvailPhys / mb, 1),
-            "ram_total_mb": round(st.ullTotalPhys / mb, 1),
-            "commit_free_mb": round(st.ullAvailPageFile / mb, 1),
-            "commit_total_mb": round(st.ullTotalPageFile / mb, 1),
-        }
-    except Exception:
+    snap = get_resource_snapshot(cache_ttl_s=0.0, vram_ttl_s=15.0)
+    if snap.ram_total_mb <= 0:
         return {}
+    return {
+        "ram_free_mb": float(snap.ram_avail_mb),
+        "ram_total_mb": float(snap.ram_total_mb),
+        "commit_free_mb": float(snap.commit_avail_mb),
+        "commit_total_mb": 0.0,
+    }
 
 
 def _vram_headroom() -> dict[str, Any]:
-    """Read NVIDIA GPU VRAM via nvidia-smi if available (read-only, short timeout)."""
-    import subprocess
+    """Read NVIDIA GPU VRAM via shared resources.get_resource_snapshot()."""
+    from .resources import get_resource_snapshot
 
-    try:
-        proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-        if proc.returncode != 0:
-            return {}
-        line = (proc.stdout or "").strip().splitlines()
-        if not line:
-            return {}
-        parts = [p.strip() for p in line[0].split(",")]
-        if len(parts) < 3:
-            return {}
-        return {"gpu": parts[0], "vram_free_mb": int(float(parts[1])), "vram_total_mb": int(float(parts[2]))}
-    except Exception:
+    snap = get_resource_snapshot(cache_ttl_s=5.0, vram_ttl_s=0.0)
+    if snap.vram_total_mb is None or snap.vram_free_mb is None:
         return {}
+    return {"gpu": "NVIDIA GPU", "vram_free_mb": int(snap.vram_free_mb), "vram_total_mb": int(snap.vram_total_mb)}
 
 
 def _running_aero_processes() -> dict[str, int]:
@@ -1386,8 +1648,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
     res_summary = resources.format_resource_summary(snap)
     mcp_h = check_mcp_health(live_probe=False)
     mcp_counts = {k: mcp_h[k] for k in ("ok", "total", "healthy", "degraded", "disabled", "errors")}
+    from .learning import LearningEngine
     from .runner import load_voice_settings
     v_cfg = load_voice_settings()
+    learn_st = LearningEngine(mem).status_summary()
+    learn_pending = sum(learn_st[k]["pending"] for k in ("alias", "pattern", "failure", "preference", "feedback"))
     data = {
         "brain": brain.status_summary(),
         "chain": brain.provider_chain(),
@@ -1404,6 +1669,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "mic": mic_lbl,
         "memory_facts": len(facts),
         "macros": len(macros),
+        "learning": {
+            "pending": learn_pending,
+            "outdated_habits": learn_st["outdated_habits"],
+            "recurring_failures": learn_st["recurring_failures"],
+            "verified_fixes": learn_st["verified_fixes"],
+        },
         "playbooks": len(playbooks_map),
         "pending_approvals": len(pending_approvals),
         "active_timers": len(active_timers),
@@ -1446,6 +1717,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"MCP       : {mcp_h['total']} total ({mcp_h['healthy']} healthy, {mcp_h['degraded']} degraded, {mcp_h['disabled']} disabled, {mcp_h['errors']} errors)",
             f"Mic       : {mic_lbl}",
             f"Memory    : {len(facts)} facts, {len(macros)} macros",
+            f"Learning  : {learn_pending} pending, {learn_st['outdated_habits']} outdated habits, {learn_st['recurring_failures']} recurring failures, {learn_st['verified_fixes']} verified fixes",
             f"AI OS     : {len(playbooks_map)} playbooks, {len(pending_approvals)} pending approvals, {len(active_timers)} timers",
             f"Contacts  : {len(contacts)}",
             f"Schedules : {len(schedules)}",
@@ -1457,6 +1729,22 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_logs(args: argparse.Namespace) -> int:
+    if getattr(args, "latency", False):
+        from .voice_metrics import summarize_voice_latency
+
+        lim = max(1, min(500, int(args.lines) if int(args.lines) != 20 else 50))
+        summary = summarize_voice_latency(DEFAULT_UTTERANCE_LOG, limit=lim)
+        human = (
+            f"Voice Latency Summary (n={summary['count']}, barge_in={summary['barge_in_count']}):\n"
+            f"  STT p50/p95   : {summary['stt_p50_ms']} / {summary['stt_p95_ms']} ms\n"
+            f"  Route p50     : {summary['route_p50_ms']} ms\n"
+            f"  Exec p50      : {summary['exec_p50_ms']} ms\n"
+            f"  TTS 1st p50   : {summary['tts_first_p50_ms']} ms\n"
+            f"  Total p50/p95 : {summary['total_p50_ms']} / {summary['total_p95_ms']} ms\n"
+            f"  Providers     : {summary['providers'] or 'none'}"
+        )
+        _emit(json_mode=args.json, ok=True, command="logs", status="ok", data=summary, human_text=human)
+        return 0
     n = max(1, min(500, int(args.lines)))
     src = args.source
     target: Path | None
@@ -1513,8 +1801,8 @@ def _dispatch_slash(line: str, args: argparse.Namespace, router: IntentRouter) -
     if cmd == "goal":
         return ["goal"] + rest
     if cmd in {
-        "mic", "brain", "mcp", "files", "office", "learn", "email", "jobs", "memory", "contacts",
-        "schedule", "playbook", "inbox", "briefing", "web", "dev", "doctor",
+        "mic", "brain", "mcp", "files", "office", "learn", "email", "jobs", "calendar", "dashboard", "task", "resume", "bar", "memory", "contacts",
+        "schedule", "playbook", "inbox", "briefing", "web", "dev", "doctor", "replay",
         "status", "logs", "plan", "news", "research", "yt", "clips",
         "resources", "audit", "project", "search",
     }:
@@ -1671,10 +1959,149 @@ def _cmd_email(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def _cmd_jobs(args: argparse.Namespace) -> int:
-    from .job_assistant import search_jobs
+def _cmd_resume(args: argparse.Namespace) -> int:
+    import webbrowser
+    from .watch_history import resolve_resume_video
 
-    role = " ".join(args.role or []).strip()
+    mem = MemoryStore()
+    act = str(getattr(args, "action", "video") or "video").strip().lower()
+    if act == "list":
+        rows = mem.list_watch_history(limit=max(1, min(100, int(getattr(args, "limit", 15)))))
+        lines = [
+            f"  [{r['id']}] ({r['kind']}, {r['position_sec']}s) {r['title']} -> {r['target']}"
+            for r in rows
+        ]
+        human = "\n".join(lines) if lines else "No watch history recorded yet."
+        _emit(json_mode=args.json, ok=True, command="resume", status="ok", data={"items": rows}, human_text=human)
+        return 0
+    day_off = 1 if getattr(args, "yesterday", False) else None
+    q = str(getattr(args, "query", "") or "").strip()
+    res = resolve_resume_video(mem, day_offset=day_off, query=q)
+    if not res.get("ok"):
+        _emit(json_mode=args.json, ok=False, command="resume", status="not_found", data=res, error=str(res.get("error") or "No video found."))
+        return 1
+    tgt = str(res["target"])
+    if not args.dry_run:
+        try:
+            if tgt.lower().startswith(("http://", "https://")):
+                webbrowser.open_new_tab(tgt)
+            else:
+                os.startfile(tgt)  # noqa: S606
+        except Exception as exc:
+            _emit(json_mode=args.json, ok=False, command="resume", status="error", data=res, error=str(exc))
+            return 1
+    verb = "Would resume" if args.dry_run else "Resumed"
+    human = f"{verb} '{res['title']}' ({res.get('note', '')}) -> {tgt}"
+    _emit(json_mode=args.json, ok=True, command="resume", status="dry_run" if args.dry_run else "ok", data=res, human_text=human)
+    return 0
+
+
+def _cmd_jobs(args: argparse.Namespace) -> int:
+    from .job_assistant import load_candidate_profile, prepare_job_application, save_candidate_profile, search_jobs
+
+    toks = [str(t) for t in (args.role or [])]
+    first = toks[0].strip().lower() if toks else ""
+    if first == "profile":
+        sub = toks[1].strip().lower() if len(toks) > 1 else "show"
+        if sub == "show":
+            prof = load_candidate_profile()
+            lines = [f"  {k}: {v or '(not set)'}" for k, v in prof.items()]
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"profile": prof}, human_text="\n".join(lines))
+            return 0
+        if sub == "init":
+            prof = load_candidate_profile()
+            res = save_candidate_profile({k: v for k, v in prof.items()})
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text=f"Initialized profile: {res.get('path')}" if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+            return 0 if res.get("ok") else 1
+        if sub == "set":
+            updates: dict[str, str] = {}
+            for pair in toks[2:]:
+                if "=" not in pair:
+                    _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs profile set key=value ...")
+                    return 2
+                k, v = pair.split("=", 1)
+                updates[k.strip()] = v.strip()
+            if not updates:
+                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs profile set key=value ...")
+                return 2
+            res = save_candidate_profile(updates)
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "blocked", data=res, human_text=f"Updated profile ({', '.join(updates.keys())})." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+            return 0 if res.get("ok") else 1
+        _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs profile [show|init|set key=value]")
+        return 2
+
+    if first == "prefill":
+        raw_p = str(getattr(args, "platform", "") or "").strip()
+        hint = (raw_p.split(",")[0].strip().lower() if raw_p else (toks[1].strip().lower() if len(toks) > 1 else "linkedin"))
+        res = prepare_job_application(url_hint=hint, dry_run=bool(args.dry_run))
+        ok = bool(res.get("ok"))
+        st = "dry_run" if (ok and args.dry_run) else str(res.get("status") or ("ok" if ok else "error"))
+        _emit(json_mode=args.json, ok=ok, command="jobs", status=st, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("message") or res.get("error") or ""))
+        return 0 if ok else 1
+
+    if first == "track":
+        import datetime as _dt
+        from .job_assistant import format_job_stats, format_job_tracker_table
+
+        mem = MemoryStore()
+        sub = toks[1].strip().lower() if len(toks) > 1 else "list"
+        raw_fu = str(getattr(args, "followup", "") or "").strip()
+        fu_ts: float | None = None
+        if raw_fu:
+            try:
+                fu_ts = _dt.datetime.strptime(raw_fu, "%Y-%m-%d").timestamp()
+            except ValueError:
+                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Invalid --followup date (use YYYY-MM-DD).")
+                return 2
+        if sub == "stats":
+            st = mem.job_application_stats()
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data=st, human_text=format_job_stats(st))
+            return 0
+        if sub == "followup":
+            due_rows = mem.list_job_applications(due_before=_dt.datetime.now().timestamp(), limit=50)
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"applications": due_rows}, human_text=format_job_tracker_table(due_rows) if due_rows else "No overdue job follow-ups.")
+            return 0
+        if sub == "add":
+            comp = str(getattr(args, "company", "") or "").strip()
+            r_txt = " ".join(toks[2:]).strip()
+            if not comp or not r_txt:
+                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs track add <role> --company <name> [--status shortlisted] [--url https://...] [--followup YYYY-MM-DD]")
+                return 2
+            st_val = str(getattr(args, "status", "") or "shortlisted").strip().lower()
+            plat_val = str(getattr(args, "platform", "") or "").strip()
+            ok, jid, msg = mem.upsert_job_application(
+                comp,
+                r_txt,
+                location=str(getattr(args, "location", "") or ""),
+                platform=plat_val,
+                url=str(getattr(args, "url", "") or ""),
+                status=st_val,
+                next_followup_ts=fu_ts,
+                notes=str(getattr(args, "notes", "") or ""),
+            )
+            _emit(json_mode=args.json, ok=ok, command="jobs", status="ok" if ok else "error", data={"id": jid, "message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+            return 0 if ok else 1
+        if sub == "update":
+            if len(toks) < 3 or not toks[2].isdigit():
+                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs track update <id> --status <status> [--followup YYYY-MM-DD] [--notes ...]")
+                return 2
+            st_val = str(getattr(args, "status", "") or "").strip().lower()
+            if not st_val:
+                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Pass --status (shortlisted|applied|interview|offer|rejected|withdrawn).")
+                return 2
+            notes_arg = str(getattr(args, "notes", "") or "")
+            ok, msg = mem.update_job_status(int(toks[2]), st_val, next_followup_ts=fu_ts, notes=notes_arg if notes_arg else None)
+            _emit(json_mode=args.json, ok=ok, command="jobs", status="ok" if ok else "error", data={"id": int(toks[2]), "status": st_val}, human_text=msg if ok else None, error=None if ok else msg)
+            return 0 if ok else 1
+        if sub == "list":
+            st_flt = str(getattr(args, "status", "") or "").strip().lower() or None
+            rows = mem.list_job_applications(status=st_flt, limit=50)
+            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"applications": rows}, human_text=format_job_tracker_table(rows))
+            return 0
+        _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs track [list|add|update|followup|stats]")
+        return 2
+
+    role = " ".join(toks).strip()
     loc = str(getattr(args, "location", "India") or "India").strip()
     raw_p = str(getattr(args, "platform", "") or "").strip()
     plats = [p.strip().lower() for p in raw_p.split(",") if p.strip()] if raw_p else None
@@ -1687,6 +2114,18 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
     )
     ok = bool(res.get("ok"))
+    if ok and bool(getattr(args, "track", False)) and not args.dry_run:
+        mem = MemoryStore()
+        for entry in (res.get("urls") or [])[:5]:
+            if isinstance(entry, dict) and entry.get("url"):
+                mem.upsert_job_application(
+                    f"{entry.get('platform', 'search').title()} Search",
+                    role,
+                    location=loc,
+                    platform=str(entry.get("platform") or ""),
+                    url=str(entry.get("url") or ""),
+                    status="shortlisted",
+                )
     status = "dry_run" if (ok and args.dry_run) else ("ok" if ok else "error")
     _emit(json_mode=args.json, ok=ok, command="jobs", status=status, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("error") or ""))
     return 0 if ok else 1
@@ -1708,9 +2147,21 @@ def _cmd_learn(args: argparse.Namespace) -> int:
             f"Failures    : pending={st['failure']['pending']} approved={st['failure']['approved']} rejected={st['failure']['rejected']} rolled_back={st['failure']['rolled_back']}",
             f"Preferences : pending={st['preference']['pending']} approved={st['preference']['approved']} rejected={st['preference']['rejected']} rolled_back={st['preference']['rolled_back']}",
             f"Feedback    : pending={st['feedback']['pending']} approved={st['feedback']['approved']} rejected={st['feedback']['rejected']} rolled_back={st['feedback']['rolled_back']}",
+            f"Highlights  : outdated_habits={st['outdated_habits']} recurring_failures={st['recurring_failures']} verified_fixes={st['verified_fixes']}",
             f"Audit events: {st['audit_events']}",
         ]
         _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
+        return 0
+
+    if act == "suggest":
+        from .recommendations import generate_recommendations
+
+        recs = generate_recommendations(memory=eng.memory, limit=int(getattr(args, "limit", 3) or 3))
+        lines = [
+            f"  [{r['kind']}] {r['title']} — {r['reason']} (run: {r['command_hint']})"
+            for r in recs
+        ] if recs else ["No proactive suggestions right now."]
+        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=recs, human_text="\n".join(lines))
         return 0
 
     if act == "review":
@@ -1720,6 +2171,8 @@ def _cmd_learn(args: argparse.Namespace) -> int:
             lines.append(f"  [{row['item_id']}] alias: '{row['normalized_phrase']}' -> '{row['target_command']}' (hits={row['hit_count']})")
         for row in q["pending_patterns"]:
             lines.append(f"  [{row['item_id']}] pattern (x{row['count']}): {' -> '.join(row['sequence'])} [macro={row['suggested_macro']}]")
+        for row in q["outdated_habits"]:
+            lines.append(f"  [{row['item_id']}] OUTDATED habit ({row['outdated_reason']}): macro='{row.get('source_macro_key') or row['suggested_macro']}'")
         for row in q["pending_failures"]:
             ver = "verified" if row["recovery_verified"] else "unverified"
             lines.append(f"  [{row['item_id']}] failure ({row['error_category']} x{row['occurrences']}): {row['command']} | recovery='{row['recovery_command']}' ({ver})")
@@ -1727,6 +2180,11 @@ def _cmd_learn(args: argparse.Namespace) -> int:
             lines.append(f"  [{row['item_id']}] pref {row['pref_type']}.{row['pref_key']} = {row['pref_value']}")
         for row in q["pending_feedback"]:
             lines.append(f"  [{row['item_id']}] feedback ({row['rating']:+d}): {row['task_text']}")
+        fw = q.get("feedback_warnings") or {}
+        for ref_w in fw.get("flagged_refs") or []:
+            lines.append(f"  [WARN] negative feedback on {ref_w['item_ref']} (count={ref_w['negative_count']})")
+        for dis in fw.get("recurring_disliked") or []:
+            lines.append(f"  [WARN] recurring disliked task '{dis['task']}' ({dis['negative_count']} negative)")
         if len(lines) == 1:
             lines.append("  (No pending learning items.)")
         if q["recent_missed_utterances"]:
@@ -1737,6 +2195,8 @@ def _cmd_learn(args: argparse.Namespace) -> int:
         return 0
 
     if act == "corrections":
+        from .learning import parse_item_id
+
         prop = getattr(args, "propose", None)
         if prop is not None:
             if len(prop) < 2:
@@ -1744,11 +2204,216 @@ def _cmd_learn(args: argparse.Namespace) -> int:
                 return 2
             res = eng.propose_correction(prop[0], " ".join(prop[1:]))
             ok = bool(res.get("ok"))
-            msg = f"Proposed {res.get('item_id')} ({res.get('status')}). Approve with: aero learn approve {res.get('item_id')}" if ok else ""
+            msg = f"Proposed {res.get('item_id')} ({res.get('status')}). Approve with: aero learn corrections approve {res.get('item_id')}" if ok else ""
             _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "blocked", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
             return 0 if ok else 1
+
+        sub = items[0].strip().lower() if items else ""
+        if sub == "review":
+            pending = eng.list_corrections(status="pending", limit=50)
+            lines = ["Correction Review Queue:"] + [
+                f"  [{r['item_id']}] '{r['normalized_phrase']}' -> '{r['target_command']}' (hits={r['hit_count']})" for r in pending
+            ]
+            if len(lines) == 1:
+                lines.append("  (No pending corrections.)")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": pending}, human_text="\n".join(lines))
+            return 0
+
+        if sub == "show":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn corrections show <AL-ID>")
+                return 2
+            det = eng.get_correction_detail(items[1])
+            ok = bool(det.get("ok"))
+            if not ok:
+                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
+                return 1
+            it = det["item"]
+            lines = [
+                f"[{it['item_id']}] ({it['status']}) '{it['normalized_phrase']}' -> '{it['target_command']}' (hits={it['hit_count']})",
+                f"  Source : {it.get('source') or '-'} | Reason: {it.get('reason') or '-'}",
+            ]
+            if det["events"]:
+                lines.append("  Audit history:")
+                for ev in det["events"][:5]:
+                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
+            return 0
+
+        if sub == "edit":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn corrections edit <AL-ID> --value '<target>'")
+                return 2
+            res = eng.edit_correction(items[1], target_command=getattr(args, "value", None))
+            ok = bool(res.get("ok"))
+            msg = f"Updated {res.get('item_id')} (pending approval)." if ok else ""
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub in {"approve", "reject", "undo", "delete"}:
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn corrections {sub} <AL-ID>")
+                return 2
+            al_id = items[1]
+            itype, _row_id = parse_item_id(al_id)
+            if itype != "alias":
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected an alias ID like 'AL-1' (got '{al_id}').")
+                return 2
+            if sub == "approve":
+                res = eng.approve_item(al_id)
+            elif sub == "reject":
+                res = eng.reject_item(al_id)
+            elif sub == "undo":
+                res = eng.undo_item(al_id)
+            else:
+                res = eng.delete_correction(al_id)
+            ok = bool(res.get("ok"))
+            msg = f"{sub.title()}d {res.get('item_id')}." if ok else ""
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub:
+            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown corrections action '{sub}'. Use review|show|edit|approve|reject|undo|delete.")
+            return 2
+
         rows = eng.list_corrections(status=f_status)
         lines = [f"[{r['item_id']}] ({r['status']}) '{r['normalized_phrase']}' -> '{r['target_command']}' (hits={r['hit_count']})" for r in rows] or ["No corrections logged."]
+        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
+        return 0
+
+    if act == "habits":
+        from .learning import parse_item_id
+
+        if getattr(args, "scan", False):
+            res = eng.scan_habits()
+            rows = res["patterns"]
+            human = "\n".join(
+                [f"Scanned habits: +{res['created']} new, {res['updated']} updated, {res.get('outdated_flagged', 0)} outdated."]
+                + [
+                    f"[{r['item_id']}] ({r['status']}) [{r.get('workflow_group', 'general')}] {r['suggested_macro']} x{r['count']}: "
+                    f"{' -> '.join(r['sequence'])}" + (f" [OUTDATED: {r['outdated_reason']}]" if r.get("outdated") else "")
+                    for r in rows
+                ]
+            )
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=res, human_text=human)
+            return 0
+
+        sub = items[0].strip().lower() if items else ""
+        if sub == "review":
+            pending = eng.list_patterns(status="pending", limit=50)
+            outdated = eng.list_patterns(outdated_only=True, limit=50)
+            seen_ids = {r["item_id"] for r in pending}
+            review_rows = list(pending) + [r for r in outdated if r["item_id"] not in seen_ids]
+            lines = ["Habit Learning Review Queue:"]
+            for r in review_rows:
+                tag = f" [OUTDATED: {r['outdated_reason']}]" if r.get("outdated") else ""
+                lines.append(f"  [{r['item_id']}] ({r['status']}) [{r.get('workflow_group', 'general')}] macro='{r.get('source_macro_key') or r['suggested_macro']}' (x{r['count']}){tag}")
+                if r.get("description"):
+                    lines.append(f"    Description: {r['description']}")
+                for idx, st in enumerate(r.get("sequence") or [], 1):
+                    lines.append(f"    {idx}. {st}")
+                if r.get("suggested_update"):
+                    lines.append("    Proposed update:")
+                    for idx, st in enumerate(r["suggested_update"], 1):
+                        lines.append(f"      {idx}. {st}")
+            if len(lines) == 1:
+                lines.append("  (No pending or outdated habit suggestions.)")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": review_rows, "pending_count": len(pending), "outdated_count": len(outdated)}, human_text="\n".join(lines))
+            return 0
+
+        if sub == "stats":
+            st = eng.habit_stats()
+            c = st["counts"]
+            lines = [
+                f"Habits: total={c['total']} pending={c['pending']} approved={c['approved']} rejected={c['rejected']} outdated={c['outdated']}"
+            ]
+            for h in st["habits"]:
+                sr = f"{h['success_rate'] * 100:.0f}%" if h["success_rate"] is not None else "n/a"
+                flag = f" [OUTDATED: {h['outdated_reason']}]" if h["outdated_reason"] else ""
+                lines.append(f"  [{h['item_id']}] {h['macro_key']} ({h['workflow_group']}): seen={h['occurrences']} runs={h['exec_count']} ok={h['success_count']} fail={h['failure_count']} rate={sr}{flag}")
+            if st["playbooks"]:
+                lines.append("Playbooks:")
+                for p in st["playbooks"]:
+                    lines.append(f"  {p['playbook']}: runs={p['runs']} ok={p['successes']} fail={p['failures']}")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
+            return 0
+
+        if sub == "show":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn habits show <PT-ID>")
+                return 2
+            det = eng.get_habit_detail(items[1])
+            ok = bool(det.get("ok"))
+            if not ok:
+                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
+                return 1
+            it = det["item"]
+            sr = f"{it['success_rate'] * 100:.0f}%" if it.get("success_rate") is not None else "n/a"
+            lines = [
+                f"[{it['item_id']}] ({it['status']}) [{it.get('workflow_group', 'general')}] name='{it['suggested_macro']}' x{it['count']}",
+                f"  Description : {it.get('description') or '-'}",
+                f"  Macro saved : {det['macro_exists']} ({det['macro_current_value'] or '-'})",
+                f"  Execution   : runs={it['exec_count']} ok={it['success_count']} fail={it['failure_count']} rate={sr}",
+                "  Steps:",
+            ]
+            for idx, st_txt in enumerate(it.get("sequence") or [], 1):
+                lines.append(f"    {idx}. {st_txt}")
+            if it.get("outdated"):
+                lines.append(f"  Outdated    : {it['outdated_reason']}")
+                for idx, st_txt in enumerate(it.get("suggested_update") or [], 1):
+                    lines.append(f"    Update {idx}. {st_txt}")
+            if det["events"]:
+                lines.append("  Audit history:")
+                for ev in det["events"][:5]:
+                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
+            return 0
+
+        if sub == "edit":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn habits edit <PT-ID> [--name N] [--desc D] [--steps 's1 ; s2']")
+                return 2
+            raw_steps = getattr(args, "steps", None)
+            step_list = [s.strip() for s in str(raw_steps).split(";") if s.strip()] if raw_steps is not None else None
+            res = eng.edit_habit(items[1], name=getattr(args, "name", None), description=getattr(args, "desc", None), steps=step_list)
+            ok = bool(res.get("ok"))
+            msg = f"Updated {res.get('item_id')} (pending approval)." if ok else ""
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub in {"approve", "reject", "delete"}:
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn habits {sub} <PT-ID>")
+                return 2
+            pid = items[1]
+            itype, _row_id = parse_item_id(pid)
+            if itype != "pattern":
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a habit ID like 'PT-1' (got '{pid}').")
+                return 2
+            if sub == "approve":
+                res = eng.approve_item(pid)
+                msg = f"Approved {res.get('item_id')} (macro saved; not auto-executed)." if res.get("ok") else ""
+            elif sub == "reject":
+                res = eng.reject_item(pid)
+                msg = f"Rejected {res.get('item_id')}." if res.get("ok") else ""
+            else:
+                res = eng.delete_habit(pid)
+                msg = f"Deleted {res.get('item_id')}." if res.get("ok") else ""
+            ok = bool(res.get("ok"))
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub:
+            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown habits action '{sub}'. Use review|show|approve|reject|stats|edit|delete.")
+            return 2
+
+        rows = eng.list_patterns(status=f_status)
+        lines = [
+            f"[{r['item_id']}] ({r['status']}) [{r.get('workflow_group', 'general')}] {r['suggested_macro']} x{r['count']} "
+            f"(runs={r['exec_count']}, S={r['success_count']}/F={r['failure_count']}): {' -> '.join(r['sequence'])}"
+            + (f" [OUTDATED: {r['outdated_reason']}]" if r.get("outdated") else "")
+            for r in rows
+        ] or ["No habits detected yet. Run: aero learn habits --scan"]
         _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
         return 0
 
@@ -1870,32 +2535,193 @@ def _cmd_learn(args: argparse.Namespace) -> int:
         return 0
 
     if act == "preferences":
+        from .learning import parse_item_id
+
         prop = getattr(args, "propose", None)
         if prop is not None:
             if len(prop) < 3:
                 _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn preferences --propose <type> <key> <value>")
                 return 2
-            res = eng.propose_preference(prop[0], prop[1], " ".join(prop[2:]))
+            res = eng.propose_preference(
+                prop[0], prop[1], " ".join(prop[2:]),
+                description=str(getattr(args, "desc", None) or ""),
+                reason=str(getattr(args, "note", "") or ""),
+            )
             ok = bool(res.get("ok"))
             msg = f"Proposed preference {res.get('item_id')} (pending)." if ok else ""
             _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "blocked", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
             return 0 if ok else 1
+
+        sub = items[0].strip().lower() if items else ""
+        if sub == "review":
+            pending = eng.list_preferences(status="pending", limit=50)
+            lines = ["Preference Review Queue:"]
+            for r in pending:
+                lines.append(f"  [{r['item_id']}] {r['pref_type']}.{r['pref_key']} = {r['pref_value']}" + (f" ({r['description']})" if r.get("description") else ""))
+            if len(lines) == 1:
+                lines.append("  (No pending preferences.)")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": pending}, human_text="\n".join(lines))
+            return 0
+
+        if sub == "show":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn preferences show <PR-ID>")
+                return 2
+            det = eng.get_preference_detail(items[1])
+            ok = bool(det.get("ok"))
+            if not ok:
+                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
+                return 1
+            it = det["item"]
+            lines = [
+                f"[{it['item_id']}] ({it['status']}) {it['pref_type']}.{it['pref_key']} = {it['pref_value']}",
+                f"  Description : {it.get('description') or '-'}",
+                f"  Reason      : {it.get('reason') or '-'}",
+                f"  Hits        : {it.get('hit_count', 0)} | Rollback: {'available' if det['rollback_available'] else 'none'}",
+            ]
+            if det["events"]:
+                lines.append("  Audit history:")
+                for ev in det["events"][:5]:
+                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
+            return 0
+
+        if sub == "edit":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn preferences edit <PR-ID> [--value V] [--desc D]")
+                return 2
+            res = eng.edit_preference(items[1], value=getattr(args, "value", None), description=getattr(args, "desc", None))
+            ok = bool(res.get("ok"))
+            msg = f"Updated {res.get('item_id')} (pending approval)." if ok else ""
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub in {"approve", "reject", "undo", "delete"}:
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn preferences {sub} <PR-ID>")
+                return 2
+            pr_id = items[1]
+            itype, _row_id = parse_item_id(pr_id)
+            if itype != "preference":
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a preference ID like 'PR-1' (got '{pr_id}').")
+                return 2
+            if sub == "approve":
+                res = eng.approve_item(pr_id)
+            elif sub == "reject":
+                res = eng.reject_item(pr_id)
+            elif sub == "undo":
+                res = eng.undo_item(pr_id)
+            else:
+                res = eng.delete_preference(pr_id)
+            ok = bool(res.get("ok"))
+            msg = f"{sub.title()}d {res.get('item_id')}." if ok else ""
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub:
+            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown preferences action '{sub}'. Use review|show|edit|approve|reject|undo|delete.")
+            return 2
+
         rows = eng.list_preferences(status=f_status)
-        lines = [f"[{r['item_id']}] ({r['status']}) {r['pref_type']}.{r['pref_key']} = {r['pref_value']}" for r in rows] or ["No preferences recorded."]
+        lines = [f"[{r['item_id']}] ({r['status']}) {r['pref_type']}.{r['pref_key']} = {r['pref_value']} (hits={r.get('hit_count', 0)})" for r in rows] or ["No preferences recorded."]
         _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
         return 0
 
     if act == "feedback":
+        from .learning import parse_item_id
+
         rate = int(getattr(args, "rate", 0) or 0)
         task_txt = str(getattr(args, "task", "") or "").strip()
         if rate in {-1, 1} and task_txt:
-            res = eng.record_feedback(rate, task_txt, note=str(getattr(args, "note", "") or ""))
+            res = eng.record_feedback(
+                rate, task_txt,
+                note=str(getattr(args, "note", "") or ""),
+                category=str(getattr(args, "category", "general") or "general"),
+                item_ref=str(getattr(args, "ref", "") or ""),
+            )
             ok = bool(res.get("ok"))
-            msg = f"Recorded feedback {res.get('item_id')} ({rate:+d}, pending)." if ok else ""
+            warn = f" {res['review_warning']}" if res.get("review_warning") else ""
+            msg = (f"Recorded feedback {res.get('item_id')} ({rate:+d}, pending).{warn}") if ok else ""
             _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "blocked", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
             return 0 if ok else 1
+
+        sub = items[0].strip().lower() if items else ""
+        if sub == "review":
+            pending = eng.list_feedback(status="pending", limit=50)
+            st = eng.feedback_stats()
+            lines = ["Feedback Review Queue:"]
+            for r in pending:
+                ref_tag = f" ref={r['item_ref']}" if r.get("item_ref") else ""
+                lines.append(f"  [{r['item_id']}] ({r['rating']:+d}) [{r.get('category', 'general')}]{ref_tag} {r['task_text']} {r['note']}".strip())
+            if st["recurring_disliked"]:
+                lines.append("Recurring disliked tasks:")
+                for item in st["recurring_disliked"]:
+                    lines.append(f"  - {item['task']} ({item['negative_count']} negative)")
+            if len(lines) == 1:
+                lines.append("  (No pending feedback.)")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": pending, "stats": st}, human_text="\n".join(lines))
+            return 0
+
+        if sub == "stats":
+            st = eng.feedback_stats()
+            t = st["totals"]
+            lines = [f"Feedback: total={t['total']} (+{t['positive']} / -{t['negative']}) pending={t['pending']} approved={t['approved']} rejected={t['rejected']}"]
+            if st["by_category"]:
+                lines.append("Categories: " + ", ".join(f"{k}={v}" for k, v in sorted(st["by_category"].items())))
+            if st["flagged_refs"]:
+                lines.append("Flagged refs: " + ", ".join(f"{x['item_ref']}({x['negative_count']}-)" for x in st["flagged_refs"]))
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
+            return 0
+
+        if sub == "show":
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn feedback show <FB-ID>")
+                return 2
+            det = eng.get_feedback_detail(items[1])
+            ok = bool(det.get("ok"))
+            if not ok:
+                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
+                return 1
+            it = det["item"]
+            lines = [
+                f"[{it['item_id']}] ({it['status']}) {it['rating']:+d} [{it.get('category', 'general')}] {it['task_text']}",
+                f"  Note        : {it.get('note') or '-'}",
+                f"  Item ref    : {it.get('item_ref') or '-'}",
+                f"  Rollback    : {'available' if det['rollback_available'] else 'none'}",
+            ]
+            if det["events"]:
+                lines.append("  Audit history:")
+                for ev in det["events"][:5]:
+                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
+            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
+            return 0
+
+        if sub in {"approve", "reject", "undo"}:
+            if len(items) < 2:
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn feedback {sub} <FB-ID>")
+                return 2
+            fb_id = items[1]
+            itype, _row_id = parse_item_id(fb_id)
+            if itype != "feedback":
+                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a feedback ID like 'FB-1' (got '{fb_id}').")
+                return 2
+            if sub == "approve":
+                res = eng.approve_item(fb_id)
+            elif sub == "reject":
+                res = eng.reject_item(fb_id)
+            else:
+                res = eng.undo_item(fb_id)
+            ok = bool(res.get("ok"))
+            msg = f"{sub.title()}d {res.get('item_id')} ({res.get('status')})." if ok else ""
+            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
+            return 0 if ok else 1
+
+        if sub:
+            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown feedback action '{sub}'. Use review|show|approve|reject|undo|stats.")
+            return 2
+
         rows = eng.list_feedback(status=f_status)
-        lines = [f"[{r['item_id']}] ({r['status']}) {r['rating']:+d}: {r['task_text']} {r['note']}".strip() for r in rows] or ["No feedback recorded."]
+        lines = [f"[{r['item_id']}] ({r['status']}) {r['rating']:+d} [{r.get('category', 'general')}]: {r['task_text']} {r['note']}".strip() for r in rows] or ["No feedback recorded."]
         _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
         return 0
 
@@ -2220,6 +3046,21 @@ def _cmd_briefing(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_bar(args: argparse.Namespace) -> int:
+    from .quick_bar import run_quick_bar
+
+    if args.json:
+        _emit(
+            json_mode=True,
+            ok=False,
+            command="bar",
+            status="usage_error",
+            error="Interactive floating bar does not support --json. Run 'aero bar' directly.",
+        )
+        return 2
+    return run_quick_bar(dry_run=bool(args.dry_run), use_llm=not bool(args.no_llm))
+
+
 def _cmd_tray(_args: argparse.Namespace) -> int:
     from .tray import run_tray
 
@@ -2270,6 +3111,26 @@ def _cmd_web(args: argparse.Namespace) -> int:
         res = cdp_client.click_element(int(items[0]), url_hint=hint, port=port)
         _emit(json_mode=args.json, ok=bool(res["ok"]), command="web", status="ok" if res["ok"] else "blocked", data=res, error=None if res["ok"] else str(res.get("error")), human_text=f"Clicked [{items[0]}] {res.get('label', '')}" if res.get("ok") else None)
         return 0 if res["ok"] else 1
+    if act == "search":
+        import webbrowser
+        from .site_search import build_site_search_url
+
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="web", status="usage_error", error="Usage: aero web search <site> <query>")
+            return 2
+        site_arg, query_arg = items[0], " ".join(items[1:]).strip()
+        built = build_site_search_url(site_arg, query_arg)
+        if built.get("ok"):
+            if not args.dry_run:
+                webbrowser.open_new_tab(str(built["url"]))
+            _emit(json_mode=args.json, ok=True, command="web", status="dry_run" if args.dry_run else "ok", data=built, human_text=f"{'Would open' if args.dry_run else 'Opened'} {built['site']} search: {built['url']}")
+            return 0
+        if args.dry_run:
+            _emit(json_mode=args.json, ok=False, command="web", status="unsupported", data=built, error=str(built.get("error")))
+            return 1
+        res = cdp_client.fill_search_box(query_arg, url_hint=site_arg, port=port)
+        _emit(json_mode=args.json, ok=bool(res.get("ok")), command="web", status="ok" if res.get("ok") else "error", data=res, human_text=f"Searched '{query_arg}' on {site_arg} via CDP." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+        return 0 if res.get("ok") else 1
     if act == "fill":
         if len(items) < 2 or not items[0].isdigit():
             _emit(json_mode=args.json, ok=False, command="web", status="usage_error", error="Usage: aero web fill <id> <text>")
@@ -2281,10 +3142,60 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
 
 def _cmd_dev(args: argparse.Namespace) -> int:
-    from .dev_copilot import explain_error, inspect_repo
+    from .dev_copilot import explain_error, extract_error_location, get_active_project, inspect_repo, list_projects, open_in_vscode, run_repo_check, set_active_project
 
     act = args.action or "status"
     items = list(args.items or [])
+    mem = MemoryStore()
+    if act == "context":
+        from .project_context import build_project_context
+
+        p_name = str(getattr(args, "project", "") or (items[0] if items else "") or "")
+        res = build_project_context(p_name, memory=mem)
+        _emit(
+            json_mode=args.json,
+            ok=bool(res.get("ok")),
+            command="dev",
+            status="ok" if res.get("ok") else "not_found",
+            data=res,
+            human_text=str(res.get("context_text") or "") if res.get("ok") else None,
+            error=None if res.get("ok") else str(res.get("error")),
+        )
+        return 0 if res.get("ok") else 1
+    if act == "project":
+        sub = items[0].lower() if items else "list"
+        if sub == "list":
+            projs = list_projects(mem)
+            active = get_active_project(mem)
+            lines = [f"  {'*' if active and p['name'] == active['name'] else ' '} {p['name']}: {p['path']}" for p in projs]
+            _emit(json_mode=args.json, ok=True, command="dev", status="ok", data={"active": active, "projects": projs}, human_text="\n".join(lines) if lines else "No projects saved yet.")
+            return 0
+        if sub == "use" and len(items) >= 3:
+            res = set_active_project(mem, items[1], " ".join(items[2:]))
+            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="dev", status="ok" if res.get("ok") else "error", data=res, human_text=f"Active project: {res.get('name')} -> {res.get('path')}" if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+            return 0 if res.get("ok") else 1
+        _emit(json_mode=args.json, ok=False, command="dev", status="usage_error", error="Usage: aero dev project [list|use <name> <path>]")
+        return 2
+    if act == "check":
+        repo_p = args.repo or (items[0] if items else "") or ((get_active_project(mem) or {}).get("path") or "")
+        preset = str(getattr(args, "preset", "status") or "status")
+        res = run_repo_check(repo_p or None, preset=preset)
+        human = f"[{preset}] exit={res.get('exit_code')}\n{res.get('output', '')}" if "exit_code" in res else None
+        _emit(json_mode=args.json, ok=bool(res.get("ok")), command="dev", status="ok" if res.get("ok") else "error", data=res, error=None if res.get("ok") else str(res.get("error") or res.get("output") or "Check failed."), human_text=human)
+        return 0 if res.get("ok") else 1
+    if act == "open-error":
+        err_txt = _read_text_input(items, use_stdin=args.stdin)
+        repo_p = args.repo or ((get_active_project(mem) or {}).get("path") or "")
+        loc = extract_error_location(err_txt, repo_p or None)
+        if not loc:
+            _emit(json_mode=args.json, ok=False, command="dev", status="not_found", error="No safe file:line location found in error text.")
+            return 1
+        if args.dry_run:
+            _emit(json_mode=args.json, ok=True, command="dev", status="dry_run", data=loc, human_text=f"Would open {loc['path']}:{loc['line']} in VS Code.")
+            return 0
+        res = open_in_vscode(loc["path"], int(loc["line"]))
+        _emit(json_mode=args.json, ok=bool(res.get("ok")), command="dev", status="ok" if res.get("ok") else "error", data=res, human_text=f"Opened {res.get('path')}:{res.get('line')} in VS Code." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
+        return 0 if res.get("ok") else 1
     if act == "status":
         repo_p = args.repo or (items[0] if items else "")
         res = inspect_repo(repo_p or None)
@@ -2599,6 +3510,243 @@ def _cmd_clips(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_integrations(args: argparse.Namespace) -> int:
+    from .dev_copilot import get_active_project
+    from .integrations import build_integration_target, probe_integrations
+
+    act = str(args.action or "status").strip().lower()
+    if act == "status":
+        rows = probe_integrations()
+        lines = [
+            f"  [{'ON ' if r['installed'] else 'OFF'}] {r['name']:24s} ({r['mode']}) — {r['notes']}"
+            for r in rows
+        ]
+        _emit(json_mode=args.json, ok=True, command="integrations", status="ok", data=rows, human_text="\n".join(lines))
+        return 0
+    mem = MemoryStore()
+    active_p = str((get_active_project(mem) or {}).get("path") or "")
+    built = build_integration_target(str(args.name or ""), str(getattr(args, "query", "") or ""), project_path=active_p)
+    if not built.get("ok"):
+        _emit(json_mode=args.json, ok=False, command="integrations", status="error", error=str(built.get("error")))
+        return 1
+    if args.dry_run:
+        _emit(json_mode=args.json, ok=True, command="integrations", status="dry_run", data=built, human_text=str(built.get("message")))
+        return 0
+    lk = str(built.get("launch_kind") or "")
+    tgt = str(built.get("target") or "")
+    if lk == "open_url":
+        import webbrowser
+
+        webbrowser.open(tgt)
+    elif lk == "open_folder":
+        os.startfile(tgt)  # noqa: S606 - validated safe user folder
+    elif lk == "app_path":
+        from .dev_copilot import open_in_vscode
+
+        open_in_vscode(tgt, 1)
+    elif lk == "open_app":
+        from aero_core.safety.killswitch import KillSwitch
+
+        from .executor import WindowsExecutor
+        from .models import Intent
+
+        ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), brain=_make_brain(args), memory=mem)
+        res = ex.run_one(Intent("open_app", target=tgt))
+        _emit(json_mode=args.json, ok=bool(res.ok), command="integrations", status="ok" if res.ok else "error", data=built, human_text=res.message if res.ok else None, error=None if res.ok else res.message)
+        return 0 if res.ok else 1
+    _emit(json_mode=args.json, ok=True, command="integrations", status="ok", data=built, human_text=str(built.get("message")))
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from .eval_suite import format_eval_summary, run_eval_suite
+
+    base_s = str(getattr(args, "baseline", "") or "").strip()
+    report = run_eval_suite(
+        with_logs=bool(getattr(args, "with_logs", False)),
+        baseline_path=Path(base_s) if base_s else None,
+        save=bool(getattr(args, "save", False)),
+    )
+    _emit(
+        json_mode=args.json,
+        ok=bool(report.get("ok")),
+        command="eval",
+        status="ok" if report.get("ok") else "regression",
+        data=report,
+        human_text=format_eval_summary(report),
+        error=None if report.get("ok") else "One or more evaluation checks or baseline comparisons failed.",
+    )
+    return 0 if report.get("ok") else 1
+
+
+def _cmd_calendar(args: argparse.Namespace) -> int:
+    import datetime as _dt
+    from .calendar_ops import detect_conflicts, find_all_conflicts, format_events, parse_event_when, today_bounds
+
+    mem = MemoryStore()
+    act = str(args.action or "today").strip().lower()
+    items = [str(x) for x in (args.items or [])]
+    if act == "today":
+        s_ts, e_ts = today_bounds()
+        evs = mem.list_calendar_events(start_ts=s_ts, end_ts=e_ts, include_done=bool(args.include_done), limit=50)
+        _emit(json_mode=args.json, ok=True, command="calendar", status="ok", data={"events": evs}, human_text=format_events(evs, empty_msg="No calendar events today."))
+        return 0
+    if act == "list":
+        now_ts = _dt.datetime.now().timestamp()
+        days = max(1, min(365, int(args.days)))
+        evs = mem.list_calendar_events(start_ts=now_ts - 3600.0, end_ts=now_ts + days * 86400.0, include_done=bool(args.include_done), limit=100)
+        _emit(json_mode=args.json, ok=True, command="calendar", status="ok", data={"events": evs}, human_text=format_events(evs))
+        return 0
+    if act == "conflicts":
+        days = max(1, min(365, int(args.days)))
+        pairs = find_all_conflicts(mem, days=days)
+        data = {"conflicts": [{"a": a, "b": b} for a, b in pairs]}
+        human = (
+            "No calendar conflicts found."
+            if not pairs
+            else "\n".join([f"Found {len(pairs)} conflict(s):"] + [f"  #{a['id']} {a['title']} <-> #{b['id']} {b['title']}" for a, b in pairs])
+        )
+        _emit(json_mode=args.json, ok=True, command="calendar", status="ok", data=data, human_text=human)
+        return 0
+    if act == "add":
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="calendar", status="usage_error", error='Usage: aero calendar add "<title>" --when "tomorrow 10am"')
+            return 2
+        when_raw = str(getattr(args, "when", "") or "").strip() or " ".join(items)
+        s_ts, e_ts, err = parse_event_when(when_raw)
+        if err or s_ts is None or e_ts is None:
+            _emit(json_mode=args.json, ok=False, command="calendar", status="usage_error", error=err or "Invalid event time.")
+            return 2
+        title = items[0] if getattr(args, "when", "") else " ".join(items)
+        if not getattr(args, "when", ""):
+            title = re.sub(r"\b(?:today|aaj|tomorrow|kal|parso|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm|baje))\b", " ", title, flags=re.I)
+            title = " ".join(title.split()).strip(" .,-:") or "Scheduled Event"
+        overlaps = detect_conflicts(mem, s_ts, e_ts)
+        ok, eid, msg = mem.add_calendar_event(title, s_ts, e_ts, location=str(args.location or ""), notes=str(args.notes or ""))
+        if ok and overlaps:
+            ov = ", ".join(f"#{o['id']} {o['title']}" for o in overlaps[:3])
+            msg += f" (Conflict warning: overlaps {ov})"
+        _emit(json_mode=args.json, ok=ok, command="calendar", status="ok" if ok else "error", data={"id": eid, "conflicts": overlaps}, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act in {"done", "cancel"}:
+        if not items or not items[0].isdigit():
+            _emit(json_mode=args.json, ok=False, command="calendar", status="usage_error", error=f"Usage: aero calendar {act} <event_id>")
+            return 2
+        target_st = "done" if act == "done" else "cancelled"
+        ok, msg = mem.update_calendar_event_status(int(items[0]), target_st)
+        _emit(json_mode=args.json, ok=ok, command="calendar", status="ok" if ok else "error", data={"id": int(items[0]), "status": target_st}, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    return 2
+
+
+def _cmd_task(args: argparse.Namespace) -> int:
+    from .mission_engine import MissionEngine, format_mission_report
+    from .skill_registry import probe_skill_adapters
+
+    act_raw = str(getattr(args, "action", "list") or "list").strip()
+    act_low = act_raw.lower()
+    items = list(getattr(args, "items", None) or [])
+    mem = MemoryStore()
+    eng = MissionEngine(memory=mem, brain=_make_brain(args))
+
+    if act_low == "skills":
+        rows = probe_skill_adapters(memory=mem, live=bool(getattr(args, "live", False)))
+        lines = [
+            f"Skill Adapters ({len(rows)} registered — implemented / configured / reachable / verified_e2e):"
+        ]
+        for r in rows:
+            flags = f"impl={'Y' if r['implemented'] else 'N'} cfg={'Y' if r['configured'] else 'N'} reach={'Y' if r['reachable'] else 'N'} e2e={'Y' if r['verified_e2e'] else 'N'}"
+            lines.append(f"  {r['name']:22s} [{r['adapter_mode']:20s}] {flags} — {r['note']}")
+        _emit(json_mode=args.json, ok=True, command="task", status="ok", data=rows, human_text="\n".join(lines))
+        return 0
+
+    if act_low == "list":
+        rows = eng.store.list_missions(status=str(getattr(args, "filter_status", "") or ""), limit=20)
+        lines = [
+            f"  [{r['task_id']}] {r['status']:16s} {sum(1 for s in r['steps'] if s['status'] in {'completed','dry_run'})}/{len(r['steps'])} — {r['goal'][:64]}"
+            for r in rows
+        ] if rows else ["No missions recorded yet."]
+        _emit(json_mode=args.json, ok=True, command="task", status="ok", data=rows, human_text="\n".join(lines))
+        return 0
+
+    if act_low in {"status", "report"}:
+        tid = items[0].strip() if items else ""
+        if not tid:
+            rows = eng.store.list_missions(limit=1)
+            m = rows[0] if rows else None
+        else:
+            m = eng.store.load_mission(tid)
+        if m is None:
+            _emit(json_mode=args.json, ok=False, command="task", status="not_found", error=f"Mission '{tid or 'latest'}' not found.")
+            return 1
+        if act_low == "report":
+            human = format_mission_report(m)
+        else:
+            lines = [
+                f"Mission : {m['task_id']} [{m['status']}]",
+                f"Goal    : {m['goal']}",
+                f"Current : {m.get('current_step_id') or '-'}",
+                f"Summary : {m['result_summary'] or '(none)'}",
+                f"Elapsed : {m['elapsed_ms']} ms | RAM free: {(m.get('resource_usage') or {}).get('ram_avail_mb', '?')} MB",
+            ]
+            for s in m.get("steps") or []:
+                lines.append(f"  [{s['step_id']}] ({s['status']}, {s['permission_tier']}) {s['skill']} — {s['error'] or (s.get('verification') or {}).get('reason', '')}")
+            human = "\n".join(lines)
+        _emit(json_mode=args.json, ok=True, command="task", status="ok", data=m, human_text=human)
+        return 0
+
+    def _run_with_killswitch(fn: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
+        from aero_core.act.interrupt import UserInputMonitor
+        from aero_core.safety.killswitch import KillSwitch
+
+        ks = KillSwitch()
+        mon = UserInputMonitor(ks).start()
+        try:
+            return fn(ks)
+        except KeyboardInterrupt:
+            ks.trigger("Ctrl+C")
+            raise
+        finally:
+            mon.stop()
+
+    if act_low in {"pause", "resume", "cancel", "approve"}:
+        if not items:
+            _emit(json_mode=args.json, ok=False, command="task", status="usage_error", error=f"Usage: aero task {act_low} <task_id>")
+            return 2
+        tid = items[0].strip()
+        if act_low == "pause":
+            res = eng.pause(tid)
+        elif act_low == "cancel":
+            res = eng.cancel(tid)
+        elif act_low == "approve":
+            step_opt = str(getattr(args, "step", "") or "")
+            res = _run_with_killswitch(lambda ks: eng.approve_step(tid, step_id=step_opt, killswitch=ks))
+        else:
+            is_rep = bool(args.dry_run or getattr(args, "replay", False))
+            res = _run_with_killswitch(lambda ks: eng.run_mission(tid, dry_run=is_rep, killswitch=ks))
+        ok_r = "error" not in res or bool(res.get("ok")) or res.get("status") in {"PAUSED", "CANCELLED", "WAITING_APPROVAL", "COMPLETED", "PARTIAL"}
+        _emit(json_mode=args.json, ok=ok_r, command="task", status=str(res.get("status") or "error"), data=res, human_text=f"{res.get('task_id', tid)} -> {res.get('status')}: {res.get('result_summary', '')}", error=None if ok_r else str(res.get("error")))
+        return 0 if ok_r else 1
+
+    # Default: treat action + items as a natural-language goal.
+    goal = " ".join([act_raw, *items]).strip()
+    replay = bool(args.dry_run or getattr(args, "replay", False))
+    created = eng.create_and_plan(goal, replay=replay)
+    if created.get("status") in {"CLARIFICATION", "FAILED"}:
+        _emit(json_mode=args.json, ok=created.get("status") == "CLARIFICATION", command="task", status=str(created.get("status")), data=created, human_text=f"[{created['status']}] {created['task_id']}: {created.get('result_summary') or created.get('error')}")
+        return 0 if created.get("status") == "CLARIFICATION" else 1
+    out = _run_with_killswitch(lambda ks: eng.run_mission(str(created["task_id"]), dry_run=replay, killswitch=ks))
+    human = format_mission_report(out) if not args.json else ""
+    _emit(json_mode=args.json, ok=out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}, command="task", status=str(out.get("status")), data=out, human_text=human)
+    return 0 if out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"} else 1
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    from .dashboard import run_dashboard
+
+    return run_dashboard(port=int(getattr(args, "port", 8787) or 8787), open_browser=not bool(getattr(args, "no_open", False)))
+
+
 def _dispatch_sync_command(args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd == "ask":
@@ -2623,8 +3771,14 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_web(args)
     if cmd == "dev":
         return _cmd_dev(args)
+    if cmd == "integrations":
+        return _cmd_integrations(args)
+    if cmd == "eval":
+        return _cmd_eval(args)
     if cmd == "tray":
         return _cmd_tray(args)
+    if cmd == "bar":
+        return _cmd_bar(args)
     if cmd == "files":
         return _cmd_files(args)
     if cmd == "office":
@@ -2635,6 +3789,14 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_email(args)
     if cmd == "jobs":
         return _cmd_jobs(args)
+    if cmd == "calendar":
+        return _cmd_calendar(args)
+    if cmd == "dashboard":
+        return _cmd_dashboard(args)
+    if cmd == "task":
+        return _cmd_task(args)
+    if cmd == "resume":
+        return _cmd_resume(args)
     if cmd == "mcp":
         return _cmd_mcp(args)
     if cmd == "resources":
@@ -2657,6 +3819,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_clips(args)
     if cmd == "doctor":
         return _cmd_doctor(args)
+    if cmd == "replay":
+        return _cmd_replay(args)
     if cmd == "status":
         return _cmd_status(args)
     if cmd == "logs":

@@ -2,10 +2,14 @@
 setlocal EnableExtensions DisableDelayedExpansion
 title Aero
 set "AERO_HOME=%USERPROFILE%\.aero"
-set "VOICE_PY=%AERO_HOME%\voice-venv\Scripts\python.exe"
-set "WHISPER_PROMPT=Aero, Himanshu here. Open Chrome, Himanshu profile, Close Chrome, Open Antigravity, Open WhatsApp, Close WhatsApp, VS Code, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, message bhejo."
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "VOICE_PY=%AERO_HOME%\.venv\Scripts\python.exe"
+if not exist "%VOICE_PY%" set "VOICE_PY=%AERO_HOME%\voice-venv\Scripts\python.exe"
+if not exist "%VOICE_PY%" set "VOICE_PY=python"
+set "WHISPER_PROMPT=Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open WhatsApp, Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, message bhejo."
 
-pushd "%AERO_HOME%"
+pushd "%~dp0"
 set "AERO_ARGS=%*"
 if "%~1"=="" set "AERO_ARGS=--standby"
 if /I "%~1"=="--startup" set "AERO_ARGS=--standby --startup"

@@ -181,6 +181,8 @@ class TestContextAssistant(unittest.TestCase):
             feeder = asyncio.create_task(_feed())
             with (
                 mock.patch("local_agent.runner.UserInputMonitor") as mon_cls,
+                mock.patch("local_agent.runner._active_input_device_label", return_value="IN[1] Microphone Array (Intel Smart Sound)"),
+                mock.patch("local_agent.runner.load_voice_settings", return_value={"ptt_enabled": False, "double_space": False, "barge_in_during_tts": "auto", "show_latency": False}),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 mon_cls.return_value.start.return_value = mon_cls.return_value

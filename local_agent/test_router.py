@@ -219,17 +219,24 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(dl[0].kind, "open_folder")
         self.assertTrue(dl[0].target.lower().endswith("downloads"))
 
-        if os.path.isdir(r"E:\Downloads\Video"):
-            blc_movie = self.router.route("Open, BLC and play my movie")
-            self.assertEqual(len(blc_movie), 1)
-            self.assertEqual(blc_movie[0].kind, "play_media")
-            self.assertTrue(os.path.isfile(blc_movie[0].target))
+        with tempfile.TemporaryDirectory() as vtmp:
+            vdir = Path(vtmp) / "Video"
+            vdir.mkdir(parents=True)
+            sample_movie = vdir / "Sample.Movie.2026.1080p.mp4"
+            sample_movie.write_bytes(b"fake-video")
+            ucfg = Path(vtmp) / "user.json"
+            ucfg.write_text(json.dumps({"extra_media_dirs": [str(vdir)]}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AERO_USER_CONFIG": str(ucfg)}):
+                blc_movie = self.router.route("Open, BLC and play my movie")
+                self.assertEqual(len(blc_movie), 1)
+                self.assertEqual(blc_movie[0].kind, "play_media")
+                self.assertTrue(os.path.isfile(blc_movie[0].target))
 
-            folder_play = self.router.route(
-                r"open this folder E:\Downloads\Video and play this movie Nayyi.Navelli.2026.1080p.Hindi.WEB-DL.5.1.ESub.x264-HDHub4u.Ag"
-            )
-            self.assertEqual([i.kind for i in folder_play], ["open_folder", "wait_ms", "play_media"])
-            self.assertIn("Nayyi.Navelli", folder_play[2].target)
+                folder_play = self.router.route(
+                    rf"open this folder {vdir} and play this movie Sample.Movie.2026"
+                )
+                self.assertEqual([i.kind for i in folder_play], ["open_folder", "wait_ms", "play_media"])
+                self.assertIn("Sample.Movie", folder_play[2].target)
 
         # 2) Messaging, contacts, media keys, focus, brightness, lock
         msg = self.router.route("message rahul I am coming in 10 minutes")
@@ -624,7 +631,11 @@ class TestLocalAgentRouter(unittest.TestCase):
 
             feeder = asyncio.create_task(_feed_utterances())
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            with (
+                mock.patch("local_agent.runner._active_input_device_label", return_value="IN[1] Microphone Array (Intel Smart Sound)"),
+                mock.patch("local_agent.runner.load_voice_settings", return_value={"ptt_enabled": False, "double_space": False, "barge_in_during_tts": "auto", "show_latency": False}),
+                contextlib.redirect_stdout(buf),
+            ):
                 rc = await _run_voice(
                     use_overlay=False,
                     audio_source=_mock_stream(),
@@ -782,7 +793,11 @@ class TestLocalAgentRouter(unittest.TestCase):
 
             feeder = asyncio.create_task(_feeder())
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            with (
+                mock.patch("local_agent.runner._active_input_device_label", return_value="IN[1] Microphone Array (Intel Smart Sound)"),
+                mock.patch("local_agent.runner.load_voice_settings", return_value={"ptt_enabled": False, "double_space": False, "barge_in_during_tts": "auto", "show_latency": False}),
+                contextlib.redirect_stdout(buf),
+            ):
                 rc = await _run_voice(
                     use_overlay=False,
                     audio_source=_mock_stream(),
@@ -976,10 +991,18 @@ class TestLocalAgentRouter(unittest.TestCase):
         with mock.patch.object(
             self.router,
             "_ollama_classify",
+            return_value={"tool": "hotkey", "arg": "control+r", "extra": ""},
+        ):
+            hk = self.router.route_with_llm("reload this page please")
+            self.assertEqual((hk[0].kind, hk[0].target), ("hotkey", "control+r"))
+
+        with mock.patch.object(
+            self.router,
+            "_ollama_classify",
             return_value={"tool": "hotkey", "arg": "cmd+shift+s", "extra": ""},
         ):
-            hk = self.router.route_with_llm("snap my screen please")
-            self.assertEqual((hk[0].kind, hk[0].target), ("hotkey", "cmd+shift+s"))
+            self.assertEqual(self.router.route_with_llm("close everything please"), [])
+        self.assertEqual(self.router.route("screenshot lo")[0].target, "cmd+shift+s")
 
         with mock.patch.object(
             self.router,
@@ -1063,27 +1086,26 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertIn("The time is", info_out)
 
     def test_wake_word_standby_sleep_mutex_and_startup(self) -> None:
-        # 1) Wake phrase variants & negatives
+        # 1) Default wake phrase variants & negatives + custom user.json wake phrase
         for phrase, expected in (
-            ("Aero, Himanshu here.", (True, "")),
-            ("Aero Himanshu here", (True, "")),
-            ("Hey Aero, Himanshu is here!", (True, "")),
-            ("Arrow, Himanshu hear", (True, "")),
-            ("arrow, him on shoe here.", (True, "")),
-            ("Aero, Himanshu here, open Chrome.", (True, "open Chrome")),
-            ("Aero Himanshu here check battery", (True, "check battery")),
-            ("एयरो, हिमांशु here, open notepad", (True, "open notepad")),
-            ("एरो हिमांशु हियर", (True, "")),
-            ("एयरो, हिमांशु यहाँ open chrome", (True, "open chrome")),
-            ("Himanshu, Aero Himanshu here", (True, "")),
-            ("Aero, Himanshu.", (True, "")),
-            ("Aero, I am Himanshu, check time", (True, "check time")),
-            ("Ero Himanso here", (True, "")),
+            ("Hey Aero.", (True, "")),
+            ("OK Aero", (True, "")),
+            ("Hi Aero, open Chrome.", (True, "open Chrome")),
+            ("Aero, open Chrome.", (True, "open Chrome")),
+            ("Aero check battery", (True, "check battery")),
+            ("हे एयरो", (True, "")),
             ("open chrome", (False, "")),
-            ("Himanshu here", (False, "")),
-            ("Aero, open chrome", (False, "")),
+            ("Aero", (False, "")),
+            ("random background chat", (False, "")),
         ):
             self.assertEqual(match_wake_phrase(phrase), expected, phrase)
+
+        with tempfile.TemporaryDirectory() as utmp:
+            ucfg = Path(utmp) / "user.json"
+            ucfg.write_text(json.dumps({"user_name": "Alex", "wake_phrase": "Aero, Alex here"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AERO_USER_CONFIG": str(ucfg)}):
+                self.assertEqual(match_wake_phrase("Aero, Alex here."), (True, ""))
+                self.assertEqual(match_wake_phrase("Aero, Alex here, open Chrome."), (True, "open Chrome"))
 
         for slp in ("go to sleep", "stop listening", "standby", "stand by", "sleep aero", "so jao", "listening band karo"):
             self.assertTrue(is_sleep_phrase(slp), slp)
@@ -1137,14 +1159,14 @@ class TestLocalAgentRouter(unittest.TestCase):
                     yield item
 
             steps = [
-                ("open chrome", "Standby: Aero, Himanshu here"),                        # ignored in Standby
-                ("Aero, Himanshu here", "Listening..."),                                # wakes -> active
-                ("check time", "Listening..."),                                         # runs while Active
-                ("go to sleep", "Standby: Aero, Himanshu here"),                        # returns to Standby
-                ("open notepad", "Standby: Aero, Himanshu here"),                       # ignored again while asleep!
-                ("Aero, Himanshu here, open notepad", "Listening..."),                  # one-breath wake + run!
-                ("stop listening", "Standby: Aero, Himanshu here"),                     # returns to Standby (doesn't exit!)
-                ("Aero, Himanshu here exit aero", None),                                # wakes + exits cleanly
+                ("open chrome", "Standby: Hey Aero"),                        # ignored in Standby
+                ("Hey Aero", "Listening..."),                                # wakes -> active
+                ("check time", "Listening..."),                              # runs while Active
+                ("go to sleep", "Standby: Hey Aero"),                        # returns to Standby
+                ("open notepad", "Standby: Hey Aero"),                       # ignored again while asleep!
+                ("Hey Aero, open notepad", "Listening..."),                  # one-breath wake + run!
+                ("stop listening", "Standby: Hey Aero"),                     # returns to Standby (doesn't exit!)
+                ("Hey Aero exit aero", None),                                # wakes + exits cleanly
             ]
             stt = _SequenceSTT([t for t, _ in steps])
 
@@ -1192,8 +1214,8 @@ class TestLocalAgentRouter(unittest.TestCase):
         )
         self.assertTrue(any("Standby:" in s[0] for s in statuses), statuses)
         self.assertTrue(any("Active" in s[0] for s in statuses), statuses)
-        self.assertIn("Yes Himanshu, listening", spoken)
-        self.assertIn("Going to sleep. Say Aero, Himanshu here to wake me", spoken)
+        self.assertIn("Yes, listening", spoken)
+        self.assertIn("Going to sleep. Say Hey Aero to wake me", spoken)
 
         # 3) Single-instance Win32 mutex conflict + Startup shortcut install/remove round-trip
         mname = f"Local\\AeroUnitTestMutex_{os.getpid()}"
@@ -1207,8 +1229,10 @@ class TestLocalAgentRouter(unittest.TestCase):
         release_voice_mutex(h3)
 
         with tempfile.TemporaryDirectory() as tmp:
+            fake_cmd = Path(tmp) / "Aero.cmd"
+            fake_cmd.write_text("@echo off\n", encoding="utf-8")
             lnk = Path(tmp) / "Aero Standby.lnk"
-            ok_i, msg_i = install_startup_shortcut(lnk_path=lnk)
+            ok_i, msg_i = install_startup_shortcut(aero_home=Path(tmp), lnk_path=lnk)
             self.assertTrue(ok_i, msg_i)
             self.assertTrue(lnk.exists())
             ok_r, msg_r = remove_startup_shortcut(lnk_path=lnk)
@@ -1531,7 +1555,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                         "profile": {
                             "info_cache": {
                                 "Default": {"name": "Your Chrome", "gaia_name": "Himanshu Gupta", "shortcut_name": "Himanshu (Your Chrome)"},
-                                "Profile 1": {"name": "Himanshu", "gaia_name": "Himanshu Gupta", "shortcut_name": "Himanshu"},
+                                "Profile 1": {"name": "Work", "gaia_name": "Alex Doe", "shortcut_name": "Work"},
                                 "Profile 16": {"name": "Ravan", "gaia_name": "Ravan", "shortcut_name": "Ravan"},
                             }
                         }
@@ -1543,8 +1567,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             Path(fake_chrome).write_bytes(b"")
 
             idx = AppIndex()
-            self.assertEqual(idx.resolve_chrome_profile("himanshu", local_state_path=ls), ("Profile 1", "Himanshu"))
-            self.assertEqual(idx.resolve_chrome_profile("himansu", local_state_path=ls), ("Profile 1", "Himanshu"))
+            self.assertEqual(idx.resolve_chrome_profile("work", local_state_path=ls), ("Profile 1", "Work"))
             self.assertEqual(idx.resolve_chrome_profile("ravan", local_state_path=ls), ("Profile 16", "Ravan"))
 
             with (
@@ -1552,27 +1575,27 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch.object(self.index, "resolve_browser_exe", return_value=fake_chrome),
             ):
                 for phrase in (
-                    "crome open kar ke himanshu profile khol kar youtube par video chalo",
-                    "chrome open karke himanshu profile kholkar youtube par video chalao",
-                    "क्रोम ओपन करके हिमांशु प्रोफाइल खोलकर यूट्यूब पर वीडियो चलाओ",
+                    "crome open kar ke work profile khol kar youtube par video chalo",
+                    "chrome open karke work profile kholkar youtube par video chalao",
+                    "क्रोम ओपन करके वर्क प्रोफाइल खोलकर यूट्यूब पर वीडियो चलाओ",
                 ):
                     intents = self.router.route(phrase)
                     self.assertEqual(len(intents), 1, phrase)
                     self.assertEqual(intents[0].kind, "open_url", phrase)
                     self.assertEqual(intents[0].target, "https://www.youtube.com", phrase)
                     self.assertEqual(intents[0].args.get("profile_dir"), "Profile 1", phrase)
-                    self.assertEqual(intents[0].args.get("profile_name"), "Himanshu", phrase)
+                    self.assertEqual(intents[0].args.get("profile_name"), "Work", phrase)
                     self.assertEqual(intents[0].args.get("browser_exe"), fake_chrome, phrase)
 
-                # Specific query in Himanshu profile searches YouTube directly in that profile
-                q_int = self.router.route("crome open kar ke himanshu profile khol kar youtube par lofi song chalao")
+                # Specific query in Work profile searches YouTube directly in that profile
+                q_int = self.router.route("crome open kar ke work profile khol kar youtube par lofi song chalao")
                 self.assertEqual(len(q_int), 1)
                 self.assertEqual(q_int[0].kind, "open_url")
                 self.assertIn("search_query=lofi+song", q_int[0].target)
                 self.assertEqual(q_int[0].args.get("profile_dir"), "Profile 1")
 
                 # Chrome + profile alone
-                p_only = self.router.route("chrome me himanshu profile kholo")
+                p_only = self.router.route("chrome me work profile kholo")
                 self.assertEqual(len(p_only), 1)
                 self.assertEqual(p_only[0].kind, "open_app")
                 self.assertEqual(p_only[0].args.get("profile_dir"), "Profile 1")
@@ -1583,14 +1606,14 @@ class TestLocalAgentRouter(unittest.TestCase):
                     u_res = ex.run_one(q_int[0], reply_lang="hinglish")
                 self.assertTrue(u_res.ok)
                 popen_mock.assert_called_once_with([fake_chrome, "--profile-directory=Profile 1", q_int[0].target])
-                self.assertIn("Himanshu", u_res.message)
+                self.assertIn("Work", u_res.message)
 
                 # Chrome + profile with "Browser," comma wording from voice STT
-                p_voice = self.router.route("Open Chrome Browser, Himanshu Profile.")
+                p_voice = self.router.route("Open Chrome Browser, Work Profile.")
                 self.assertEqual(len(p_voice), 1)
                 self.assertEqual(p_voice[0].kind, "open_app")
                 self.assertEqual(p_voice[0].args.get("profile_dir"), "Profile 1")
-                self.assertEqual(p_voice[0].args.get("profile_name"), "Himanshu")
+                self.assertEqual(p_voice[0].args.get("profile_name"), "Work")
 
                 # Non-profile edge cases must remain unaffected
                 self.assertEqual(self.router.route("chrome band kar do")[0].kind, "close_app")
@@ -1868,7 +1891,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(len(eight), 8)
 
             # 2) Explicit long goal prefix produces goal_task
-            explicit = router.route("goal open youtube in himanshu profile and play first trending video")
+            explicit = router.route("goal open youtube in work profile and play first trending video")
             self.assertEqual(len(explicit), 1)
             self.assertEqual(explicit[0].kind, "goal_task")
             self.assertEqual(explicit[0].args.get("max_turns"), 12)
@@ -1878,7 +1901,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             Path(fake_chrome).write_text("", encoding="utf-8")
             ls_path = Path(tmp) / "Local State"
             ls_path.write_text(
-                json.dumps({"profile": {"info_cache": {"Default": {"name": "Work"}, "Profile 1": {"name": "Himanshu"}}}}),
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Personal"}, "Profile 1": {"name": "Work"}}}}),
                 encoding="utf-8",
             )
             orig_resolve_prof = self.index.resolve_chrome_profile
@@ -1887,7 +1910,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
             ):
                 hybrid = router.route_with_llm(
-                    "crome open kar ke himanshu profile khol kar youtube kholo aur pehle trending video par click karo"
+                    "crome open kar ke work profile khol kar youtube kholo aur pehle trending video par click karo"
                 )
             self.assertGreaterEqual(len(hybrid), 2)
             self.assertEqual(hybrid[0].kind, "open_url")
@@ -1901,7 +1924,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
             ):
                 hybrid_par = router.route_with_llm(
-                    "chrome open kar ke himanshu profile khol kar youtube par pehle video par click karo"
+                    "chrome open kar ke work profile khol kar youtube par pehle video par click karo"
                 )
             self.assertGreaterEqual(len(hybrid_par), 2)
             self.assertEqual(hybrid_par[0].kind, "open_url")
@@ -2236,6 +2259,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             with (
                 mock.patch("local_agent.runner.load_config", return_value=cfg_stub),
                 mock.patch("local_agent.runner._probe_http", side_effect=[False, True, True]),
+                mock.patch("local_agent.resources.preflight_local_server", return_value=(True, "ok", {})),
                 mock.patch("local_agent.runner.subprocess.Popen", side_effect=lambda cmd, **kw: popen_calls.append(cmd)),
             ):
                 ensure_local_servers(aero_home=fake_home, wait_s=1.0)
@@ -2339,7 +2363,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             Path(fake_chrome).write_bytes(b"")
             ls_path = t_root / "Local State"
             ls_path.write_text(
-                json.dumps({"profile": {"info_cache": {"Default": {"name": "Work"}, "Profile 1": {"name": "Himanshu"}}}}),
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Personal"}, "Profile 1": {"name": "Work"}}}}),
                 encoding="utf-8",
             )
             orig_resolve_prof = self.index.resolve_chrome_profile
@@ -2351,7 +2375,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
             ):
                 yt_full = self.router.route(
-                    "chrome open kar ke himanshu profile khol kar youtube par pehle video par click karo"
+                    "chrome open kar ke work profile khol kar youtube par pehle video par click karo"
                 )
                 yt_short = self.router.route("youtube par pehle video par click karo")
             self.assertGreaterEqual(len(yt_full), 2)
@@ -2538,7 +2562,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             Path(fake_chrome).write_bytes(b"")
             ls_path = t_root / "Local State"
             ls_path.write_text(
-                json.dumps({"profile": {"info_cache": {"Default": {"name": "Work"}, "Profile 1": {"name": "Himanshu"}}}}),
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Personal"}, "Profile 1": {"name": "Work"}}}}),
                 encoding="utf-8",
             )
             orig_resolve_prof = self.index.resolve_chrome_profile
@@ -2722,8 +2746,8 @@ class TestLocalAgentRouter(unittest.TestCase):
             # Sequence covers 5.1 (pre-wake local_only=True, post-wake local_only=False)
             # AND 5.5 (spoken Yes/No confirm gate for confirm=True commands in standby mode).
             steps = [
-                ("random background chat", "Standby: Aero, Himanshu here"),
-                ("Aero, Himanshu here", "Listening..."),
+                ("random background chat", "Standby: Hey Aero"),
+                ("Hey Aero", "Listening..."),
                 ("open notepad", "Listening..."),
                 ("shutdown pc", "Confirm? Say Yes/No"),
                 ("yes", "Listening..."),
@@ -2837,19 +2861,22 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertIsNot(c1, c3)
         close_http_client()
 
-        # 5.3) _click_target scrolls once, retries UIA/OCR, then escalates to bounded _run_goal(max_turns=6) + forwards reply_lang
+        # 5.3) _click_target runs fused UIA+OCR, guarded icon vision, scrolls once, retries fused lookup, then escalates to bounded _run_goal(max_turns=6) + forwards reply_lang
+        from local_agent.visual_target import decide_target as _decide_target
+
         ex = WindowsExecutor(overlay=None, killswitch=KillSwitch(), memory=self.memory)
         with (
-            mock.patch("local_agent.executor.uia_act", return_value=None) as uia_m,
-            mock.patch("local_agent.executor.find_target_xy", return_value=None) as find_m,
+            mock.patch("local_agent.screen_find.resolve_target_fused", return_value=_decide_target([], [])) as fused_m,
+            mock.patch("local_agent.visual_target.locate_icon_via_vision", return_value=None) as vis_m,
+            mock.patch("local_agent.executor._foreground_info", return_value=(101, "Normal App")),
             mock.patch.object(ex, "_scroll", return_value=ExecutionResult(True, "scrolled")) as scr_m,
             mock.patch.object(ex, "_run_goal", return_value=ExecutionResult(True, "goal ok", action_taken="goal_done")) as goal_m,
             mock.patch("time.sleep"),
         ):
             clk_res = ex.run_one(Intent("click_target", target="Next Page", raw_text="click Next Page"), reply_lang="hinglish")
         self.assertTrue(clk_res.ok)
-        self.assertEqual(uia_m.call_count, 2)
-        self.assertEqual(find_m.call_count, 2)
+        self.assertEqual(fused_m.call_count, 2)
+        self.assertEqual(vis_m.call_count, 1)
         scr_m.assert_called_once()
         self.assertEqual(scr_m.call_args.args[0].args.get("dy"), -4)
         goal_m.assert_called_once()
@@ -2936,9 +2963,9 @@ class TestLocalAgentRouter(unittest.TestCase):
             cs = ContactStore(cp)
             cs.save_contact("Akash", "919111222333", aliases=["aakash", "akash bhai"])
             prompt = _build_whisper_prompt(contacts_path=cp)
-            self.assertIn("Antigravity", prompt)
+            self.assertIn("Hey Aero", prompt)
             self.assertIn("WhatsApp", prompt)
-            self.assertIn("Himanshu profile", prompt)
+            self.assertIn("Chrome", prompt)
             self.assertIn("Akash", prompt)
             self.assertIn("Aakash", prompt)
             self.assertIn("Akash Bhai", prompt)
@@ -3160,7 +3187,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                     yield item
 
             steps = [
-                ("Aero, Himanshu here", "Listening..."),
+                ("Hey Aero", "Listening..."),
                 ("shutdown pc", "Confirm? Say Yes/No"),
                 ("Aero stop", "Listening..."),
                 ("exit voice", None),
@@ -3315,7 +3342,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                         return
                     yield item
 
-            stt = _SequenceSTT(["Aero, Himanshu here"])
+            stt = _SequenceSTT(["Hey Aero"])
 
             async def _feed() -> None:
                 for c in _chunk_pcm(_silence_pcm16(0.08) + _tone_pcm16(0.45, dbfs=-46.0) + _silence_pcm16(0.55)):
@@ -3349,7 +3376,7 @@ class TestLocalAgentRouter(unittest.TestCase):
 
         rc, statuses = asyncio.run(_idle_sleep_flow())
         self.assertEqual(rc, 0)
-        self.assertEqual(statuses[-1], "Standby: Aero, Himanshu here")
+        self.assertEqual(statuses[-1], "Standby: Hey Aero")
 
     def test_contextual_followup_prompt_and_graceful_sleep(self) -> None:
         from local_agent.router import build_followup_prompt, is_followup_decline
@@ -3406,9 +3433,9 @@ class TestLocalAgentRouter(unittest.TestCase):
                     yield item
 
             steps = [
-                ("Aero, Himanshu here", "Listening..."),
+                ("Hey Aero", "Listening..."),
                 ("open video folder", "Listening..."),
-                ("bas itna hi", "Standby: Aero, Himanshu here"),
+                ("bas itna hi", "Standby: Hey Aero"),
             ]
             stt = _SequenceSTT([s[0] for s in steps])
 
@@ -3447,7 +3474,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         rc, spoken, final_status = asyncio.run(_followup_flow())
         self.assertEqual(rc, 0)
         self.assertTrue(any("anything else" in s.lower() or "open a file" in s.lower() for s in spoken), spoken)
-        self.assertEqual(final_status, "Standby: Aero, Himanshu here")
+        self.assertEqual(final_status, "Standby: Hey Aero")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import difflib
+import math
 import os
 import re
 import subprocess
@@ -115,12 +116,15 @@ def _write_clipboard_text(text: str) -> bool:
 
 
 def _default_file_roots(folder_hint: str) -> list[Path]:
+    from .user_config import extra_media_dirs
+
     home = Path.home()
     onedrive = home / "OneDrive"
+    extra = extra_media_dirs()
     if folder_hint == "screenshots":
         cands = [home / "Pictures" / "Screenshots", onedrive / "Pictures" / "Screenshots", home / "Desktop"]
     elif folder_hint == "downloads":
-        cands = [home / "Downloads", onedrive / "Downloads", Path(r"E:\Downloads"), Path(r"E:\Downloads\Video")]
+        cands = [home / "Downloads", onedrive / "Downloads", *extra]
     else:
         cands = [
             home / "Downloads",
@@ -129,8 +133,7 @@ def _default_file_roots(folder_hint: str) -> list[Path]:
             onedrive / "Desktop",
             onedrive / "Documents",
             home / "Pictures" / "Screenshots",
-            Path(r"E:\Downloads\Video"),
-            Path(r"E:\Downloads"),
+            *extra,
             home / "Videos",
         ]
     seen: set[str] = set()
@@ -425,6 +428,8 @@ class WindowsExecutor:
         memory: MemoryStore | None = None,
         confirm_fn: Callable[[Intent], bool] | None = None,
         auto_confirm: bool = False,
+        notify_fn: Callable[[str, str], None] | None = None,
+        dup_suppress_s: float | None = None,
     ) -> None:
         self.backend = WindowsBackend()
         self.overlay = overlay
@@ -434,6 +439,14 @@ class WindowsExecutor:
         self.memory = memory or MemoryStore()
         self.confirm_fn = confirm_fn
         self.auto_confirm = bool(auto_confirm)
+        self.notify_fn = notify_fn
+        if dup_suppress_s is None:
+            try:
+                dup_suppress_s = float(os.environ.get("AERO_DUP_APP_WINDOW_S", "3.0"))
+            except ValueError:
+                dup_suppress_s = 3.0
+        self.dup_suppress_s = max(0.0, float(dup_suppress_s))
+        self._last_open_app: tuple[str, float] = ("", 0.0)
         self._app_index: AppIndex | None = None
         self._ui_numbers: dict[str, Any] = {"hwnd": 0, "expires": 0.0, "items": {}}
 
@@ -472,14 +485,24 @@ class WindowsExecutor:
 
     def smooth_move_to(self, tx: float, ty: float, steps: int = 14, *, label: str = "") -> None:
         sx, sy = _cursor_pos()
-        for i in range(1, steps + 1):
+        dx, dy = tx - sx, ty - sy
+        dist = math.hypot(dx, dy)
+        # Subtle quadratic Bezier arc (MIT-inspired by AryaBandhu/jiwa natural pointer curve, capped <= 28px).
+        if dist >= 40.0:
+            arc = min(28.0, dist * 0.14)
+            cx_b = (sx + tx) * 0.5 - (dy / dist) * arc
+            cy_b = (sy + ty) * 0.5 + (dx / dist) * arc
+        else:
+            cx_b, cy_b = (sx + tx) * 0.5, (sy + ty) * 0.5
+        total = max(1, int(steps))
+        for i in range(1, total + 1):
             if self.killswitch.stopped:
                 return
-            t = i / steps
-            # Smooth ease-out curve so movement stays visible and natural
-            eased = 1 - (1 - t) * (1 - t)
-            nx = sx + (tx - sx) * eased
-            ny = sy + (ty - sy) * eased
+            t = i / total
+            u = 1.0 - (1.0 - t) * (1.0 - t)
+            om = 1.0 - u
+            nx = om * om * sx + 2.0 * om * u * cx_b + u * u * tx
+            ny = om * om * sy + 2.0 * om * u * cy_b + u * u * ty
             if self._post_safe(OSEvent("mouse_move", nx, ny)) is not None:
                 return
             self._pointer(nx, ny, pulse=False, label=label)
@@ -492,6 +515,21 @@ class WindowsExecutor:
         for idx, intent in enumerate(intents):
             if self.killswitch.stopped:
                 results.append(ExecutionResult(False, "Stopped by user (Esc x2)", verified=True))
+                break
+            from .router import EXECUTABLE_INTENT_KINDS
+
+            if intent.kind == "ask_user":
+                results.append(
+                    ExecutionResult(
+                        False,
+                        intent.target.strip() or "Clarification required before continuing.",
+                        verified=True,
+                        action_taken="clarify_blocked",
+                    )
+                )
+                break
+            if intent.kind not in EXECUTABLE_INTENT_KINDS:
+                results.append(ExecutionResult(False, f"Rejected non-executable intent: {intent.kind}", verified=True, action_taken="intent_rejected"))
                 break
             sig = (intent.kind, intent.target)
             if intent.kind != "wait_ms":
@@ -510,6 +548,16 @@ class WindowsExecutor:
             # Before running a follow-up step (e.g. screen_qa/type_text), ensure the launched app actually reached foreground.
             if intent.kind == "open_app" and idx < len(intents) - 1:
                 self._wait_foreground_for(intent.target, timeout_s=4.0)
+        macro_key = next((str(i.args.get("macro_key") or "").strip() for i in intents if i.args.get("macro_key")), "")
+        if macro_key and results and self.memory is not None:
+            try:
+                from .learning import LearningEngine
+
+                overall_ok = all(r.ok for r in results)
+                last_msg = results[-1].message if results else ""
+                LearningEngine(self.memory).record_habit_execution(macro_key, ok=overall_ok, detail=last_msg, actor="executor")
+            except Exception:
+                pass
         return results
 
     def _wait_foreground_for(self, target_app: str, *, timeout_s: float = 4.0) -> bool:
@@ -559,6 +607,8 @@ class WindowsExecutor:
             prof = str(intent.args.get("profile_name") or "").strip()
             prof_tag = f" ({prof})" if prof else ""
             msg = f"{lbl}{prof_tag} खोल दिया है।" if reply_lang == "hi" else f"{lbl}{prof_tag} khol diya hai."
+        elif k == "click_target" and res.action_taken in {"await_target_choice", "click_unverified"}:
+            return res
         elif k == "find_file":
             fname = res.message.removeprefix("Opened ")
             msg = f"{fname} खोल दिया है।" if reply_lang == "hi" else f"{fname} khol diya hai."
@@ -744,7 +794,37 @@ class WindowsExecutor:
         if k == "job_search":
             return self._job_search(intent)
 
-        return ExecutionResult(False, f"Unsupported intent: {k}", verified=False)
+        if k == "calendar_op":
+            return self._calendar_op(intent)
+
+        if k == "mission_op":
+            return self._mission_op(intent, reply_lang=reply_lang)
+
+        if k == "resume_media":
+            return self._resume_media(intent, reply_lang=reply_lang)
+
+        if k == "site_search":
+            return self._site_search(intent, reply_lang=reply_lang)
+
+        if k == "job_prefill":
+            return self._job_prefill(intent)
+
+        if k == "job_workflow":
+            return self._job_workflow(intent)
+
+        if k == "dev_project":
+            return self._dev_project(intent)
+
+        if k == "dev_status":
+            return self._dev_status(intent, reply_lang=reply_lang)
+
+        if k == "dev_open_error":
+            return self._dev_open_error(intent)
+
+        if k == "ask_user":
+            return ExecutionResult(False, intent.target.strip() or "Clarification required before continuing.", verified=True, action_taken="clarify_blocked")
+
+        return ExecutionResult(False, f"Rejected unsupported intent: {k}", verified=False, action_taken="intent_rejected")
 
     def _wait_foreground_change(self, before_hwnd: int, before_title: str, timeout_s: float = 2.5) -> tuple[bool, str]:
         deadline = time.monotonic() + timeout_s
@@ -798,23 +878,52 @@ class WindowsExecutor:
         self._status(f"Opening {label}...", "#38bdf8")
         self._pulse_here(f"Opening {label[:18]}", pulse=False)
         # Reuse existing window for single-instance/shared-host apps unless an explicit Chrome profile is requested.
+        app_key = " ".join((intent.target or "").lower().split()).strip()
         if not profile_dir:
             from .window_reuse import find_existing_app_window, focus_and_restore
 
             existing = find_existing_app_window(intent.target)
-            if existing and focus_and_restore(int(existing["hwnd"])):
-                time.sleep(0.15)
-                ax, ay = _foreground_anchor()
-                self._glide_overlay(ax, ay, label=f"Switched {label[:16]}")
+            now_m = time.monotonic()
+            if existing:
+                ex_hwnd = int(existing["hwnd"])
                 shown = str(existing.get("title") or label)
-                self._status(f"Switched to {shown[:30]}", "#22c55e")
-                return ExecutionResult(True, f"Switched to open {label} ({shown})", verified=True, action_taken="focus_reuse")
+                recent_dup = (
+                    app_key == self._last_open_app[0]
+                    and self.dup_suppress_s > 0.0
+                    and (now_m - self._last_open_app[1]) <= self.dup_suppress_s
+                )
+                if ex_hwnd == before_hwnd or recent_dup:
+                    self._last_open_app = (app_key, now_m)
+                    self._status(f"{label} already open", "#22c55e")
+                    return ExecutionResult(
+                        True,
+                        f"{label} is already open in front ({shown}).",
+                        verified=True,
+                        action_taken="focus_reuse_suppressed",
+                    )
+                if focus_and_restore(ex_hwnd):
+                    self._last_open_app = (app_key, now_m)
+                    time.sleep(0.15)
+                    ax, ay = _foreground_anchor()
+                    self._glide_overlay(ax, ay, label=f"Switched {label[:16]}")
+                    self._status(f"Switched to {shown[:30]}", "#22c55e")
+                    return ExecutionResult(True, f"Switched to open {label} ({shown})", verified=True, action_taken="focus_reuse")
         try:
+            detached_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            quiet_kw = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "creationflags": detached_flags,
+            }
             if profile_dir:
                 exe = str(intent.args.get("browser_exe") or target)
-                subprocess.Popen([exe, f"--profile-directory={profile_dir}"])
+                subprocess.Popen([exe, f"--profile-directory={profile_dir}"], **quiet_kw)
             elif intent.args.get("source") == "start_apps" or str(target).startswith("shell:AppsFolder\\"):
-                subprocess.Popen(["explorer.exe", str(target)])
+                subprocess.Popen(["explorer.exe", str(target)], **quiet_kw)
+            elif str(target).lower().endswith(".lnk"):
+                # Launch .lnk shortcuts via Explorer so Electron/IDE child processes never inherit Aero's console.
+                subprocess.Popen(["explorer.exe", str(target)], **quiet_kw)
             else:
                 os.startfile(target)  # noqa: S606 - resolved from safe Start Menu / PATH / UWP whitelist
         except Exception as exc:
@@ -822,9 +931,22 @@ class WindowsExecutor:
             return ExecutionResult(False, f"Could not launch {label}: {exc}", verified=True)
 
         changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=3.0)
+        self._last_open_app = (app_key, time.monotonic())
         ax, ay = _foreground_anchor() if changed else _cursor_pos()
         if changed:
             shown = new_title or label
+            fg_now, _ = _foreground_info()
+            from .window_reuse import verify_launched_app
+
+            ver_ok, actual_proc = verify_launched_app(intent.target, fg_now, shown)
+            if ver_ok is False:
+                self._status(f"Opened other app: {actual_proc[:20]}", "#f59e0b")
+                return ExecutionResult(
+                    True,
+                    f"Launched {label}, but '{actual_proc}' is currently in front ({shown}).",
+                    verified=False,
+                    action_taken="open_app",
+                )
             self._glide_overlay(ax, ay, label=f"Opened {label[:18]}")
             self._status(f"Opened {shown[:32]}", "#22c55e")
             return ExecutionResult(True, f"Opened {label} ({shown})", verified=True, action_taken="open_app")
@@ -926,6 +1048,11 @@ class WindowsExecutor:
         else:
             self._pulse_here(f"Playing {label[:16]}", pulse=True)
         self._status(f"Playing {label[:28]}", "#22c55e")
+        if self.memory is not None:
+            try:
+                self.memory.record_watch("file", label, str(media_path), position_sec=0, app="media_player")
+            except Exception:
+                pass
         return ExecutionResult(True, f"Playing {media_path}", verified=True, action_taken="play_media")
 
     def _open_url(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
@@ -968,6 +1095,18 @@ class WindowsExecutor:
                         m_info = check_media_cdp(resume=True)
                         if m_info and m_info.get("resumed"):
                             resumed_note = " and resumed playback"
+                        if self.memory is not None:
+                            from .cdp_client import read_media_state
+
+                            ms = read_media_state()
+                            if ms and ms.get("url"):
+                                self.memory.record_watch(
+                                    "video",
+                                    str(ms.get("title") or media_win.get("tab") or label),
+                                    str(ms["url"]),
+                                    position_sec=int(ms.get("currentTime") or 0),
+                                    app="chrome_cdp",
+                                )
                     except Exception:
                         pass
                     time.sleep(0.15)
@@ -1037,13 +1176,69 @@ class WindowsExecutor:
         else:
             self._pulse_here(f"Opened {label[:16]}", pulse=True)
 
+        copy_prompt = str(intent.args.get("copy_prompt") or "").strip()
+        web_ai_prompt = str(intent.args.get("web_ai_prompt") or "").strip()
+        if web_ai_prompt and not copy_prompt:
+            copy_prompt = web_ai_prompt
+        prompt_note = ""
+        if copy_prompt:
+            if _write_clipboard_text(copy_prompt):
+                prompt_note = " — prompt copied, press Ctrl+V and Enter"
+            else:
+                prompt_note = f" — prompt: {copy_prompt[:80]}"
+
+        # v0.5: optional CDP Web-AI composer pre-fill (safe fallback keeps clipboard copy ready).
+        if web_ai_prompt:
+            try:
+                from .cdp_client import fill_web_ai_prompt
+                from urllib.parse import urlparse as _urlparse
+
+                host_hint = (_urlparse(url).hostname or "").split(".")[0]
+                ai_res = fill_web_ai_prompt(
+                    web_ai_prompt,
+                    url_hint=host_hint,
+                    auto_submit=bool(intent.args.get("auto_submit", False)),
+                )
+                if ai_res.get("ok"):
+                    sub_txt = " and submitted" if ai_res.get("submitted") else " (review and press Enter)"
+                    prompt_note = f" — prompt filled via CDP{sub_txt}"
+                elif ai_res.get("needs_user"):
+                    prompt_note = f" — {ai_res.get('error')} (prompt copied; press Ctrl+V after)"
+            except Exception:
+                pass
+
+        # v0.5: optional YouTube first-video click + playback verification via loopback CDP.
+        if bool(intent.args.get("verify_video")) and "youtube.com/results" in url.lower():
+            try:
+                from .cdp_client import play_first_youtube_video
+
+                time.sleep(1.2)
+                vp = play_first_youtube_video(timeout_s=4.0)
+                if vp.get("ok"):
+                    v_title = str(vp.get("title") or label)
+                    v_url = str(vp.get("url") or url)
+                    if self.memory is not None and v_url:
+                        self.memory.record_watch(
+                            "video",
+                            v_title,
+                            v_url,
+                            position_sec=int(vp.get("position_sec") or 0),
+                            app="chrome_cdp",
+                        )
+                    ver = bool(vp.get("verified"))
+                    msg = f"Playing '{v_title}' (verified)." if ver else f"Opened '{v_title}' (playback pending — press Space if paused)."
+                    self._status(msg[:34], "#22c55e" if ver else "#f59e0b")
+                    return ExecutionResult(True, msg, verified=ver, action_taken="video_play")
+            except Exception:
+                pass
+
         if launched_via_exe:
             browser_name = browser or os.path.splitext(os.path.basename(browser_exe))[0]
             self._status(f"Opened {label[:22]} in {browser_name}{prof_tag}", "#22c55e")
-            return ExecutionResult(True, f"Opened {label} in {browser_name}{prof_tag}", verified=True, action_taken="open_url")
+            return ExecutionResult(True, f"Opened {label} in {browser_name}{prof_tag}{prompt_note}", verified=True, action_taken="open_url")
 
         self._status(f"Opened {label[:32]}", "#22c55e")
-        return ExecutionResult(True, f"Opened {url}", verified=True, action_taken="open_url")
+        return ExecutionResult(True, f"Opened {url}{prompt_note}", verified=True, action_taken="open_url")
 
     def _press_combo(self, combo: str) -> ExecutionResult:
         keys = parse_combo(combo)
@@ -1120,61 +1315,220 @@ class WindowsExecutor:
         self._status("Done typing", "#22c55e")
         return ExecutionResult(True, f"Typed {len(text)} chars", verified=True, action_taken="type")
 
+    def _execute_verified_click(
+        self,
+        *,
+        label: str,
+        x: int,
+        y: int,
+        source: str,
+        button: str,
+        count: int,
+        try_uia_invoke: bool,
+        query: str,
+    ) -> ExecutionResult:
+        """Click or UIA-invoke target, verify real window/pixel delta, retry once via coords if unchanged."""
+        before_hwnd, _ = _foreground_info()
+        roi_rect = get_foreground_rect()
+        before_mad = frame_mad(roi_rect)
+
+        did_uia_invoke = False
+        click_res: ExecutionResult | None = None
+        if try_uia_invoke and button == "left" and count == 1:
+            u_res = uia_act(query, action="invoke")
+            if u_res is not None:
+                ok_pat, ux, uy, u_detail = u_res
+                self._glide_overlay(ux, uy, label=f"Invoke {query[:16]}")
+                if self.killswitch.stopped:
+                    return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+                if ok_pat:
+                    did_uia_invoke = True
+                    click_res = ExecutionResult(True, f"Invoked '{u_detail}' via UIA at ({ux},{uy})", verified=True, action_taken="click")
+                    x, y = ux, uy
+
+        if click_res is None:
+            self.smooth_move_to(x, y, label=f"Click {label[:16]}")
+            if self.killswitch.stopped:
+                return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+            click_res = self._click_at(x, y, button, count, detail=f"'{label}' ({source})")
+            if not click_res.ok:
+                return click_res
+
+        if self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+
+        from .visual_target import verify_click_outcome
+
+        time.sleep(0.25)
+        after_hwnd, _ = _foreground_info()
+        after_mad = frame_mad(roi_rect)
+        changed, reason, _diff = verify_click_outcome(
+            before_hwnd=before_hwnd,
+            after_hwnd=after_hwnd,
+            before_mad=before_mad,
+            after_mad=after_mad,
+        )
+        if changed:
+            self._status(f"Clicked {label[:24]}", "#22c55e")
+            return click_res
+
+        # If capture wasn't available (e.g., headless test), don't invent a false failure.
+        if reason == "unmeasurable":
+            return click_res
+
+        # One safe recovery: when native UIA Invoke had zero visual effect (common in Electron/Chrome), try coordinate click.
+        if did_uia_invoke and not self.killswitch.stopped:
+            self.smooth_move_to(x, y, label=f"Retry {label[:16]}")
+            if self.killswitch.stopped:
+                return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
+            r_clk = self._click_at(x, y, button, count, detail=f"'{label}' (retry coords)")
+            if not r_clk.ok:
+                return r_clk
+            time.sleep(0.25)
+            after_hwnd2, _ = _foreground_info()
+            after_mad2 = frame_mad(roi_rect)
+            changed2, _reason2, _diff2 = verify_click_outcome(
+                before_hwnd=before_hwnd,
+                after_hwnd=after_hwnd2,
+                before_mad=before_mad,
+                after_mad=after_mad2,
+            )
+            if changed2:
+                self._status(f"Clicked {label[:24]}", "#22c55e")
+                return r_clk
+
+        self._status(f"No change after '{label[:16]}'", "#f59e0b")
+        return ExecutionResult(
+            True,
+            f"Clicked '{label}' ({source}), but no visible screen change detected.",
+            verified=False,
+            action_taken="click_unverified",
+        )
+
+    def _present_target_ambiguity(self, query: str, candidates: list[Any], *, reply_lang: str = "en") -> ExecutionResult:
+        """Render numbered badges for duplicate/ambiguous controls and pause for user choice."""
+        fg_hwnd, _ = _foreground_info()
+        items: list[dict[str, Any]] = []
+        for idx, c in enumerate(candidates[:6], start=1):
+            items.append(
+                {
+                    "num": idx,
+                    "x": int(c.x),
+                    "y": int(c.y),
+                    "left": int(c.x - c.w // 2),
+                    "top": int(c.y - c.h // 2),
+                    "w": int(c.w),
+                    "h": int(c.h),
+                    "type": str(c.control_type or c.source),
+                    "name": str(c.label or query)[:48],
+                }
+            )
+        self._ui_numbers = {
+            "hwnd": fg_hwnd,
+            "expires": time.monotonic() + 20.0,
+            "items": {int(it["num"]): it for it in items},
+        }
+        if self.overlay is not None:
+            self.overlay.show_numbers(items, ttl_s=20.0)
+        n = len(items)
+        choices = " / ".join(str(i) for i in range(1, n + 1))
+        if reply_lang == "hi":
+            msg = f"'{query}' के {n} बटन मिले — 'click 1' या {choices} बोलें, या 'cancel'।"
+        elif reply_lang == "hinglish":
+            msg = f"'{query}' ke {n} buttons mile — {choices} bolo, ya 'cancel'."
+        else:
+            msg = f"Found {n} matching '{query}' controls — say 'click 1' (or {choices}), or 'cancel'."
+        self._status(f"{n} matches — pick number", "#f59e0b")
+        return ExecutionResult(True, msg, verified=True, action_taken="await_target_choice")
+
     def _click_target(self, intent: Intent, *, allow_vision_fallback: bool = True, reply_lang: str = "en") -> ExecutionResult:
+        from .screen_find import resolve_target_fused
+        from .visual_target import is_sensitive_window, locate_icon_via_vision
+
         self._status(f"Finding: {intent.target[:28]}", "#38bdf8")
         self._pulse_here(f"Finding {intent.target[:16]}", pulse=False)
         button = str(intent.args.get("button", "left"))
         count = int(intent.args.get("count", 1))
-        if button == "left" and count == 1:
-            u_res = uia_act(intent.target, action="invoke")
-            if u_res is not None:
-                ok_pat, tx, ty, detail = u_res
-                self._glide_overlay(tx, ty, label=f"Invoke {intent.target[:16]}")
-                if self.killswitch.stopped:
-                    return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
-                if ok_pat:
-                    self._status(f"Invoked {intent.target[:24]}", "#22c55e")
-                    return ExecutionResult(True, f"Invoked '{detail}' via UIA at ({tx},{ty})", verified=True, action_taken="click")
-                self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
-                if self.killswitch.stopped:
-                    return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
-                return self._click_at(tx, ty, button, count, detail=f"'{detail}' (uia)")
 
-        hit = find_target_xy(intent.target)
-        if hit is None:
-            if not allow_vision_fallback:
-                self._status(f"Not visible: {intent.target[:22]}", "#f59e0b")
-                return ExecutionResult(False, f"Target '{intent.target}' not visible on current screen", verified=True)
-            # Scroll once and retry deterministic UIA/OCR lookup before escalating to bounded _run_goal.
-            self._scroll(Intent("scroll", target="down", args={"dy": -4, "amount": 4}, raw_text="scroll down"))
-            time.sleep(0.25)
-            if button == "left" and count == 1:
-                u_retry = uia_act(intent.target, action="invoke")
-                if u_retry is not None:
-                    ok_pat, tx, ty, detail = u_retry
-                    self._glide_overlay(tx, ty, label=f"Invoke {intent.target[:16]}")
-                    if ok_pat:
-                        return ExecutionResult(True, f"Invoked '{detail}' via UIA at ({tx},{ty})", verified=True, action_taken="click")
-                    self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
-                    return self._click_at(tx, ty, button, count, detail=f"'{detail}' (uia)")
-            hit = find_target_xy(intent.target)
-            if hit is None:
-                return self._run_goal(
-                    Intent(
-                        "goal_task",
-                        target=f"Find and click '{intent.target}' on the current screen",
-                        args={"max_turns": 6, "context": intent.raw_text or f"click {intent.target}"},
-                        raw_text=intent.raw_text or f"click {intent.target}",
-                    ),
-                    reply_lang=reply_lang,
+        # 1) Fused UIA + OCR multi-candidate lookup (prevents blind clicks on duplicates).
+        decision = resolve_target_fused(intent.target)
+        if decision.status == "ambiguous":
+            return self._present_target_ambiguity(intent.target, decision.candidates, reply_lang=reply_lang)
+        if decision.status == "hit" and decision.best is not None:
+            best = decision.best
+            return self._execute_verified_click(
+                label=best.label or intent.target,
+                x=best.x,
+                y=best.y,
+                source=best.source,
+                button=button,
+                count=count,
+                try_uia_invoke=bool(best.uia_agree),
+                query=intent.target,
+            )
+
+        if not allow_vision_fallback:
+            self._status(f"Not visible: {intent.target[:22]}", "#f59e0b")
+            return ExecutionResult(False, f"Target '{intent.target}' not visible on current screen", verified=True)
+
+        # 2) Guarded single-shot vision lookup for icon-only buttons (blocked on password/login/banking windows).
+        _fg_hwnd, fg_title = _foreground_info()
+        if self.brain is not None and not is_sensitive_window(fg_title):
+            roi_rect = get_foreground_rect()
+            v_hit = locate_icon_via_vision(
+                intent.target,
+                brain=self.brain,
+                fg_title=fg_title,
+                roi_rect=roi_rect,
+            )
+            if v_hit is not None:
+                return self._execute_verified_click(
+                    label=v_hit.label or intent.target,
+                    x=v_hit.x,
+                    y=v_hit.y,
+                    source="vision",
+                    button=button,
+                    count=count,
+                    try_uia_invoke=False,
+                    query=intent.target,
                 )
-        tx, ty, source = hit
-        self._status(f"Click {intent.target[:22]}", "#22c55e")
-        self.smooth_move_to(tx, ty, label=f"Click {intent.target[:16]}")
-        if self.killswitch.stopped:
-            return ExecutionResult(False, "Stopped by user (Esc x2)", verified=True)
-        label_name = source.split(":", 1)[1] if ":" in source else intent.target
-        return self._click_at(tx, ty, button, count, detail=f"'{label_name}' ({source.split(':', 1)[0]})")
+        elif is_sensitive_window(fg_title):
+            self._status("Vision skipped (sensitive)", "#f59e0b")
+            return ExecutionResult(
+                False,
+                f"Target '{intent.target}' not found via local UIA/OCR. Skipped cloud vision on sensitive window '{fg_title[:40]}'.",
+                verified=True,
+                action_taken="vision_blocked_sensitive",
+            )
+
+        # 3) Scroll once and retry deterministic UIA + OCR fusion before escalating to bounded _run_goal.
+        self._scroll(Intent("scroll", target="down", args={"dy": -4, "amount": 4}, raw_text="scroll down"))
+        time.sleep(0.25)
+        decision2 = resolve_target_fused(intent.target)
+        if decision2.status == "ambiguous":
+            return self._present_target_ambiguity(intent.target, decision2.candidates, reply_lang=reply_lang)
+        if decision2.status == "hit" and decision2.best is not None:
+            best = decision2.best
+            return self._execute_verified_click(
+                label=best.label or intent.target,
+                x=best.x,
+                y=best.y,
+                source=best.source,
+                button=button,
+                count=count,
+                try_uia_invoke=bool(best.uia_agree),
+                query=intent.target,
+            )
+
+        return self._run_goal(
+            Intent(
+                "goal_task",
+                target=f"Find and click '{intent.target}' on the current screen",
+                args={"max_turns": 6, "context": intent.raw_text or f"click {intent.target}"},
+                raw_text=intent.raw_text or f"click {intent.target}",
+            ),
+            reply_lang=reply_lang,
+        )
 
     def _mcp_call(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         from .mcp_client import call_tool
@@ -1496,7 +1850,10 @@ class WindowsExecutor:
                 uri = f"whatsapp://send?phone={digits}&text={quote(text)}"
                 before_hwnd, before_title = _foreground_info()
                 os.startfile(uri)  # noqa: S606
-                self._wait_foreground_change(before_hwnd, before_title, timeout_s=2.5)
+                self._wait_foreground_change(before_hwnd, before_title, timeout_s=3.5)
+                ready_ok, ready_state = self._wait_whatsapp_unlocked_and_ready(reply_lang=reply_lang, timeout_s=30.0)
+                if not ready_ok:
+                    return self._whatsapp_wait_failure_result(ready_state, reply_lang=reply_lang)
                 ax, ay = _foreground_anchor()
                 self._glide_overlay(ax, ay, label=f"WhatsApp -> {contact_name.title()[:14]}")
                 self._status(f"Confirm send -> {contact_name.title()}", "#f59e0b")
@@ -1507,16 +1864,19 @@ class WindowsExecutor:
                     action_taken="await_send_confirm",
                 )
 
-        # Contact missing from local book: open/focus WhatsApp Desktop, search by name, and draft text safely.
+        # Contact missing from local book: open/focus WhatsApp Desktop, wait for unlock/UI, search by name, and draft text safely.
         before_hwnd, before_title = _foreground_info()
         if "whatsapp" not in before_title.lower():
             os.startfile("whatsapp:")  # noqa: S606
-            changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=4.0)
+            changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=4.5)
         else:
             changed, new_title = True, before_title
 
         fg_hwnd, fg_title = _foreground_info()
         if "whatsapp" in (fg_title or new_title).lower():
+            ready_ok, ready_state = self._wait_whatsapp_unlocked_and_ready(reply_lang=reply_lang, timeout_s=30.0)
+            if not ready_ok:
+                return self._whatsapp_wait_failure_result(ready_state, reply_lang=reply_lang)
             ax, ay = _foreground_anchor()
             self._glide_overlay(ax, ay, label=f"Search WhatsApp: {intent.target[:14]}")
             # Prefer native UIA search box ("Search or start a new chat") before blind Ctrl+F fallback.
@@ -1542,9 +1902,9 @@ class WindowsExecutor:
                 err = self._post_safe(OSEvent("unicode", text=intent.target))
                 if err:
                     return ExecutionResult(False, err, verified=True)
-            time.sleep(0.85)
+            time.sleep(0.95)
             self._press_combo("return")
-            time.sleep(0.35)
+            time.sleep(0.45)
             if not self._whatsapp_header_matches(intent.target):
                 self._status(f"Chat mismatch: {intent.target[:16]}", "#ef4444")
                 if reply_lang == "hi":
@@ -1576,6 +1936,94 @@ class WindowsExecutor:
             action_taken="send_message",
         )
 
+    _WHATSAPP_LOCK_RE = re.compile(
+        r"(?:enter\s+(?:your\s+)?(?:password|passcode|pin)|unlock\s+whatsapp|whatsapp\s+is\s+locked|locked\s+whatsapp)",
+        re.I,
+    )
+
+    def _whatsapp_screen_state(self) -> str:
+        """Classify active WhatsApp view locally (0 VRAM) -> 'locked' | 'ready' | 'loading'."""
+        labels: list[str] = []
+        try:
+            _, ui_labels = get_screen_context(max_labels=40, timeout_s=1.2)
+            labels = [str(x) for x in (ui_labels or [])]
+        except Exception:
+            labels = []
+        joined = " ".join(labels).lower()
+        if any(tok in joined for tok in ("search or start a new chat", "type a message", "new chat", "archived")):
+            return "ready"
+        m_ui = self._WHATSAPP_LOCK_RE.search(joined)
+        if m_ui:
+            self._last_wa_lock_hint = m_ui.group(0)[:40]
+            return "locked"
+        try:
+            _, ocr_text = read_screen_text(max_chars=550)
+            ocr_low = (ocr_text or "").lower()
+            if any(tok in ocr_low for tok in ("search or start", "type a message", "new chat")):
+                return "ready"
+            m_ocr = self._WHATSAPP_LOCK_RE.search(ocr_low)
+            if m_ocr:
+                self._last_wa_lock_hint = m_ocr.group(0)[:40]
+                return "locked"
+        except Exception:
+            pass
+        return "loading"
+
+    def _wait_whatsapp_unlocked_and_ready(self, *, reply_lang: str = "en", timeout_s: float = 30.0) -> tuple[bool, str]:
+        """Pause cleanly if WhatsApp App Lock is shown, waiting for manual unlock (never handles passwords)."""
+        t0 = time.monotonic()
+        deadline = t0 + max(3.0, float(timeout_s))
+        load_deadline = t0 + 6.0
+        announced_lock = False
+        while True:
+            if self.killswitch.stopped:
+                return False, "stopped"
+            state = self._whatsapp_screen_state()
+            if state == "ready":
+                return True, "ready"
+            if state == "locked":
+                if not announced_lock:
+                    announced_lock = True
+                    msg = (
+                        "व्हाट्सएप लॉक है — कृपया अनलॉक करें, मैं मैसेज ड्राफ्ट करने के लिए इंतज़ार कर रहा हूँ।"
+                        if reply_lang == "hi"
+                        else (
+                            "WhatsApp locked hai — please unlock karo, main message draft karne ke liye wait kar raha hoon."
+                            if reply_lang == "hinglish"
+                            else "WhatsApp is locked — please unlock it and I'll continue drafting your message."
+                        )
+                    )
+                    hint_lbl = getattr(self, "_last_wa_lock_hint", "")
+                    tag = f" ({hint_lbl})" if hint_lbl else ""
+                    print(f"[WhatsApp]{tag} {msg}", flush=True)
+                    self._status("WhatsApp locked — unlock to continue", "#f59e0b")
+                    if self.notify_fn is not None:
+                        try:
+                            self.notify_fn(msg, reply_lang)
+                        except Exception:
+                            pass
+                if time.monotonic() >= deadline:
+                    return False, "locked_timeout"
+            else:
+                # Unlocked or still initializing WebView2; cap loading wait so search fallback still runs cleanly.
+                if (not announced_lock) and time.monotonic() >= load_deadline:
+                    return True, "ready"
+                if announced_lock and time.monotonic() >= deadline:
+                    return False, "locked_timeout"
+            time.sleep(0.8)
+
+    def _whatsapp_wait_failure_result(self, state: str, *, reply_lang: str = "en") -> ExecutionResult:
+        if state == "stopped":
+            return ExecutionResult(False, "Stopped while waiting for WhatsApp unlock (Esc x2).", verified=True, action_taken="send_abort")
+        if reply_lang == "hi":
+            msg = "व्हाट्सएप अभी भी लॉक है — अनलॉक करने के बाद दोबारा बोलें।"
+        elif reply_lang == "hinglish":
+            msg = "WhatsApp abhi bhi locked hai — unlock karne ke baad dobara bolein."
+        else:
+            msg = "WhatsApp is still locked — unlock it and ask again when ready."
+        self._status("WhatsApp still locked", "#f59e0b")
+        return ExecutionResult(False, msg, verified=True, action_taken="whatsapp_locked")
+
     def _whatsapp_header_matches(self, target: str) -> bool:
         """Verify the opened WhatsApp chat header (UIA labels, then OCR top lines) contains target before drafting."""
         tokens = [t for t in re.findall(r"[a-z0-9]+", (target or "").lower()) if len(t) >= 2]
@@ -1595,7 +2043,7 @@ class WindowsExecutor:
             return True
 
         try:
-            _, ui_labels = get_screen_context(max_labels=18, timeout_s=1.2)
+            _, ui_labels = get_screen_context(max_labels=24, timeout_s=1.4)
             for lbl in ui_labels:
                 if "(edit)" in lbl.lower():
                     continue
@@ -1604,8 +2052,8 @@ class WindowsExecutor:
         except Exception:
             pass
         try:
-            _, ocr_text = read_screen_text(max_chars=450)
-            for line in (ocr_text or "").splitlines()[:8]:
+            _, ocr_text = read_screen_text(max_chars=650)
+            for line in (ocr_text or "").splitlines()[:10]:
                 if _text_matches(line):
                     return True
         except Exception:
@@ -1650,14 +2098,16 @@ class WindowsExecutor:
         return ExecutionResult(True, msg, verified=True, action_taken="send_confirmed")
 
     def _control(self, action: str) -> ExecutionResult:
+        from .user_config import listening_reply, sleep_reply, standby_status
+
         if action == "wake_voice":
             self._status("Listening (Active)...", "#22c55e")
-            return ExecutionResult(True, "Yes Himanshu, listening.", verified=True, action_taken="wake_voice")
+            return ExecutionResult(True, listening_reply("en"), verified=True, action_taken="wake_voice")
         if action == "sleep_voice":
-            self._status("Standby: Aero, Himanshu here", "#64748b")
+            self._status(standby_status(), "#64748b")
             return ExecutionResult(
                 True,
-                "Going to sleep. Say Aero, Himanshu here to wake me.",
+                sleep_reply("en"),
                 verified=True,
                 action_taken="sleep_voice",
             )
@@ -1769,43 +2219,79 @@ class WindowsExecutor:
         return ExecutionResult(True, msg, verified=True, action_taken="system_info")
 
     def _screen_qa(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        from . import screen_context
+
         prompt_q = str(intent.args.get("prompt") or intent.raw_text or "What is on screen?").strip()
+        mode = str(intent.target or "read").strip().lower()
         self._status("Reading screen (OCR)...", "#38bdf8")
         self._pulse_here("Reading screen", pulse=False)
-        fg_title, ocr_text = read_screen_text(max_chars=3200)
-        img_png = capture_screen_png(max_width=1024) if len(ocr_text) < 40 else None
+        fg_title, ocr_text = read_screen_text(max_chars=3600)
+        win_info = screen_context.identify_active_window(title_override=fg_title)
+
+        # Mandatory safeguard: check sensitive window BEFORE capturing PNG or sending OCR text to cloud!
+        if win_info["sensitive"] and not screen_context._allow_local_only_brain(self.brain):
+            blk = screen_context._sensitive_block_result(mode, win_info["title"], reply_lang)
+            self._status("Sensitive window protected", "#f59e0b")
+            return ExecutionResult(False, str(blk["message"]), verified=True, action_taken="screen_qa_blocked")
+
+        img_png = None
+        if mode != "read_message" and not win_info["sensitive"] and len(ocr_text) < 40:
+            img_png = capture_screen_png(max_width=1024)
 
         if not ocr_text and not img_png:
             self._status("No text found on screen", "#f59e0b")
             return ExecutionResult(False, "Could not read any text from the screen.", verified=True)
 
         self._status("Thinking about screen...", "#a855f7")
-        lang_note = (
-            " Reply naturally in Hindi (Devanagari script)."
-            if reply_lang == "hi"
-            else (" Reply naturally in simple Hinglish (spoken Hindi in Roman English letters)." if reply_lang == "hinglish" else "")
-        )
-        sys_msg = (
-            "You are Aero, a concise Windows screen assistant. Answer clearly in 1-3 short plain sentences "
-            f"suitable for speech output (no markdown headers, bullets, or code fences).{lang_note}"
-        )
-        full_prompt = (
-            f"Active window: {fg_title or 'Desktop'}\n"
-            f"Visible screen text:\n{ocr_text or '(no OCR text)'}\n\n"
-            f"User request: {prompt_q}"
-        )
-        rep = self.brain.ask_text(full_prompt, system=sys_msg, image_png=img_png, max_tokens=280)
-        if not rep.ok:
-            if ocr_text:
-                snippet = " ".join(ocr_text.splitlines()[:4])[:220]
-                self._status("OCR read (AI offline)", "#f59e0b")
-                return ExecutionResult(True, f"Screen text: {snippet}", verified=True, action_taken="screen_qa")
-            self._status("Screen Q&A failed", "#ef4444")
-            return ExecutionResult(False, f"Screen Q&A failed: {rep.error}", verified=False)
+        if mode == "read_message":
+            res = screen_context.read_visible_message(
+                ocr_text=ocr_text,
+                active_window=win_info["title"],
+                reply_lang=reply_lang,
+            )
+            action_tag = "screen_read_message"
+        elif mode == "draft_reply":
+            res = screen_context.draft_contextual_reply(
+                prompt_q,
+                brain=self.brain,
+                ocr_text=ocr_text,
+                active_window=win_info["title"],
+                image_png=img_png,
+                reply_lang=reply_lang,
+            )
+            if res.get("ok") and res.get("draft_text"):
+                note = (
+                    " (क्या यह ड्राफ्ट क्लिपबोर्ड पर कॉपी करूँ या पेस्ट करूँ? भेजूँगा नहीं।)"
+                    if reply_lang == "hi"
+                    else (
+                        " (Copy/paste karna ho to bolo — auto-send nahi karunga.)"
+                        if reply_lang == "hinglish"
+                        else " (Say if you want me to copy or paste this draft — I will never auto-send.)"
+                    )
+                )
+                res["message"] = f"{res['message']}{note}"
+            action_tag = "screen_draft_reply"
+        else:
+            res = screen_context.explain_visible_message(
+                prompt_q,
+                brain=self.brain,
+                ocr_text=ocr_text,
+                active_window=win_info["title"],
+                image_png=img_png,
+                reply_lang=reply_lang,
+                op="explain_message" if mode == "explain" else "screen_qa",
+            )
+            action_tag = "screen_qa"
 
-        self._status(rep.text[:40], "#22c55e")
-        self._pulse_here(f"{rep.provider}: ready", pulse=True)
-        return ExecutionResult(True, rep.text, verified=True, action_taken="screen_qa")
+        ok = bool(res.get("ok"))
+        msg = str(res.get("message") or "Could not analyze the screen.")
+        if ok:
+            self._status(msg[:40], "#22c55e")
+            prov = str(res.get("provider") or "ocr")
+            self._pulse_here(f"{prov}: ready", pulse=True)
+        else:
+            self._status("Screen Q&A failed", "#ef4444")
+        return ExecutionResult(ok, msg, verified=ok, action_taken=action_tag)
 
     def _clipboard_ai(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         clip = (_read_clipboard_text() or "").strip()
@@ -2295,7 +2781,9 @@ class WindowsExecutor:
         return ("step", ExecutionResult(False, f"Unsupported or incomplete goal action: {act}", verified=True))
 
     def _run_goal(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        """Closed-loop Observe -> Plan -> Safety Check -> Act -> Verify execution for long tasks."""
+        """Closed-loop Observe -> Plan -> Safety Check -> Act -> Verify execution with bounded time/call budget."""
+        from .resources import ExecutionBudget
+
         goal = (intent.target or intent.raw_text or "").strip()
         if not goal:
             return ExecutionResult(False, "Empty goal task", verified=True)
@@ -2303,6 +2791,15 @@ class WindowsExecutor:
             max_turns = max(3, min(15, int(intent.args.get("max_turns") or 12)))
         except (TypeError, ValueError):
             max_turns = 12
+        try:
+            max_seconds = max(10.0, min(300.0, float(intent.args.get("max_seconds") or 90.0)))
+        except (TypeError, ValueError):
+            max_seconds = 90.0
+        try:
+            max_llm_calls = max(3, min(25, int(intent.args.get("max_llm_calls") or 15)))
+        except (TypeError, ValueError):
+            max_llm_calls = 15
+        budget = ExecutionBudget(max_steps=max_turns, max_seconds=max_seconds, max_llm_calls=max_llm_calls)
         context_hint = str(intent.args.get("context") or "").strip()[:240]
         mem_ctx = self.memory.format_context(query=goal, fact_limit=5, ep_limit=2)
 
@@ -2314,9 +2811,18 @@ class WindowsExecutor:
         actions_taken = 0
 
         for turn in range(1, max_turns + 1):
-            if self.killswitch.stopped:
-                self._status("Goal stopped (Esc x2)", "#ef4444")
-                return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
+            ok_b, b_why = budget.check(killswitch=self.killswitch)
+            if not ok_b:
+                if b_why == "stopped":
+                    self._status("Goal stopped (Esc x2)", "#ef4444")
+                    return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
+                self._status(f"Goal budget hit: {b_why}", "#f59e0b")
+                return ExecutionResult(
+                    False,
+                    f"Stopped goal '{goal}' after hitting budget limit ({b_why}). Actions taken: {actions_taken}.",
+                    verified=True,
+                    action_taken="goal_budget_exceeded",
+                )
 
             self._status(f"Goal {turn}/{max_turns}: observing...", "#38bdf8")
             fg_uia, ui_labels = get_screen_context(max_labels=14)
@@ -2365,28 +2871,52 @@ class WindowsExecutor:
             if history:
                 parts.append("Recent turns:\n" + "\n".join(history[-5:]))
             if repeat_count >= 1 or stuck_count >= 2:
-                parts.append(
-                    f"Stuck warning: previous action '{last_sig}' made little/no progress. "
-                    "Do NOT repeat it — try scrolling, picking a different visible UIA/OCR label, or using open_url."
-                )
+                if "click" in last_sig:
+                    parts.append(
+                        f"Recovery hint: No visible change near the click ({last_sig}). "
+                        "Inspect the new screen for effects elsewhere. Do not repeat this click or assume it worked — try scrolling, another label, or cdp_click/open_url."
+                    )
+                else:
+                    parts.append(
+                        f"Recovery hint: Previous action '{last_sig}' made no visible change. "
+                        "Do NOT repeat it — try scrolling, picking a different visible UIA/OCR label, or using open_url."
+                    )
             prompt = "\n".join(parts)
 
             self._status(f"Goal {turn}/{max_turns}: thinking...", "#a855f7")
+            ok_llm, llm_why = budget.check(killswitch=self.killswitch)
+            if not ok_llm:
+                return ExecutionResult(
+                    False,
+                    "Goal stopped by user (Esc x2)" if llm_why == "stopped" else f"Stopped goal '{goal}' before LLM call ({llm_why}).",
+                    verified=True,
+                    action_taken="goal_budget_exceeded" if llm_why != "stopped" else "goal_stopped",
+                )
+            budget.llm_calls_used += 1
             parsed, provider_used = self.brain.ask_json(
                 prompt,
                 system=_goal_system_prompt(reply_lang),
                 image_png=img_png,
                 max_tokens=500,
-                timeout_s=30.0 if img_png else 16.0,
+                timeout_s=min(30.0 if img_png else 16.0, max(3.0, budget.remaining_s())),
             )
             if (not isinstance(parsed, dict) or not parsed.get("action")) and img_png is not None:
+                ok_r, r_why = budget.check(killswitch=self.killswitch)
+                if not ok_r:
+                    return ExecutionResult(
+                        False,
+                        "Goal stopped by user (Esc x2)" if r_why == "stopped" else f"Stopped goal '{goal}' before fallback call ({r_why}).",
+                        verified=True,
+                        action_taken="goal_budget_exceeded" if r_why != "stopped" else "goal_stopped",
+                    )
+                budget.llm_calls_used += 1
                 # If vision fallback (Ollama/Gemini) timed out or failed, retry text-only via Groq using UIA/OCR + window title.
                 parsed, provider_used = self.brain.ask_json(
                     prompt + "\nNote: screenshot vision unavailable; choose next action using Foreground window, UIA elements, OCR, open_url, or hotkey.",
                     system=_goal_system_prompt(reply_lang),
                     image_png=None,
                     max_tokens=500,
-                    timeout_s=16.0,
+                    timeout_s=min(16.0, max(3.0, budget.remaining_s())),
                 )
             if not isinstance(parsed, dict) or not parsed.get("action"):
                 self._status("Goal planner unavailable", "#ef4444")
@@ -2417,6 +2947,7 @@ class WindowsExecutor:
                 return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
 
             self._status(f"Goal {turn}/{max_turns}: {act}...", "#38bdf8")
+            budget.steps_used += 1
             status_kind, step_res = self._goal_exec_step(parsed, intent, reply_lang=reply_lang, cdp_active=cdp_active)
             if status_kind == "done":
                 self._pulse_here("Goal done", pulse=True)
@@ -2452,9 +2983,20 @@ class WindowsExecutor:
                 stuck_count = max(0, stuck_count - 1)
 
             outcome_tag = "ok" if step_res.ok else "fail"
+            no_change_note = ""
+            if (
+                step_res.ok
+                and mad_before is not None
+                and mad_after is not None
+                and not screen_changed
+                and act in {"click_target", "hotkey", "scroll", "fill_field", "type_text"}
+            ):
+                no_change_note = " — no visible change; do not repeat blindly"
+            elif step_res.ok and fg_after and fg_after != fg and act not in {"open_app", "open_url", "cdp_navigate"}:
+                no_change_note = " — foreground window changed; check the new screen"
             history.append(
                 f"Turn {turn}: {act}({parsed.get('target') or parsed.get('text') or parsed.get('direction') or ''}) "
-                f"-> {outcome_tag}: {step_res.message[:90]} (changed={screen_changed})"
+                f"-> {outcome_tag}: {step_res.message[:90]} (changed={screen_changed}{no_change_note})"
             )
 
         self._status("Goal turn limit reached", "#f59e0b")
@@ -2485,13 +3027,68 @@ class WindowsExecutor:
         from .job_assistant import search_jobs
 
         role = str(intent.target or "").strip()
-        loc = str(intent.args.get("location") or "India").strip()
+        suggested = bool(intent.args.get("suggested_location", False))
+        loc = str(intent.args.get("location") or "").strip()
+        if not loc:
+            from .job_assistant import load_candidate_profile
+
+            raw_city = str(load_candidate_profile().get("city") or "").strip()
+            if raw_city:
+                loc = raw_city.split(",", 1)[0].strip()
+                suggested = bool(loc)
+        if not loc:
+            return ExecutionResult(
+                False,
+                f"Which city/location should I search '{role}' jobs in? (No city set in candidate_profile.json yet.)",
+                verified=True,
+                action_taken="job_need_location",
+            )
         plats = list(intent.args.get("platforms") or ["linkedin", "naukri", "indeed"])
         self._status(f"Searching jobs: {role[:20]}...", "#38bdf8")
         res = search_jobs(role, location=loc, platforms=plats, open_browser=True, save_report=True)
         ok = bool(res.get("ok"))
+        msg = str(res.get("message") or res.get("error") or "")
+        if ok and suggested:
+            msg = f"(Using verified profile location: {loc}) {msg}"
         self._status("Job shortlist ready" if ok else "Job search failed", "#22c55e" if ok else "#ef4444")
-        return ExecutionResult(ok, str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_search")
+        return ExecutionResult(ok, msg, verified=True, action_taken="job_search")
+
+    def _job_workflow(self, intent: Intent) -> ExecutionResult:
+        from .job_assistant import clear_job_session, filter_shortlist, load_job_session, select_shortlisted_job
+
+        act = str(intent.target or "").strip().lower()
+        if act == "cancel":
+            clear_job_session()
+            return ExecutionResult(True, "Cancelled the active job search/application session. No application was submitted.", verified=True, action_taken="job_cancelled")
+        if act == "show_shortlist":
+            sess = load_job_session()
+            if not sess:
+                return ExecutionResult(False, "No active job shortlist yet. Say 'find AutoCAD jobs in Mohali on LinkedIn' first.", verified=True, action_taken="job_workflow")
+            pool = list(sess.get("filtered_listings") if sess.get("filtered_listings") is not None else (sess.get("listings") or []))
+            head = f"Shortlist: {sess.get('role')} in {sess.get('location')}" + (f" ({sess.get('experience_level')})" if sess.get("experience_level") else "")
+            if pool:
+                top = "; ".join(f"#{i} {str(item.get('title') or '')[:42]}" for i, item in enumerate(pool[:5], start=1))
+                return ExecutionResult(True, f"{head} — {top}", verified=True, action_taken="job_workflow")
+            return ExecutionResult(True, f"{head}. Report: {sess.get('report_path') or 'none'}. (No individual CDP job cards captured.)", verified=True, action_taken="job_workflow")
+        if act == "open_job":
+            idx = int(intent.args.get("index") or 0)
+            res = select_shortlisted_job(idx)
+            return ExecutionResult(bool(res.get("ok")), str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_selected" if res.get("ok") else "job_workflow")
+        if act in {"filter_exp", "change_location", "change_role"}:
+            res = filter_shortlist(
+                experience_level=str(intent.args.get("experience_level") or ""),
+                location=str(intent.args.get("location") or ""),
+                role=str(intent.args.get("role") or ""),
+            )
+            if res.get("ok") and res.get("urls"):
+                try:
+                    import webbrowser
+
+                    webbrowser.open_new_tab(res["urls"][0]["url"])
+                except Exception:
+                    pass
+            return ExecutionResult(bool(res.get("ok")), str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_workflow")
+        return ExecutionResult(False, f"Unsupported job workflow action: '{act}'.", verified=True)
 
     def _learn_op(self, intent: Intent) -> ExecutionResult:
         from .learning import LearningEngine
@@ -2633,3 +3230,247 @@ class WindowsExecutor:
         msg = str(res.get("message") or f"file_ops:{act}")
         self._status(msg[:38], "#22c55e" if ok else "#f59e0b")
         return ExecutionResult(ok, msg, verified=True, action_taken="file_ops")
+
+    def _resume_media(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Resume yesterday's or last watched video/file using watch_history + Chrome History fallback."""
+        from .watch_history import resolve_resume_video
+
+        if self.memory is None:
+            return ExecutionResult(False, "Watch history requires memory store.", verified=True)
+        day_offset = intent.args.get("day_offset")
+        query = str(intent.args.get("query") or "").strip()
+        res = resolve_resume_video(self.memory, day_offset=day_offset, query=query)
+        if not res.get("ok"):
+            return ExecutionResult(False, str(res.get("error") or "No recent video found."), verified=True)
+        tgt = str(res["target"])
+        title = str(res["title"])
+        note = str(res.get("note") or "")
+        if tgt.lower().startswith(("http://", "https://")):
+            opened = self._open_url(Intent("open_url", target=tgt, args={"label": title[:40], "tab_choice": "new_tab"}, raw_text=intent.raw_text), reply_lang=reply_lang)
+            if not opened.ok:
+                return opened
+            return ExecutionResult(True, f"Resumed '{title}' ({note}).", verified=True, action_taken="resume_media")
+        played = self._play_media(Intent("play_media", target=tgt, args={"label": title}, raw_text=intent.raw_text))
+        if not played.ok:
+            return played
+        return ExecutionResult(True, f"Resumed '{title}' ({note}).", verified=True, action_taken="resume_media")
+
+    def _site_search(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Search across known websites directly or via loopback CDP search box."""
+        from .site_search import build_site_search_url
+
+        site = str(intent.args.get("site") or intent.target or "").strip()
+        query = str(intent.args.get("query") or "").strip()
+        built = build_site_search_url(site, query)
+        if built.get("ok"):
+            verify_vid = bool(built.get("site") == "youtube" and intent.args.get("verify_video"))
+            return self._open_url(
+                Intent(
+                    "open_url",
+                    target=str(built["url"]),
+                    args={"label": f"{built['site']}: {query}", "verify_video": verify_vid, "tab_choice": "new_tab"},
+                    raw_text=intent.raw_text,
+                ),
+                reply_lang=reply_lang,
+            )
+        from .cdp_client import fill_search_box
+
+        c_res = fill_search_box(query, url_hint=site)
+        if c_res.get("ok"):
+            return ExecutionResult(True, f"Searched '{query}' on {site} via CDP.", verified=True, action_taken="site_search")
+        return ExecutionResult(False, str(built.get("error") or c_res.get("error") or f"Could not search on '{site}'."), verified=True)
+
+    def _job_prefill(self, intent: Intent) -> ExecutionResult:
+        """Safely pre-fill known candidate profile fields on open job form and pause before Submit."""
+        from .job_assistant import prepare_job_application
+
+        url_hint = str(intent.args.get("platform") or intent.target or "linkedin").strip()
+        dry_run = bool(intent.args.get("dry_run", False))
+        res = prepare_job_application(url_hint=url_hint, dry_run=dry_run)
+        ok = bool(res.get("ok"))
+        self._status(str(res.get("status") or "jobs")[:32], "#22c55e" if ok else "#f59e0b")
+        return ExecutionResult(ok, str(res.get("message") or res.get("error") or "Job prefill finished."), verified=ok, action_taken="job_prefill")
+
+    def _dev_project(self, intent: Intent) -> ExecutionResult:
+        """Switch or inspect active coding project."""
+        from .dev_copilot import get_active_project, list_projects, set_active_project
+
+        if self.memory is None:
+            return ExecutionResult(False, "Project tracking requires memory store.", verified=True)
+        name = str(intent.target or "").strip().lower()
+        path = str(intent.args.get("path") or "").strip()
+        if name and path:
+            res = set_active_project(self.memory, name, path)
+            return ExecutionResult(bool(res.get("ok")), f"Active project set to {res.get('name')} ({res.get('path')})." if res.get("ok") else str(res.get("error")), verified=bool(res.get("ok")), action_taken="dev_project")
+        projs = list_projects(self.memory)
+        if name:
+            hit = next((p for p in projs if name in p["name"].lower() or name in p["path"].lower()), None)
+            if hit:
+                res = set_active_project(self.memory, hit["name"], hit["path"])
+                return ExecutionResult(bool(res.get("ok")), f"Switched active project to {hit['name']} ({hit['path']})." if res.get("ok") else str(res.get("error")), verified=bool(res.get("ok")), action_taken="dev_project")
+            return ExecutionResult(False, f"No saved project matching '{name}'. Use `aero dev project use <name> <path>`.", verified=True)
+        active = get_active_project(self.memory)
+        if not active:
+            return ExecutionResult(False, "No active project saved. Use `aero dev project use <name> <path>`.", verified=True)
+        return ExecutionResult(True, f"Active project: {active['name']} ({active['path']}).", verified=True, action_taken="dev_project")
+
+    def _dev_status(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Read-only git status, diff --stat, and recent commits summary for active/hinted project."""
+        from .dev_copilot import get_active_project, list_projects, summarize_recent_changes
+
+        hint = str(intent.args.get("project_hint") or "").strip().lower()
+        repo_path: str | None = None
+        if self.memory is not None:
+            if hint:
+                projs = list_projects(self.memory)
+                hit = next((p for p in projs if hint in p["name"].lower() or hint in p["path"].lower()), None)
+                if hit:
+                    repo_path = hit["path"]
+            if repo_path is None:
+                active = get_active_project(self.memory)
+                if active:
+                    repo_path = active["path"]
+        res = summarize_recent_changes(repo_path, lang=reply_lang)
+        if not res.get("ok"):
+            err = str(res.get("error") or "No safe git repository available.")
+            if reply_lang == "hi":
+                msg = f"कोड बदलाव पढ़ने के लिए सुरक्षित git प्रोजेक्ट सेट करें (`aero dev project use <name> <path>`) — {err}"
+            elif reply_lang == "hinglish":
+                msg = f"Code changes dekhne ke liye safe git project set karein (`aero dev project use <name> <path>`) — {err}"
+            else:
+                msg = f"Set a safe git project first (`aero dev project use <name> <path>`) — {err}"
+            return ExecutionResult(False, msg, verified=True, action_taken="dev_status")
+        return ExecutionResult(True, str(res.get("summary") or "Git summary ready."), verified=True, action_taken="dev_status")
+
+    def _dev_open_error(self, intent: Intent) -> ExecutionResult:
+        """Jump VS Code to the file:line from clipboard/provided error text."""
+        from .dev_copilot import extract_error_location, get_active_project, open_in_vscode
+
+        err_txt = str(intent.args.get("error_text") or intent.target or "").strip()
+        if not err_txt:
+            err_txt = _read_clipboard_text() if "_read_clipboard_text" in globals() else ""
+        repo_p = None
+        if self.memory is not None:
+            act = get_active_project(self.memory)
+            if act:
+                repo_p = act["path"]
+        loc = extract_error_location(err_txt, repo_p)
+        if not loc:
+            return ExecutionResult(False, "Could not find a file:line location in the error text.", verified=True)
+        res = open_in_vscode(loc["path"], int(loc["line"]))
+        if not res.get("ok"):
+            return ExecutionResult(False, str(res.get("error") or "Could not open VS Code."), verified=True)
+        return ExecutionResult(True, f"Opened {res['path']}:{res['line']} in VS Code.", verified=True, action_taken="dev_open_error")
+
+    def _calendar_op(self, intent: Intent) -> ExecutionResult:
+        """Smart local SQLite calendar actions (today, conflicts, add)."""
+        from .calendar_ops import detect_conflicts, find_all_conflicts, format_events, parse_event_when, today_bounds
+        from .memory import MemoryStore
+
+        mem = self.memory or MemoryStore()
+        op = str(intent.args.get("op") or "today").strip().lower()
+        if op == "today":
+            s_ts, e_ts = today_bounds()
+            evs = mem.list_calendar_events(start_ts=s_ts, end_ts=e_ts, include_done=False, limit=30)
+            return ExecutionResult(True, format_events(evs, empty_msg="No calendar events scheduled today."), verified=True, action_taken="calendar_today")
+        if op == "conflicts":
+            pairs = find_all_conflicts(mem)
+            if not pairs:
+                return ExecutionResult(True, "No calendar conflicts in the next 14 days.", verified=True, action_taken="calendar_conflicts")
+            lines = [f"Found {len(pairs)} conflict(s):"]
+            for a, b in pairs[:10]:
+                lines.append(f"  #{a['id']} {a['title']} <-> #{b['id']} {b['title']}")
+            return ExecutionResult(True, "\n".join(lines), verified=True, action_taken="calendar_conflicts")
+        if op == "add":
+            spec = str(intent.args.get("spec") or intent.target or "").strip()
+            s_ts, e_ts, err = parse_event_when(spec)
+            if err or s_ts is None or e_ts is None:
+                return ExecutionResult(False, err or "Could not parse event time.", verified=True, action_taken="calendar_add")
+            # Strip common temporal tokens to keep title readable.
+            import re as _re
+
+            title = _re.sub(
+                r"\b(?:today|aaj|tomorrow|kal|parso|day after tomorrow|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm|baje)|subah|shaam|sham|raat|morning|evening|night|at|on|for)\b",
+                " ",
+                spec,
+                flags=_re.I,
+            )
+            title = " ".join(title.split()).strip(" .,-:") or "Scheduled Event"
+            overlaps = detect_conflicts(mem, s_ts, e_ts)
+            ok, eid, msg = mem.add_calendar_event(title, s_ts, e_ts)
+            if ok and overlaps:
+                ov_names = ", ".join(f"#{o['id']} {o['title']}" for o in overlaps[:3])
+                msg += f" (Conflict warning: overlaps {ov_names})"
+            return ExecutionResult(ok, msg, verified=ok, action_taken="calendar_add")
+        return ExecutionResult(False, f"Unsupported calendar op '{op}'.", verified=True, action_taken="calendar_op")
+
+    def _mission_op(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Execute/control resumable Aero 3.0 missions with KillSwitch and honest progress reporting."""
+        from .mission_engine import MissionEngine
+
+        eng = MissionEngine(memory=self.memory, brain=self.brain)
+        op = str(intent.args.get("op") or "start").strip().lower()
+        tid = str(intent.args.get("task_id") or "").strip()
+
+        def _latest_id() -> str:
+            if tid and tid.lower() != "latest":
+                return tid
+            rows = eng.store.list_missions(limit=1)
+            return str(rows[0]["task_id"]) if rows else ""
+
+        if op == "status":
+            use_id = _latest_id()
+            m = eng.store.load_mission(use_id) if use_id else None
+            if not m:
+                return ExecutionResult(False, "No mission found yet.", verified=True, action_taken="mission_status")
+            done_n = sum(1 for s in (m.get("steps") or []) if s.get("status") in {"completed", "dry_run"})
+            tot_n = len(m.get("steps") or [])
+            return ExecutionResult(
+                True,
+                f"Mission {m['task_id']} [{m['status']}] ({done_n}/{tot_n}): {m.get('result_summary') or m.get('goal', '')[:80]}",
+                verified=True,
+                action_taken="mission_status",
+            )
+        if op in {"pause", "cancel"}:
+            use_id = _latest_id()
+            if not use_id:
+                return ExecutionResult(False, f"No mission to {op}.", verified=True, action_taken=f"mission_{op}")
+            res = eng.pause(use_id) if op == "pause" else eng.cancel(use_id)
+            ok = "error" not in res
+            return ExecutionResult(ok, f"Mission {use_id} -> {res.get('status', 'error')}: {res.get('result_summary') or res.get('error', '')}", verified=ok, action_taken=f"mission_{op}")
+        if op == "resume":
+            use_id = _latest_id()
+            if not use_id:
+                return ExecutionResult(False, "No mission to resume.", verified=True, action_taken="mission_resume")
+            res = eng.run_mission(use_id, killswitch=self.killswitch)
+            st = str(res.get("status") or "error")
+            ok = st in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}
+            return ExecutionResult(ok, f"Mission {use_id} [{st}]: {res.get('result_summary') or res.get('error', '')}", verified=ok, action_taken="mission_resume")
+
+        # op == "start"
+        goal = str(intent.args.get("goal") or intent.raw_text or intent.target or "").strip()
+        if not goal:
+            return ExecutionResult(False, "Missing mission goal.", verified=True, action_taken="mission_start")
+        # Resolve known saved project path if user mentions a project name without a path.
+        if "project" in goal.lower() and ":" not in goal and self.memory is not None and hasattr(self.memory, "list_projects"):
+            low_g = goal.lower()
+            for proj in self.memory.list_projects(limit=20):
+                p_name = str(proj.get("name") or "").strip().lower()
+                p_path = str(proj.get("path") or "").strip()
+                if p_name and p_name in low_g and p_path:
+                    goal = f"{goal} ({p_path})"
+                    break
+        created = eng.create_and_plan(goal)
+        c_status = str(created.get("status") or "")
+        c_tid = str(created.get("task_id") or "")
+        if c_status == "CLARIFICATION":
+            need = ", ".join(str(x) for x in (created.get("required_inputs") or []))
+            msg = f"Mission {c_tid} needs {need} to continue. Please tell me the {need}."
+            return ExecutionResult(False, msg, verified=True, action_taken="mission_clarify")
+        if c_status == "FAILED":
+            return ExecutionResult(False, f"Mission {c_tid} failed validation: {created.get('error') or ''}", verified=True, action_taken="mission_failed")
+        self._status(f"Mission {c_tid}...", "#38bdf8")
+        out = eng.run_mission(c_tid, killswitch=self.killswitch)
+        st = str(out.get("status") or "FAILED")
+        ok = st in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}
+        return ExecutionResult(ok, f"Mission {c_tid} [{st}]: {out.get('result_summary') or out.get('error', '')}", verified=st == "COMPLETED", action_taken="mission_run")

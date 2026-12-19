@@ -156,17 +156,22 @@ def _format_spoken_summary(data: dict[str, Any], *, lang: str = "en", max_chars:
     n_timers = len(data["timers"])
     n_app = len(data["approvals"])
     n_ev = len(data["events"])
+    n_due_jobs = int(data.get("due_job_followups") or 0)
     n_dl = len(data["recent_downloads"])
     weather = data.get("weather")
 
     parts: list[str] = []
     if lcode == "hi":
-        parts.append(f"नमस्ते हिमांशु, अभी समय {t_str} है।")
+        from .user_config import morning_greeting
+
+        parts.append(morning_greeting(t_str, lang="hi"))
         if weather:
             loc = f"{weather['city']} में " if weather.get("city") else ""
             parts.append(f"{loc}{weather['temp_c']} डिग्री।")
         if n_ev:
             parts.append(f"आज {n_ev} कैलेंडर इवेंट हैं।")
+        if n_due_jobs:
+            parts.append(f"{n_due_jobs} जॉब फॉलो-अप बकाया हैं।")
         if n_app:
             parts.append(f"{n_app} अप्रूवल पेंडिंग हैं।")
         elif n_timers:
@@ -174,12 +179,16 @@ def _format_spoken_summary(data: dict[str, Any], *, lang: str = "en", max_chars:
         else:
             parts.append("कोई पेंडिंग रिमाइंडर नहीं है।")
     elif lcode == "hinglish":
-        parts.append(f"Good morning Himanshu, abhi time {t_str} hai.")
+        from .user_config import morning_greeting
+
+        parts.append(morning_greeting(t_str, lang="hinglish"))
         if weather:
             loc = f"{weather['city']} me " if weather.get("city") else ""
             parts.append(f"Weather {loc}{weather['temp_c']}C, {weather['condition']}.")
         if n_ev:
             parts.append(f"Aaj {n_ev} calendar event(s) hain.")
+        if n_due_jobs:
+            parts.append(f"{n_due_jobs} job follow-up(s) due hain.")
         if n_app:
             parts.append(f"{n_app} pending approval hai.")
         elif n_timers:
@@ -189,12 +198,16 @@ def _format_spoken_summary(data: dict[str, Any], *, lang: str = "en", max_chars:
         if n_dl:
             parts.append(f"Downloads me {n_dl} nayi file.")
     else:
-        parts.append(f"Good morning Himanshu, it is {t_str}.")
+        from .user_config import morning_greeting
+
+        parts.append(morning_greeting(t_str, lang="en"))
         if weather:
             loc = f" in {weather['city']}" if weather.get("city") else ""
             parts.append(f"Weather{loc}: {weather['temp_c']}C, {weather['condition']}.")
         if n_ev:
             parts.append(f"{n_ev} calendar event(s) today.")
+        if n_due_jobs:
+            parts.append(f"{n_due_jobs} job follow-up(s) due.")
         if n_app:
             parts.append(f"{n_app} pending approval(s).")
         elif n_timers:
@@ -227,6 +240,9 @@ def _render_markdown(data: dict[str, Any]) -> str:
     lines.append(f"- **Calendar events today:** {len(data['events'])}")
     for ev in data["events"][:5]:
         lines.append(f"  - `{ev['start']}` {ev['title']}")
+    due_jobs = int(data.get("due_job_followups") or 0)
+    if due_jobs:
+        lines.append(f"- **Overdue job follow-ups:** {due_jobs}")
     lines.append(f"- **Recent downloads (24h):** {len(data['recent_downloads'])}")
     for fn in data["recent_downloads"]:
         lines.append(f"  - `{fn}`")
@@ -287,12 +303,36 @@ def build_briefing(
             except (FuturesTimeout, Exception):
                 pass
 
+    # Merge local SQLite calendar events with optional external ICS (deduped by HH:MM + lower title).
+    day_start = dt.datetime.combine(now.date(), dt.time.min).timestamp()
+    day_end = day_start + 86400.0
+    local_events_raw = mem.list_calendar_events(start_ts=day_start, end_ts=day_end, include_done=False, limit=25)
+    merged_events: list[dict[str, str]] = []
+    seen_ev: set[tuple[str, str]] = set()
+    for ev in local_events_raw:
+        hhmm = dt.datetime.fromtimestamp(float(ev["start_ts"])).strftime("%H:%M")
+        title = str(ev["title"])
+        key = (hhmm, title.strip().lower())
+        if key not in seen_ev:
+            seen_ev.add(key)
+            merged_events.append({"start": hhmm, "title": title})
+    for ev in events:
+        hhmm = str(ev.get("start") or "")
+        title = str(ev.get("title") or "")
+        key = (hhmm, title.strip().lower())
+        if key not in seen_ev:
+            seen_ev.add(key)
+            merged_events.append({"start": hhmm, "title": title})
+    merged_events.sort(key=lambda e: e["start"])
+    job_stats = mem.job_application_stats(now_ts=now.timestamp())
+
     data: dict[str, Any] = {
         "date": now.strftime("%Y-%m-%d"),
         "time": now.strftime("%H:%M"),
         "lang": (lang or "en").strip().lower(),
         "weather": weather,
-        "events": events,
+        "events": merged_events[:15],
+        "due_job_followups": int(job_stats.get("due_followups") or 0),
         "timers": timers,
         "approvals": approvals,
         "recent_downloads": recent_dl,

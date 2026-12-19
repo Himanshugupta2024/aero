@@ -1,16 +1,21 @@
-# Core Python dependencies for Aero (local Windows voice + CLI + MCP agent)
-# Upstream MIT-licensed core runtime is vendored in ./aero_core (no git clone dependency).
-httpx>=0.27
-websockets>=13.0
-mcp>=1.30,<2
-mss>=9.0
-pillow>=10.0
-pywin32>=306
-sounddevice>=0.4
-edge-tts>=7.0
+# Core Windows runtime dependencies (verified on Python 3.11/3.12, Windows 11)
+httpx>=0.28.0
+mss>=10.0.0
+sounddevice>=0.5.0
+Pillow>=11.0.0
+edge-tts>=7.0.0
+mcp>=1.10.0
+pydantic>=2.10.0
+anyio>=4.6.0
+websockets>=14.0
+pywin32>=308
+certifi>=2024.12.14
 
-# Office & PDF Pack (Documents\Aero generation, PDF read/merge)
-python-pptx>=1.0
-python-docx>=1.1
-openpyxl>=3.1
-pypdf>=5.0
+# Optional Office & PDF automation extras (uncomment or install via `pip install .[office]`)
+# python-docx>=1.1.0
+# python-pptx>=1.0.0
+# openpyxl>=3.1.0
+# pypdf>=5.0.0
+# starlette>=0.41.0
+# cryptography>=44.0.0
+# msgpack>=1.1.0

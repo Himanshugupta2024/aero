@@ -37,7 +37,7 @@ class TestPersonalOS(unittest.TestCase):
         self.mem.queue_approval("playbook:test", '{"kind":"system_info","target":"time","args":{}}', "check time")
         fixed = dt.datetime(2026, 12, 19, 8, 30)
 
-        for lang, marker in (("en", "Good morning Himanshu"), ("hinglish", "abhi time 08:30"), ("hi", "नमस्ते हिमांशु")):
+        for lang, marker in (("en", "Good morning, it is 08:30"), ("hinglish", "abhi time 08:30"), ("hi", "नमस्ते, अभी समय 08:30")):
             data = briefing.build_briefing(
                 memory=self.mem,
                 config_path=self.cfg_p,

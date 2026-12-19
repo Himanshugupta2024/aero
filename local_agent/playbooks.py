@@ -9,9 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .atomic_config import atomic_write_json, restore_last_good
 from .brain import DEFAULT_HOME_DIR, scrub_secrets
 from .memory import MemoryStore
 from .models import ExecutionResult, Intent
+from .resources import ExecutionBudget
 
 DEFAULT_PLAYBOOKS_DIR = DEFAULT_HOME_DIR / "playbooks"
 
@@ -309,9 +311,49 @@ def ensure_starter_playbooks(playbooks_dir: Path | None = None) -> list[str]:
     for name, body in STARTER_PLAYBOOKS.items():
         path = target_dir / f"{name}.json"
         if not path.exists():
-            path.write_text(json.dumps(body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            created.append(name)
+            ok_w, _err = atomic_write_json(
+                path,
+                body,
+                validator=lambda doc: (validate_playbook(doc)[0], str(validate_playbook(doc)[1])),
+                keep_backup=True,
+            )
+            if ok_w:
+                created.append(name)
     return created
+
+
+def save_playbook_atomic(
+    playbook: dict[str, Any],
+    *,
+    playbooks_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Validate and atomically stage/replace a playbook JSON file (keeps .bak for rollback)."""
+    ok_v, res = validate_playbook(playbook)
+    if not ok_v or not isinstance(res, dict):
+        return False, str(res)
+    target_dir = playbooks_dir or DEFAULT_PLAYBOOKS_DIR
+    dest = target_dir / f"{res['name']}.json"
+    return atomic_write_json(
+        dest,
+        playbook,
+        validator=lambda doc: (validate_playbook(doc)[0], str(validate_playbook(doc)[1])),
+        keep_backup=True,
+    )
+
+
+def rollback_playbook(name: str, *, playbooks_dir: Path | None = None) -> tuple[bool, str]:
+    """Atomically restore <name>.json.bak if valid."""
+    clean = (name or "").strip().lower()
+    if not _VALID_NAME_RE.match(clean):
+        return False, f"Invalid playbook name '{name}'."
+    target_dir = playbooks_dir or DEFAULT_PLAYBOOKS_DIR
+    dest = target_dir / f"{clean}.json"
+    return restore_last_good(
+        dest,
+        validator=lambda raw: (
+            (lambda p: (validate_playbook(p)[0], str(validate_playbook(p)[1])))(json.loads(raw))
+        ),
+    )
 
 
 def load_playbooks(playbooks_dir: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -389,7 +431,11 @@ def run_playbook(
         _RUNNING_NAMES.add(name)
 
     step_logs: list[dict[str, Any]] = []
-    deadline = time.monotonic() + float(validated["max_seconds"])
+    budget = ExecutionBudget(
+        max_steps=max(1, len(validated["steps"])),
+        max_seconds=float(validated["max_seconds"]),
+        max_llm_calls=15,
+    )
     queued_count = 0
     overall_ok = True
     status = "ok"
@@ -418,18 +464,18 @@ def run_playbook(
             return {"ok": overall_ok, "status": status, "playbook": name, "summary": summary, "steps": step_logs}
 
         for idx, step in enumerate(validated["steps"], 1):
-            if getattr(getattr(executor, "killswitch", None), "stopped", False):
+            ok_b, b_why = budget.check(killswitch=getattr(executor, "killswitch", None))
+            if not ok_b:
                 overall_ok = False
-                status = "stopped"
-                summary = f"Playbook '{name}' stopped by user (Esc x2)."
-                step_logs.append({"step": idx, "action": step["action"], "ok": False, "status": "stopped", "message": summary})
+                if b_why == "stopped":
+                    status = "stopped"
+                    summary = f"Playbook '{name}' stopped by user (Esc x2)."
+                else:
+                    status = "timeout" if b_why.startswith("timeout") else "budget_exceeded"
+                    summary = f"Playbook '{name}' exceeded limit: {b_why}."
+                step_logs.append({"step": idx, "action": step["action"], "ok": False, "status": status, "message": summary})
                 break
-            if time.monotonic() > deadline:
-                overall_ok = False
-                status = "timeout"
-                summary = f"Playbook '{name}' exceeded {validated['max_seconds']:.0f}s limit."
-                step_logs.append({"step": idx, "action": step["action"], "ok": False, "status": "timeout", "message": summary})
-                break
+            budget.steps_used += 1
 
             it, err = step_to_intent(step, variables)
             if it is None:

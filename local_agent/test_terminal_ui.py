@@ -220,7 +220,7 @@ class TestTerminalUI(unittest.TestCase):
         out = strip_ansi(buf.getvalue())
         self.assertIn("Aero CLI 3.0 · Standby", out)
         self.assertIn("realme Buds Air7", out)
-        self.assertIn("Aero, Himanshu here", out)
+        self.assertIn("Hey Aero", out)
         self.assertIn("/keys", out)
 
     def test_arrow_key_select_menu_and_home_menu_and_keys_wizard(self) -> None:

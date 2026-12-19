@@ -165,9 +165,30 @@ WEBSITE_SHORTCUTS: dict[str, str] = {
     "git hub": "https://github.com",
     "chatgpt": "https://chatgpt.com",
     "chat gpt": "https://chatgpt.com",
+    "chatgpt web": "https://chatgpt.com",
+    "openai chatgpt": "https://chatgpt.com",
     "claude": "https://claude.ai",
+    "claude ai": "https://claude.ai",
+    "anthropic claude": "https://claude.ai",
     "gemini": "https://gemini.google.com",
+    "google gemini": "https://gemini.google.com",
+    "gemini ai": "https://gemini.google.com",
     "perplexity": "https://www.perplexity.ai",
+    "perplexity ai": "https://www.perplexity.ai",
+    "copilot": "https://copilot.microsoft.com",
+    "bing copilot": "https://copilot.microsoft.com",
+    "microsoft copilot": "https://copilot.microsoft.com",
+    "grok": "https://grok.com",
+    "meta ai": "https://www.meta.ai",
+    "notebooklm": "https://notebooklm.google.com",
+    "notebook lm": "https://notebooklm.google.com",
+    "canva": "https://www.canva.com",
+    "naukri": "https://www.naukri.com",
+    "internshala": "https://internshala.com",
+    "indeed": "https://in.indeed.com",
+    "myntra": "https://www.myntra.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "stack overflow": "https://stackoverflow.com",
     "maps": "https://maps.google.com",
     "google maps": "https://maps.google.com",
     "google drive": "https://drive.google.com",
@@ -726,12 +747,14 @@ class AppIndex:
                 return compact_map[q_compact]
 
         if len(q) >= 3:
-            close = difflib.get_close_matches(q, list(self.entries.keys()), n=1, cutoff=0.72)
+            # Require tighter fuzzy ratio for short tokens (<=5 chars) so noise like "pero" never launches "Aero".
+            fuzzy_cut = 0.82 if len(q) <= 5 else 0.72
+            close = difflib.get_close_matches(q, list(self.entries.keys()), n=1, cutoff=fuzzy_cut)
             if close:
                 return self.entries[close[0]]
-        if len(q_compact) >= 4:
+        if len(q_compact) >= 5:
             compact_keys = [re.sub(r"[^a-z0-9]", "", k) for k in self.entries]
-            close_c = difflib.get_close_matches(q_compact, [k for k in compact_keys if k], n=1, cutoff=0.78)
+            close_c = difflib.get_close_matches(q_compact, [k for k in compact_keys if k], n=1, cutoff=0.80)
             if close_c:
                 for key, entry in self.entries.items():
                     if re.sub(r"[^a-z0-9]", "", key) == close_c[0]:
@@ -745,6 +768,10 @@ class AppIndex:
         q = re.sub(r"\s+dot\s+(com|org|net|io|in|co|ai|dev)\b", r".\1", q)
         if q not in WEBSITE_SHORTCUTS:
             q = APP_ALIASES.get(q, q)
+        if q not in WEBSITE_SHORTCUTS:
+            stripped = re.sub(r"^(?:google|openai|anthropic|microsoft)\s+", "", q).strip()
+            if stripped in WEBSITE_SHORTCUTS:
+                q = stripped
         if q in WEBSITE_SHORTCUTS:
             return WEBSITE_SHORTCUTS[q]
         if any(q.endswith(ext) for ext in _NON_WEB_SUFFIXES):
@@ -763,26 +790,32 @@ class AppIndex:
         return None
 
     def _named_folders(self) -> dict[str, Path]:
+        from .user_config import extra_media_dirs
+
         home = Path.home()
+        extra = extra_media_dirs()
         candidates = {
             "downloads": home / "Downloads",
             "download": home / "Downloads",
             "videos": home / "Videos",
-            "video": Path(r"E:\Downloads\Video") if Path(r"E:\Downloads\Video").is_dir() else home / "Videos",
+            "video": extra[0] if extra else home / "Videos",
             "documents": home / "Documents",
             "docs": home / "Documents",
             "desktop": home / "Desktop",
             "pictures": home / "Pictures",
             "photos": home / "Pictures",
             "music": home / "Music",
-            "e downloads": Path(r"E:\Downloads"),
-            "e video": Path(r"E:\Downloads\Video"),
-            "e videos": Path(r"E:\Downloads\Video"),
         }
+        for idx, d in enumerate(extra):
+            candidates[d.name.lower()] = d
+            if idx == 0:
+                candidates["extra media"] = d
         return {k: v for k, v in candidates.items() if v.is_dir()}
 
     def _folder_search_roots(self, base_dirs: list[Path | str] | None = None) -> list[tuple[Path, float]]:
         """Return deduplicated (root_dir, priority_bonus) search roots for subfolder matching."""
+        from .user_config import extra_media_dirs
+
         home = Path.home()
         raw_roots: list[tuple[Path, float]] = []
         for bd in base_dirs or []:
@@ -790,8 +823,7 @@ class AppIndex:
             if p.is_dir():
                 raw_roots.append((p, 0.15))
         for p in (
-            Path(r"E:\Downloads\Video"),
-            Path(r"E:\Downloads"),
+            *extra_media_dirs(),
             home / "Videos",
             home / "Downloads",
             home / "Documents",
@@ -911,9 +943,10 @@ class AppIndex:
         if folder and Path(folder).is_dir():
             roots.append(Path(folder))
         else:
+            from .user_config import extra_media_dirs
+
             for p in (
-                Path(r"E:\Downloads\Video"),
-                Path(r"E:\Downloads"),
+                *extra_media_dirs(),
                 Path.home() / "Videos",
                 Path.home() / "Downloads",
                 Path.home() / "Music",

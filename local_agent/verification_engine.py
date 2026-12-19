@@ -1,0 +1,161 @@
+"""Evidence-backed completion verifiers for Aero 3.0 Mission Engine.
+
+Never marks a step completed solely because an LLM returned 'done' or 'ok'.
+"""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+VerifierFn = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, str, dict[str, Any]]]
+
+
+def verify_file_exists(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify output path exists, is non-empty, and is readable (UTF-8 or valid ZIP Office doc)."""
+    raw_p = str(output.get("path") or output.get("report_path") or output.get("draft_path") or "").strip()
+    if not raw_p:
+        return False, "Missing file path evidence.", {}
+    p = Path(raw_p)
+    if not p.is_file():
+        return False, f"Expected file does not exist: {p}", {}
+    size = p.stat().st_size
+    if size <= 0:
+        return False, f"File is empty (0 bytes): {p.name}", {"path": str(p), "size": 0}
+    try:
+        if p.suffix.lower() in {".docx", ".xlsx", ".pptx"}:
+            with zipfile.ZipFile(p, "r") as zf:
+                if zf.testzip() is not None:
+                    return False, f"Corrupt Office ZIP archive: {p.name}", {"path": str(p)}
+        else:
+            p.read_bytes()[:64]
+    except Exception as exc:
+        return False, f"File unreadable ({type(exc).__name__}): {p.name}", {"path": str(p)}
+    return True, f"Verified readable file {p.name} ({size} bytes).", {"path": str(p), "size": size}
+
+
+def verify_git_diff_and_tests(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify tests exit code and git diff evidence explicitly."""
+    if not output.get("ok"):
+        return False, str(output.get("error") or "Coding step returned ok=False."), {}
+    require_tests = bool(expect.get("require_tests", False))
+    if "tests_exit_code" in output:
+        rc = output.get("tests_exit_code")
+        if rc != 0:
+            return False, f"Tests failed (exit_code={rc}).", {"tests_exit_code": rc}
+    elif require_tests:
+        return False, "Missing tests_exit_code evidence.", {}
+    if "diff_stat" not in output and "changed_files" not in output and not output.get("branch"):
+        return False, "Missing git diff/branch evidence.", {}
+    return True, "Verified git/test evidence.", {
+        "tests_exit_code": output.get("tests_exit_code"),
+        "changed_files": len(output.get("changed_files") or []),
+        "branch": str(output.get("branch") or ""),
+    }
+
+
+def verify_browser_url(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify actual observed URL matches expected host/scheme (never trusts requested URL alone)."""
+    actual = str(output.get("actual_url") or "").strip()
+    if not actual:
+        return False, "Missing actual_url evidence from browser.", {}
+    parsed = urlparse(actual)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False, f"Invalid actual_url scheme/host: {actual}", {"actual_url": actual}
+    want_host = str(expect.get("expected_host") or output.get("expected_host") or "").strip().lower()
+    if want_host and want_host not in parsed.netloc.lower():
+        return False, f"URL host mismatch: got '{parsed.netloc}', expected '{want_host}'.", {"actual_url": actual}
+    return True, f"Verified browser URL host '{parsed.netloc}'.", {"actual_url": actual}
+
+
+def verify_job_shortlist(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify shortlist entries and saved report / tracker record evidence."""
+    if not output.get("ok"):
+        return False, str(output.get("error") or "Job shortlist failed."), {}
+    urls = list(output.get("urls") or [])
+    listings = list(output.get("listings") or [])
+    rep = str(output.get("report_path") or "").strip()
+    if not urls and not listings:
+        return False, "Job shortlist produced zero URLs and zero listings.", {}
+    if rep:
+        rp = Path(rep)
+        if not rp.is_file() or rp.stat().st_size <= 0:
+            return False, f"Shortlist report missing or empty: {rep}", {}
+    return True, f"Verified shortlist ({len(urls)} url(s), {len(listings)} lead(s)).", {
+        "url_count": len(urls),
+        "lead_count": len(listings),
+        "report_path": rep,
+        "tracked_count": int(output.get("tracked_count") or 0),
+    }
+
+
+def verify_application_state(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Strictly distinguish prepared, awaiting_approval, submitted, and confirmed application states."""
+    if not output.get("ok"):
+        return False, str(output.get("error") or "Application step failed."), {}
+    state = str(output.get("application_state") or "").strip().lower()
+    allowed = {"prepared", "awaiting_approval", "submitted", "confirmed"}
+    if state not in allowed:
+        return False, f"Missing or invalid application_state ('{state}').", {}
+    if state in {"submitted", "confirmed"} and not output.get("confirmation_evidence"):
+        return False, f"Refused unverified '{state}' claim without confirmation_evidence.", {"application_state": state}
+    return True, f"Verified application state: {state}.", {
+        "application_state": state,
+        "draft_path": str(output.get("draft_path") or ""),
+    }
+
+
+def verify_publish_state(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Strictly distinguish draft, authorized_submission, and confirmed_publication states."""
+    if not output.get("ok"):
+        return False, str(output.get("error") or "Social step failed."), {}
+    state = str(output.get("publish_state") or "").strip().lower()
+    allowed = {"draft", "manual_handoff", "authorized_submission", "confirmed_publication"}
+    if state not in allowed:
+        return False, f"Missing or invalid publish_state ('{state}').", {}
+    if state == "confirmed_publication" and not str(output.get("post_url") or "").startswith("https://"):
+        return False, "Refused confirmed_publication claim without HTTPS post_url.", {"publish_state": state}
+    return True, f"Verified publish state: {state}.", {
+        "publish_state": state,
+        "draft_path": str(output.get("draft_path") or ""),
+    }
+
+
+def verify_result_ok(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify explicit ok=True AND concrete evidence key (rejects bare LLM 'done' text)."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Step returned ok=False."), {}
+    req_key = str(expect.get("require_key") or "").strip()
+    if req_key and not output.get(req_key):
+        return False, f"Missing required evidence field '{req_key}'.", {}
+    evidence_keys = ("evidence", "message", "summary", "items", "results", "path", "actual_url", "draft_id", "count", "matched_skills", "data")
+    if not any(k in output and output.get(k) not in (None, "", [], {}) for k in evidence_keys):
+        return False, "No verifiable evidence present in step output.", {}
+    return True, "Verified structured step output.", {"keys": sorted(output.keys())[:8]}
+
+
+VERIFIERS: dict[str, VerifierFn] = {
+    "file_exists": verify_file_exists,
+    "git_diff_and_tests": verify_git_diff_and_tests,
+    "browser_url": verify_browser_url,
+    "job_shortlist": verify_job_shortlist,
+    "application_state": verify_application_state,
+    "publish_state": verify_publish_state,
+    "result_ok": verify_result_ok,
+}
+
+
+def verify_step_output(
+    verifier_name: str,
+    output: dict[str, Any],
+    expect: dict[str, Any] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    fn = VERIFIERS.get((verifier_name or "result_ok").strip().lower())
+    if fn is None:
+        return False, f"Unknown verifier '{verifier_name}'.", {}
+    try:
+        return fn(output if isinstance(output, dict) else {}, expect if isinstance(expect, dict) else {})
+    except Exception as exc:
+        return False, f"Verifier '{verifier_name}' raised {type(exc).__name__}: {exc}", {}

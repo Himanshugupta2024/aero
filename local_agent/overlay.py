@@ -295,8 +295,9 @@ def render_prism_pointer(
 class OverlayUI:
     """Controller for isolated Win32 layered overlay subprocess."""
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, *, state_path: Path | None = None) -> None:
         self.enabled = enabled
+        self.state_path = state_path
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
 
@@ -356,6 +357,13 @@ class OverlayUI:
 
     def show_status(self, text: str, color: str = "#38bdf8") -> None:
         self._send({"kind": "status", "text": text[:72], "color": color})
+        if self.state_path is not None:
+            try:
+                from .desktop_state import publish_desktop_state
+
+                publish_desktop_state(text, color, path=self.state_path)
+            except Exception:
+                pass
 
     def show_pointer(self, x: float, y: float, pulse: bool = False, label: str = "") -> None:
         self._send({"kind": "pointer", "x": int(x), "y": int(y), "pulse": bool(pulse), "label": str(label)[:28]})

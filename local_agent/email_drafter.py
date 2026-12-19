@@ -189,3 +189,154 @@ def open_email_draft(
         "url": url,
         "message": f"Opened {label} for {to_addr} (Subject: '{draft['subject']}'). Review and click Send manually.",
     }
+
+
+def _safe_mail_path(raw_path: str) -> tuple[bool, str]:
+    from .permission_policy import is_protected_path
+
+    is_prot, why = is_protected_path(raw_path)
+    return (not is_prot), why
+
+
+def classify_and_summarize_message(
+    raw_text: str,
+    *,
+    sender: str = "",
+    subject: str = "",
+) -> dict[str, Any]:
+    """Classify, scrub, fence, and extract action items from an authorized message body."""
+    from .audit import fence_untrusted_text, sanitize_untrusted_text
+
+    clean_body, flags = sanitize_untrusted_text(scrub_secrets(raw_text or ""), max_chars=2500)
+    clean_subj = scrub_secrets(" ".join((subject or "").split()).strip())[:140]
+    clean_sender = scrub_secrets(" ".join((sender or "").split()).strip())[:120]
+    low = f"{clean_subj} {clean_body}".lower()
+
+    if any(tok in low for tok in ("urgent", "asap", "deadline", "interview", "offer", "final notice")):
+        category = "urgent"
+    elif any(tok in low for tok in ("please ", "kindly ", "reply", "confirm", "send ", "review", "schedule", "follow up")):
+        category = "action"
+    elif any(tok in low for tok in ("unsubscribe", "newsletter", "digest", "promotion")):
+        category = "newsletter"
+    else:
+        category = "fyi"
+
+    action_items: list[str] = []
+    for ln in clean_body.splitlines():
+        s = ln.strip()
+        if s and re.search(r"\b(?:please|kindly|need to|action:|todo:|deadline|reply by|send)\b", s, re.I):
+            action_items.append(s[:120])
+        if len(action_items) >= 5:
+            break
+
+    return {
+        "sender": clean_sender,
+        "subject": clean_subj,
+        "category": category,
+        "summary": (clean_body.splitlines()[0][:180] if clean_body.splitlines() else clean_subj),
+        "action_items": action_items,
+        "fenced_preview": fence_untrusted_text("EMAIL", clean_body[:800], max_chars=800),
+        "safety_flags": flags,
+    }
+
+
+def parse_local_eml(path: str) -> dict[str, Any]:
+    """Read a local .eml or .txt message safely (refuses protected dirs & secrets)."""
+    from email import policy
+    from email.parser import BytesParser
+    from pathlib import Path
+
+    ok_p, why = _safe_mail_path(path)
+    if not ok_p:
+        return {"ok": False, "error": why}
+    p = Path(path)
+    if not p.is_file() or p.suffix.lower() not in {".eml", ".txt"}:
+        return {"ok": False, "error": f"Expected readable .eml or .txt file: {path}"}
+    try:
+        if p.suffix.lower() == ".eml":
+            msg = BytesParser(policy=policy.default).parsebytes(p.read_bytes())
+            sender = str(msg.get("From") or "")
+            subject = str(msg.get("Subject") or "")
+            part = msg.get_body(preferencelist=("plain", "html"))
+            body = part.get_content() if part is not None else ""
+        else:
+            sender = ""
+            subject = p.stem
+            body = p.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to parse message: {type(exc).__name__}"}
+    info = classify_and_summarize_message(str(body), sender=sender, subject=subject)
+    return {"ok": True, "path": str(p), **info}
+
+
+def list_authorized_inbox(*, source_dir: str = "", limit: int = 15) -> dict[str, Any]:
+    """Local authorized inbox adapter (.eml/.txt folder only — zero MFA/auth bypass)."""
+    from pathlib import Path
+
+    if not source_dir:
+        return {
+            "ok": True,
+            "mode": "local_unconfigured",
+            "items": [],
+            "count": 0,
+            "summary": "No authorized local mailbox folder configured (supply source_dir containing .eml/.txt exports).",
+        }
+    ok_p, why = _safe_mail_path(source_dir)
+    if not ok_p:
+        return {"ok": False, "error": why}
+    d = Path(source_dir)
+    if not d.is_dir():
+        return {"ok": False, "error": f"Inbox directory not found: {source_dir}"}
+    files = sorted(
+        [p for p in d.iterdir() if p.is_file() and p.suffix.lower() in {".eml", ".txt"}],
+        key=lambda x: x.stat().st_mtime,
+        reverse=True,
+    )[: max(1, min(50, int(limit)))]
+    items = [res for f in files if (res := parse_local_eml(str(f))).get("ok")]
+    return {"ok": True, "mode": "local_folder", "items": items, "count": len(items)}
+
+
+def search_correspondence(messages: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    return [
+        m for m in messages
+        if isinstance(m, dict) and q in f"{m.get('sender','')} {m.get('subject','')} {m.get('summary','')}".lower()
+    ]
+
+
+def prepare_draft_attachments(paths: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Validate safe readable non-secret local attachment files."""
+    from pathlib import Path
+
+    valid: list[str] = []
+    rejected: list[str] = []
+    for raw in paths or ():
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        ok_p, why = _safe_mail_path(s)
+        if not ok_p:
+            rejected.append(f"{s} ({why})")
+            continue
+        p = Path(s)
+        if not p.is_file():
+            rejected.append(f"{s} (not found)")
+            continue
+        valid.append(str(p.resolve(strict=False)))
+    return {"ok": not rejected, "attachments": valid, "rejected": rejected}
+
+
+def extract_followup_items(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("category") in {"urgent", "action"} or m.get("action_items"):
+            out.append({
+                "subject": str(m.get("subject") or "Follow-up")[:100],
+                "sender": str(m.get("sender") or "")[:80],
+                "action": str((m.get("action_items") or ["Review and reply"])[0])[:120],
+            })
+    return out

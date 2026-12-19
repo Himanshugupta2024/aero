@@ -46,6 +46,9 @@ _ID_STATUS = 101
 _ID_BRIEFING = 102
 _ID_INBOX = 103
 _ID_STANDBY = 104
+_ID_BAR = 105
+_ID_STOP = 106
+_ID_DASHBOARD = 107
 _ID_QUIT = 199
 _ID_PB_BASE = 200
 
@@ -114,6 +117,9 @@ def build_menu_items(snap: dict[str, Any]) -> list[dict[str, Any]]:
     sb_on = bool(snap.get("standby_running"))
     items: list[dict[str, Any]] = [
         {"id": _ID_STATUS, "label": f"Aero Status (timers: {n_tm})", "action": "status", "enabled": True},
+        {"id": _ID_BAR, "label": "Open Control Bar", "action": "bar", "enabled": True},
+        {"id": _ID_DASHBOARD, "label": "Open Dashboard", "action": "dashboard", "enabled": True},
+        {"id": _ID_STOP, "label": "Stop Active Task", "action": "stop", "enabled": sb_on},
         {"id": _ID_BRIEFING, "label": "Run Morning Briefing", "action": "briefing", "enabled": True},
         {"id": _ID_INBOX, "label": f"Approval Inbox ({n_app})", "action": "inbox", "enabled": True},
         {
@@ -148,6 +154,18 @@ def _handle_action(action: str) -> bool:
         return False
     if action == "status":
         subprocess.Popen(["cmd", "/k", "aero", "status"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    elif action == "bar":
+        subprocess.Popen(
+            [sys.executable, "-m", "local_agent.cli", "bar"],
+            cwd=str(DEFAULT_HOME_DIR),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    elif action == "dashboard":
+        subprocess.Popen(["cmd", "/k", "aero", "dashboard"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    elif action == "stop":
+        from .desktop_state import request_remote_stop
+
+        request_remote_stop(reason="Tray Stop")
     elif action == "briefing":
         subprocess.Popen(["cmd", "/k", "aero", "briefing"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
     elif action == "inbox":

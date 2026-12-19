@@ -62,6 +62,7 @@ _PROTECTED_PATH_RE = re.compile(
 )
 
 _VALID_PREF_TYPES = frozenset({"language", "app", "workflow", "voice", "model"})
+_VALID_FEEDBACK_CATEGORIES = frozenset({"accuracy", "speed", "style", "safety", "workflow", "general"})
 _VALID_LANG_VALUES = frozenset({"en", "hi", "hinglish"})
 _VALID_VOICE_KEYS = frozenset({"ptt_enabled", "double_space", "speak_replies", "mic"})
 _VALID_MODEL_MODES = frozenset({"auto", "groq", "gemini", "openrouter", "ollama"})
@@ -88,6 +89,184 @@ _SENSITIVE_PATH_SEG_RE = re.compile(
 )
 _SKIP_CRED_CMD_RE = re.compile(r"^(?:set|save|add|update)\s+(?:api[\s_-]*)?key\b", re.I)
 _MAX_SOLUTIONS_PER_FAILURE = 10
+_PRIVATE_HABIT_RE = re.compile(
+    r"\b(?:message|send\s+message|whatsapp|email|e-mail|mail|sms|dm|call|bhejo|otp|password|"
+    r"passcode|token|secret|api[\s_-]*key|credential|login|bank|upi|pay|purchase|checkout)\b",
+    re.I,
+)
+_HABIT_FILLER_LEAD_RE = re.compile(r"^(?:please|plz|zara|kindly|hey\s+aero|aero)\s+", re.I)
+_HABIT_SYNONYM_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^google\s+chrome$"), "chrome"),
+    (re.compile(r"^vs\s+code$|^visual\s+studio\s+code$"), "vscode"),
+    (re.compile(r"^anti[\s-]+gravity$"), "antigravity"),
+)
+
+
+def _canonicalize_habit_step(cmd: str) -> str:
+    """Normalize filler words and common app aliases so similar workflows group cleanly."""
+    s = _HABIT_FILLER_LEAD_RE.sub("", _norm_key(cmd)).strip(" .!?,")
+    s = re.sub(r"\s+(?:kholo|open\s+karo|chalu\s+karo|start\s+karo)$", "", s).strip()
+    if s and not s.startswith(("open ", "close ", "focus ", "set ", "play ", "volume ", "brightness ", "scroll ", "find ", "read ", "summarize ")):
+        if re.search(r"\b(?:kholo|open\s+karo|chalu\s+karo)\b", (cmd or "").lower()):
+            s = f"open {s}"
+    for pat, repl in _HABIT_SYNONYM_MAP:
+        s = pat.sub(repl, s)
+    if s.startswith("open "):
+        rest = s[5:].strip()
+        for pat, repl in _HABIT_SYNONYM_MAP:
+            rest = pat.sub(repl, rest)
+        s = f"open {rest}"
+    return s
+
+
+_HABIT_VERB_TO_ACTION: dict[str, str] = {
+    "open": "open_app",
+    "launch": "open_app",
+    "start": "open_app",
+    "close": "close_app",
+    "focus": "focus_app",
+    "switch": "focus_app",
+    "play": "play_media",
+    "pause": "media_key",
+    "resume": "media_key",
+    "next": "media_key",
+    "previous": "media_key",
+    "mute": "volume",
+    "unmute": "volume",
+    "volume": "volume",
+    "brightness": "brightness",
+    "scroll": "scroll",
+    "find": "find_file",
+    "read": "screen_qa",
+    "summarize": "clipboard_ai",
+    "time": "system_info",
+    "battery": "system_info",
+    "weather": "system_info",
+    "news": "search",
+    "search": "search",
+    "sort": "file_ops",
+    "mkdir": "file_ops",
+    "copy": "file_ops",
+    "move": "file_ops",
+    "rename": "file_ops",
+    "press": "hotkey",
+    "hotkey": "hotkey",
+}
+
+
+def _is_safe_habit_step(cmd: str) -> tuple[bool, str, str]:
+    """Reject secrets, private comms, destructive commands, and sensitive actions from habit learning."""
+    raw = _clean_line(cmd, max_len=160)
+    norm = _norm_key(raw)
+    if not norm or len(norm) < 3 or norm in _SKIP_HABIT_WORDS or norm in _RESERVED_TRIGGERS:
+        return False, "", "Skipped short, conversational, or reserved step."
+    if _PRIVATE_HABIT_RE.search(raw):
+        return False, "", "Rejected private communication or sensitive content from habit learning."
+    if is_sensitive_memory("habit", raw):
+        return False, "", "Rejected secret or credential pattern from habit learning."
+    ok_c, clean_c, err_c = validate_target_command(raw)
+    if not ok_c:
+        return False, "", err_c
+    head_src = _HABIT_FILLER_LEAD_RE.sub("", clean_c).strip().lower()
+    parts = head_src.split()
+    head = parts[0] if parts else ""
+    if head == "set" and len(parts) >= 2 and parts[1] in {"volume", "brightness"}:
+        mapped_act = parts[1]
+    else:
+        mapped_act = _HABIT_VERB_TO_ACTION.get(head, head)
+    if classify_action_permission(mapped_act, clean_c) == "sensitive":
+        return False, "", f"Rejected sensitive action '{head}' from automatic habit learning."
+    return True, clean_c, ""
+
+
+def _classify_workflow_group(steps: list[str]) -> str:
+    joined = " ".join(s.lower() for s in steps)
+    if any(k in joined for k in ("vscode", "vs code", "antigravity", "terminal", "git", "pycharm", "cursor", "github", "coding")):
+        return "coding"
+    if any(k in joined for k in ("spotify", "music", "youtube", "vlc", "play ", "volume", "song", "pause", "media")):
+        return "media"
+    if any(k in joined for k in ("downloads", "documents", "folder", "file", "sort", "mkdir", "copy", "move", "rename")):
+        return "files"
+    if any(k in joined for k in ("chrome", "edge", "brave", "firefox", "browser", "http://", "https://", "search")):
+        return "browsing"
+    if any(k in joined for k in ("brightness", "battery", "time", "wifi", "bluetooth", "mute", "screenshot")):
+        return "system"
+    if any(k in joined for k in ("notepad", "calculator", "excel", "word", "ppt", "pdf", "notes", "calendar", "timer")):
+        return "productivity"
+    return "general"
+
+
+def _suggest_macro_name(steps: list[str], taken: set[str], fallback_seed: str) -> str:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for step in steps[:3]:
+        words = [w for w in re.findall(r"[a-z0-9]+", _canonicalize_habit_step(step).lower()) if w not in {"the", "a", "an", "to", "my", "karo", "kholo"}]
+        for w in words[:2]:
+            if w == "open" and "open" in seen:
+                continue
+            if w not in seen:
+                tokens.append(w)
+                seen.add(w)
+            if len(tokens) >= 4:
+                break
+        if len(tokens) >= 4:
+            break
+    base = "_".join(tokens)[:32].strip("_") or f"habit_{fallback_seed[:6]}"
+    if base in _RESERVED_TRIGGERS or len(base) < 3:
+        base = f"workflow_{fallback_seed[:6]}"
+    cand = base
+    n = 2
+    while cand in taken or cand in _RESERVED_TRIGGERS:
+        cand = f"{base[:28]}_{n}"
+        n += 1
+    return cand
+
+
+def _describe_workflow(steps: list[str], group: str) -> str:
+    lbl = group if group != "general" else "daily"
+    return f"Repeated {lbl} workflow: " + " -> ".join(steps)[:155]
+
+
+def _parse_macro_steps(raw_value: str) -> list[str]:
+    parts = [p.strip() for p in re.split(r"\s+(?:and|then|aur|;)\s+|;", str(raw_value or ""), flags=re.I) if p.strip()]
+    return parts
+
+
+def _step_overlap_ratio(a: list[str], b: list[str]) -> float:
+    sa = {_canonicalize_habit_step(s) for s in a if s}
+    sb = {_canonicalize_habit_step(s) for s in b if s}
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / max(1, min(len(sa), len(sb)))
+
+
+def _hydrate_pattern_row(d: dict[str, Any]) -> dict[str, Any]:
+    out = dict(d)
+    out["item_id"] = format_item_id("pattern", int(out["id"]))
+    try:
+        out["sequence"] = json.loads(str(out.get("sequence_json") or "[]"))
+    except Exception:
+        out["sequence"] = []
+    raw_upd = str(out.get("suggested_update_json") or "").strip()
+    try:
+        upd = json.loads(raw_upd) if raw_upd else []
+        out["suggested_update"] = upd if isinstance(upd, list) else []
+    except Exception:
+        out["suggested_update"] = []
+    ec = int(out.get("exec_count") or 0)
+    sc = int(out.get("success_count") or 0)
+    fc = int(out.get("failure_count") or 0)
+    out["exec_count"] = ec
+    out["success_count"] = sc
+    out["failure_count"] = fc
+    out["success_rate"] = round(sc / ec, 3) if ec > 0 else None
+    out["outdated_reason"] = str(out.get("outdated_reason") or "")
+    out["outdated"] = bool(out["outdated_reason"])
+    out["workflow_group"] = str(out.get("workflow_group") or "general")
+    out["description"] = str(out.get("description") or "")
+    if out.get("last_seen_at") is None:
+        out["last_seen_at"] = out.get("created_at")
+    return out
 
 _ID_PREFIX_TO_TYPE = {
     "AL": "alias",
@@ -555,104 +734,474 @@ class LearningEngine:
             except Exception:
                 return None
 
-    # ── 2. Habit Detection ───────────────────────────────────────────────────
+    def get_correction_detail(self, item_id: str) -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "alias" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid alias ID like 'AL-1' (got '{item_id}')."}
+        aid_str = format_item_id("alias", row_id)
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                row = self._row_dict(conn, "alias", row_id)
+                if row is None:
+                    return {"ok": False, "error": f"Correction '{aid_str}' not found."}
+                ev_cur = conn.execute(
+                    "SELECT ts, event, actor, detail FROM learning_events WHERE item_type='alias' AND item_id=? ORDER BY id DESC LIMIT 20",
+                    (aid_str,),
+                )
+                events = [{"ts": float(r[0]), "event": str(r[1]), "actor": str(r[2]), "detail": str(r[3])} for r in ev_cur.fetchall()]
+        return {"ok": True, "item_id": aid_str, "item": row, "events": events}
+
+    def edit_correction(
+        self,
+        item_id: str,
+        *,
+        source_phrase: str | None = None,
+        target_command: str | None = None,
+        actor: str = "cli",
+    ) -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "alias" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid alias ID like 'AL-1' (got '{item_id}')."}
+        blocked_err = ""
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, "alias", row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Correction '{item_id}' not found."}
+                raw_s = str(before.get("source_phrase") or "") if source_phrase is None else source_phrase
+                raw_t = str(before.get("target_command") or "") if target_command is None else target_command
+                ok_s, clean_s, err_s = validate_source_phrase(raw_s)
+                if not ok_s:
+                    blocked_err = err_s
+                else:
+                    ok_t, clean_t, err_t = validate_target_command(raw_t)
+                    if not ok_t:
+                        blocked_err = err_t
+                    else:
+                        norm_s = _norm_key(clean_s)
+                        if norm_s == _norm_key(clean_t):
+                            return {"ok": False, "error": "Source phrase and target command are identical."}
+                        conn.execute(
+                            "UPDATE learned_aliases SET source_phrase=?, normalized_phrase=?, target_command=?, status='pending', decided_at=NULL WHERE id=?",
+                            (clean_s, norm_s, clean_t, row_id),
+                        )
+                        after = self._row_dict(conn, "alias", row_id)
+        if blocked_err:
+            self._log_event("alias", item_id, "blocked", actor=actor, detail=blocked_err)
+            return {"ok": False, "error": blocked_err, "blocked": True}
+        aid_str = format_item_id("alias", row_id)
+        self._log_event("alias", aid_str, "edited", actor=actor, before=before, after=after, detail=f"{norm_s} -> {clean_t}")
+        return {"ok": True, "item_id": aid_str, "status": "pending", "item": after}
+
+    def delete_correction(self, item_id: str, *, actor: str = "cli") -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "alias" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid alias ID like 'AL-1' (got '{item_id}')."}
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, "alias", row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Correction '{item_id}' not found."}
+                conn.execute("DELETE FROM learned_aliases WHERE id=?", (row_id,))
+        aid_str = format_item_id("alias", row_id)
+        self._log_event("alias", aid_str, "deleted", actor=actor, before=before, after={}, detail=f"Deleted {aid_str}")
+        return {"ok": True, "item_id": aid_str, "deleted": True}
+
+    # ── 2. Habit Detection (Phase 3: safe filtering, 2-4 step grouping, drift & stats) ─
 
     def scan_habits(self, *, min_count: int = 3, max_episodes: int = 200, actor: str = "cli") -> dict[str, Any]:
-        """Detect repeated 2-step and 3-step successful command sequences (>= min_count)."""
+        """Detect repeated 2-4 step safe, non-sensitive command sequences (>= min_count)."""
         threshold = max(2, int(min_count))
         eps = self.memory.recent_episodes(limit=max(10, min(500, int(max_episodes))))
         cmds: list[str] = []
+        canon_cmds: list[str] = []
         for c, o, _app in eps:
-            norm = _norm_key(c)
-            if not norm or len(norm) < 3 or norm in _SKIP_HABIT_WORDS or norm in _RESERVED_TRIGGERS:
-                continue
             if _is_failed_outcome(o):
                 continue
-            ok_c, clean_c, _ = validate_target_command(c)
+            ok_c, clean_c, _ = _is_safe_habit_step(c)
             if not ok_c:
                 continue
+            canon = _canonicalize_habit_step(clean_c)
+            if not canon or len(canon) < 3:
+                continue
             cmds.append(clean_c)
+            canon_cmds.append(canon)
 
         counts: Counter[tuple[str, ...]] = Counter()
-        for win in (2, 3):
-            for i in range(len(cmds) - win + 1):
-                seq = tuple(cmds[i : i + win])
-                # Skip boring repeated identical single command unless distinct multi-step sequence.
-                if len({_norm_key(s) for s in seq}) == 1:
-                    continue
-                counts[tuple(_norm_key(s) for s in seq)] += 1
-
-        # Map normalized tuple back to readable text sample
         display_map: dict[tuple[str, ...], list[str]] = {}
-        for win in (2, 3):
+        for win in (2, 3, 4):
             for i in range(len(cmds) - win + 1):
-                seq = cmds[i : i + win]
-                key_t = tuple(_norm_key(s) for s in seq)
-                if key_t not in display_map:
-                    display_map[key_t] = seq
+                c_seq = tuple(canon_cmds[i : i + win])
+                # Skip sequences that loop back onto an already-included step (prevents wrap-around noise).
+                if len(set(c_seq)) < len(c_seq):
+                    continue
+                counts[c_seq] += 1
+                if c_seq not in display_map:
+                    display_map[c_seq] = cmds[i : i + win]
+
+        frequent = {k: v for k, v in counts.items() if v >= threshold}
+        # Suppress redundant shorter sub-sequences AND cyclic rotations covered by an earlier/stronger workflow.
+        pruned: dict[tuple[str, ...], int] = {}
+        first_seen_order = {k: idx for idx, k in enumerate(display_map)}
+        for seq_k, cnt in frequent.items():
+            subsumed = False
+            for other_k, other_cnt in frequent.items():
+                if other_k == seq_k:
+                    continue
+                if len(other_k) == len(seq_k) and other_cnt >= cnt:
+                    doubled = other_k + other_k
+                    is_rot = any(doubled[off : off + len(seq_k)] == seq_k for off in range(1, len(other_k)))
+                    if is_rot and (other_cnt > cnt or first_seen_order[other_k] < first_seen_order[seq_k]):
+                        subsumed = True
+                        break
+                if len(other_k) <= len(seq_k) or other_cnt < cnt:
+                    continue
+                for off in range(len(other_k) - len(seq_k) + 1):
+                    if other_k[off : off + len(seq_k)] == seq_k:
+                        subsumed = True
+                        break
+                if not subsumed and other_cnt > cnt:
+                    doubled = other_k + other_k
+                    if any(doubled[off : off + len(seq_k)] == seq_k for off in range(len(other_k))):
+                        subsumed = True
+                if subsumed:
+                    break
+            if not subsumed:
+                pruned[seq_k] = cnt
 
         created = 0
         updated = 0
-        pending_audits: list[tuple[str, str]] = []
+        outdated_flagged = 0
+        pending_audits: list[tuple[str, str, str]] = []
         now = time.time()
+        existing_macros = {k: _parse_macro_steps(v) for k, v, _cat in self.memory.list_facts(category="macro", limit=100)}
+        taken_names = set(existing_macros.keys())
         with self.memory._lock:
             with self.memory._db() as conn:
-                for key_t, cnt in counts.items():
-                    if cnt < threshold:
-                        continue
+                for (sname, mkey) in conn.execute("SELECT suggested_macro, macro_key FROM learning_patterns").fetchall():
+                    if sname:
+                        taken_names.add(_norm_key(str(sname)))
+                    if mkey:
+                        taken_names.add(_norm_key(str(mkey)))
+
+                approved_rows = conn.execute(
+                    "SELECT id, macro_key, sequence_json, workflow_group, outdated_reason, suggested_update_json "
+                    "FROM learning_patterns WHERE status='approved'"
+                ).fetchall()
+
+                for key_t, cnt in sorted(pruned.items(), key=lambda kv: (-kv[1], -len(kv[0]))):
                     steps = display_map.get(key_t, list(key_t))
-                    pkey = _pattern_key(steps)
+                    pkey = _pattern_key(list(key_t))
                     seq_json = json.dumps(steps, ensure_ascii=False)
-                    existing = conn.execute("SELECT id, count FROM learning_patterns WHERE pattern_key=?", (pkey,)).fetchone()
+                    wgroup = _classify_workflow_group(steps)
+                    desc = _describe_workflow(steps, wgroup)
+                    existing = conn.execute(
+                        "SELECT id, count, status FROM learning_patterns WHERE pattern_key=?",
+                        (pkey,),
+                    ).fetchone()
                     if existing:
-                        pid, old_cnt = int(existing[0]), int(existing[1])
+                        pid, old_cnt, _st = int(existing[0]), int(existing[1]), str(existing[2])
                         if cnt != old_cnt:
-                            conn.execute("UPDATE learning_patterns SET count=? WHERE id=?", (cnt, pid))
+                            conn.execute(
+                                "UPDATE learning_patterns SET count=?, last_seen_at=? WHERE id=?",
+                                (cnt, now, pid),
+                            )
                             updated += 1
-                    else:
-                        sug_name = f"habit_{pkey[:6]}"
-                        cur = conn.execute(
-                            "INSERT INTO learning_patterns(pattern_key, sequence_json, count, suggested_macro, status, created_at) "
-                            "VALUES(?, ?, ?, ?, 'pending', ?)",
-                            (pkey, seq_json, cnt, sug_name, now),
+                        continue
+
+                    # Check drift against existing approved habit macros before creating a brand-new pattern.
+                    matched_approved_id: int | None = None
+                    matched_macro_key = ""
+                    for ap_id, ap_mkey, ap_seq_raw, ap_grp, _ap_reason, _ap_upd in approved_rows:
+                        try:
+                            ap_steps = json.loads(str(ap_seq_raw or "[]"))
+                        except Exception:
+                            ap_steps = []
+                        if not ap_steps:
+                            continue
+                        ap_canon = [_canonicalize_habit_step(str(s)) for s in ap_steps]
+                        if ap_canon == list(key_t):
+                            continue
+                        ov = _step_overlap_ratio(steps, ap_steps)
+                        same_open = bool(ap_canon and key_t and ap_canon[0] == key_t[0] and str(ap_grp or "") == wgroup and wgroup != "general")
+                        if ov >= 0.5 or same_open:
+                            matched_approved_id = int(ap_id)
+                            matched_macro_key = str(ap_mkey or "")
+                            break
+
+                    if matched_approved_id is not None:
+                        conn.execute(
+                            "UPDATE learning_patterns SET outdated_reason='workflow_changed', "
+                            "suggested_update_json=?, last_seen_at=? WHERE id=?",
+                            (seq_json, now, matched_approved_id),
                         )
-                        pid = int(cur.lastrowid)
-                        created += 1
-                        item_id = format_item_id("pattern", pid)
-                        pending_audits.append((item_id, f"{' -> '.join(steps)} (x{cnt})"))
-        for item_id, detail in pending_audits:
+                        outdated_flagged += 1
+                        pending_audits.append((format_item_id("pattern", matched_approved_id), "outdated", f"Macro '{matched_macro_key}' drift -> {' -> '.join(steps)}"))
+                        continue
+
+                    # Also check drift against user-saved manual macros in facts(category='macro').
+                    src_macro_key = ""
+                    outdated_r = ""
+                    sug_upd_json = ""
+                    for mk, msteps in existing_macros.items():
+                        if not msteps:
+                            continue
+                        m_canon = [_canonicalize_habit_step(s) for s in msteps]
+                        if m_canon == list(key_t):
+                            continue
+                        if _step_overlap_ratio(steps, msteps) >= 0.5:
+                            src_macro_key = mk
+                            outdated_r = "workflow_changed"
+                            sug_upd_json = seq_json
+                            outdated_flagged += 1
+                            break
+
+                    sug_name = src_macro_key if src_macro_key else _suggest_macro_name(steps, taken_names, pkey)
+                    taken_names.add(sug_name)
+                    cur = conn.execute(
+                        "INSERT INTO learning_patterns("
+                        "pattern_key, sequence_json, count, suggested_macro, status, created_at, "
+                        "last_seen_at, description, workflow_group, outdated_reason, suggested_update_json, source_macro_key"
+                        ") VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
+                        (pkey, seq_json, cnt, sug_name, now, now, desc, wgroup, outdated_r, sug_upd_json, src_macro_key),
+                    )
+                    pid = int(cur.lastrowid)
+                    created += 1
+                    item_id = format_item_id("pattern", pid)
+                    pending_audits.append((item_id, "proposed", f"[{wgroup}] {sug_name}: {' -> '.join(steps)} (x{cnt})"))
+
+        for item_id, ev, detail in pending_audits:
             self.memory.log_audit(
                 source="learning",
-                action="learn:proposed",
+                action=f"learn:{ev}",
                 target=f"pattern:{item_id}",
                 permission="reversible",
                 ok=True,
                 verifier="habit_scan",
                 detail=detail,
             )
-        return {"ok": True, "created": created, "updated": updated, "patterns": self.list_patterns()}
+            if ev == "outdated":
+                self._log_event("pattern", item_id, "outdated", actor=actor, detail=detail, mirror_audit=False)
+        return {
+            "ok": True,
+            "created": created,
+            "updated": updated,
+            "outdated_flagged": outdated_flagged,
+            "patterns": self.list_patterns(),
+        }
 
-    def list_patterns(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    def list_patterns(self, *, status: str | None = None, outdated_only: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+        clauses: list[str] = []
         params: list[Any] = []
-        where = ""
         if status:
-            where = " WHERE status=?"
+            clauses.append("status=?")
             params.append(status.strip().lower())
+        if outdated_only:
+            clauses.append("outdated_reason!=''")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(200, int(limit))))
         with self.memory._lock:
             with self.memory._db() as conn:
                 cur = conn.execute(f"SELECT * FROM learning_patterns{where} ORDER BY count DESC, id DESC LIMIT ?", params)
                 cols = [d[0] for d in cur.description]
-                out = []
-                for row in cur.fetchall():
-                    d = dict(zip(cols, row))
-                    d["item_id"] = format_item_id("pattern", int(d["id"]))
-                    try:
-                        d["sequence"] = json.loads(str(d.get("sequence_json") or "[]"))
-                    except Exception:
-                        d["sequence"] = []
-                    out.append(d)
-                return out
+                return [_hydrate_pattern_row(dict(zip(cols, row))) for row in cur.fetchall()]
+
+    def get_habit_detail(self, item_id: str) -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "pattern" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid habit ID like 'PT-1' (got '{item_id}')."}
+        pid_str = format_item_id("pattern", row_id)
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                row = self._row_dict(conn, "pattern", row_id)
+                if row is None:
+                    return {"ok": False, "error": f"Habit '{pid_str}' not found."}
+                ev_cur = conn.execute(
+                    "SELECT ts, event, actor, detail FROM learning_events WHERE item_type='pattern' AND item_id=? ORDER BY id DESC LIMIT 20",
+                    (pid_str,),
+                )
+                events = [
+                    {"ts": float(r[0]), "event": str(r[1]), "actor": str(r[2]), "detail": str(r[3])}
+                    for r in ev_cur.fetchall()
+                ]
+        hyd = _hydrate_pattern_row(row)
+        mkey = str(hyd.get("macro_key") or hyd.get("source_macro_key") or "").strip()
+        macro_hit = self.memory.resolve_macro(mkey) if mkey else None
+        return {
+            "ok": True,
+            "item_id": pid_str,
+            "item": hyd,
+            "macro_exists": macro_hit is not None,
+            "macro_current_value": macro_hit[1] if macro_hit is not None else "",
+            "events": events,
+        }
+
+    def edit_habit(
+        self,
+        item_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        steps: list[str] | None = None,
+        actor: str = "cli",
+    ) -> dict[str, Any]:
+        """Edit a proposed habit's name, description, or steps (re-validates every step; never auto-approves)."""
+        itype, row_id = parse_item_id(item_id)
+        if itype != "pattern" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid habit ID like 'PT-1' (got '{item_id}')."}
+        clean_name: str | None = None
+        if name is not None:
+            ok_n, n_val, err_n = validate_source_phrase(name)
+            if not ok_n:
+                return {"ok": False, "error": err_n, "blocked": True}
+            clean_name = _norm_key(n_val).replace(" ", "_")[:40]
+            if not clean_name or clean_name in _RESERVED_TRIGGERS:
+                return {"ok": False, "error": f"Invalid or reserved macro name '{name}'."}
+        clean_desc: str | None = None
+        if description is not None:
+            ok_d, d_val, err_d = _validate_safe_text(description, label="description", allow_empty=True)
+            if not ok_d:
+                return {"ok": False, "error": err_d, "blocked": True}
+            clean_desc = d_val
+        clean_steps: list[str] | None = None
+        if steps is not None:
+            if not steps or len(steps) > 12:
+                return {"ok": False, "error": "Provide between 1 and 12 steps."}
+            validated_steps: list[str] = []
+            for st in steps:
+                ok_s, cs, err_s = _is_safe_habit_step(st)
+                if not ok_s:
+                    self._log_event("pattern", item_id, "blocked", actor=actor, detail=err_s)
+                    return {"ok": False, "error": err_s, "blocked": True}
+                validated_steps.append(cs)
+            clean_steps = validated_steps
+
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, "pattern", row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Habit '{item_id}' not found."}
+                new_name = clean_name if clean_name is not None else str(before.get("suggested_macro") or "")
+                new_desc = clean_desc if clean_desc is not None else str(before.get("description") or "")
+                new_seq = clean_steps if clean_steps is not None else json.loads(str(before.get("sequence_json") or "[]"))
+                new_grp = _classify_workflow_group(new_seq)
+                conn.execute(
+                    "UPDATE learning_patterns SET suggested_macro=?, description=?, sequence_json=?, "
+                    "workflow_group=?, status='pending', decided_at=NULL WHERE id=?",
+                    (new_name, new_desc, json.dumps(new_seq, ensure_ascii=False), new_grp, row_id),
+                )
+                after = self._row_dict(conn, "pattern", row_id)
+        pid_str = format_item_id("pattern", row_id)
+        self._log_event("pattern", pid_str, "edited", actor=actor, before=before, after=after, detail=f"Edited {pid_str}: {new_name}")
+        return {"ok": True, "item_id": pid_str, "status": "pending", "item": _hydrate_pattern_row(after) if after else {}}
+
+    def delete_habit(self, item_id: str, *, actor: str = "cli") -> dict[str, Any]:
+        """Delete a habit suggestion (and remove its owned macro if unmodified) while preserving audit history."""
+        itype, row_id = parse_item_id(item_id)
+        if itype != "pattern" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid habit ID like 'PT-1' (got '{item_id}')."}
+        removed_macro = ""
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, "pattern", row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Habit '{item_id}' not found."}
+                mkey = str(before.get("macro_key") or "").strip()
+                if mkey:
+                    seq = json.loads(str(before.get("sequence_json") or "[]"))
+                    expected_val = " and ".join(str(s) for s in seq)
+                    cur_m = conn.execute("SELECT value FROM facts WHERE category='macro' AND key=?", (mkey,)).fetchone()
+                    if cur_m and str(cur_m[0]) == expected_val:
+                        conn.execute("DELETE FROM facts WHERE category='macro' AND key=?", (mkey,))
+                        removed_macro = mkey
+                conn.execute("DELETE FROM learning_patterns WHERE id=?", (row_id,))
+        pid_str = format_item_id("pattern", row_id)
+        det = f"Deleted {pid_str}" + (f" (removed macro '{removed_macro}')" if removed_macro else "")
+        self._log_event("pattern", pid_str, "deleted", actor=actor, before=before, after={}, detail=det)
+        return {"ok": True, "item_id": pid_str, "deleted": True, "removed_macro": removed_macro}
+
+    def record_habit_execution(self, macro_key: str, *, ok: bool, detail: str = "", actor: str = "executor") -> dict[str, Any]:
+        """Track execution frequency/success/failure for an approved habit macro and flag failure drift."""
+        mk = _norm_key(macro_key)
+        if not mk:
+            return {"ok": False, "error": "Missing macro key."}
+        now = time.time()
+        clean_det = redact_failure_text(detail or ("ok" if ok else "failed"), max_chars=160)
+        flagged_outdated = False
+        pid_str = ""
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                row = conn.execute(
+                    "SELECT id, exec_count, success_count, failure_count, outdated_reason "
+                    "FROM learning_patterns WHERE (macro_key=? OR suggested_macro=?) AND status='approved' "
+                    "ORDER BY decided_at DESC LIMIT 1",
+                    (mk, mk),
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "error": f"No approved habit mapped to macro '{mk}'."}
+                pid, ec, sc, fc, cur_reason = int(row[0]), int(row[1]), int(row[2]), int(row[3]), str(row[4] or "")
+                new_ec = ec + 1
+                new_sc = sc + (1 if ok else 0)
+                new_fc = fc + (0 if ok else 1)
+                new_reason = cur_reason
+                if (not ok) and new_fc >= 2 and new_fc >= new_sc:
+                    new_reason = "repeated_failures"
+                    flagged_outdated = (cur_reason != "repeated_failures")
+                conn.execute(
+                    "UPDATE learning_patterns SET exec_count=?, success_count=?, failure_count=?, "
+                    "last_exec_at=?, last_outcome=?, outdated_reason=? WHERE id=?",
+                    (new_ec, new_sc, new_fc, now, clean_det, new_reason, pid),
+                )
+                after = self._row_dict(conn, "pattern", pid)
+                pid_str = format_item_id("pattern", pid)
+        if flagged_outdated:
+            self._log_event("pattern", pid_str, "outdated", actor=actor, detail=f"Macro '{mk}' hit repeated failures ({new_fc}F/{new_sc}S): {clean_det}")
+        return {
+            "ok": True,
+            "item_id": pid_str,
+            "macro_key": mk,
+            "exec_count": new_ec,
+            "success_count": new_sc,
+            "failure_count": new_fc,
+            "outdated_flagged": flagged_outdated,
+            "item": _hydrate_pattern_row(after) if after else {},
+        }
+
+    def habit_stats(self) -> dict[str, Any]:
+        """Aggregate habit macro frequency/success/failure rates plus existing playbook_runs stats."""
+        rows = self.list_patterns(limit=200)
+        counts = {"total": len(rows), "pending": 0, "approved": 0, "rejected": 0, "rolled_back": 0, "outdated": 0}
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            st = str(r.get("status") or "")
+            if st in counts:
+                counts[st] += 1
+            if r.get("outdated"):
+                counts["outdated"] += 1
+            if st == "approved" or r["exec_count"] > 0 or r.get("outdated"):
+                items.append({
+                    "item_id": r["item_id"],
+                    "macro_key": r.get("macro_key") or r.get("suggested_macro") or "",
+                    "workflow_group": r.get("workflow_group") or "general",
+                    "status": st,
+                    "occurrences": int(r.get("count") or 0),
+                    "exec_count": r["exec_count"],
+                    "success_count": r["success_count"],
+                    "failure_count": r["failure_count"],
+                    "success_rate": r["success_rate"],
+                    "outdated_reason": r["outdated_reason"],
+                })
+        pb_runs = self.memory.recent_playbook_runs(limit=100)
+        pb_agg: dict[str, dict[str, Any]] = {}
+        for pr in pb_runs:
+            name = str(pr.get("playbook") or "unknown")
+            ent = pb_agg.setdefault(name, {"playbook": name, "runs": 0, "successes": 0, "failures": 0})
+            ent["runs"] += 1
+            if pr.get("ok"):
+                ent["successes"] += 1
+            else:
+                ent["failures"] += 1
+        return {"counts": counts, "habits": items, "playbooks": list(pb_agg.values())}
 
     # ── 3. Failure Learning (Phase 2: grouped, scored, approval- & verification-gated) ─
 
@@ -1116,7 +1665,26 @@ class LearningEngine:
             out.append(hyd)
         return out
 
-    # ── 4. Preference Learning ───────────────────────────────────────────────
+    # ── 4. Preference Learning (Phase 4: safe lookup, edit, delete, snapshot rollback) ─
+
+    def _pref_snapshot(self, row: dict[str, Any]) -> str:
+        snap = {
+            "pref_value": row.get("pref_value"),
+            "description": row.get("description") or "",
+            "reason": row.get("reason") or "",
+            "status": row.get("status") or "pending",
+            "decided_at": row.get("decided_at"),
+            "rolled_back_at": row.get("rolled_back_at"),
+        }
+        return json.dumps(snap, ensure_ascii=False)[:2000]
+
+    def _fb_snapshot(self, row: dict[str, Any]) -> str:
+        snap = {
+            "status": row.get("status") or "pending",
+            "decided_at": row.get("decided_at"),
+            "rolled_back_at": row.get("rolled_back_at"),
+        }
+        return json.dumps(snap, ensure_ascii=False)[:1000]
 
     def propose_preference(
         self,
@@ -1125,12 +1693,22 @@ class LearningEngine:
         pref_value: str,
         *,
         source: str = "user",
+        description: str = "",
+        reason: str = "",
         actor: str = "cli",
     ) -> dict[str, Any]:
         ok_p, ptype, pkey, pval, err_p = _validate_preference(pref_type, pref_key, pref_value)
         if not ok_p:
             self._log_event("preference", "PR-0", "blocked", actor=actor, detail=err_p)
             return {"ok": False, "error": err_p, "blocked": True}
+        ok_d, clean_d, err_d = _validate_safe_text(description, label="description", allow_empty=True)
+        if not ok_d:
+            self._log_event("preference", "PR-0", "blocked", actor=actor, detail=err_d)
+            return {"ok": False, "error": err_d, "blocked": True}
+        ok_r, clean_r, err_r = _validate_safe_text(reason, label="reason", allow_empty=True)
+        if not ok_r:
+            self._log_event("preference", "PR-0", "blocked", actor=actor, detail=err_r)
+            return {"ok": False, "error": err_r, "blocked": True}
         now = time.time()
         with self.memory._lock:
             with self.memory._db() as conn:
@@ -1141,19 +1719,28 @@ class LearningEngine:
                 if existing:
                     pid = int(existing[0])
                     before = self._row_dict(conn, "preference", pid)
-                    if str(existing[1]) == pval and str(existing[2]) in {"pending", "approved"}:
+                    if str(existing[1]) == pval and str(existing[2]) in {"pending", "approved"} and not clean_d and not clean_r:
                         return {"ok": True, "item_id": format_item_id("preference", pid), "duplicate": True, "item": before}
+                    snap = self._pref_snapshot(before or {})
                     conn.execute(
-                        "UPDATE learning_preferences SET pref_value=?, status='pending', decided_at=NULL, rolled_back_at=NULL WHERE id=?",
-                        (pval, pid),
+                        "UPDATE learning_preferences SET pref_value=?, description=?, reason=?, status='pending', "
+                        "decided_at=NULL, rolled_back_at=NULL, updated_at=?, rollback_json=? WHERE id=?",
+                        (
+                            pval,
+                            clean_d or str((before or {}).get("description") or ""),
+                            clean_r or str((before or {}).get("reason") or ""),
+                            now,
+                            snap,
+                            pid,
+                        ),
                     )
                     after = self._row_dict(conn, "preference", pid)
                 else:
                     before = None
                     cur = conn.execute(
-                        "INSERT INTO learning_preferences(pref_type, pref_key, pref_value, source, status, created_at) "
-                        "VALUES(?, ?, ?, ?, 'pending', ?)",
-                        (ptype, pkey, pval, _clean_line(source, max_len=32), now),
+                        "INSERT INTO learning_preferences(pref_type, pref_key, pref_value, source, status, created_at, updated_at, description, reason) "
+                        "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+                        (ptype, pkey, pval, _clean_line(source, max_len=32), now, now, clean_d, clean_r),
                     )
                     pid = int(cur.lastrowid)
                     after = self._row_dict(conn, "preference", pid)
@@ -1176,10 +1763,129 @@ class LearningEngine:
                 for row in cur.fetchall():
                     d = dict(zip(cols, row))
                     d["item_id"] = format_item_id("preference", int(d["id"]))
+                    d["hit_count"] = int(d.get("hit_count") or 0)
+                    rb = str(d.get("rollback_json") or "{}").strip()
+                    d["rollback_available"] = bool(rb and rb != "{}")
                     out.append(d)
                 return out
 
-    # ── 5. Feedback Learning ─────────────────────────────────────────────────
+    def get_approved_preference(self, pref_type: str, pref_key: str) -> str | None:
+        """Return an approved preference value (re-validated; never pending/rejected/rolled_back)."""
+        pt = (pref_type or "").strip().lower()
+        pk = _norm_key(pref_key)
+        if not pt or not pk:
+            return None
+        with self.memory._lock:
+            try:
+                with self.memory._db() as conn:
+                    row = conn.execute(
+                        "SELECT id, pref_value, hit_count FROM learning_preferences "
+                        "WHERE pref_type=? AND pref_key=? AND status='approved' LIMIT 1",
+                        (pt, pk),
+                    ).fetchone()
+                    if not row:
+                        return None
+                    pid, pval, hits = int(row[0]), str(row[1]), int(row[2] or 0)
+                    ok_p, _, _, clean_v, _ = _validate_preference(pt, pk, pval)
+                    if not ok_p:
+                        return None
+                    conn.execute("UPDATE learning_preferences SET hit_count=? WHERE id=?", (hits + 1, pid))
+                    return clean_v
+            except Exception:
+                return None
+
+    def resolve_approved_preferences(self) -> dict[str, dict[str, str]]:
+        """Return approved preferences grouped by type -> {key: value} without side effects."""
+        out: dict[str, dict[str, str]] = {}
+        for p in self.list_preferences(status="approved", limit=200):
+            pt = str(p.get("pref_type") or "")
+            pk = str(p.get("pref_key") or "")
+            pv = str(p.get("pref_value") or "")
+            ok_p, _, _, clean_v, _ = _validate_preference(pt, pk, pv)
+            if ok_p:
+                out.setdefault(pt, {})[pk] = clean_v
+        return out
+
+    def get_preference_detail(self, item_id: str) -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "preference" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid preference ID like 'PR-1' (got '{item_id}')."}
+        pid_str = format_item_id("preference", row_id)
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                row = self._row_dict(conn, "preference", row_id)
+                if row is None:
+                    return {"ok": False, "error": f"Preference '{pid_str}' not found."}
+                ev_cur = conn.execute(
+                    "SELECT ts, event, actor, detail FROM learning_events WHERE item_type='preference' AND item_id=? ORDER BY id DESC LIMIT 20",
+                    (pid_str,),
+                )
+                events = [{"ts": float(r[0]), "event": str(r[1]), "actor": str(r[2]), "detail": str(r[3])} for r in ev_cur.fetchall()]
+        rb = str(row.get("rollback_json") or "{}").strip()
+        row["rollback_available"] = bool(rb and rb != "{}")
+        return {"ok": True, "item_id": pid_str, "item": row, "events": events, "rollback_available": row["rollback_available"]}
+
+    def edit_preference(
+        self,
+        item_id: str,
+        *,
+        value: str | None = None,
+        description: str | None = None,
+        reason: str | None = None,
+        actor: str = "cli",
+    ) -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "preference" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid preference ID like 'PR-1' (got '{item_id}')."}
+        now = time.time()
+        blocked_err = ""
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, "preference", row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Preference '{item_id}' not found."}
+                pt = str(before.get("pref_type") or "")
+                pk = str(before.get("pref_key") or "")
+                new_val = str(before.get("pref_value") or "") if value is None else value
+                ok_p, _, _, clean_v, err_p = _validate_preference(pt, pk, new_val)
+                if not ok_p:
+                    blocked_err = err_p
+                else:
+                    ok_d, clean_d, err_d = _validate_safe_text(str(before.get("description") or "") if description is None else description, label="description", allow_empty=True)
+                    if not ok_d:
+                        return {"ok": False, "error": err_d, "blocked": True}
+                    ok_r, clean_r, err_r = _validate_safe_text(str(before.get("reason") or "") if reason is None else reason, label="reason", allow_empty=True)
+                    if not ok_r:
+                        return {"ok": False, "error": err_r, "blocked": True}
+                    snap = self._pref_snapshot(before)
+                    conn.execute(
+                        "UPDATE learning_preferences SET pref_value=?, description=?, reason=?, status='pending', "
+                        "decided_at=NULL, updated_at=?, rollback_json=? WHERE id=?",
+                        (clean_v, clean_d, clean_r, now, snap, row_id),
+                    )
+                    after = self._row_dict(conn, "preference", row_id)
+        if blocked_err:
+            self._log_event("preference", item_id, "blocked", actor=actor, detail=blocked_err)
+            return {"ok": False, "error": blocked_err, "blocked": True}
+        pid_str = format_item_id("preference", row_id)
+        self._log_event("preference", pid_str, "edited", actor=actor, before=before, after=after, detail=f"Edited {pt}.{pk}={clean_v}")
+        return {"ok": True, "item_id": pid_str, "status": "pending", "item": after}
+
+    def delete_preference(self, item_id: str, *, actor: str = "cli") -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "preference" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid preference ID like 'PR-1' (got '{item_id}')."}
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, "preference", row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Preference '{item_id}' not found."}
+                conn.execute("DELETE FROM learning_preferences WHERE id=?", (row_id,))
+        pid_str = format_item_id("preference", row_id)
+        self._log_event("preference", pid_str, "deleted", actor=actor, before=before, after={}, detail=f"Deleted {pid_str}")
+        return {"ok": True, "item_id": pid_str, "deleted": True}
+
+    # ── 5. Feedback Learning (Phase 4: categories, ref warnings, stats & rollback) ─
 
     def record_feedback(
         self,
@@ -1190,6 +1896,7 @@ class LearningEngine:
         note: str = "",
         app: str = "",
         item_ref: str = "",
+        category: str = "general",
         actor: str = "cli",
     ) -> dict[str, Any]:
         r_val = 1 if int(rating) > 0 else -1
@@ -1201,22 +1908,37 @@ class LearningEngine:
         if not ok_n:
             self._log_event("feedback", "FB-0", "blocked", actor=actor, detail=err_n)
             return {"ok": False, "error": err_n, "blocked": True}
-        clean_out = scrub_audit_detail(_clean_line(outcome, max_len=140), max_chars=140)
-        clean_app = scrub_audit_detail(_clean_line(app, max_len=60), max_chars=60)
-        clean_ref = _clean_line(item_ref, max_len=24)
+        cat = (category or "general").strip().lower()
+        if cat not in _VALID_FEEDBACK_CATEGORIES:
+            return {"ok": False, "error": f"Unsupported feedback category '{cat}'. Allowed: {', '.join(sorted(_VALID_FEEDBACK_CATEGORIES))}."}
+        clean_ref = _clean_line(item_ref, max_len=24).upper()
+        if clean_ref:
+            ref_t, ref_id = parse_item_id(clean_ref)
+            if ref_t is None or ref_id is None:
+                return {"ok": False, "error": f"Invalid item_ref '{item_ref}'. Use AL-N, PT-N, FL-N, PR-N, or FB-N."}
+            clean_ref = format_item_id(ref_t, ref_id)
+        clean_out = redact_failure_text(outcome, max_chars=140)
+        clean_app = redact_failure_text(app, max_chars=60)
         now = time.time()
         with self.memory._lock:
             with self.memory._db() as conn:
                 cur = conn.execute(
-                    "INSERT INTO learning_feedback(ts, task_text, outcome, rating, note, app, item_ref, status) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, 'pending')",
-                    (now, clean_t, clean_out, r_val, clean_n, clean_app, clean_ref),
+                    "INSERT INTO learning_feedback(ts, task_text, outcome, rating, note, app, item_ref, status, category) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                    (now, clean_t, clean_out, r_val, clean_n, clean_app, clean_ref, cat),
                 )
                 fid = int(cur.lastrowid)
                 after = self._row_dict(conn, "feedback", fid)
         fid_str = format_item_id("feedback", fid)
-        self._log_event("feedback", fid_str, "proposed", actor=actor, after=after, detail=f"rating={r_val:+d} {clean_t[:60]}")
-        return {"ok": True, "item_id": fid_str, "item": after}
+        self._log_event("feedback", fid_str, "proposed", actor=actor, after=after, detail=f"rating={r_val:+d} [{cat}] {clean_t[:60]}")
+        review_warning = ""
+        if r_val < 0 and clean_ref:
+            # Surface a non-mutating review warning in the audit log; never silently alter the referenced item.
+            review_warning = f"Negative feedback linked to {clean_ref}; review recommended (item unchanged)."
+            ref_t, _ = parse_item_id(clean_ref)
+            if ref_t:
+                self._log_event(ref_t, clean_ref, "needs_review", actor=actor, detail=f"Linked negative feedback {fid_str}: {clean_t[:60]}", mirror_audit=False)
+        return {"ok": True, "item_id": fid_str, "review_warning": review_warning, "item": after}
 
     def list_feedback(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         params: list[Any] = []
@@ -1233,8 +1955,61 @@ class LearningEngine:
                 for row in cur.fetchall():
                     d = dict(zip(cols, row))
                     d["item_id"] = format_item_id("feedback", int(d["id"]))
+                    d["category"] = str(d.get("category") or "general")
+                    rb = str(d.get("rollback_json") or "{}").strip()
+                    d["rollback_available"] = bool(rb and rb != "{}")
                     out.append(d)
                 return out
+
+    def get_feedback_detail(self, item_id: str) -> dict[str, Any]:
+        itype, row_id = parse_item_id(item_id)
+        if itype != "feedback" or row_id is None:
+            return {"ok": False, "error": f"Provide a valid feedback ID like 'FB-1' (got '{item_id}')."}
+        fid_str = format_item_id("feedback", row_id)
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                row = self._row_dict(conn, "feedback", row_id)
+                if row is None:
+                    return {"ok": False, "error": f"Feedback '{fid_str}' not found."}
+                ev_cur = conn.execute(
+                    "SELECT ts, event, actor, detail FROM learning_events WHERE item_type='feedback' AND item_id=? ORDER BY id DESC LIMIT 20",
+                    (fid_str,),
+                )
+                events = [{"ts": float(r[0]), "event": str(r[1]), "actor": str(r[2]), "detail": str(r[3])} for r in ev_cur.fetchall()]
+        rb = str(row.get("rollback_json") or "{}").strip()
+        row["rollback_available"] = bool(rb and rb != "{}")
+        row["category"] = str(row.get("category") or "general")
+        return {"ok": True, "item_id": fid_str, "item": row, "events": events, "rollback_available": row["rollback_available"]}
+
+    def feedback_stats(self) -> dict[str, Any]:
+        rows = self.list_feedback(limit=200)
+        totals = {"total": len(rows), "positive": 0, "negative": 0, "pending": 0, "approved": 0, "rejected": 0, "rolled_back": 0}
+        by_cat: Counter[str] = Counter()
+        neg_tasks: Counter[str] = Counter()
+        flagged_refs: Counter[str] = Counter()
+        for r in rows:
+            st = str(r.get("status") or "")
+            if st in totals:
+                totals[st] += 1
+            by_cat[str(r.get("category") or "general")] += 1
+            if int(r.get("rating") or 0) > 0:
+                totals["positive"] += 1
+            else:
+                totals["negative"] += 1
+                tk = _norm_key(str(r.get("task_text") or ""))
+                if tk:
+                    neg_tasks[tk] += 1
+                ref = str(r.get("item_ref") or "").strip()
+                if ref:
+                    flagged_refs[ref] += 1
+        recurring_disliked = [{"task": k, "negative_count": v} for k, v in neg_tasks.most_common(10) if v >= 2]
+        refs = [{"item_ref": k, "negative_count": v} for k, v in flagged_refs.most_common(10)]
+        return {
+            "totals": totals,
+            "by_category": dict(by_cat),
+            "recurring_disliked": recurring_disliked,
+            "flagged_refs": refs,
+        }
 
     def format_approved_context(self, *, max_chars: int = 240) -> str:
         """Compact summary of approved preferences + feedback only (never pending/rejected)."""
@@ -1271,7 +2046,11 @@ class LearningEngine:
                 if before is None:
                     return {"ok": False, "error": f"Item '{item_id}' not found."}
                 if str(before.get("status")) == "approved":
-                    return {"ok": True, "item_id": before["item_id"], "status": "approved", "item": before, "message": "Already approved."}
+                    has_pending_update = (
+                        itype == "pattern" and bool(str(before.get("suggested_update_json") or "").strip())
+                    )
+                    if not has_pending_update:
+                        return {"ok": True, "item_id": before["item_id"], "status": "approved", "item": before, "message": "Already approved."}
 
                 if itype == "alias":
                     ok_s, _, err_s = validate_source_phrase(str(before.get("source_phrase") or ""))
@@ -1281,17 +2060,24 @@ class LearningEngine:
                     conn.execute("UPDATE learned_aliases SET status='approved', decided_at=?, rolled_back_at=NULL WHERE id=?", (now, row_id))
 
                 elif itype == "pattern":
-                    seq = json.loads(str(before.get("sequence_json") or "[]"))
+                    raw_upd = str(before.get("suggested_update_json") or "").strip()
+                    if raw_upd:
+                        seq = json.loads(raw_upd)
+                    else:
+                        seq = json.loads(str(before.get("sequence_json") or "[]"))
                     for s in seq:
-                        ok_s, _, err_s = validate_target_command(str(s))
+                        ok_s, _, err_s = _is_safe_habit_step(str(s))
                         if not ok_s:
                             return {"ok": False, "error": err_s, "blocked": True}
-                    trig = str(before.get("suggested_macro") or f"habit_{row_id}")
-                    actions_text = " and ".join(str(s) for s in seq)
+                    trig = str(before.get("source_macro_key") or before.get("suggested_macro") or f"habit_{row_id}")
                     macro_saved_key = _norm_key(trig)
+                    new_grp = _classify_workflow_group([str(s) for s in seq])
+                    new_desc = str(before.get("description") or "") or _describe_workflow([str(s) for s in seq], new_grp)
                     conn.execute(
-                        "UPDATE learning_patterns SET status='approved', macro_key=?, decided_at=?, rolled_back_at=NULL WHERE id=?",
-                        (macro_saved_key, now, row_id),
+                        "UPDATE learning_patterns SET status='approved', macro_key=?, sequence_json=?, "
+                        "workflow_group=?, description=?, outdated_reason='', suggested_update_json='', "
+                        "decided_at=?, rolled_back_at=NULL WHERE id=?",
+                        (macro_saved_key, json.dumps(seq, ensure_ascii=False), new_grp, new_desc, now, row_id),
                     )
 
                 elif itype == "failure":
@@ -1329,10 +2115,18 @@ class LearningEngine:
                     )
                     if not ok_p:
                         return {"ok": False, "error": err_p, "blocked": True}
-                    conn.execute("UPDATE learning_preferences SET status='approved', decided_at=?, rolled_back_at=NULL WHERE id=?", (now, row_id))
+                    snap = self._pref_snapshot(before)
+                    conn.execute(
+                        "UPDATE learning_preferences SET status='approved', decided_at=?, rolled_back_at=NULL, updated_at=?, rollback_json=? WHERE id=?",
+                        (now, now, snap, row_id),
+                    )
 
                 elif itype == "feedback":
-                    conn.execute("UPDATE learning_feedback SET status='approved', decided_at=?, rolled_back_at=NULL WHERE id=?", (now, row_id))
+                    snap = self._fb_snapshot(before)
+                    conn.execute(
+                        "UPDATE learning_feedback SET status='approved', decided_at=?, rolled_back_at=NULL, rollback_json=? WHERE id=?",
+                        (now, snap, row_id),
+                    )
 
                 after = self._row_dict(conn, itype, row_id)
 
@@ -1371,6 +2165,16 @@ class LearningEngine:
                     conn.execute(
                         "UPDATE learning_failures SET status='rejected', decided_at=?, solutions_json=?, rollback_json=? WHERE id=?",
                         (now, json.dumps(sols, ensure_ascii=False)[:6000], snap, row_id),
+                    )
+                elif itype == "preference":
+                    conn.execute(
+                        "UPDATE learning_preferences SET status='rejected', decided_at=?, updated_at=?, rollback_json=? WHERE id=?",
+                        (now, now, self._pref_snapshot(before), row_id),
+                    )
+                elif itype == "feedback":
+                    conn.execute(
+                        "UPDATE learning_feedback SET status='rejected', decided_at=?, rollback_json=? WHERE id=?",
+                        (now, self._fb_snapshot(before), row_id),
                     )
                 else:
                     conn.execute(f"UPDATE {table} SET status='rejected', decided_at=? WHERE id=?", (now, row_id))
@@ -1428,6 +2232,36 @@ class LearningEngine:
                     else:
                         conn.execute("UPDATE learning_failures SET status='rolled_back', rolled_back_at=? WHERE id=?", (now, row_id))
                     os_rollback_note = "Rule state reverted; any external OS/app action already run is not automatically undone."
+                elif itype == "preference":
+                    snap = _decode_json_dict(before.get("rollback_json"))
+                    if snap and "status" in snap:
+                        conn.execute(
+                            "UPDATE learning_preferences SET pref_value=?, description=?, reason=?, status=?, "
+                            "decided_at=?, rolled_back_at=?, updated_at=?, rollback_json='{}' WHERE id=?",
+                            (
+                                str(snap.get("pref_value") or before.get("pref_value") or ""),
+                                str(snap.get("description") or ""),
+                                str(snap.get("reason") or ""),
+                                str(snap.get("status") or "pending"),
+                                snap.get("decided_at"),
+                                now,
+                                now,
+                                row_id,
+                            ),
+                        )
+                        restored_from_snapshot = True
+                    else:
+                        conn.execute("UPDATE learning_preferences SET status='rolled_back', rolled_back_at=?, updated_at=? WHERE id=?", (now, now, row_id))
+                elif itype == "feedback":
+                    snap = _decode_json_dict(before.get("rollback_json"))
+                    if snap and "status" in snap:
+                        conn.execute(
+                            "UPDATE learning_feedback SET status=?, decided_at=?, rolled_back_at=?, rollback_json='{}' WHERE id=?",
+                            (str(snap.get("status") or "pending"), snap.get("decided_at"), now, row_id),
+                        )
+                        restored_from_snapshot = True
+                    else:
+                        conn.execute("UPDATE learning_feedback SET status='rolled_back', rolled_back_at=? WHERE id=?", (now, row_id))
                 else:
                     conn.execute(f"UPDATE {table} SET status='rolled_back', rolled_back_at=? WHERE id=?", (now, row_id))
                 after = self._row_dict(conn, itype, row_id)
@@ -1462,7 +2296,33 @@ class LearningEngine:
                     summary[itype] = counts
                 ev_cnt = conn.execute("SELECT COUNT(*) FROM learning_events").fetchone()
                 summary["audit_events"] = int(ev_cnt[0]) if ev_cnt else 0
+                out_h = conn.execute("SELECT COUNT(*) FROM learning_patterns WHERE outdated_reason!=''").fetchone()
+                rec_f = conn.execute("SELECT COUNT(*) FROM learning_failures WHERE occurrences>=2").fetchone()
+                ver_f = conn.execute("SELECT COUNT(*) FROM learning_failures WHERE recovery_verified=1").fetchone()
+                summary["outdated_habits"] = int(out_h[0]) if out_h else 0
+                summary["recurring_failures"] = int(rec_f[0]) if rec_f else 0
+                summary["verified_fixes"] = int(ver_f[0]) if ver_f else 0
         return summary
+
+    def resolve_runtime_defaults(self) -> dict[str, Any]:
+        """Return safe, approved, re-validated runtime defaults (never touches secrets or security policies)."""
+        grouped = self.resolve_approved_preferences()
+        out: dict[str, Any] = {}
+        mode = grouped.get("model", {}).get("mode", "").lower()
+        if mode in _VALID_MODEL_MODES:
+            out["model_mode"] = mode
+        lang = grouped.get("language", {}).get("default", "").lower()
+        if lang in _VALID_LANG_VALUES:
+            out["language"] = lang
+        voice_grp = grouped.get("voice", {})
+        for vkey in ("speak_replies", "ptt_enabled", "double_space"):
+            if vkey in voice_grp:
+                lv = voice_grp[vkey].strip().lower()
+                if lv in {"1", "true", "on", "yes"}:
+                    out[vkey] = True
+                elif lv in {"0", "false", "off", "no"}:
+                    out[vkey] = False
+        return out
 
     def _scan_utterance_misses(self, *, limit: int = 10) -> list[dict[str, str]]:
         if not self.utterances_path.is_file():
@@ -1492,13 +2352,20 @@ class LearningEngine:
     def review_queue(self, *, scan_habits_now: bool = True) -> dict[str, Any]:
         if scan_habits_now:
             self.scan_habits()
+        fb_st = self.feedback_stats()
         return {
             "status": self.status_summary(),
             "pending_aliases": self.list_corrections(status="pending", limit=25),
             "pending_patterns": self.list_patterns(status="pending", limit=25),
+            "outdated_habits": self.list_patterns(outdated_only=True, limit=25),
             "pending_failures": self.list_failures(status="pending", limit=25),
+            "recurring_failures": self.list_failures(recurring_only=True, limit=25),
             "pending_preferences": self.list_preferences(status="pending", limit=25),
             "pending_feedback": self.list_feedback(status="pending", limit=25),
+            "feedback_warnings": {
+                "recurring_disliked": fb_st["recurring_disliked"],
+                "flagged_refs": fb_st["flagged_refs"],
+            },
             "recent_missed_utterances": self._scan_utterance_misses(limit=10),
         }
 
