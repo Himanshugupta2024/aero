@@ -9,6 +9,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import re
+import threading
 import time
 from typing import Any
 
@@ -570,8 +571,9 @@ class MissionEngine:
         approve_step_ids: tuple[str, ...] | set[str] = (),
         killswitch: Any = None,
         pause_event: Any = None,
-        max_seconds: float = 120.0,
+        max_seconds: float | None = None,
         budget: resources.ExecutionBudget | None = None,
+        budget_profile: str = "normal",
     ) -> dict[str, Any]:
         """Execute validated mission steps in topological order with timeouts, pause safety, verification & resume."""
         self.store.expire_stale_missions()
@@ -625,12 +627,17 @@ class MissionEngine:
         by_id = {s["step_id"]: dict(s) for s in steps}
 
         prev_res = dict(mission.get("resource_usage") or {})
-        eff_budget = budget or resources.ExecutionBudget(
-            max_steps=max(1, len(steps) * 2),
-            max_seconds=max(1.0, float(max_seconds)),
-            max_llm_calls=15,
-            llm_calls_used=int(prev_res.get("llm_calls_used") or 0),
-        )
+        if budget is not None:
+            eff_budget = budget
+        else:
+            overrides: dict[str, Any] = {
+                "llm_calls_used": int(prev_res.get("llm_calls_used") or 0),
+            }
+            if max_seconds is not None:
+                overrides["max_seconds"] = max(1.0, float(max_seconds))
+            eff_budget = resources.ExecutionBudget.from_profile(budget_profile, **overrides)
+            if eff_budget.max_steps < max(1, len(steps) * 2):
+                eff_budget.max_steps = max(1, len(steps) * 2)
         outputs_by_step: dict[str, dict[str, Any]] = {
             s["step_id"]: dict(s.get("output") or {})
             for s in steps
@@ -654,19 +661,36 @@ class MissionEngine:
         completed_n = 0
         failed_n = 0
         waiting_n = 0
+        abandoned_n = 0
         cancelled = False
         paused_hit = False
 
         def _exec_with_timeout(skill_name: str, params_d: dict[str, Any], ctx_d: dict[str, Any], timeout_s: float) -> dict[str, Any]:
-            eff_to = max(0.5, min(float(timeout_s), max(0.5, eff_budget.remaining_s())))
+            eff_to = max(0.05, min(float(timeout_s), max(0.05, eff_budget.remaining_s())))
+            cancel_ev = threading.Event()
+            ctx_run = dict(ctx_d)
+            ctx_run["cancel"] = cancel_ev
+            ctx_run["killswitch"] = killswitch
             pool = ThreadPoolExecutor(max_workers=1)
-            fut = pool.submit(self.registry.execute, skill_name, params_d, ctx_d)
+            fut = pool.submit(self.registry.execute, skill_name, params_d, ctx_run)
+            deadline = time.monotonic() + eff_to
             try:
-                return fut.result(timeout=eff_to)
-            except TimeoutError:
-                pool.shutdown(wait=False, cancel_futures=True)
-                return {"ok": False, "timed_out": True, "error": f"Step timed out after {eff_to:.1f}s."}
+                while True:
+                    if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+                        cancel_ev.set()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return {"ok": False, "killed": True, "abandoned": True, "error": "Step stopped by user (Esc x2); abandoned."}
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        cancel_ev.set()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return {"ok": False, "timed_out": True, "abandoned": True, "error": f"Step timed out after {eff_to:.2f}s (abandoned)."}
+                    try:
+                        return fut.result(timeout=min(0.25, rem))
+                    except TimeoutError:
+                        continue
             except Exception as exc:
+                cancel_ev.set()
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             finally:
                 pool.shutdown(wait=False)
@@ -721,6 +745,10 @@ class MissionEngine:
 
             if st["status"] == "completed":
                 completed_n += 1
+                continue
+
+            if st["status"] == "abandoned":
+                abandoned_n += 1
                 continue
 
             # Idempotency / duplicate external action protection across restarts & crash windows.
@@ -841,21 +869,43 @@ class MissionEngine:
                 if v_ok:
                     step_ok = True
                     break
-                if need_idem_guard and not last_out.get("timed_out"):
+                is_abandoned = bool(last_out.get("abandoned") or last_out.get("timed_out") or last_out.get("killed"))
+                if need_idem_guard and not is_abandoned:
                     self.store.clear_inflight_key(st["idempotency_key"])
-                last_err = v_msg
-                rec_hist.append({"step_id": sid, "attempt": attempts, "error": v_msg, "ts": round(time.time(), 3)})
+                last_err = v_msg if not is_abandoned else str(last_out.get("error") or v_msg)
+                rec_hist.append({"step_id": sid, "attempt": attempts, "error": last_err, "ts": round(time.time(), 3)})
                 if paused_hit:
                     break
-                self.store.transition(task_id, "EXECUTING")
-                if last_out.get("timed_out"):
+                if is_abandoned:
                     break
+                self.store.transition(task_id, "EXECUTING")
 
             if cancelled:
                 break
             if bool(last_out.get("needs_user")):
                 if paused_hit:
                     break
+                continue
+            if bool(last_out.get("abandoned") or last_out.get("timed_out") or last_out.get("killed")):
+                # Keep in_flight idempotency marker intact and never silently re-execute on resume.
+                self.store.mark_inflight_key(st["idempotency_key"], task_id, sid)
+                self.store.update_step(
+                    task_id,
+                    sid,
+                    status="abandoned",
+                    attempts=attempts,
+                    output=last_out,
+                    verification=last_ver,
+                    error=last_err or str(last_out.get("error") or "Step abandoned after timeout/abort."),
+                    artifact_store=self.artifacts,
+                )
+                abandoned_n += 1
+                if bool(last_out.get("killed")):
+                    cancelled = True
+                    break
+                if paused_hit:
+                    break
+                self.store.transition(task_id, "EXECUTING")
                 continue
             if step_ok:
                 parent_arts: list[str] = []
@@ -931,16 +981,22 @@ class MissionEngine:
             summary = f"Paused safely ({completed_n}/{total} verified)."
         elif waiting_n > 0:
             final_status = "WAITING_APPROVAL"
-            summary = f"Waiting approval ({waiting_n} step(s)); {completed_n}/{total} verified."
-        elif failed_n == 0 and completed_n == total:
+            if abandoned_n > 0:
+                summary = f"Waiting approval ({waiting_n} step(s)); {abandoned_n} abandoned; {completed_n}/{total} verified."
+            else:
+                summary = f"Waiting approval ({waiting_n} step(s)); {completed_n}/{total} verified."
+        elif failed_n == 0 and abandoned_n == 0 and completed_n == total:
             final_status = "COMPLETED"
             summary = f"{'Replay simulated' if replay else 'Completed'} {completed_n}/{total} step(s)."
         elif completed_n > 0:
             final_status = "PARTIAL"
-            summary = f"Partial completion: {completed_n}/{total} verified, {failed_n} failed."
+            summary = f"Partial completion: {completed_n}/{total} verified, {failed_n} failed, {abandoned_n} abandoned."
         else:
             final_status = "FAILED"
-            summary = f"Failed ({failed_n}/{total} failed)."
+            if abandoned_n > 0:
+                summary = f"Abandoned {abandoned_n}/{total} step(s) (timed out; manual reconciliation required)."
+            else:
+                summary = f"Failed ({failed_n}/{total} failed)."
 
         fk = "execution" if final_status == "FAILED" else ""
         self.store.transition(task_id, final_status, summary=summary, failure_kind=fk)
@@ -949,7 +1005,15 @@ class MissionEngine:
         loaded["ok"] = final_status in {"COMPLETED"}
         return loaded
 
-    def approve_step(self, task_id: str, step_id: str = "", *, actor: str = "cli", killswitch: Any = None) -> dict[str, Any]:
+    def approve_step(
+        self,
+        task_id: str,
+        step_id: str = "",
+        *,
+        actor: str = "cli",
+        killswitch: Any = None,
+        budget_profile: str = "normal",
+    ) -> dict[str, Any]:
         m = self.store.load_mission(task_id)
         if m is None:
             return {"ok": False, "error": f"Mission '{task_id}' not found."}
@@ -958,7 +1022,7 @@ class MissionEngine:
             return {"ok": False, "error": "No steps awaiting approval."}
         for sid in targets:
             self.store.record_approval(task_id, sid, "approved", actor=actor)
-        return self.run_mission(task_id, approve_step_ids=set(targets), killswitch=killswitch)
+        return self.run_mission(task_id, approve_step_ids=set(targets), killswitch=killswitch, budget_profile=budget_profile)
 
     def pause(self, task_id: str) -> dict[str, Any]:
         m = self.store.load_mission(task_id)
@@ -1028,7 +1092,7 @@ def format_mission_report(mission: dict[str, Any]) -> str:
     lines.append("Steps:")
     for s in mission.get("steps") or []:
         ver = s.get("verification") or {}
-        v_tag = "verified" if ver.get("ok") else ("unverified" if s.get("status") in {"failed", "completed"} else "-")
+        v_tag = "abandoned" if s.get("status") == "abandoned" else ("verified" if ver.get("ok") else ("unverified" if s.get("status") in {"failed", "completed"} else "-"))
         detail = s.get("error") or ver.get("reason") or ""
         lines.append(f"  [{s['step_id']}] {s['status']:16s} tier={s['permission_tier']:16s} ver={v_tag:10s} {s['skill']} — {detail}")
     cps = mission.get("checkpoints") or []
