@@ -77,12 +77,37 @@ def extract_screen_text(*, max_chars: int = 3600, timeout_s: float = 4.5) -> dic
     }
 
 
-def extract_relevant_message_region(ocr_text: str, *, app_category: str = "", max_chars: int = 1600) -> str:
+_FILE_EXT_HINT_RE = re.compile(
+    r"\b[\w./\\-]+\.(?:py|js|jsx|ts|tsx|json|md|html|css|scss|sql|go|rs|java|kt|c|cpp|h|yaml|yml|toml|env|txt|csv)\b",
+    re.I,
+)
+
+
+def extract_relevant_message_region(
+    ocr_text: str,
+    *,
+    app_category: str = "",
+    max_chars: int = 1600,
+    preserve_headers: bool = False,
+) -> str:
     """Heuristically isolate the most relevant message/response lines from raw OCR text (never invents content)."""
     raw_lines = [" ".join(ln.split()).strip() for ln in (ocr_text or "").splitlines()]
     lines = [ln for ln in raw_lines if ln and not _CHROME_NOISE_RE.match(ln)]
     if not lines:
         return ""
+    header_block = ""
+    if preserve_headers:
+        hdr_lines: list[str] = []
+        seen_hdr: set[str] = set()
+        for idx, ln in enumerate(lines):
+            if idx < 12 or _FILE_EXT_HINT_RE.search(ln) or ln.upper().startswith("VISIBLE UIA HEADERS"):
+                low_ln = ln.lower()
+                if low_ln not in seen_hdr:
+                    seen_hdr.add(low_ln)
+                    hdr_lines.append(ln)
+            if sum(len(x) + 1 for x in hdr_lines) >= 450:
+                break
+        header_block = "\n".join(hdr_lines)[:450].strip()
     # Skip short top menu/tab noise when longer prose lines exist in chat/IDE windows.
     prose_indices = [
         idx for idx, ln in enumerate(lines)
@@ -94,9 +119,12 @@ def extract_relevant_message_region(ocr_text: str, *, app_category: str = "", ma
     else:
         selected = lines
     # Focus on the newest/bottom-most substantive block when screen OCR is very long.
+    body_budget = max(400, max_chars - (len(header_block) + 2 if header_block else 0))
     joined = "\n".join(selected)
-    if len(joined) > max_chars:
-        joined = joined[-max_chars:].lstrip()
+    if len(joined) > body_budget:
+        joined = joined[-body_budget:].lstrip()
+    if header_block and header_block not in joined:
+        joined = f"{header_block}\n---\n{joined}" if joined else header_block
     return scrub_secrets(joined)
 
 
@@ -161,7 +189,11 @@ def _run_screen_llm(
     if sensitive and not _allow_local_only_brain(brain):
         return _sensitive_block_result(op, active_window, reply_lang)
 
-    region = extract_relevant_message_region(ocr_text, app_category=app_category)
+    want_headers = bool(
+        app_category in {"antigravity", "vscode", "ide"}
+        and re.search(r"\b(?:file|files|tab|tabs|open|opened|current|name|naam|editor|path|project|workspace)\b", user_request or "", re.I)
+    )
+    region = extract_relevant_message_region(ocr_text, app_category=app_category, preserve_headers=want_headers)
     evidence = _evidence_snippet(region or ocr_text)
     if not region and not ocr_text and (image_png is None or sensitive):
         return {

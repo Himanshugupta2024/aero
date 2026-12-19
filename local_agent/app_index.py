@@ -974,7 +974,16 @@ class AppIndex:
             files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
             return str(files[0])
 
-        query_tokens = [t for t in q.split() if len(t) >= 2]
+        _stop = {
+            "the", "of", "in", "on", "at", "to", "is", "it", "my", "this", "that",
+            "for", "and", "or", "an", "by", "from", "with", "me", "ka", "ki", "ke",
+        }
+        seen_tok: set[str] = set()
+        query_tokens: list[str] = []
+        for t in q.split():
+            if len(t) >= 2 and t not in _stop and t not in seen_tok:
+                seen_tok.add(t)
+                query_tokens.append(t)
         if not query_tokens:
             return None
         best_file: Path | None = None
@@ -984,7 +993,11 @@ class AppIndex:
             if q_season and f_season and q_season != f_season:
                 continue
             stem_norm = normalize_media_or_folder_text(f.stem)
-            hits = sum(1 for t in query_tokens if t in stem_norm)
+            stem_tokens = set(stem_norm.split())
+            hits = sum(
+                1 for t in query_tokens
+                if (t in stem_tokens) or (len(t) >= 4 and any(st.startswith(t) for st in stem_tokens))
+            )
             token_ratio = hits / len(query_tokens)
             seq_ratio = difflib.SequenceMatcher(None, q, stem_norm).ratio()
             score = max(token_ratio, seq_ratio)

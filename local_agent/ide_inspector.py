@@ -421,12 +421,24 @@ def format_ide_report(
     if not ai_summary:
         n_files = len(artifacts.get("files_changed") or [])
         n_tests = len(artifacts.get("test_results") or [])
+        # Extract a concise verbatim tail preview so voice/CLI actually reads the visible message instead of metadata only.
+        raw_tail_lines = [ln.strip() for ln in latest_msg.splitlines() if ln.strip()]
+        preview_lines = raw_tail_lines[-6:] if raw_tail_lines else []
+        excerpt = scrub_secrets(" | ".join(preview_lines))
+        if len(excerpt) > 420:
+            excerpt = "..." + excerpt[-417:].lstrip()
         if reply_lang == "hi":
-            ai_summary = f"स्थिति: {status} ({source_method.upper()})। दृश्य टेक्स्ट में {n_files} फ़ाइल और {n_tests} टेस्ट संदर्भ मिले। सटीक विवरण नीचे पूर्ण आउटपुट में है।"
+            ai_summary = f"स्थिति: {status} ({source_method.upper()})। दृश्य टेक्स्ट में {n_files} फ़ाइल और {n_tests} टेस्ट संदर्भ मिले।"
+            if excerpt:
+                ai_summary += f" नवीनतम पाठ: {excerpt}"
         elif reply_lang == "hinglish":
-            ai_summary = f"Status: {status} ({source_method.upper()}). Visible text mein {n_files} file(s) aur {n_tests} test line(s) dikhin. Poora verbatim output View Full mein available hai."
+            ai_summary = f"Status: {status} ({source_method.upper()}). Visible text mein {n_files} file(s) aur {n_tests} test line(s) dikhin."
+            if excerpt:
+                ai_summary += f" Latest visible text: {excerpt}"
         else:
             ai_summary = f"Status: {status} ({source_method.upper()}). Found {n_files} file reference(s) and {n_tests} test result line(s) in visible text."
+            if excerpt:
+                ai_summary += f" Latest visible text: {excerpt}"
         if inferred:
             ai_summary += f" Note: {inferred[0]}"
 

@@ -1108,7 +1108,10 @@ def _match_screen_qa(text: str) -> Intent | None:
         re.search(
             r"(?:\b(?:what\s+(?:should|do|can)\s+i\s+(?:write|reply|send|say)|next\s+(?:mein?|me|में)\s+(?:kya|क्या)\s+(?:write|likh|reply|send)|"
             r"kya\s+(?:likhna|likhoon|likhun|reply\s+karna|write\s+karna|send\s+karna)\s*(?:chahiye|hai)?|"
-            r"draft\s+(?:a\s+)?reply|suggest\s+(?:a\s+)?reply|reply\s+suggest)\b|"
+            r"draft\s+(?:a\s+)?reply|suggest\s+(?:a\s+)?reply|reply\s+suggest|"
+            r"ask\s+anything\b.{0,40}\b(?:likh(?:kar|ke)?|likkar|write|type|send)|"
+            r"(?:usme|isme|is\s+mein|us\s+mein)\s+(?:likh(?:kar|ke)?|likkar|write|type)\s+(?:kar\s*ke\s+)?(?:send|reply|bhej)|"
+            r"behalf\s+par\s+(?:likh|write|reply|send))\b|"
             r"क्या\s+(?:लिखना|लिखूं|लिखूँ|रिप्लाई|राइट)\s*(?:चाहिए)?|"
             r"(?:नेक्स्ट|next)\s+में\s+क्या\s+(?:write|लिख|send|रिप्लाई))",
             s,
@@ -1137,24 +1140,27 @@ def _match_screen_qa(text: str) -> Intent | None:
 
     if has_screen_ctx and re.search(
         r"(?:स्क्रीन\s+(?:देख|देखो|देखे|पढ़ो|पढो|बताओ|(?:पर|पे|में)\s+क्या\s+(?:चल|दिख|लिखा|आ|हो))|"
-        r"screen\s+(?:par|pe)\s+kya\s+(?:chal|dikh|aa|response))",
+        r"screen\s+(?:par|pe|me|mein)\s+(?:kya\s+(?:chal|dikh|aa|response)|(?:dikh|dekh)\s*(?:raha|rha|ra)?))",
         s,
         re.I,
     ):
         # Preserve the exact user request (including compound "what's on screen AND what should I reply?").
-        tgt = "draft_reply" if wants_reply_draft else "read"
+        tgt = "draft_reply" if wants_reply_draft else ("explain" if re.search(r"\b(?:analyz|analys|review|explain|samjh)\w*", low) else "read")
         return Intent("screen_qa", target=tgt, args={"prompt": s}, raw_text=s)
 
     if re.match(
-        r"^(?:(?:read|scan)\s+(?:(?:the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen|"
-        r"(?:(?:is|ye|yeh|the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen\s+(?:ko\s+)?(?:read|scan)(?:\s+(?:karo|kar\s+do))?|"
+        r"^(?:(?:read|scan|see|view|look\s+at|check|review)\s+(?:(?:the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen(?:\s+(?:and|aur)\s+(?:review|check|explain|summarize|analyze|analyse)\s+.+)?|"
+        r"(?:review|check|analyze|analyse)\s+(?:(?:the|my|this)\s+)?(?:code|coding)(?:\s+on\s+(?:the|my|this)\s+screen)?|"
+        r"(?:(?:is|ye|yeh|the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen\s+(?:ko\s+)?(?:read|scan|review|check)(?:\s+(?:karo|kar\s+do))?|"
         r"what(?:'s|\s+is)\s+(?:happening|going\s+on|shown|showing|visible|displayed)?\s*(?:on\s+)?(?:(?:the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen|"
         r"(?:(?:mere|meri|is|my|the)\s+)?screen\s+(?:par|pe|mein|me)\s+kya\s+(?:(?:likha|chal\s+raha|dikh\s+raha|dikha|aa\s+raha|ho\s+raha)\s+)?hai|"
         r"(?:(?:mera|meri|my|the)\s+)?screen\s+(?:dekho|dekh|check\s+karo|batao)|"
+        r"(?:(?:mera|meri|my|the)\s+)?(?:code|coding)\s+(?:review|check)\s+(?:karo|kar\s+do)|"
         r"screen\s+(?:padho|padh\s+do|read\s+karo))$",
         low_core,
     ):
-        return Intent("screen_qa", target="read", args={"prompt": s}, raw_text=s)
+        target_mode = "explain" if re.search(r"\b(?:review|analyze|analyse|check\s+(?:the|my)\s+cod)\b", low_core) else "read"
+        return Intent("screen_qa", target=target_mode, args={"prompt": s}, raw_text=s)
 
     if re.match(
         r"^(?:(?:explain|fix|solve|debug)\s+(?:this|the)\s+(?:error|bug|issue|popup)|"
@@ -1404,6 +1410,21 @@ def _match_mission_op(text: str) -> Intent | None:
             goal = goal[5:].strip()
         if goal:
             return Intent("mission_op", target=goal[:240], args={"op": "start", "goal": goal}, raw_text=s)
+    # Hinglish/English coding & career mission phrases (never auto-sends/submits/commits).
+    s_clean = re.sub(r"^(?:hey\s+aero|aero)[,\s]+", "", s, flags=re.I).strip()
+    low_c = s_clean.lower()
+    if re.search(r"\b(?:antigravity|vs\s*code|cursor)\b", low_c) and re.search(r"\b(?:code\s+likho|write\s+code|coding\s+karo|edit\s+code|bug\s+fix)\b", low_c):
+        return Intent("mission_op", target=s_clean[:240], args={"op": "start", "goal": s_clean, "domain": "coding"}, raw_text=s)
+    if re.search(r"\b(?:project|code)\b", low_c) and re.search(r"\b(?:bug\s+find|bug\s+fix|fix\s+karo|debug\s+karo)\b", low_c):
+        return Intent("mission_op", target=s_clean[:240], args={"op": "start", "goal": s_clean, "domain": "coding"}, raw_text=s)
+    if re.search(r"\btests?\s+run\s+karo\b", low_c) and re.search(r"\b(?:errors?\s+(?:solve|fix)|fix\s+karo|solve\s+karo)\b", low_c):
+        return Intent("mission_op", target=s_clean[:240], args={"op": "start", "goal": s_clean, "domain": "coding"}, raw_text=s)
+    if re.search(r"\b(?:is\s+job\s+ke\s+liye|this\s+job)\b", low_c) and re.search(r"\bresume\s+(?:customize|tailor|update|banao)\b", low_c):
+        return Intent("mission_op", target=s_clean[:240], args={"op": "start", "goal": s_clean, "domain": "ats_resume"}, raw_text=s)
+    if re.search(r"\brecruiter\b", low_c) and re.search(r"\b(?:email|mail)\s+(?:draft|likho|prepare)\b", low_c):
+        return Intent("mission_op", target=s_clean[:240], args={"op": "start", "goal": s_clean, "domain": "recruiter_email"}, raw_text=s)
+    if re.search(r"\b(?:mera\s+)?application\s+tracker\b", low_c) and re.search(r"\b(?:dikhao|show|batao|status|summary|open)\b", low_c):
+        return Intent("mission_op", target="job_tracker_summary", args={"op": "start", "goal": "show job application tracker summary", "domain": "job_tracker"}, raw_text=s)
     return None
 
 
@@ -1438,13 +1459,27 @@ def _match_job_search(text: str) -> Intent | None:
         if p in low:
             plats.append(p)
     if not plats:
-        # Require explicit job-search intent when no platform is named so casual talk doesn't trigger.
-        if not re.match(r"^(?:find|search|look\s+for|show)\b", low):
+        # Allow natural Hinglish end-verb forms ("mere liye Data Analyst jobs find karo", "Mohali ke aas-paas AutoCAD Designer jobs search karo").
+        if not (
+            re.match(r"^(?:find|search|look\s+for|show)\b", low)
+            or re.search(r"\b(?:find|search|dhundho|dhoondho|nikalo)\s+(?:karo|kar\s+do)?$", low)
+            or re.search(r"\bmere\s+liye\b", low)
+        ):
             return None
         plats = ["linkedin", "naukri", "indeed"]
 
     # Strip common Whisper STT lead-in glitches (e.g. "Openas now find AutoCAD job in LinkedIn").
     s_job = re.sub(r"^(?:(?:open\s*as|openas|openers|now|please|plz|kindly|zara|hey\s+aero|aero)\s+)+", "", s, flags=re.I).strip()
+    m_hinglish_loc = re.match(
+        r"^(?:mere\s+liye\s+)?([a-z][a-z ]{1,24}?)\s+ke\s+(?:aas[\s-]*paas|pass|paas|around|near)\s+(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:find|search|dhundho|dhoondho|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
+        s_job,
+        re.I,
+    )
+    m_hinglish_role = re.match(
+        r"^(?:mere\s+liye\s+)(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundho|dhoondho|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
+        s_job,
+        re.I,
+    )
     m_rel = (
         re.match(
             r"^(?:find|search(?:\s+for)?|look\s+for|show)\s+(?:a\s+|some\s+)?(?:jobs?|openings?|roles?|internships?)[,:]?\s+(?:related\s+to\s+|for\s+|in\s+)?(.+?)(?:\s+related)?(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?$",
@@ -1470,7 +1505,19 @@ def _match_job_search(text: str) -> Intent | None:
         re.I,
     )
     m = m_hi or m_en or m_simple or m_rel
-    if not m:
+    if m_hinglish_loc:
+        explicit_loc = m_hinglish_loc.group(1).strip()
+        role = m_hinglish_loc.group(2).strip(" ,.")
+        m = None
+        m_pre_extracted = True
+    elif m_hinglish_role:
+        role = m_hinglish_role.group(1).strip(" ,.")
+        explicit_loc = (m_hinglish_role.group(2) or "").strip()
+        m = None
+        m_pre_extracted = True
+    else:
+        m_pre_extracted = False
+    if not m and not m_pre_extracted:
         # Role-less job request ("find jobs for me in LinkedIn") -> ask role cleanly instead of failing.
         if plats and re.search(r"\b(?:find|search|look\s+for|dhundho|dhoondho|show)\b", low):
             p_lbl = ", ".join(p.title() for p in plats)
@@ -1481,12 +1528,16 @@ def _match_job_search(text: str) -> Intent | None:
                 raw_text=s,
             )
         return None
-    role = (m.group(1) or "").strip(" ,.")
+    if not m_pre_extracted and m is not None:
+        role = (m.group(1) or "").strip(" ,.")
+        explicit_loc = (m.group(2) if m.lastindex and m.lastindex >= 2 and m.group(2) else "").strip()
     role = re.sub(r"\s+related$", "", role, flags=re.I).strip()
     role = re.sub(r"\s+(?:on|in)\s+(?:linkedin|naukri|indeed).*$", "", role, flags=re.I).strip()
     role = re.sub(r"^(?:a|an|the|some|good|new|related\s+to)\s+", "", role, flags=re.I).strip()
-    explicit_loc = (m.group(2) if m.lastindex and m.lastindex >= 2 and m.group(2) else "").strip()
-    explicit_loc = re.sub(r"\s+(?:on|in)\s+(?:linkedin|naukri|indeed).*$", "", explicit_loc, flags=re.I).strip()
+    if not m_pre_extracted:
+        explicit_loc = re.sub(r"\s+(?:on|in)\s+(?:linkedin|naukri|indeed).*$", "", explicit_loc, flags=re.I).strip()
+    else:
+        explicit_loc = re.sub(r"\s+(?:on|in)\s+(?:linkedin|naukri|indeed).*$", "", explicit_loc, flags=re.I).strip()
     if explicit_loc.lower() in {"linkedin", "naukri", "indeed"}:
         explicit_loc = ""
     if not role or role.lower() in {"a", "the", "me", "my", "some", "good", "job", "jobs", "related"}:
@@ -1760,8 +1811,10 @@ def _match_ide_inspect(text: str) -> Intent | None:
     # Never hijack explicit Git / repo status queries.
     if re.search(r"\b(?:git|commits?|branch(?:es)?|diffs?|repository|repo\s+status|git\s+status)\b", low):
         return None
-    # Never hijack explicit WhatsApp/email messaging or app launch/close commands.
+    # Never hijack explicit WhatsApp/email messaging, coding-write missions, or app launch/close commands.
     if re.search(r"\b(?:whatsapp|email|gmail|send\s+(?:a\s+)?message\s+to|ko\s+message\s+bhejo|ko\s+hello\s+bhejo)\b", low):
+        return None
+    if re.search(r"\b(?:code\s+likho|write\s+code|coding\s+karo|edit\s+code|bug\s+fix(?:\s+karo)?|fix\s+the\s+bug)\b", low):
         return None
     if re.match(r"^(?:open|launch|start|close|exit|quit|focus|switch\s+to)\s+anti\s*gravity\b", low):
         return None
@@ -1785,7 +1838,7 @@ def _match_ide_inspect(text: str) -> Intent | None:
         )
     )
     # Explicit "read message above / is message ka reply" without Antigravity/IDE cues stay on screen_qa!
-    if has_ag and (has_terminal or has_last_msg or has_process_q or re.search(r"\b(?:status|process|task|output|message|response|reply|read|padho|samjhao|batao|check|coding|code|changes?|fix(?:ed|es)?|result|complete|pending|running)\b", low)):
+    if has_ag and (has_terminal or has_last_msg or has_process_q or re.search(r"\b(?:status|process|task|output|message|response|reply|read|padho|samjhao|batao|check|coding|code|changes?|fix(?:ed|es)?|result|complete|pending|running|file|files|current|tab|open(?:ed)?)\b", low)):
         if has_terminal:
             mode = "terminal"
         elif has_last_msg or re.search(r"\b(?:message|response|reply|output)\b", low):
@@ -2660,8 +2713,8 @@ class IntentRouter:
         if not raw:
             return None
         m = re.match(
-            r"^(?:open|launch|start|focus|switch\s+to)\s+(.+?)\s+"
-            r"(?:and|aur|then|phir)\s+"
+            r"^(?:open|launch|start|focus|switch\s+to)\s+(.+?)"
+            r"(?:,\s*|\s+(?:and|aur|then|phir)\s+)"
             r"(?:check(?:\s+(?:it|this|that|result|status|output|latest(?:\s+response|\s+result)?|karo|kar\s+do))?|"
             r"see(?:\s+what\s+happened)?|dekho|batao|inspect(?:\s+it)?)$",
             raw,
@@ -3744,7 +3797,7 @@ class IntentRouter:
             "For multi-step Hinglish ('chrome open karke work profile kholkar youtube par pehle video par click karo'), emit ordered steps."
             f"{mcp_line} "
             f"{lang_rule} (NEVER output placeholder words like 'concise' or 'reply'.) "
-            "Return {\"steps\":[{\"action\":\"none\",\"params\":{}}]} only for unintelligible noise."
+            "Return {\"steps\":[{\"action\":\"none\",\"params\":{}}]} for unintelligible noise or garbled speech fragments with no clear actionable intent (do NOT invent fake clarifying questions for nonsensical transcripts)."
         )
 
     def _ollama_classify(

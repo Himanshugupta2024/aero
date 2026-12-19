@@ -310,7 +310,7 @@ def run_quick_bar(
     sw = root.winfo_screenwidth()
     sh = root.winfo_screenheight()
     vx, vy, vw, vh = get_virtual_screen_bounds(sw, sh)
-    def_x, def_y, cw, ch = compute_bar_bounds(sw, sh)
+    def_x, def_y, cw, ch = compute_bar_bounds(sw, sh, bar_h=102)
     saved_pos = load_bar_position()
     if saved_pos is not None:
         cx, cy = clamp_position(saved_pos[0], saved_pos[1], cw, ch, vx=vx, vy=vy, vw=vw, vh=vh)
@@ -447,19 +447,6 @@ def run_quick_bar(
     status_row = tk.Frame(root, bg=BG)
     status_row.pack(fill="x", padx=12, pady=(0, 4))
 
-    status_var = tk.StringVar(value="Drag ⋮⋮ to move (double-click resets) · Enter = run · Stop = interrupt · Esc = close")
-    status_lbl = tk.Label(
-        status_row,
-        textvariable=status_var,
-        bg=BG,
-        fg=CYAN,
-        font=("Segoe UI", 8),
-        anchor="w",
-        justify="left",
-        wraplength=max(260, cw - 165),
-    )
-    status_lbl.pack(side="left", fill="x", expand=True)
-
     def _speak_summary() -> None:
         txt = str(state.get("last_summary") or status_var.get() or "").strip()
         if not txt:
@@ -481,6 +468,7 @@ def run_quick_bar(
 
         threading.Thread(target=_say_bg, name="aero-bar-tts", daemon=True).start()
 
+    # Pack right-side action buttons FIRST so Tkinter reserves their width before wrapping status text.
     speak_btn = tk.Button(
         status_row,
         text="Speak",
@@ -509,7 +497,31 @@ def run_quick_bar(
         font=("Segoe UI", 7, "bold"),
         cursor="hand2",
     )
-    view_full_btn.pack(side="right")
+    view_full_btn.pack(side="right", padx=(6, 0))
+
+    status_var = tk.StringVar(value="Drag ⋮⋮ to move (double-click resets) · Enter = run · Stop = interrupt · Esc = close")
+    status_lbl = tk.Label(
+        status_row,
+        textvariable=status_var,
+        bg=BG,
+        fg=CYAN,
+        font=("Segoe UI", 8),
+        anchor="w",
+        justify="left",
+        wraplength=max(220, cw - 150),
+    )
+    status_lbl.pack(side="left", fill="x", expand=True)
+
+    def _sync_status_wrap(event=None) -> None:
+        try:
+            avail = int(event.width) if event is not None else int(status_row.winfo_width())
+            btn_w = int(speak_btn.winfo_reqwidth()) + int(view_full_btn.winfo_reqwidth()) + 16
+            if avail > 60:
+                status_lbl.configure(wraplength=max(160, avail - btn_w))
+        except Exception:
+            pass
+
+    status_row.bind("<Configure>", _sync_status_wrap)
 
     def _set_status(msg: str, color: str = CYAN) -> None:
         # Show readable summary preview on the compact bar while keeping FULL text intact in Response tab.
@@ -857,7 +869,7 @@ def run_quick_bar(
         save_bar_position(px, py)
 
     def _on_reset_pos(_event=None) -> None:
-        rx, ry, rw, rh = compute_expanded_bounds(sw, sh) if state["expanded"] else compute_bar_bounds(sw, sh)
+        rx, ry, rw, rh = compute_expanded_bounds(sw, sh) if state["expanded"] else compute_bar_bounds(sw, sh, bar_h=102)
         state["pos"] = (rx, ry)
         state["cur_h"] = rh
         root.geometry(_format_geometry(rw, rh, rx, ry))
@@ -885,7 +897,7 @@ def run_quick_bar(
             _render_drawer()
         else:
             drawer.pack_forget()
-            _, _, rw, rh = compute_bar_bounds(sw, sh)
+            _, _, rw, rh = compute_bar_bounds(sw, sh, bar_h=102)
             nx, ny, nw, nh = compute_anchored_bounds(
                 ax, ay, rw, rh, vx=nvx, vy=nvy, vw=nvw, vh=nvh, prev_h=prev_h, grow_up=bool(state["grow_up"])
             )

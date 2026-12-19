@@ -337,7 +337,7 @@ while ($true) {
                     if ($r.Width -lt 2 -or $r.Height -lt 2 -or [double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.X)) { continue }
                     $cleanName = $c.Name -replace "[\r\n\t|]+", " "
                     $ct = ($c.ControlType.ProgrammaticName -replace "^ControlType\.", "")
-                    Write-Output ([int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height + "|$ct|$cleanName")
+                    Write-Output ("" + [int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height + "|$ct|$cleanName")
                 }
             }
         } elseif ($req.op -eq "ocr") {
