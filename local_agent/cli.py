@@ -272,8 +272,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mic.add_argument("spec", nargs="*", help="Device index or name alias for 'use'")
 
     p_mem = subs.add_parser("memory", help="Manage persistent local SQLite memory", parents=[common])
-    p_mem.add_argument("action", nargs="?", default="list", choices=("list", "add", "macro", "recall", "forget", "history"))
+    p_mem.add_argument("action", nargs="?", default="list", choices=("list", "add", "macro", "recall", "search", "show", "edit", "forget", "export", "history"))
     p_mem.add_argument("items", nargs="*", help="Arguments for memory action")
+    p_mem.add_argument("--source", choices=("user_stated", "tool_verified", "inferred"), default="user_stated", help="Trust source tag for add/edit")
+    p_mem.add_argument("--ttl-days", type=float, default=None, help="Optional expiration TTL in days for non-user_stated facts")
+    p_mem.add_argument("--out", default="", help="Output JSON file path for 'memory export'")
 
     p_con = subs.add_parser("contacts", help="Manage saved WhatsApp contacts", parents=[common])
     p_con.add_argument("action", nargs="?", default="list", choices=("list", "add", "alias", "resolve"))
@@ -997,13 +1000,40 @@ def _cmd_mic(args: argparse.Namespace) -> int:
 
 
 def _cmd_memory(args: argparse.Namespace) -> int:
+    from . import memory_writer
+
     mem = MemoryStore()
     act = args.action
     items = args.items
+    yes = bool(getattr(args, "yes", False))
+    src_tag = str(getattr(args, "source", "user_stated") or "user_stated")
+    ttl_days = getattr(args, "ttl_days", None)
+    ttl_s = (float(ttl_days) * 86400.0) if ttl_days is not None else None
     if act == "list":
-        rows = [{"key": k, "value": v, "category": c} for k, v, c in mem.list_facts(limit=50)]
-        human = "\n".join(f"  [{r['category']}] {r['key']}: {r['value']}" for r in rows) if rows else f"No memory saved ({mem.path})."
+        rows = memory_writer.list_facts_detailed(mem, limit=50)
+        human = "\n".join(f"  [{r['category']}|{r['source']}:{r['confidence']:.2f}] {r['key']}: {r['value']}" for r in rows) if rows else f"No memory saved ({mem.path})."
         _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=rows, human_text=human)
+        return 0
+    if act == "search":
+        q = " ".join(items).strip()
+        if not q:
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory search <query>")
+            return 2
+        hits = memory_writer.retrieve_relevant(mem, q, limit=12)
+        human = "\n".join(f"  [{h['layer']}|{h['source']}|{h['score']:.2f}] {h['title']}: {h['body'][:100]}" for h in hits) if hits else f"No matches for '{q}'."
+        _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=hits, human_text=human)
+        return 0
+    if act == "show":
+        k = " ".join(items).strip()
+        if not k:
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory show <key>")
+            return 2
+        rec = memory_writer.get_fact(mem, k)
+        if rec is None:
+            _emit(json_mode=args.json, ok=False, command="memory", status="not_found", error=f"No memory fact matching '{k}'.")
+            return 1
+        human = f"[{rec['category']}|{rec['source']}:{rec['confidence']:.2f}] {rec['key']}: {rec['value']}"
+        _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=rec, human_text=human)
         return 0
     if act == "history":
         limit = int(items[0]) if items and items[0].isdigit() else 10
@@ -1015,8 +1045,18 @@ def _cmd_memory(args: argparse.Namespace) -> int:
         if len(items) < 2:
             _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory add <key> <value>")
             return 2
-        ok, msg = mem.remember_fact(items[0], " ".join(items[1:]))
+        ok, msg = memory_writer.write_fact(mem, items[0], " ".join(items[1:]), source=src_tag, ttl_s=ttl_s, actor="cli")
         _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "refused", human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "edit":
+        if len(items) < 2:
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory edit <key> <new_value> [--yes]")
+            return 2
+        if not yes:
+            _emit(json_mode=args.json, ok=False, command="memory", status="confirm_required", error=f"Pass --yes to confirm editing memory key '{items[0]}'.")
+            return 2
+        ok, msg = memory_writer.edit_fact(mem, items[0], " ".join(items[1:]), source=src_tag, actor="cli")
+        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "not_found", human_text=msg if ok else None, error=None if ok else msg)
         return 0 if ok else 1
     if act == "macro":
         if len(items) < 2:
@@ -1037,10 +1077,25 @@ def _cmd_memory(args: argparse.Namespace) -> int:
     if act == "forget":
         target = " ".join(items).strip()
         if not target:
-            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory forget <target|all>")
+            _emit(json_mode=args.json, ok=False, command="memory", status="usage_error", error="Usage: aero memory forget <target|all> [--yes]")
             return 2
-        ok, msg = mem.forget(target)
-        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "not_found", human_text=msg if ok else None, error=None if ok else msg)
+        if not yes and not args.json and sys.stdin.isatty():
+            ans = input(f"Forget '{target}' and derived entries? [y/N]: ").strip().lower()
+            if ans not in {"y", "yes"}:
+                _emit(json_mode=False, ok=False, command="memory", status="cancelled", error="Cancelled.")
+                return 1
+        elif not yes and target.lower() in {"all", "everything", "sab", "all memory", "memory"}:
+            _emit(json_mode=args.json, ok=False, command="memory", status="confirm_required", error="Pass --yes to confirm clearing all memory.")
+            return 2
+        ok, msg, counts = memory_writer.forget_with_derived(mem, target, actor="cli")
+        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "not_found", data=counts, human_text=msg if ok else None, error=None if ok else msg)
+        return 0 if ok else 1
+    if act == "export":
+        out_raw = str(getattr(args, "out", "") or "").strip()
+        res = memory_writer.export_memory(mem, out_path=Path(out_raw) if out_raw else None)
+        ok = bool(res.get("ok"))
+        human = f"Exported memory to {res.get('path')} ({res.get('counts')})" if out_raw and ok else f"Exported {res.get('counts')}"
+        _emit(json_mode=args.json, ok=ok, command="memory", status="ok" if ok else "error", data=res, human_text=human if ok else None, error=None if ok else str(res.get("error")))
         return 0 if ok else 1
     return 2
 
