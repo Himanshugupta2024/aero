@@ -1408,6 +1408,190 @@ class AeroBrain:
             break
         return BrainReply(False, "", "groq", last_model, last_err)
 
+    def ask_tool_call(
+        self,
+        prompt: str,
+        *,
+        specs: list[dict[str, Any]],
+        system: str = "",
+        validator_fn: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
+        max_tokens: int = 400,
+        timeout_s: float = 14.0,
+        task_type: str = "general",
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Request a validated native tool/function call (Groq, Gemini, Ollama) with 1 repair retry fallback."""
+        from .tool_calling import (
+            build_gemini_tools,
+            build_openai_tools,
+            normalize_tool_call_to_decision,
+        )
+
+        allowed_names = {str(sp.get("name") or "") for sp in specs if sp.get("name")}
+        cfg = self.load_config()
+        norm_task = task_type if task_type in TASK_PROVIDER_ORDER else "general"
+        order = self._provider_order(task_type=norm_task, allow_fallback=None, for_vision=False)
+        oai_tools = build_openai_tools(specs, include_control=True)
+        gem_tools = build_gemini_tools(specs, include_control=True)
+        last_err = "no provider available"
+        raw_bad: dict[str, Any] | None = None
+        last_prov = ""
+
+        def _validate_candidate(cand: dict[str, Any] | None) -> tuple[bool, str]:
+            if not isinstance(cand, dict):
+                return False, "No structured tool call or JSON object returned."
+            if validator_fn is not None:
+                return validator_fn(cand)
+            return True, "ok"
+
+        for prov in order:
+            if self._is_cooled_down(prov):
+                continue
+            last_prov = prov
+            cand: dict[str, Any] | None = None
+            model_used = prov
+            if prov == "groq":
+                key = self.get_key("groq")
+                if not key:
+                    continue
+                model = cfg["groq_model"]
+                model_used = f"groq:{model}"
+                msgs: list[dict[str, Any]] = []
+                if system.strip():
+                    msgs.append({"role": "system", "content": system.strip()})
+                msgs.append({"role": "user", "content": prompt})
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": msgs,
+                    "tools": oai_tools,
+                    "tool_choice": "auto",
+                    "max_tokens": max_tokens,
+                    "temperature": 0.1,
+                }
+                if "qwen" in model:
+                    payload["reasoning_effort"] = "none"
+                code, data, err = _http_post_json(
+                    _GROQ_CHAT_URL,
+                    {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    payload,
+                    timeout_s=timeout_s,
+                    secrets=self._active_secrets(),
+                )
+                if err or not data:
+                    last_err = err or f"HTTP {code}"
+                    if code == 429 or "429" in last_err or "quota" in last_err.lower():
+                        self._set_cooldown("groq", 45.0)
+                    continue
+                msg_obj = ((data.get("choices") or [{}])[0].get("message") or {})
+                tcs = msg_obj.get("tool_calls") or []
+                if tcs and isinstance(tcs[0], dict):
+                    fn = tcs[0].get("function") or {}
+                    cand = normalize_tool_call_to_decision(str(fn.get("name") or ""), fn.get("arguments"), allowed_names=allowed_names)
+                elif msg_obj.get("content"):
+                    cand = extract_json_object(str(msg_obj["content"]))
+            elif prov == "gemini":
+                key = self.get_key("gemini")
+                if not key:
+                    continue
+                model = cfg["gemini_model"].removeprefix("models/")
+                model_used = f"gemini:{model}"
+                g_payload: dict[str, Any] = {
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "tools": gem_tools,
+                    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                    "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.1},
+                }
+                if system.strip():
+                    g_payload["systemInstruction"] = {"parts": [{"text": system.strip()}]}
+                code, data, err = _http_post_json(
+                    f"{_GEMINI_BASE}/models/{model}:generateContent",
+                    {"x-goog-api-key": key, "Content-Type": "application/json"},
+                    g_payload,
+                    timeout_s=timeout_s,
+                    secrets=self._active_secrets(),
+                )
+                if err or not data:
+                    last_err = err or f"HTTP {code}"
+                    if code == 429 or "429" in last_err or "quota" in last_err.lower():
+                        self._set_cooldown("gemini", 45.0)
+                    continue
+                parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                fc = next((p.get("functionCall") for p in parts if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)), None)
+                if fc:
+                    cand = normalize_tool_call_to_decision(str(fc.get("name") or ""), fc.get("args") or {}, allowed_names=allowed_names)
+                else:
+                    txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                    cand = extract_json_object(txt) if txt else None
+            elif prov == "ollama":
+                o_url = cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"])
+                o_model = cfg["ollama_model"]
+                if cfg["mode"] != "ollama" and not self._force_local():
+                    can_run, why = resources.can_run_local_llm(ollama_url=o_url, target_model=o_model)
+                    if not can_run:
+                        last_err = f"ollama skipped ({why})"
+                        continue
+                model_used = f"ollama:{o_model}"
+                o_msgs: list[dict[str, Any]] = []
+                if system.strip():
+                    o_msgs.append({"role": "system", "content": system.strip()})
+                o_msgs.append({"role": "user", "content": prompt})
+                o_payload: dict[str, Any] = {
+                    "model": o_model,
+                    "stream": False,
+                    "think": False,
+                    "messages": o_msgs,
+                    "tools": oai_tools,
+                    "options": {"temperature": 0.1, "num_predict": max_tokens},
+                }
+                code, data, err = _http_post_json(
+                    o_url.replace("/api/generate", "/api/chat"),
+                    {"Content-Type": "application/json"},
+                    o_payload,
+                    timeout_s=timeout_s,
+                )
+                if err or not data:
+                    last_err = err or f"HTTP {code}"
+                    # Graceful JSON fallback if local Ollama model does not support native tools.
+                    if code == 400 or "does not support tools" in last_err.lower():
+                        return self.ask_json(prompt, system=system, max_tokens=max_tokens, timeout_s=timeout_s, task_type=norm_task)
+                    continue
+                msg_o = data.get("message") or {}
+                tcs_o = msg_o.get("tool_calls") or []
+                if tcs_o and isinstance(tcs_o[0], dict):
+                    fn_o = tcs_o[0].get("function") or {}
+                    cand = normalize_tool_call_to_decision(str(fn_o.get("name") or ""), fn_o.get("arguments"), allowed_names=allowed_names)
+                elif msg_o.get("content"):
+                    cand = extract_json_object(str(msg_o["content"]))
+            else:
+                continue
+
+            ok_v, v_err = _validate_candidate(cand)
+            if ok_v and cand is not None:
+                return cand, f"{model_used}:native_tool"
+            raw_bad = cand
+            last_err = v_err
+            break
+
+        # Single repair retry fallback via JSON mode when output failed schema validation.
+        if raw_bad is not None or last_prov:
+            repair_prompt = (
+                f"{prompt}\n\n"
+                f"Previous output was invalid ({last_err}). "
+                f"Previous JSON: {json.dumps(raw_bad, ensure_ascii=False)[:400] if raw_bad else '(none)'}\n"
+                "Fix it and return ONE valid JSON object ONLY."
+            )
+            repaired, rep_prov = self.ask_json(
+                repair_prompt,
+                system=system,
+                max_tokens=max_tokens,
+                timeout_s=timeout_s,
+                task_type=norm_task,
+            )
+            ok_r, _r_err = _validate_candidate(repaired)
+            if ok_r and repaired is not None:
+                return repaired, f"{rep_prov}:repaired"
+            return None, f"validation_failed:{last_err}"
+        return None, last_err
+
     def transcribe_audio(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 10.0) -> BrainReply:
         """Transcribe English/Hindi/Hinglish PCM16 audio via Gemini Flash (offline mode skips cleanly)."""
         cfg = self.load_config()

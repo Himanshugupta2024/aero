@@ -404,6 +404,7 @@ def create_plan(
     *,
     brain: Any = None,
     memory: Any = None,
+    registry: Any = None,
     project: str = "",
     context: str = "",
     max_steps: int = 8,
@@ -447,7 +448,21 @@ def create_plan(
         )
 
     if brain is not None and hasattr(brain, "ask_json") and goal_clean:
-        actions_list = ", ".join(sorted(ALLOWED_ACTIONS))
+        # Phase 6: Single source of truth — read allowed skills/actions from SkillRegistry when supplied.
+        reg_specs: list[dict[str, Any]] = []
+        if registry is not None:
+            try:
+                from .tool_calling import retrieve_top_k_skills
+
+                reg_specs = retrieve_top_k_skills(goal_clean, registry, k=16)
+            except Exception:
+                reg_specs = list(registry.list_specs()) if hasattr(registry, "list_specs") else []
+        if reg_specs:
+            reg_names = sorted({str(s["name"]) for s in reg_specs if s.get("name")})
+            actions_list = ", ".join(reg_names)
+        else:
+            reg_names = []
+            actions_list = ", ".join(sorted(ALLOWED_ACTIONS))
         system = (
             "You are Aero's task planner. Return ONLY one JSON object matching:\n"
             '{"goal":"...","steps":[{"id":"s1","title":"...","action":"...","params":{},"depends_on":[],"verify":"result_ok","max_retries":1}]}\n'
@@ -474,6 +489,62 @@ def create_plan(
                 candidate["goal"] = goal_clean
             if proj_clean and not candidate.get("project"):
                 candidate["project"] = proj_clean
+            if reg_names and registry is not None:
+                # Validate registry-sourced step actions directly against SkillRegistry + permission_policy.
+                raw_steps = candidate.get("steps")
+                if isinstance(raw_steps, list) and 1 <= len(raw_steps) <= step_cap:
+                    from . import permission_policy as _pp
+
+                    built_steps: list[Subtask] = []
+                    seen_ids: set[str] = set()
+                    ok_reg = True
+                    for idx, st in enumerate(raw_steps, start=1):
+                        if not isinstance(st, dict):
+                            ok_reg = False
+                            break
+                        sid = str(st.get("id") or f"s{idx}").strip()
+                        act = str(st.get("action") or "").strip()
+                        sp = registry.get(act)
+                        if sp is None or sid in seen_ids:
+                            ok_reg = False
+                            break
+                        seen_ids.add(sid)
+                        params = dict(st.get("params") or {})
+                        dec = _pp.classify_skill_permission(act, params, declared_tier=sp.permission_tier)
+                        if dec.blocked:
+                            ok_reg = False
+                            break
+                        built_steps.append(
+                            Subtask(
+                                id=sid,
+                                title=str(st.get("title") or act)[:120],
+                                action=act,
+                                params=params,
+                                depends_on=[str(d) for d in (st.get("depends_on") or [])],
+                                permission=dec.tier,
+                                verify=str(st.get("verify") or sp.verifier or "result_ok"),
+                                max_retries=max(0, min(2, int(st.get("max_retries") or 1))),
+                            )
+                        )
+                    if ok_reg and built_steps:
+                        validated_reg = TaskPlan(
+                            plan_id=f"plan-{uuid.uuid4().hex[:8]}",
+                            goal=goal_clean,
+                            project=proj_clean,
+                            steps=built_steps,
+                        )
+                        _log_audit(
+                            memory,
+                            source="planner",
+                            action="create_plan",
+                            target=validated_reg.plan_id,
+                            permission="readonly",
+                            ok=True,
+                            verifier="skill_registry",
+                            model_used=str(model_used or ""),
+                            detail=f"Created {len(validated_reg.steps)} registry step(s).",
+                        )
+                        return validated_reg
             ok, validated = validate_plan(candidate)
             if ok and isinstance(validated, TaskPlan) and len(validated.steps) <= step_cap:
                 _log_audit(
