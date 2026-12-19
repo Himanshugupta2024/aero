@@ -324,6 +324,22 @@ while ($true) {
                     Write-Output (FfAct $els.Item($idx) ([string]$req.action) ([string]$req.value))
                 } else { Write-Output "FAIL|stale_idx" }
             } else { Write-Output "FAIL|no_root" }
+        } elseif ($req.op -eq "uia_hwnd_dump") {
+            $cond = [System.Windows.Automation.Condition]::TrueCondition
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][Int64]$req.hwnd)
+            if ($null -ne $root) {
+                $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                $lim = [Math]::Min(1800, $els.Count)
+                for ($i = 0; $i -lt $lim; $i++) {
+                    $c = $els.Item($i).Current
+                    if ($c.IsOffscreen -or $c.IsPassword -or [string]::IsNullOrWhiteSpace($c.Name)) { continue }
+                    $r = $c.BoundingRectangle
+                    if ($r.Width -lt 2 -or $r.Height -lt 2 -or [double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.X)) { continue }
+                    $cleanName = $c.Name -replace "[\r\n\t|]+", " "
+                    $ct = ($c.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                    Write-Output ([int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height + "|$ct|$cleanName")
+                }
+            }
         } elseif ($req.op -eq "ocr") {
             if ($null -ne $script:FfOcrEngine -and (Test-Path $req.path)) {
                 $file = FfAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
@@ -360,14 +376,32 @@ class _PsBridge:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._out_q: queue.Queue[str | None] = queue.Queue()
+        self._script_path: str | None = None
         atexit.register(self.close)
+
+    def _ensure_script_path_locked(self) -> str:
+        p = self._script_path
+        if p and os.path.exists(p):
+            return p
+        fd, path = tempfile.mkstemp(prefix="aero_uia_bridge_", suffix=".ps1")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8-sig", newline="\n") as fh:
+                fh.write(_PS_WARM_PREAMBLE)
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        self._script_path = path
+        return path
 
     def _start_locked(self) -> None:
         self.close_locked()
-        enc = base64.b64encode(_PS_WARM_PREAMBLE.encode("utf-16le")).decode("ascii")
+        script_path = self._ensure_script_path_locked()
         self._out_q = queue.Queue()
         self._proc = subprocess.Popen(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc],
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -408,6 +442,13 @@ class _PsBridge:
     def close(self) -> None:
         with self._lock:
             self.close_locked()
+            p = self._script_path
+            self._script_path = None
+            if p and os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
     def request(self, payload: dict, *, timeout_s: float = 4.5) -> list[str]:
         with self._lock:
@@ -886,6 +927,67 @@ def capture_screen_png(*, max_width: int = 1024) -> bytes | None:
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return buf.getvalue()
+
+
+def uia_dump_hwnd(hwnd: int, *, timeout_s: float = 4.0) -> list[dict[str, Any]]:
+    """Read-only UIA descendant text dump scoped strictly to one window HWND (skips IsPassword & IsOffscreen)."""
+    if os.name != "nt" or not hwnd:
+        return []
+    lines = _PS_BRIDGE.request({"op": "uia_hwnd_dump", "hwnd": int(hwnd)}, timeout_s=timeout_s)
+    out: list[dict[str, Any]] = []
+    for ln in lines:
+        if ln.startswith("ERR|"):
+            continue
+        parts = ln.split("|", 5)
+        if len(parts) != 6:
+            continue
+        try:
+            x, y, w, h = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            continue
+        name = parts[5].strip()
+        if not name:
+            continue
+        out.append({"x": x, "y": y, "w": w, "h": h, "control_type": parts[4].strip(), "text": name})
+    return out
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return (left, top, width, height) for a specific HWND, or None."""
+    if os.name != "nt" or not hwnd:
+        return None
+    try:
+        from ctypes import wintypes
+
+        r = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return None
+        w, h = int(r.right - r.left), int(r.bottom - r.top)
+        if w < 40 or h < 40:
+            return None
+        return int(r.left), int(r.top), w, h
+    except Exception:
+        return None
+
+
+def capture_window_ocr_text(hwnd: int, *, max_chars: int = 8000, timeout_s: float = 4.5) -> str:
+    """Read visible text inside a specific HWND's screen rectangle via local WinRT OCR (0 VRAM, no cloud)."""
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return ""
+    try:
+        import mss  # type: ignore
+        from PIL import Image
+    except Exception:
+        return ""
+    left, top, w, h = rect
+    try:
+        with mss.mss() as sct:
+            shot = sct.grab({"left": left, "top": top, "width": w, "height": h})
+            img = Image.frombytes("RGB", shot.size, shot.rgb)
+    except Exception:
+        return ""
+    return read_text_from_image(img, off_x=left, off_y=top, max_chars=max_chars, timeout_s=timeout_s)
 
 
 def read_screen_text(*, max_chars: int = 3200, timeout_s: float = 4.5) -> tuple[str, str]:

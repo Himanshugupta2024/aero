@@ -239,26 +239,192 @@ class TestTerminalUI(unittest.TestCase):
         keys_digit = iter(["2"])
         self.assertEqual(select_menu("Pick", [("A", ""), ("B", "")], key_reader=lambda: next(keys_digit), print_fn=lambda _s: None, color=False), 1)
 
-        # Home menu: navigate to API Keys (index 2) -> add Gemini (index 0) -> Done (index 6) -> Start Standby (index 0).
+        # Home menu: 'r' refresh -> '7' (API Keys & Multimodal Models) -> add Gemini -> Done -> '1' (Start Standby).
         nav = iter([
-            "down", "down", "enter",        # Home -> API Keys & Multimodal Models
+            "refresh",                      # Home -> live pulse refresh
+            "7",                            # Home -> API Keys & Multimodal Models (index 6)
             "enter",                        # Keys -> Gemini (first row)
             "up", "enter",                  # Keys -> Done / Back (last row)
-            "enter",                        # Home -> Start Standby Voice (index 0)
+            "1",                            # Home -> Start Standby Voice (index 0)
         ])
         out_lines: list[str] = []
+        fake_pulse = {
+            "build": "20:50",
+            "double_space": True,
+            "whisper_up": True,
+            "ollama_up": True,
+            "mic_short": "IN[1] Intel",
+            "mcp_count": 7,
+            "approvals_n": 1,
+            "missions_active": 0,
+            "job_label": "AutoCAD (Mohali)",
+            "attention": "Saved mic 'realme Buds Air7' offline (WDM-KS only) -> press 6 to check",
+            "live_line": "Live    : Mic IN[1] Intel · Whisper ON · Ollama ON · MCP 7 cfg",
+            "pending_line": "Pending : 1 approval · 0 active missions · Jobs: AutoCAD (Mohali)",
+        }
         choice = run_home_menu(
             self.brain,
+            resource_line="RAM: 4500/16167 MB free (72.0% used) | VRAM: 3500/4096 MB free",
             key_reader=lambda: next(nav),
             secret_fn=lambda _p: "AIzaSyArrowMenuKey123456789",
             print_fn=out_lines.append,
             color=False,
+            pulse_fn=lambda _b: fake_pulse,
+            width=126,
         )
         self.assertEqual(choice, "standby")
         self.assertEqual(self.brain.get_key("gemini"), "AIzaSyArrowMenuKey123456789")
         joined = "\n".join(out_lines)
         self.assertIn("API Keys & Multimodal Models", joined)
+        self.assertIn("VOICE", joined)
+        self.assertIn("WORKSPACE", joined)
+        self.assertIn("SETUP & HEALTH", joined)
+        self.assertIn("Double-Space: on", joined)
+        self.assertIn("Build 20:50", joined)
+        self.assertIn("r refresh", joined)
+        self.assertIn("Esc/q exit", joined)
+        self.assertIn("/ palette", joined)
         self.assertNotIn("AIzaSyArrowMenuKey123456789", joined)
+
+    def test_command_center_bars_responsive_ascii_and_palette(self) -> None:
+        from local_agent.resources import get_commit_totals
+        from local_agent.terminal_ui import (
+            _format_provider_pills,
+            _pick_full_mic_name,
+            _render_meter_bar,
+            _resolve_palette_command,
+            render_command_center_frame,
+        )
+
+        # 1. Exact progress bar math, thresholds & zero approximation when total missing.
+        b_ok = _render_meter_bar("RAM", 16384, 8192, bar_w=10, use_color=True, unicode_ok=True)
+        self.assertIn("\x1b[38;2;34;197;94m", b_ok)
+        self.assertIn("50.0%", strip_ansi(b_ok))
+        b_warn = _render_meter_bar("VRAM", 4096, 819, bar_w=10, use_color=True, unicode_ok=True)
+        self.assertIn("\x1b[38;2;245;158;11m", b_warn)
+        b_err = _render_meter_bar("Commit", 20480, 1024, bar_w=10, use_color=True, unicode_ok=True)
+        self.assertIn("\x1b[38;2;239;68;68m", b_err)
+        b_miss = _render_meter_bar("Commit", 0, 2048, bar_w=10, use_color=False, unicode_ok=True)
+        self.assertIn("total unavailable", b_miss)
+        self.assertNotIn("%", b_miss)
+
+        # 2. Full mic name prefers non-WDM-KS DirectSound/WASAPI name over MME 31-char truncation.
+        full_mic = _pick_full_mic_name({
+            "resolved_label": "IN[1] Microphone Array (Intel® Smart ",
+            "variants": [
+                {"host": "MME", "name": "Microphone Array (Intel® Smart"},
+                {"host": "Windows DirectSound", "name": "Microphone Array (Intel® Smart Sound Technology for Digital Microphones)"},
+                {"host": "Windows WDM-KS", "name": "Very Long Phantom Bluetooth WDM-KS Device Name"},
+            ],
+        })
+        self.assertIn("Digital Microphones", full_mic)
+        self.assertNotIn("WDM-KS", full_mic)
+
+        # 3. Provider pills show cooldown without leaking secret values.
+        self.brain.environ["GROQ_API_KEY"] = "gsk_SecretTokenNeverLeak12345"
+        with mock.patch.object(
+            self.brain,
+            "provider_health_summary",
+            return_value={"providers": {"groq": {"configured": True, "cooldown_s": 19}}},
+        ):
+            pills = _format_provider_pills(self.brain, use_color=True, unicode_ok=True)
+        self.assertIn("Groq (19s)", strip_ansi(pills))
+        self.assertNotIn("gsk_SecretToken", pills)
+
+        # 4. Wide two-column (>=100 cols) vs narrow single-column (<100 cols) + ASCII fallback.
+        pulse = {
+            "build_stamp": "2026-12-19 20:55",
+            "double_space": False,
+            "whisper_up": True,
+            "ollama_up": True,
+            "ollama_model": "qwen3.5:2b",
+            "mic_short": "IN[1] Intel",
+            "mic_full": full_mic,
+            "active_ai": "Groq openai/gpt-oss-20b",
+            "mcp_count": 7,
+            "approvals_n": 1,
+            "missions_active": 2,
+            "last_mission": "m-410081f1 · COMPLETED",
+            "last_event": "20:51 sleep",
+            "job_label": "AutoCAD (Mohali)",
+            "attention": "",
+            "live_line": "Live: Mic IN[1] Intel · Whisper ON",
+            "pending_line": "Pending: 1 approval · 2 active",
+            "ram_total_mb": 16167,
+            "ram_avail_mb": 4500,
+            "vram_total_mb": 4096,
+            "vram_free_mb": 3500,
+            "commit_total_mb": 20480,
+            "commit_avail_mb": 2500,
+        }
+        opts = [("Start Standby Voice", "Wake word"), ("Exit", "Close")]
+        grps = {0: "VOICE"}
+        wide = strip_ansi(render_command_center_frame(self.brain, pulse, opts, grps, 0, width=120, color=True, unicode_ok=True))
+        self.assertIn("Live Status", wide)
+        self.assertIn("m-410081f1", wide)
+        self.assertIn("Digital", wide)
+        self.assertIn("Microphones)", wide)
+        self.assertIn("Aero Command Center", wide)
+        self.assertIn("2026-12-19 20:55", wide)
+
+        narrow = strip_ansi(render_command_center_frame(self.brain, pulse, opts, grps, 0, width=80, color=False, unicode_ok=True))
+        self.assertNotIn("┌─ Live Status", narrow)
+        self.assertIn("VOICE", narrow)
+
+        ascii_f = strip_ansi(render_command_center_frame(self.brain, pulse, opts, grps, 0, width=120, color=False, unicode_ok=False))
+        self.assertIn("[#####", ascii_f)
+        self.assertIn("+- Live Status", ascii_f)
+        self.assertNotIn("█", ascii_f)
+
+        # 5. '/' command palette resolution & interactive selection.
+        self.assertEqual(_resolve_palette_command("/dash"), "dashboard")
+        self.assertEqual(_resolve_palette_command("mic"), "mic")
+        self.assertIsNone(_resolve_palette_command(""))
+        pal_keys = iter(["palette"])
+        pal_choice = run_home_menu(
+            self.brain,
+            key_reader=lambda: next(pal_keys),
+            input_fn=lambda _p: "doctor",
+            print_fn=lambda _s: None,
+            color=False,
+            pulse_fn=lambda _b: pulse,
+            width=120,
+        )
+        self.assertEqual(pal_choice, "doctor")
+
+        # 6. get_commit_totals returns real non-negative integers on Windows.
+        ct, ca = get_commit_totals()
+        self.assertGreaterEqual(ct, ca)
+        self.assertGreaterEqual(ca, 0)
+
+    def test_home_pulse_cooldown_badges_ollama_chain_and_ram_colors(self) -> None:
+        from local_agent.terminal_ui import _colorize_resource_line, _compact_key_status, _active_model_label, collect_home_pulse
+
+        self.brain.environ["GROQ_API_KEY"] = "gsk_FakeSecretValue1234567890"
+        with mock.patch.object(
+            self.brain,
+            "provider_health_summary",
+            return_value={"providers": {"groq": {"configured": True, "cooldown_s": 42}}},
+        ):
+            k_str, any_cloud = _compact_key_status(self.brain)
+        self.assertTrue(any_cloud)
+        self.assertIn("Groq=429(42s)", k_str)
+        self.assertNotIn("gsk_FakeSecretValue", k_str)
+
+        with mock.patch.object(self.brain, "provider_chain", return_value=["groq", "gemini", "openrouter", "ollama"]):
+            lbl = _active_model_label(self.brain)
+        self.assertIn("Ollama (local)", lbl)
+
+        self.assertIn("\x1b[38;2;34;197;94m", _colorize_resource_line("RAM 70.0% used", use_color=True))
+        self.assertIn("\x1b[38;2;245;158;11m", _colorize_resource_line("RAM 80.0% used", use_color=True))
+        self.assertIn("\x1b[38;2;239;68;68m", _colorize_resource_line("RAM 92.0% used", use_color=True))
+
+        p = collect_home_pulse(self.brain, tcp_probe=lambda port: port == 8178)
+        self.assertTrue(p["whisper_up"])
+        self.assertFalse(p["ollama_up"])
+        self.assertIn("Whisper ON", p["live_line"])
+        self.assertIn("Ollama off", p["live_line"])
+        self.assertNotIn("gsk_FakeSecretValue", str(p))
 
     def test_masked_secret_asterisks_backspace_ctrl_v_and_esc(self) -> None:
         import io

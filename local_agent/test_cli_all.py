@@ -704,11 +704,20 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             with mock.patch("local_agent.mission_engine.MissionEngine", return_value=_ME(store=tmp_store)):
                 rc_tk1, out_tk1, err_tk1 = _run_cli(["task", "check system status", "--replay", "--json"])
                 rc_tk2, out_tk2, err_tk2 = _run_cli(["task", "list", "--json"])
+                rc_tk3, out_tk3, err_tk3 = _run_cli(["task", "artifacts", "--json"])
             self.assertEqual(rc_tk1, 0, err_tk1)
             self.assertEqual(rc_tk2, 0, err_tk2)
+            self.assertEqual(rc_tk3, 0, err_tk3)
             self.assertEqual(json.loads(out_tk1)["command"], "task")
             self.assertEqual(json.loads(out_tk1)["data"]["side_effects_attempted"], 0)
             tested.add("task")
+
+            # 43. apps (cross-app capability registry, mocked CDP probe)
+            with mock.patch("local_agent.cdp_client.probe_cdp", return_value=[]):
+                rc_ap, out_ap, err_ap = _run_cli(["apps", "status", "--json"])
+            self.assertEqual(rc_ap, 0, err_ap)
+            self.assertEqual(json.loads(out_ap)["command"], "apps")
+            tested.add("apps")
 
             # jobs track smoke (uses isolated temp SQLite)
             with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
@@ -717,6 +726,26 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(rc_jt, 0, err_jt)
             self.assertEqual(rc_js, 0, err_js)
             self.assertEqual(json.loads(out_js)["data"]["total"], 1)
+
+            # route debug smoke
+            rc_rt, out_rt, err_rt = _run_cli(["route", "debug", "open chrome", "--json"])
+            self.assertEqual(rc_rt, 0, err_rt)
+            self.assertEqual(json.loads(out_rt)["command"], "route")
+            tested.add("route")
+
+            # credentials smoke (metadata-only, mocked vault backend + isolated MemoryStore)
+            with (
+                mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem),
+                mock.patch("local_agent.credential_vault.WindowsCredentialVault.available", return_value=(True, "mock ready")),
+                mock.patch("local_agent.credential_vault.WindowsCredentialVault.list_targets", return_value=[]),
+            ):
+                rc_cr1, out_cr1, err_cr1 = _run_cli(["credentials", "status", "--json"])
+                rc_cr2, out_cr2, err_cr2 = _run_cli(["credentials", "list", "--json"])
+            self.assertEqual(rc_cr1, 0, err_cr1)
+            self.assertEqual(rc_cr2, 0, err_cr2)
+            self.assertEqual(json.loads(out_cr1)["command"], "credentials")
+            self.assertFalse(json.loads(out_cr1)["data"]["auto_fill_enabled"])
+            tested.add("credentials")
 
         self.assertEqual(
             tested,

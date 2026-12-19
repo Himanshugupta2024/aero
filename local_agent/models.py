@@ -35,6 +35,7 @@ class ExecutionResult:
     message: str
     verified: bool = True
     action_taken: str = ""
+    data: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

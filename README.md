@@ -36,9 +36,9 @@
 | Category | What Aero Does | Mode |
 | --- | --- | --- |
 | **Voice Assistant** | Local Whisper pre-wake + hybrid STT, wake phrase (`Hey Aero` or custom), Push-to-Talk (`Ctrl+Alt+Space`), English/Hindi/Hinglish replies, barge-in stop, clarification isolation | Local / Hybrid |
-| **Desktop & Screen Context** | Open/close apps, window snap/scroll/hotkeys, UIA + OCR screen reading, active-window context, sensitive-window check before cloud OCR | Local + Optional Vision |
+| **Desktop & Screen Context** | Open/close apps, window snap/scroll/hotkeys, UIA + OCR screen reading, active-window context, read-only Antigravity IDE inspection (`ide.activity_inspect`), draggable multi-monitor Floating Control Bar, sensitive-window check before cloud OCR | Local + Optional Vision |
 | **Multi-Brain AI Router** | Quota-aware fallback: `Groq -> Gemini -> OpenRouter -> Ollama` (plus custom OpenAI-compatible multimodal endpoints via `/keys`) | Cloud / Offline Ollama |
-| **Mission Engine** | `Understand -> Plan -> Validate -> Permission Check -> Execute -> Verify -> Checkpoint -> Report` with pause/resume, idempotency, and execution budgets | Local |
+| **Mission Engine** | `Understand -> Plan -> Validate -> Permission Check -> Execute -> Verify -> Checkpoint -> Report` with pause/resume, DAG validation, step timeouts, idempotency, artifact lineage (`artifact_store`), non-truncating JSON offload, and execution budgets | Local |
 | **MCP Integration** | Runs as an `aero-local` stdio MCP server **and** connects to external MCP servers (`ddg-search`, `filesystem`, `git`, `fetch`, `wikipedia`, `youtube-transcript`, etc.) | Local / Internet |
 | **Job & Career Assistant** | Search LinkedIn/Naukri/Indeed, match against your local `candidate_profile.json`, draft cover letters, track applications & follow-ups | Assisted (Manual Submit) |
 | **Office & Productivity** | Read/summarize/create DOCX, PPTX, XLSX, PDF (`-WithOffice`), calendar events, reminders, morning briefings, news RSS | Local / Internet |
@@ -165,6 +165,7 @@ aero jobs profile show           # View configured local candidate profile
 aero jobs track stats            # Check job application tracker stats
 aero mcp health --live           # Probe configured external MCP servers
 aero learn status                # Review failure & habit learning suggestions
+aero route debug "open chrome"   # Trace multilingual routing without executing
 aero eval --with-logs --json     # Run routing, safety, visual & replay eval suite
 aero replay --json               # Replay sanitized historical failure traces offline
 ```
@@ -179,7 +180,7 @@ aero replay --json               # Replay sanitized historical failure traces of
 | Routing Evaluation (`eval_suite --json`) | **73 / 73 (100%)** | English, Hindi & Hinglish |
 | Visual Target Evaluation | **10 / 10 (100%)** | Simulated target checks |
 | Safety Checks | **6 / 6 (100%)** | Password, OTP & secret scrubbing |
-| Unit & Regression Suite (Windows 11) | **332 / 338** initial isolated run; remaining **6** fixed & individually verified OK | Re-validated via GitHub Actions CI |
+| Unit & Regression Suite (Windows 11) | **382 / 382 (100%)** | Neutral `AERO_USER_CONFIG` (CI parity); remote Actions status linked via CI badge |
 
 ---
 

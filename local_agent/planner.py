@@ -22,35 +22,9 @@ from .models import ExecutionResult, Intent
 MAX_PLAN_STEPS = 12
 _STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 
-ALLOWED_ACTIONS: frozenset[str] = frozenset(
-    {
-        "answer",
-        "brightness",
-        "click_target",
-        "clipboard_ai",
-        "close_app",
-        "file_ops",
-        "fill_field",
-        "find_file",
-        "focus_app",
-        "goal_task",
-        "hotkey",
-        "mcp_call",
-        "media_key",
-        "memory",
-        "open_app",
-        "open_folder",
-        "open_url",
-        "play_media",
-        "screen_qa",
-        "scroll",
-        "send_message",
-        "system_info",
-        "type_text",
-        "volume",
-        "wait_ms",
-    }
-)
+from .intent_schema import PLANNER_ALLOWED_ACTIONS
+
+ALLOWED_ACTIONS: frozenset[str] = PLANNER_ALLOWED_ACTIONS
 
 _HEAVY_ACTIONS = frozenset({"goal_task", "screen_qa", "clipboard_ai"})
 _SECRET_FILE_RE = re.compile(
@@ -232,14 +206,21 @@ def _heavy_guard_ctx(action: str, timeout_s: float = 15.0) -> Any:
 
 
 def _topo_order(steps: list[Subtask]) -> list[Subtask]:
-    """Return steps in deterministic topological order or raise ValueError on cycle."""
-    by_id = {s.id: s for s in steps}
-    idx_map = {s.id: i for i, s in enumerate(steps)}
+    """Return steps in deterministic topological order or raise ValueError on dupes/unknown deps/cycle."""
+    by_id: dict[str, Subtask] = {}
+    idx_map: dict[str, int] = {}
+    for i, s in enumerate(steps):
+        if s.id in by_id:
+            raise ValueError(f"Duplicate step_id '{s.id}' in plan.")
+        by_id[s.id] = s
+        idx_map[s.id] = i
     indeg: dict[str, int] = {s.id: 0 for s in steps}
     children: dict[str, list[str]] = {s.id: [] for s in steps}
 
     for s in steps:
         for dep in s.depends_on:
+            if dep == s.id:
+                raise ValueError(f"Step '{s.id}' cannot depend on itself.")
             if dep not in by_id:
                 raise ValueError(f"Step '{s.id}' depends on unknown step '{dep}'.")
             indeg[s.id] += 1
@@ -259,6 +240,27 @@ def _topo_order(steps: list[Subtask]) -> list[Subtask]:
     if len(ordered) != len(steps):
         raise ValueError("Plan contains a dependency cycle in depends_on.")
     return ordered
+
+
+def group_topo_waves(steps: list[Subtask]) -> list[list[Subtask]]:
+    """Group DAG subtasks into parallelizable topological waves (reuses _topo_order validation)."""
+    _topo_order(steps)
+    idx_map = {s.id: i for i, s in enumerate(steps)}
+    remaining = {s.id: s for s in steps}
+    done: set[str] = set()
+    waves: list[list[Subtask]] = []
+    while remaining:
+        wave = sorted(
+            (s for s in remaining.values() if all(d in done for d in s.depends_on)),
+            key=lambda s: idx_map[s.id],
+        )
+        if not wave:
+            raise ValueError("Plan contains a dependency cycle in depends_on.")
+        waves.append(wave)
+        for s in wave:
+            done.add(s.id)
+            remaining.pop(s.id, None)
+    return waves
 
 
 def validate_plan(raw_obj: dict[str, Any]) -> tuple[bool, TaskPlan | str]:

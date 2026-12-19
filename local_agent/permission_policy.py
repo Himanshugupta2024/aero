@@ -26,6 +26,40 @@ APPROVAL_REQUIRED_TIERS: frozenset[str] = frozenset(
     {"external_comms", "public_publish", "job_submit", "financial_destructive"}
 )
 
+# 10-action human-readable permission matrix mapped authoritatively onto the 6 fail-closed tiers.
+ACTION_PERMISSION_MAP: dict[str, str] = {
+    "read": "readonly",
+    "research": "readonly",
+    "draft": "reversible_local",
+    "create_local_file": "reversible_local",
+    "edit_local_file": "reversible_local",
+    "paste_external": "external_comms",
+    "send": "external_comms",
+    "publish": "public_publish",
+    "submit": "job_submit",
+    "purchase": "financial_destructive",
+    "credential_status": "readonly",
+    "credential_list": "readonly",
+    "credential_revoke": "reversible_local",
+    "credential_enroll": "financial_destructive",
+    "credential_login_once": "financial_destructive",
+    "credential_login_remembered": "financial_destructive",
+}
+
+
+def classify_action_verb(action: str) -> PermissionDecision:
+    """Classify one of the 10 orchestration action verbs fail-closed."""
+    verb = (action or "").strip().lower()
+    tier = ACTION_PERMISSION_MAP.get(verb, "financial_destructive")
+    req_app = tier in APPROVAL_REQUIRED_TIERS
+    known = verb in ACTION_PERMISSION_MAP
+    return PermissionDecision(
+        tier=tier,
+        requires_approval=req_app,
+        blocked=not known,
+        reason=f"Action '{verb}' -> tier '{tier}'." if known else f"Unknown action verb '{action}' (fail-closed).",
+    )
+
 HARD_BLOCKED_SEGMENTS: frozenset[str] = frozenset(
     {".ssh", ".aws", ".gnupg", "appdata", ".aero"}
 )
@@ -116,7 +150,7 @@ def _extract_path_candidates(params: dict[str, Any]) -> list[str]:
         if isinstance(v, str) and v.strip():
             if any(tok in kl for tok in ("path", "file", "repo", "workspace", "dir", "dest", "src", "out")):
                 val = v.strip()
-                if kl == "rel_path" and base_path is not None and not Path(val).is_absolute() and not val.startswith("$step."):
+                if kl == "rel_path" and base_path is not None and not Path(val).is_absolute() and not val.startswith(("$step.", "$artifact.")):
                     val = str((base_path / val).resolve(strict=False))
                 out.append(val)
         elif isinstance(v, (list, tuple)) and any(tok in kl for tok in ("path", "file", "attach", "asset")):
@@ -154,8 +188,8 @@ def classify_skill_permission(
     # Hard-block protected filesystem locations unless explicitly exempted for read-only internal metadata.
     if not allow_protected_aero_read:
         for cand in _extract_path_candidates(p):
-            # Ignore placeholder references resolved later from prior step outputs.
-            if cand.startswith("$step."):
+            # Ignore placeholder references resolved later from prior step outputs or artifacts.
+            if cand.startswith(("$step.", "$artifact.")):
                 continue
             is_prot, why = is_protected_path(cand)
             if is_prot:
@@ -169,8 +203,12 @@ def classify_skill_permission(
         auth_tier = _max_tier(auth_tier, "public_publish")
     elif s_name in {"email.send", "comms.send", "desktop.send_message"}:
         auth_tier = _max_tier(auth_tier, "external_comms")
-    elif s_name in {"git.commit", "git.push", "coding.deploy", "files.delete", "files.trash"}:
+    elif s_name in {"git.commit", "git.push", "coding.deploy", "files.delete", "files.trash", "auth.login_bound", "auth.enroll"}:
         auth_tier = _max_tier(auth_tier, "financial_destructive")
+    elif s_name in {"auth.revoke"}:
+        auth_tier = _max_tier(auth_tier, "reversible_local")
+    elif s_name in {"auth.status", "auth.list"}:
+        auth_tier = _normalize_tier(declared_tier) if _normalize_tier(declared_tier) == "readonly" else auth_tier
     else:
         # Check audit.py strictly for known sensitive/destructive actions; never let unknown
         # registered skill suffixes (e.g. "system_status", "read_inbox") fail-escalate a readonly SkillSpec.
@@ -205,3 +243,29 @@ def classify_skill_permission(
         blocked=False,
         reason=f"Authorized tier '{auth_tier}'.",
     )
+
+
+def evaluate_credential_login_permission(
+    binding: dict[str, Any] | None,
+    *,
+    auto_fill_enabled: bool = False,
+    high_risk: bool = False,
+) -> PermissionDecision:
+    """Authorize credential auto-fill strictly using separate storage + remember consent.
+
+    High-risk targets (banking, payments, password managers, 2FA/recovery) ALWAYS require
+    fresh per-login confirmation even when auto_fill_enabled is True.
+    """
+    if not isinstance(binding, dict):
+        return PermissionDecision("financial_destructive", True, False, "No credential binding found; fresh local prompt required.")
+    if bool(binding.get("disabled")):
+        return PermissionDecision("financial_destructive", True, True, "Credential binding permission is revoked or disabled.")
+    if high_risk or str(binding.get("risk_tier") or "standard").lower() == "high_risk":
+        return PermissionDecision("financial_destructive", True, False, "High-risk target always requires fresh confirmation.")
+    if not auto_fill_enabled:
+        return PermissionDecision("financial_destructive", True, False, "Global credential auto-fill is disabled.")
+    if not bool(binding.get("vault_stored")):
+        return PermissionDecision("financial_destructive", True, False, "Credential not stored in Windows vault; fresh local prompt required.")
+    if not bool(binding.get("remember_authorized")):
+        return PermissionDecision("financial_destructive", True, False, "Stored credential lacks remembered login permission; confirmation required.")
+    return PermissionDecision("reversible_local", False, False, "Authorized by remembered binding permission.")

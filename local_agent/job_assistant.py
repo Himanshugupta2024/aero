@@ -25,10 +25,25 @@ def _slugify(text: str) -> str:
     return s[:48] or "jobs"
 
 
+def resolve_default_job_location(
+    profile: dict[str, Any] | None = None,
+    *,
+    profile_path: Path | None = None,
+) -> tuple[str, str]:
+    """Return (location, source) from verified candidate_profile city or disclosed 'India' fallback."""
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    raw_city = " ".join(str((prof or {}).get("city") or "").split()).strip()
+    if raw_city:
+        city = raw_city.split(",", 1)[0].strip()
+        if city:
+            return city, "candidate_profile"
+    return "India", "fallback_default"
+
+
 def build_job_search_urls(
     role: str,
     *,
-    location: str = "India",
+    location: str = "",
     platforms: list[str] | tuple[str, ...] | None = None,
     experience_level: str = "",
 ) -> list[dict[str, str]]:
@@ -36,7 +51,11 @@ def build_job_search_urls(
     q_role = " ".join((role or "").split()).strip()
     if not q_role:
         return []
-    q_loc = " ".join((location or "India").split()).strip() or "India"
+    loc_in = " ".join((location or "").split()).strip()
+    if loc_in:
+        q_loc = loc_in
+    else:
+        q_loc, _src = resolve_default_job_location()
     exp = (experience_level or "").strip().lower()
     if exp in {"fresher", "entry", "entry-level", "entry level", "0-1"} and "fresher" not in q_role.lower():
         q_kw = f"{q_role} fresher"
@@ -145,7 +164,7 @@ def save_shortlist_report(
 def search_jobs(
     role: str,
     *,
-    location: str = "India",
+    location: str = "",
     platforms: list[str] | tuple[str, ...] | None = None,
     experience_level: str = "",
     open_browser: bool = True,
@@ -160,7 +179,12 @@ def search_jobs(
     q_role = " ".join((role or "").split()).strip()
     if not q_role:
         return {"ok": False, "error": "Missing job role (e.g. 'Python developer')."}
-    urls = build_job_search_urls(q_role, location=location, platforms=platforms, experience_level=experience_level)
+    loc_in = " ".join((location or "").split()).strip()
+    if loc_in:
+        eff_loc, loc_source = loc_in, "user"
+    else:
+        eff_loc, loc_source = resolve_default_job_location()
+    urls = build_job_search_urls(q_role, location=eff_loc, platforms=platforms, experience_level=experience_level)
     if not urls:
         return {"ok": False, "error": "Could not build job search URLs."}
 
@@ -169,7 +193,7 @@ def search_jobs(
     if save_report:
         rep = save_shortlist_report(
             q_role,
-            location=location,
+            location=eff_loc,
             search_urls=urls,
             listings=listings,
             out_dir=out_dir,
@@ -192,7 +216,8 @@ def search_jobs(
         save_job_session(
             {
                 "role": q_role,
-                "location": location,
+                "location": eff_loc,
+                "location_source": loc_source,
                 "experience_level": (experience_level or "").strip().lower(),
                 "platforms": [u["platform"] for u in urls],
                 "urls": urls,
@@ -205,8 +230,9 @@ def search_jobs(
         )
 
     plat_list = ", ".join(u["platform"].title() for u in urls)
+    loc_note = f" (default from {loc_source})" if loc_source != "user" else ""
     msg_parts = [
-        f"{'Would open' if dry_run else 'Opened'} {plat_list} job search for '{q_role}' in {location}."
+        f"{'Would open' if dry_run else 'Opened'} {plat_list} job search for '{q_role}' in {eff_loc}{loc_note}."
     ]
     if listings:
         msg_parts.append(f"Captured {len(listings)} visible job lead(s) from CDP.")
@@ -217,7 +243,8 @@ def search_jobs(
         "ok": True,
         "dry_run": bool(dry_run),
         "role": q_role,
-        "location": location,
+        "location": eff_loc,
+        "location_source": loc_source,
         "experience_level": (experience_level or "").strip().lower(),
         "urls": urls,
         "listings": listings,

@@ -9,7 +9,10 @@ P3 Aero Desktop Experience upgrades over the Jiwa-inspired quick bar:
 
 from __future__ import annotations
 
+import json
+import os
 import threading
+from pathlib import Path
 from typing import Any, Callable
 
 from .desktop_state import (
@@ -21,6 +24,108 @@ from .desktop_state import (
     read_desktop_state,
     request_remote_stop,
 )
+
+
+def default_bar_state_path() -> Path:
+    return Path.home() / ".aero" / "desktop_bar.json"
+
+
+def get_virtual_screen_bounds(fallback_w: int = 1280, fallback_h: int = 720) -> tuple[int, int, int, int]:
+    """Return (vx, vy, vw, vh) covering all connected monitors on Windows."""
+    fw = max(320, int(fallback_w or 1280))
+    fh = max(240, int(fallback_h or 720))
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            vx = int(u32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            vy = int(u32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            vw = int(u32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+            vh = int(u32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if vw >= 320 and vh >= 240:
+                return vx, vy, vw, vh
+        except Exception:
+            pass
+    return 0, 0, fw, fh
+
+
+def clamp_position(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    vx: int = 0,
+    vy: int = 0,
+    vw: int = 1280,
+    vh: int = 720,
+    pad: int = 8,
+) -> tuple[int, int]:
+    """Clamp window top-left (x, y) safely inside the virtual screen rectangle."""
+    min_x = int(vx) + int(pad)
+    min_y = int(vy) + int(pad)
+    max_x = max(min_x, int(vx) + int(vw) - int(w) - int(pad))
+    max_y = max(min_y, int(vy) + int(vh) - int(h) - int(pad))
+    cx = min(max(int(x), min_x), max_x)
+    cy = min(max(int(y), min_y), max_y)
+    return cx, cy
+
+
+def compute_anchored_bounds(
+    anchor_x: int,
+    anchor_y: int,
+    w: int,
+    h: int,
+    *,
+    vx: int = 0,
+    vy: int = 0,
+    vw: int = 1280,
+    vh: int = 720,
+    prev_h: int = 86,
+    grow_up: bool | None = None,
+    pad: int = 8,
+) -> tuple[int, int, int, int]:
+    """Resize/expand the bar relative to its current dragged anchor without jumping to bottom-center."""
+    clamped_w = min(max(300, int(w)), max(300, int(vw) - 24))
+    clamped_h = min(max(64, int(h)), max(64, int(vh) - 24))
+    mid_y = int(vy) + int(vh) // 2
+    keep_bottom = (int(anchor_y) >= mid_y) if grow_up is None else bool(grow_up)
+    if keep_bottom and clamped_h != int(prev_h):
+        # Keep the bottom edge steady when anchored near the lower half of the screen.
+        target_y = int(anchor_y) + int(prev_h) - clamped_h
+    else:
+        target_y = int(anchor_y)
+    cx, cy = clamp_position(int(anchor_x), target_y, clamped_w, clamped_h, vx=vx, vy=vy, vw=vw, vh=vh, pad=pad)
+    return cx, cy, clamped_w, clamped_h
+
+
+def _format_geometry(w: int, h: int, x: int, y: int) -> str:
+    # Signed formatting avoids invalid Tk strings like '580x86+-120+40' on left monitors.
+    return f"{int(w)}x{int(h)}{int(x):+d}{int(y):+d}"
+
+
+def load_bar_position(path: Path | None = None) -> tuple[int, int] | None:
+    p = Path(path) if path is not None else default_bar_state_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("x"), (int, float)) and isinstance(data.get("y"), (int, float)):
+            return int(data["x"]), int(data["y"])
+    except Exception:
+        pass
+    return None
+
+
+def save_bar_position(x: int, y: int, path: Path | None = None) -> bool:
+    p = Path(path) if path is not None else default_bar_state_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"x": int(x), "y": int(y)}, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
 
 
 def compute_bar_bounds(
@@ -104,7 +209,14 @@ def execute_confirmed_intents(
     last = results[-1]
     all_ok = all(r.ok for r in results)
     extra = " (Draft kept — review and send manually.)" if getattr(last, "action_taken", "") == "await_send_confirm" else ""
-    return {"ok": all_ok, "action_taken": str(getattr(last, "action_taken", "") or ""), "message": str(last.message) + extra}
+    out: dict[str, Any] = {
+        "ok": all_ok,
+        "action_taken": str(getattr(last, "action_taken", "") or ""),
+        "message": str(last.message) + extra,
+    }
+    if getattr(last, "data", None):
+        out["data"] = last.data
+    return out
 
 
 def execute_bar_command(
@@ -149,7 +261,16 @@ def execute_bar_command(
         return {"ok": False, "message": "No action executed."}
     last = results[-1]
     all_ok = all(r.ok for r in results)
-    return {"ok": all_ok, "plan": plan, "message": last.message}
+    out: dict[str, Any] = {
+        "ok": all_ok,
+        "plan": plan,
+        "action_taken": str(getattr(last, "action_taken", "") or ""),
+        "message": last.message,
+        "reply_lang": reply_lang,
+    }
+    if getattr(last, "data", None):
+        out["data"] = last.data
+    return out
 
 
 def run_quick_bar(
@@ -188,8 +309,14 @@ def run_quick_bar(
 
     sw = root.winfo_screenwidth()
     sh = root.winfo_screenheight()
-    cx, cy, cw, ch = compute_bar_bounds(sw, sh)
-    root.geometry(f"{cw}x{ch}+{cx}+{cy}")
+    vx, vy, vw, vh = get_virtual_screen_bounds(sw, sh)
+    def_x, def_y, cw, ch = compute_bar_bounds(sw, sh)
+    saved_pos = load_bar_position()
+    if saved_pos is not None:
+        cx, cy = clamp_position(saved_pos[0], saved_pos[1], cw, ch, vx=vx, vy=vy, vw=vw, vh=vh)
+    else:
+        cx, cy = def_x, def_y
+    root.geometry(_format_geometry(cw, ch, cx, cy))
 
     ks = KillSwitch()
     mem = MemoryStore()
@@ -202,6 +329,14 @@ def run_quick_bar(
         "hist": [],
         "hist_idx": -1,
         "after_ids": [],
+        "pos": (cx, cy),
+        "drag": None,
+        "cur_h": ch,
+        "grow_up": False,
+        "last_summary": "",
+        "last_full_text": "",
+        "last_lang": "hinglish",
+        "speaker": None,
     }
 
     def _schedule(ms: int, fn: Callable[[], None]) -> None:
@@ -225,11 +360,14 @@ def run_quick_bar(
 
     dispatch = on_submit or _dispatch_default
 
-    # ---- Row 1: Compact Control Header ----
-    top = tk.Frame(root, bg=BG)
+    # ---- Row 1: Compact Draggable Control Header ----
+    top = tk.Frame(root, bg=BG, cursor="fleur")
     top.pack(fill="x", padx=10, pady=(6, 0))
 
-    state_dot = tk.Label(top, text="●", bg=BG, fg="#64748b", font=("Segoe UI", 9))
+    grip = tk.Label(top, text="⋮⋮", bg=BG, fg=MUTED, font=("Segoe UI", 9, "bold"), cursor="fleur")
+    grip.pack(side="left", padx=(0, 4))
+
+    state_dot = tk.Label(top, text="●", bg=BG, fg="#64748b", font=("Segoe UI", 9), cursor="fleur")
     state_dot.pack(side="left")
 
     state_lbl = tk.Label(
@@ -239,10 +377,11 @@ def run_quick_bar(
         fg=MUTED,
         font=("Segoe UI", 8, "bold"),
         anchor="w",
+        cursor="fleur",
     )
     state_lbl.pack(side="left", padx=(3, 8))
 
-    res_lbl = tk.Label(top, text="RAM …", bg=BG, fg=MUTED, font=("Segoe UI", 8))
+    res_lbl = tk.Label(top, text="RAM …", bg=BG, fg=MUTED, font=("Segoe UI", 8), cursor="fleur")
     res_lbl.pack(side="left", padx=(0, 8))
 
     toggle_btn = tk.Button(
@@ -304,13 +443,78 @@ def run_quick_bar(
     )
     entry.pack(fill="x", padx=12, pady=(4, 2), ipady=3)
 
-    # ---- Row 3: Status Line ----
-    status_var = tk.StringVar(value="Enter = run · Stop = interrupt · ▾ = timeline/approvals/undo · Esc = close")
-    status_lbl = tk.Label(root, textvariable=status_var, bg=BG, fg=CYAN, font=("Segoe UI", 8), anchor="w")
-    status_lbl.pack(fill="x", padx=12, pady=(0, 4))
+    # ---- Row 3: Wrapped Status Summary + Quick View/Speak Actions ----
+    status_row = tk.Frame(root, bg=BG)
+    status_row.pack(fill="x", padx=12, pady=(0, 4))
+
+    status_var = tk.StringVar(value="Drag ⋮⋮ to move (double-click resets) · Enter = run · Stop = interrupt · Esc = close")
+    status_lbl = tk.Label(
+        status_row,
+        textvariable=status_var,
+        bg=BG,
+        fg=CYAN,
+        font=("Segoe UI", 8),
+        anchor="w",
+        justify="left",
+        wraplength=max(260, cw - 165),
+    )
+    status_lbl.pack(side="left", fill="x", expand=True)
+
+    def _speak_summary() -> None:
+        txt = str(state.get("last_summary") or status_var.get() or "").strip()
+        if not txt:
+            return
+        lang = str(state.get("last_lang") or "hinglish")
+
+        def _say_bg() -> None:
+            try:
+                spk = state.get("speaker")
+                if spk is None:
+                    from .speaker import VoiceSpeaker
+
+                    spk = VoiceSpeaker(enabled=True)
+                    spk.start()
+                    state["speaker"] = spk
+                spk.say_sync(txt, clean=True, lang=lang)
+            except Exception:
+                pass
+
+        threading.Thread(target=_say_bg, name="aero-bar-tts", daemon=True).start()
+
+    speak_btn = tk.Button(
+        status_row,
+        text="Speak",
+        command=_speak_summary,
+        bg=ENTRY_BG,
+        fg=FG,
+        relief="flat",
+        bd=0,
+        padx=6,
+        pady=1,
+        font=("Segoe UI", 7, "bold"),
+        cursor="hand2",
+    )
+    speak_btn.pack(side="right", padx=(4, 0))
+
+    view_full_btn = tk.Button(
+        status_row,
+        text="View Full",
+        command=lambda: _set_tab("response"),
+        bg=ENTRY_BG,
+        fg=CYAN,
+        relief="flat",
+        bd=0,
+        padx=6,
+        pady=1,
+        font=("Segoe UI", 7, "bold"),
+        cursor="hand2",
+    )
+    view_full_btn.pack(side="right")
 
     def _set_status(msg: str, color: str = CYAN) -> None:
-        status_var.set((msg or "")[:115])
+        # Show readable summary preview on the compact bar while keeping FULL text intact in Response tab.
+        clean = " ".join((msg or "").split())
+        status_var.set((clean[:150] + "…") if len(clean) > 150 else clean)
         status_lbl.configure(fg=color)
 
     # ---- Collapsible Drawer (Hidden Until Expanded) ----
@@ -397,10 +601,25 @@ def run_quick_bar(
                     )
                     return
                 ok = bool(res.get("ok"))
-                _set_status(str(res.get("message") or ("Done." if ok else "Failed.")), GREEN if ok else RED)
+                msg_str = str(res.get("message") or ("Done." if ok else "Failed."))
+                data = res.get("data") if isinstance(res.get("data"), dict) else {}
+                full_txt = str(data.get("full_text") or msg_str)
+                summary_txt = str(data.get("summary") or msg_str)
+                state["last_summary"] = summary_txt
+                state["last_full_text"] = full_txt
+                if res.get("reply_lang"):
+                    state["last_lang"] = str(res["reply_lang"])
+                _set_status(summary_txt, GREEN if ok else RED)
                 if ok and clear_entry:
                     entry.delete(0, tk.END)
-                if refresh_after and state["expanded"]:
+                # Auto-expand scrollable Response tab for full structured reports or long outputs (no silent truncation).
+                if data.get("full_text") or len(full_txt) > 150 or "\n" in full_txt:
+                    state["tab"] = "response"
+                    if not state["expanded"]:
+                        _toggle_drawer(force=True)
+                    else:
+                        _render_drawer()
+                elif refresh_after and state["expanded"]:
                     _render_drawer()
                 _refresh_inbox_badge()
 
@@ -515,12 +734,77 @@ def run_quick_bar(
             txt = f"{ep['command'][:38]}  →  {ep['outcome'][:36]}  [not reversible]"
             tk.Label(line, text=txt, bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(side="left", fill="x", expand=True)
 
+    def _render_response() -> None:
+        full_txt = str(state.get("last_full_text") or "").strip()
+        toolbar = tk.Frame(content, bg=PANEL)
+        toolbar.pack(fill="x", pady=(0, 4))
+        info = f"{len(full_txt)} chars (full, untruncated)" if full_txt else "No command response yet."
+        tk.Label(toolbar, text=info, bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(side="left")
+
+        def _copy_full() -> None:
+            if not full_txt:
+                return
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(full_txt)
+                _set_status(f"Copied full output ({len(full_txt)} chars).", GREEN)
+            except Exception:
+                pass
+
+        tk.Button(
+            toolbar,
+            text="Copy Full",
+            command=_copy_full,
+            bg=ENTRY_BG,
+            fg=FG,
+            relief="flat",
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="right", padx=(4, 0))
+        tk.Button(
+            toolbar,
+            text="Read Aloud",
+            command=_speak_summary,
+            bg="#1d4ed8",
+            fg="#dbeafe",
+            relief="flat",
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        box = tk.Frame(content, bg=ENTRY_BG)
+        box.pack(fill="both", expand=True)
+        sb = tk.Scrollbar(box)
+        sb.pack(side="right", fill="y")
+        txt_w = tk.Text(
+            box,
+            bg=ENTRY_BG,
+            fg=FG,
+            insertbackground=CYAN,
+            relief="flat",
+            wrap="word",
+            font=("Consolas", 9),
+            yscrollcommand=sb.set,
+            padx=8,
+            pady=6,
+        )
+        txt_w.pack(side="left", fill="both", expand=True)
+        sb.configure(command=txt_w.yview)
+        txt_w.insert("1.0", full_txt or "Run any command or ask about Antigravity IDE to inspect the full output here.")
+        txt_w.configure(state="disabled")
+
     def _render_drawer() -> None:
         if not state["expanded"] or not state["alive"]:
             return
         _style_tabs()
         _clear_content()
-        if state["tab"] == "timeline":
+        if state["tab"] == "response":
+            _render_response()
+        elif state["tab"] == "timeline":
             _render_timeline()
         elif state["tab"] == "approvals":
             _render_approvals()
@@ -534,7 +818,7 @@ def run_quick_bar(
         else:
             _render_drawer()
 
-    for key, label in (("timeline", "Timeline"), ("approvals", "Approvals"), ("history", "History & Undo")):
+    for key, label in (("response", "Response"), ("timeline", "Timeline"), ("approvals", "Approvals"), ("history", "History & Undo")):
         btn = tk.Button(
             tab_bar,
             text=label,
@@ -550,19 +834,64 @@ def run_quick_bar(
         btn.pack(side="left", padx=(0, 4))
         tab_btns[key] = btn
 
+    def _on_drag_start(event) -> None:
+        state["drag"] = (int(event.x_root) - int(root.winfo_x()), int(event.y_root) - int(root.winfo_y()))
+
+    def _on_drag_motion(event) -> None:
+        drag = state.get("drag")
+        if not drag:
+            return
+        dx_off, dy_off = drag
+        w = max(300, int(root.winfo_width() or cw))
+        h = max(64, int(root.winfo_height() or state["cur_h"]))
+        nvx, nvy, nvw, nvh = get_virtual_screen_bounds(sw, sh)
+        nx, ny = clamp_position(int(event.x_root) - dx_off, int(event.y_root) - dy_off, w, h, vx=nvx, vy=nvy, vw=nvw, vh=nvh)
+        state["pos"] = (nx, ny)
+        root.geometry(_format_geometry(w, h, nx, ny))
+
+    def _on_drag_end(_event=None) -> None:
+        if state.get("drag") is None:
+            return
+        state["drag"] = None
+        px, py = state["pos"]
+        save_bar_position(px, py)
+
+    def _on_reset_pos(_event=None) -> None:
+        rx, ry, rw, rh = compute_expanded_bounds(sw, sh) if state["expanded"] else compute_bar_bounds(sw, sh)
+        state["pos"] = (rx, ry)
+        state["cur_h"] = rh
+        root.geometry(_format_geometry(rw, rh, rx, ry))
+        save_bar_position(rx, ry)
+        _set_status("Position reset to bottom-center.", MUTED)
+
     def _toggle_drawer(*, force: bool | None = None) -> None:
         want = (not state["expanded"]) if force is None else bool(force)
         state["expanded"] = want
+        nvx, nvy, nvw, nvh = get_virtual_screen_bounds(sw, sh)
+        ax, ay = state["pos"]
+        prev_h = int(state["cur_h"])
         if want:
-            ex_x, ex_y, ex_w, ex_h = compute_expanded_bounds(sw, sh)
-            root.geometry(f"{ex_w}x{ex_h}+{ex_x}+{ex_y}")
+            grow_up = ay >= (nvy + nvh // 2)
+            state["grow_up"] = grow_up
+            _, _, ex_w, ex_h = compute_expanded_bounds(sw, sh)
+            nx, ny, nw, nh = compute_anchored_bounds(
+                ax, ay, ex_w, ex_h, vx=nvx, vy=nvy, vw=nvw, vh=nvh, prev_h=prev_h, grow_up=grow_up
+            )
+            state["pos"] = (nx, ny)
+            state["cur_h"] = nh
+            root.geometry(_format_geometry(nw, nh, nx, ny))
             drawer.pack(fill="both", expand=True, padx=10, pady=(2, 8))
             toggle_btn.configure(text="▴")
             _render_drawer()
         else:
             drawer.pack_forget()
-            rx, ry, rw, rh = compute_bar_bounds(sw, sh)
-            root.geometry(f"{rw}x{rh}+{rx}+{ry}")
+            _, _, rw, rh = compute_bar_bounds(sw, sh)
+            nx, ny, nw, nh = compute_anchored_bounds(
+                ax, ay, rw, rh, vx=nvx, vy=nvy, vw=nvw, vh=nvh, prev_h=prev_h, grow_up=bool(state["grow_up"])
+            )
+            state["pos"] = (nx, ny)
+            state["cur_h"] = nh
+            root.geometry(_format_geometry(nw, nh, nx, ny))
             toggle_btn.configure(text="▾")
 
     def _refresh_inbox_badge() -> None:
@@ -579,6 +908,12 @@ def run_quick_bar(
     def _on_stop() -> None:
         ks.trigger("Control Bar Stop")
         request_remote_stop(reason="Control Bar Stop")
+        spk = state.get("speaker")
+        if spk is not None:
+            try:
+                spk.cancel()
+            except Exception:
+                pass
         _set_status("Stop sent — interrupting active Aero task & speech.", RED)
 
     def _on_enter(_event=None) -> None:
@@ -605,6 +940,12 @@ def run_quick_bar(
 
     def _on_close(_event=None) -> None:
         state["alive"] = False
+        spk = state.get("speaker")
+        if spk is not None:
+            try:
+                spk.stop()
+            except Exception:
+                pass
         for aid in state["after_ids"]:
             try:
                 root.after_cancel(aid)
@@ -655,13 +996,19 @@ def run_quick_bar(
     def _poll_drawer() -> None:
         if not state["alive"]:
             return
-        if state["expanded"] and not state["busy"]:
+        if state["expanded"] and not state["busy"] and state["tab"] != "response":
             _render_drawer()
         _schedule(2000, _poll_drawer)
 
     toggle_btn.configure(command=_toggle_drawer)
     stop_btn.configure(command=_on_stop)
     approvals_btn.configure(command=lambda: _set_tab("approvals"))
+
+    for drag_widget in (top, grip, state_dot, state_lbl, res_lbl):
+        drag_widget.bind("<ButtonPress-1>", _on_drag_start)
+        drag_widget.bind("<B1-Motion>", _on_drag_motion)
+        drag_widget.bind("<ButtonRelease-1>", _on_drag_end)
+    grip.bind("<Double-Button-1>", _on_reset_pos)
 
     entry.bind("<Return>", _on_enter)
     entry.bind("<Up>", lambda _e: _on_hist(-1))

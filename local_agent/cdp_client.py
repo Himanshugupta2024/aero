@@ -77,6 +77,8 @@ def _pick_target(targets: list[dict[str, Any]], url_hint: str = "") -> dict[str,
         for t in targets:
             if hint in str(t.get("url") or "").lower() or hint in str(t.get("title") or "").lower():
                 return t
+        # Never fall back silently to targets[0] when an explicit url_hint was supplied.
+        return None
     return targets[0]
 
 
@@ -723,3 +725,275 @@ def set_file_input(css_selector: str, file_path: Path | str, *, url_hint: str = 
         return {"ok": False, "error": "No open page tab found."}
     ok, err = asyncio.run(_ws_set_file_async(str(target["webSocketDebuggerUrl"]), css_selector, str(p)))
     return {"ok": ok, "file": str(p), "error": err}
+
+
+_WEB_AI_AUTH_BLOCK_RE = re.compile(
+    r"(?:verify\s+you\s+are\s+human|cloudflare|captcha|sign\s+in|log\s+in\s+to\s+continue|two[- ]factor|enter\s+otp)",
+    re.I,
+)
+
+
+def read_web_ai_response(
+    *,
+    url_hint: str = "chatgpt.com",
+    port: int = DEFAULT_CDP_PORT,
+    stability_polls: int = 2,
+    poll_interval_s: float = 0.6,
+    timeout_s: float = 12.0,
+    probe_fn: Any = None,
+    eval_fn: Any = None,
+    sleep_fn: Any = None,
+) -> dict[str, Any]:
+    """Capture latest completed assistant reply from a visible signed-in web-AI tab (zero auth/CAPTCHA bypass)."""
+    import time as _time
+
+    from .brain import scrub_secrets
+
+    do_probe = probe_fn or probe_cdp
+    do_eval = eval_fn or _cdp_eval
+    do_sleep = sleep_fn or _time.sleep
+
+    targets = do_probe(port=port, timeout_s=0.25)
+    if not targets:
+        return {"ok": False, "status": "cdp_unavailable", "auth_required": False, "error": "Chrome CDP (:9222) is not running."}
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return {"ok": False, "status": "tab_not_found", "auth_required": False, "error": f"No visible tab matching '{url_hint}'."}
+    ws_url = str(target.get("webSocketDebuggerUrl") or "")
+    if not ws_url:
+        return {"ok": False, "status": "no_ws", "auth_required": False, "error": "CDP target missing WebSocket URL."}
+
+    js = """(() => {
+      const url = location.href || '';
+      const title = document.title || '';
+      const bodySample = (document.body && document.body.innerText || '').slice(0, 600);
+      const nodes = document.querySelectorAll('[data-message-author-role="assistant"], .markdown, article');
+      const last = nodes.length ? nodes[nodes.length - 1] : null;
+      const text = last ? (last.innerText || '').trim() : '';
+      const stopBtn = !!document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop" i]');
+      return { url, title, bodySample, text: text.slice(0, 6000), generating: stopBtn };
+    })()"""
+
+    deadline = _time.monotonic() + max(0.5, float(timeout_s))
+    last_text = ""
+    stable_hits = 0
+    needed = max(1, int(stability_polls))
+    while True:
+        ok_ev, val, err_ev = do_eval(ws_url, js, timeout_s=3.0)
+        if not ok_ev or not isinstance(val, dict):
+            return {"ok": False, "status": "eval_failed", "error": err_ev or "Failed reading web-AI DOM."}
+        title = str(val.get("title") or "")
+        sample = str(val.get("bodySample") or "")
+        if _WEB_AI_AUTH_BLOCK_RE.search(f"{title} {sample}"):
+            return {
+                "ok": False,
+                "status": "auth_or_captcha_required",
+                "auth_required": True,
+                "actual_url": str(val.get("url") or ""),
+                "error": "Web AI requires manual login or verification (CAPTCHA/Cloudflare) — paused cleanly.",
+            }
+        cur_text = str(val.get("text") or "").strip()
+        generating = bool(val.get("generating"))
+        if cur_text and not generating:
+            if cur_text == last_text:
+                stable_hits += 1
+            else:
+                stable_hits = 1
+                last_text = cur_text
+            if stable_hits >= needed:
+                clean = scrub_secrets(cur_text)
+                return {
+                    "ok": True,
+                    "status": "captured",
+                    "actual_url": str(val.get("url") or ""),
+                    "title": title,
+                    "response_text": clean,
+                    "char_count": len(clean),
+                }
+        if _time.monotonic() >= deadline:
+            break
+        do_sleep(poll_interval_s)
+
+    if last_text:
+        clean = scrub_secrets(last_text)
+        return {"ok": True, "status": "partial_capture", "response_text": clean, "char_count": len(clean)}
+    return {"ok": False, "status": "timeout_empty", "error": "Timed out waiting for a visible assistant response."}
+
+
+_MFA_CHALLENGE_RE = re.compile(
+    r"\b(?:enter\s+(?:the\s+)?(?:6[- ]digit\s+)?(?:code|otp|verification\s+code)|two[- ]factor|2fa|"
+    r"authenticator\s+app|approve\s+sign[- ]in|check\s+your\s+phone|security\s+key|passkey)\b",
+    re.I,
+)
+
+
+def inspect_login_form(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
+    """Read-only login-form inspection (never reads input values, cookies, or session tokens)."""
+    from .credential_vault import compute_form_fingerprint
+
+    targets = probe_cdp(port=port, timeout_s=0.35)
+    if not targets:
+        return {"ok": False, "fallback": "manual_handoff", "error": f"CDP unavailable on {DEFAULT_CDP_HOST}:{int(port)}"}
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return {"ok": False, "fallback": "manual_handoff", "error": "No open matching tab found."}
+    js = (
+        "(() => {"
+        "const bodyText = String((document.body && document.body.innerText) || '').slice(0, 4000);"
+        "const pwdNodes = Array.from(document.querySelectorAll('input[type=\"password\"]')).filter(el => {"
+        "  const r = el.getBoundingClientRect(); const st = window.getComputedStyle(el);"
+        "  return r && r.width > 2 && r.height > 2 && st.visibility !== 'hidden' && st.display !== 'none';"
+        "});"
+        "let formActionOrigin = location.origin || '';"
+        "let userSel = ''; let pwdSel = ''; let fieldNames = [];"
+        "if (pwdNodes.length > 0) {"
+        "  const pwd = pwdNodes[0];"
+        "  pwdSel = pwd.id ? ('#' + pwd.id) : (pwd.name ? ('input[name=\"' + pwd.name + '\"]') : 'input[type=\"password\"]');"
+        "  const form = pwd.closest('form') || document;"
+        "  if (form.tagName === 'FORM' && form.getAttribute('action')) {"
+        "    try { formActionOrigin = new URL(form.getAttribute('action'), location.href).origin; } catch (_e) { formActionOrigin = location.origin || ''; }"
+        "  }"
+        "  const inputs = Array.from(form.querySelectorAll('input')).filter(el => {"
+        "    const t = (el.getAttribute('type') || 'text').toLowerCase();"
+        "    return ['email','text','tel','password','username'].includes(t);"
+        "  });"
+        "  fieldNames = inputs.map(el => String(el.getAttribute('name') || el.getAttribute('id') || el.getAttribute('type') || '')).slice(0, 16);"
+        "  const userEl = inputs.find(el => {"
+        "    const t = (el.getAttribute('type') || 'text').toLowerCase();"
+        "    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();"
+        "    const nm = (el.getAttribute('name') || el.getAttribute('id') || '').toLowerCase();"
+        "    return t === 'email' || ac.includes('user') || ac.includes('email') || /email|user|login|identifier/.test(nm);"
+        "  });"
+        "  if (userEl) {"
+        "    userSel = userEl.id ? ('#' + userEl.id) : (userEl.name ? ('input[name=\"' + userEl.name + '\"]') : 'input[type=\"email\"]');"
+        "  }"
+        "}"
+        "return JSON.stringify({url: String(location.href || ''), title: String(document.title || ''), "
+        "hasPwd: pwdNodes.length > 0, pwdCount: pwdNodes.length, formActionOrigin, userSel, pwdSel, fieldNames, bodyText});"
+        "})()"
+    )
+    ok, val, err = _cdp_eval(str(target["webSocketDebuggerUrl"]), js, timeout_s=3.0)
+    if not ok:
+        return {"ok": False, "error": err}
+    try:
+        info = json.loads(val) if isinstance(val, str) else {}
+    except Exception:
+        return {"ok": False, "error": "Invalid CDP login-form payload."}
+    body = str(info.get("bodyText") or "")
+    captcha = bool(_CAPTCHA_RE.search(body))
+    mfa = bool(_MFA_CHALLENGE_RE.search(body)) and not bool(info.get("hasPwd"))
+    fp = ""
+    if info.get("hasPwd"):
+        fp = compute_form_fingerprint(
+            str(info.get("formActionOrigin") or ""),
+            str(info.get("userSel") or ""),
+            str(info.get("pwdSel") or ""),
+            list(info.get("fieldNames") or ()),
+        )
+    return {
+        "ok": True,
+        "url": str(info.get("url") or ""),
+        "title": str(info.get("title") or ""),
+        "has_password_field": bool(info.get("hasPwd")),
+        "password_count": int(info.get("pwdCount") or 0),
+        "form_action_origin": str(info.get("formActionOrigin") or ""),
+        "username_selector": str(info.get("userSel") or ""),
+        "password_selector": str(info.get("pwdSel") or ""),
+        "field_names": list(info.get("fieldNames") or ()),
+        "form_fingerprint": fp,
+        "captcha": captcha,
+        "mfa_challenge": mfa,
+    }
+
+
+def fill_verified_login_via_vault(
+    secret_handle: Any,
+    binding: dict[str, Any],
+    *,
+    submit: bool = False,
+    url_hint: str = "",
+    port: int = DEFAULT_CDP_PORT,
+    allow_loopback_test: bool = False,
+) -> dict[str, Any]:
+    """Narrow vault-only CDP login filler. NEVER accepts raw LLM strings; NEVER returns secrets.
+
+    Re-verifies live URL origin, form fingerprint, absence of CAPTCHA/MFA, and exact binding
+    immediately before sending ephemeral values to the matched form inputs.
+    """
+    from .credential_vault import CredentialSecretHandle, url_matches_binding
+
+    if not isinstance(secret_handle, CredentialSecretHandle):
+        return {"ok": False, "reason": "invalid_handle", "error": "Credential filling requires a CredentialSecretHandle."}
+    probe = inspect_login_form(url_hint=url_hint, port=port)
+    if not probe.get("ok"):
+        return {"ok": False, "reason": "cdp_unavailable", "error": str(probe.get("error") or "CDP unavailable.")}
+    if probe.get("captcha"):
+        return {"ok": False, "needs_user": True, "reason": "captcha", "error": "CAPTCHA detected — paused cleanly."}
+    if probe.get("mfa_challenge"):
+        return {"ok": False, "needs_user": True, "reason": "mfa", "error": "OTP/MFA challenge detected — paused cleanly."}
+    if not probe.get("has_password_field"):
+        return {"ok": False, "reason": "no_password_field", "error": "No visible password field on active page."}
+    live_url = str(probe.get("url") or "")
+    ok_url, url_why = url_matches_binding(live_url, binding, allow_loopback_test=allow_loopback_test)
+    if not ok_url:
+        return {"ok": False, "reason": "domain_mismatch", "error": url_why}
+    saved_fp = str(binding.get("form_fingerprint") or "")
+    live_fp = str(probe.get("form_fingerprint") or "")
+    if saved_fp and live_fp and saved_fp != live_fp:
+        return {"ok": False, "reason": "form_changed", "error": "Login form fingerprint changed; re-authorization required."}
+
+    targets = probe_cdp(port=port, timeout_s=0.35)
+    target = _pick_target(targets or [], url_hint)
+    if target is None:
+        return {"ok": False, "reason": "no_tab", "error": "No matching tab found."}
+    ws_url = str(target["webSocketDebuggerUrl"])
+    user_sel = json.dumps(str(probe.get("username_selector") or ""))
+    pwd_sel = json.dumps(str(probe.get("password_selector") or 'input[type="password"]'))
+    user_val = json.dumps(secret_handle.username)
+    # Ephemeral decode used strictly inside this single CDP eval payload and dropped immediately.
+    pwd_ephem = secret_handle.secret_text_ephemeral()
+    pwd_json = json.dumps(pwd_ephem)
+    del pwd_ephem
+    submit_js = "true" if submit else "false"
+    js = (
+        "(() => {"
+        "const setVal = (el, v) => {"
+        "  if (!el) return false;"
+        "  el.focus();"
+        "  const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');"
+        "  if (proto && proto.set) { proto.set.call(el, v); } else { el.value = v; }"
+        "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+        "  el.dispatchEvent(new Event('change', {bubbles: true}));"
+        "  return true;"
+        "};"
+        f"const uSel = {user_sel}; const pSel = {pwd_sel};"
+        "const pEl = document.querySelector(pSel);"
+        "if (!pEl) return JSON.stringify({ok: false, error: 'Password input disappeared.'});"
+        "let uFilled = false;"
+        "if (uSel) { const uEl = document.querySelector(uSel); if (uEl) uFilled = setVal(uEl, " + user_val + "); }"
+        "const pFilled = setVal(pEl, " + pwd_json + ");"
+        f"let submitted = false; if ({submit_js} && pFilled) {{"
+        "  const form = pEl.closest('form');"
+        "  if (form && typeof form.requestSubmit === 'function') { form.requestSubmit(); submitted = true; }"
+        "  else if (form) { form.submit(); submitted = true; }"
+        "  else { const btn = document.querySelector('button[type=\"submit\"],input[type=\"submit\"]'); if (btn) { btn.click(); submitted = true; } }"
+        "}"
+        "return JSON.stringify({ok: Boolean(pFilled), username_filled: uFilled, password_filled: pFilled, submitted});"
+        "})()"
+    )
+    ok_f, val_f, err_f = _cdp_eval(ws_url, js, timeout_s=4.0)
+    # Remove local JS string holding the encoded secret immediately.
+    js = ""
+    pwd_json = ""
+    if not ok_f:
+        return {"ok": False, "reason": "cdp_eval_failed", "error": scrub_secrets(err_f)}
+    try:
+        out = json.loads(val_f) if isinstance(val_f, str) else {}
+    except Exception:
+        return {"ok": False, "reason": "invalid_response", "error": "Invalid CDP fill result."}
+    return {
+        "ok": bool(out.get("ok")),
+        "username_filled": bool(out.get("username_filled")),
+        "password_filled": bool(out.get("password_filled")),
+        "submitted": bool(out.get("submitted")),
+    }

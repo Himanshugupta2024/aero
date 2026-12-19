@@ -227,7 +227,7 @@ class TestAero3Missions(unittest.TestCase):
         self.assertEqual(res2["status"], "CANCELLED")
 
     def test_12_checkpoint_persistence_across_fresh_store_instance(self) -> None:
-        m = self.engine.create_and_plan("persist check")
+        m = self.engine.create_and_plan("check system status persist")
         self.engine.run_mission(m["task_id"])
         reloaded = TaskStateStore(self.db_path).load_mission(m["task_id"])
         self.assertIsNotNone(reloaded)

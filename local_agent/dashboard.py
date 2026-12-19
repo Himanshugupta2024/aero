@@ -28,6 +28,7 @@ DEFAULT_DASHBOARD_PORT = 8787
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _APPROVAL_PATH_RE = re.compile(r"^/api/approvals/([A-Za-z0-9._-]{1,64})/(approve|deny)$")
 _MISSION_PATH_RE = re.compile(r"^/api/missions/([A-Za-z0-9._-]{1,64})/(pause|resume|cancel|approve)$")
+_CRED_PATH_RE = re.compile(r"^/api/credentials/([A-Za-z0-9._-]{4,80})/(revoke|delete)$")
 _MAX_POST_BYTES = 16_384
 
 
@@ -94,12 +95,30 @@ def collect_dashboard_status(
     cal_today = mem.list_calendar_events(limit=20)
     job_stats = mem.job_application_stats()
     missions_list: list[dict[str, Any]] = []
+    artifacts_list: list[dict[str, Any]] = []
+    cred_status: dict[str, Any] = {"available": False, "auto_fill_enabled": False, "vault_entry_count": 0, "bindings": []}
     try:
+        from .credential_vault import CredentialVaultService
+
+        vst = CredentialVaultService().status()
+        cred_status = {
+            "available": bool(vst.get("available")),
+            "auto_fill_enabled": bool(vst.get("auto_fill_enabled")),
+            "vault_entry_count": int(vst.get("vault_entry_count") or 0),
+            "bindings": mem.list_credential_bindings(include_disabled=True),
+        }
+    except Exception:
+        pass
+    try:
+        from .artifact_store import ArtifactStore
         from .task_state import TaskStateStore
 
-        missions_list = TaskStateStore().list_missions(limit=10)
+        t_store = TaskStateStore()
+        missions_list = t_store.list_missions(limit=10)
+        artifacts_list = ArtifactStore(db_path=t_store.path).list_artifacts(limit=20)
     except Exception:
         missions_list = []
+        artifacts_list = []
     payload: dict[str, Any] = {
         "resources": {
             "summary": resources.format_resource_summary(snap),
@@ -133,12 +152,15 @@ def collect_dashboard_status(
         "recent_failures": failures,
         "calendar_upcoming": len(cal_today),
         "jobs": job_stats,
+        "credentials": cred_status,
         "missions": [
             {
                 "task_id": m.get("task_id", ""),
                 "goal": str(m.get("goal") or "")[:90],
                 "status": m.get("status", ""),
                 "current_step_id": m.get("current_step_id", ""),
+                "current_app": next((str(s.get("skill") or "").split(".")[0] for s in (m.get("steps") or []) if s.get("step_id") == m.get("current_step_id")), ""),
+                "running_steps_list": [str(s.get("step_id")) for s in (m.get("steps") or []) if s.get("status") == "running"],
                 "current_provider": br.provider_chain()[0] if br.provider_chain() else "none",
                 "completed_steps": sum(1 for s in (m.get("steps") or []) if s.get("status") in {"completed", "dry_run"}),
                 "total_steps": len(m.get("steps") or []),
@@ -156,6 +178,21 @@ def collect_dashboard_status(
                 "verified_steps": len(m.get("verification_evidence") or {}),
             }
             for m in missions_list
+        ],
+        "artifacts": [
+            {
+                "artifact_id": a.get("artifact_id", ""),
+                "task_id": a.get("task_id", ""),
+                "step_id": a.get("step_id", ""),
+                "kind": a.get("kind", ""),
+                "source_app": a.get("source_app", ""),
+                "title": str(a.get("title") or "")[:64],
+                "file_path": str(a.get("file_path") or "")[:120],
+                "verified": bool(a.get("verified")),
+                "parents": list(a.get("parents") or []),
+                "size_bytes": int(a.get("size_bytes") or 0),
+            }
+            for a in artifacts_list
         ],
     }
     return _scrub_obj(payload, secs)
@@ -207,6 +244,8 @@ button:hover{border-color:var(--acc)}button.ok{border-color:var(--ok);color:#bbf
   <section class="card wide"><h2>GPU Process Memory (Windows PDH)</h2><div id="gpu"></div></section>
   <section class="card wide"><h2>Approval Inbox</h2><div id="approvals"></div></section>
   <section class="card wide"><h2>Active Missions (Aero 3.0)</h2><div id="missions"></div></section>
+  <section class="card wide"><h2>Generated Artifacts &amp; Lineage</h2><div id="artifacts"></div></section>
+  <section class="card wide"><h2>Authorized Credentials (Vault Metadata Only)</h2><div id="creds"></div></section>
   <section class="card"><h2>MCP Servers</h2><div id="mcp"></div></section>
   <section class="card"><h2>Recent Failures</h2><div id="fails"></div></section>
   <section class="card wide" id="replayBox" style="display:none"><h2>Offline Trace Replay (0 Side Effects)</h2><div id="replayOut"></div></section>
@@ -260,8 +299,22 @@ async function refresh() {
 
     const ms = d.missions || [];
     document.getElementById("missions").innerHTML = ms.length
-      ? `<table><tr><th>ID</th><th>Goal</th><th>Status</th><th>Step / Progress</th><th>Verify / Prov</th><th>Errors / Rec</th><th>Controls</th></tr>${ms.map(x=>`<tr><td class="mono">${esc(x.task_id)}</td><td>${esc(x.goal)}</td><td><span class="pill ${x.status==='COMPLETED'?'ok':(x.status==='FAILED'||x.status==='CANCELLED'?'err':'warn')}">${esc(x.status)}</span></td><td class="mono">${esc(x.current_step_id||'-')} · done:[${esc((x.completed_steps_list||[]).join(','))}] pend:[${esc((x.pending_steps_list||[]).join(','))}]</td><td class="mono">${esc(x.verification_status||'0/0')} · ${esc(x.current_provider||'-')}</td><td class="mono">${esc(x.error||'none')} (rec=${x.recovery_count||0})</td><td class="row"><button onclick="missionAct('${esc(x.task_id)}','pause')">Pause</button><button onclick="missionAct('${esc(x.task_id)}','resume')">Resume</button><button class="ok" onclick="missionAct('${esc(x.task_id)}','approve')">Approve</button><button class="err" onclick="missionAct('${esc(x.task_id)}','cancel')">Cancel</button></td></tr>`).join("")}</table>`
+      ? `<table><tr><th>ID</th><th>Goal</th><th>Status</th><th>App / Step</th><th>Verify / Prov</th><th>Errors / Rec</th><th>Controls</th></tr>${ms.map(x=>`<tr><td class="mono">${esc(x.task_id)}</td><td>${esc(x.goal)}</td><td><span class="pill ${x.status==='COMPLETED'?'ok':(x.status==='FAILED'||x.status==='CANCELLED'?'err':'warn')}">${esc(x.status)}</span></td><td class="mono">${esc(x.current_app||'-')} · ${esc(x.current_step_id||'-')} · done:[${esc((x.completed_steps_list||[]).join(','))}] pend:[${esc((x.pending_steps_list||[]).join(','))}]</td><td class="mono">${esc(x.verification_status||'0/0')} · ${esc(x.current_provider||'-')}</td><td class="mono">${esc(x.error||'none')} (rec=${x.recovery_count||0})</td><td class="row"><button onclick="missionAct('${esc(x.task_id)}','pause')">Pause</button><button onclick="missionAct('${esc(x.task_id)}','resume')">Resume</button><button class="ok" onclick="missionAct('${esc(x.task_id)}','approve')">Approve</button><button class="err" onclick="missionAct('${esc(x.task_id)}','cancel')">Cancel</button></td></tr>`).join("")}</table>`
       : `<div class="empty">No Aero 3.0 missions yet (run 'aero task \"&lt;goal&gt;\"').</div>`;
+
+    const arts = d.artifacts || [];
+    document.getElementById("artifacts").innerHTML = arts.length
+      ? `<table><tr><th>ID</th><th>Mission</th><th>Kind</th><th>Title / Source</th><th>Parents</th><th>Status</th></tr>${arts.map(a=>`<tr><td class="mono">${esc(a.artifact_id)}</td><td class="mono">${esc(a.task_id)}</td><td><span class="pill">${esc(a.kind)}</span></td><td>${esc(a.title)} <span class="mono">(${esc(a.source_app)})</span></td><td class="mono">${esc((a.parents||[]).join(',')||'-')}</td><td><span class="pill ${a.verified?'ok':'err'}">${a.verified?'verified':'unverified'}</span></td></tr>`).join("")}</table>`
+      : `<div class="empty">No artifacts registered yet.</div>`;
+
+    const cr = d.credentials || {};
+    const cbs = cr.bindings || [];
+    const afOn = Boolean(cr.auto_fill_enabled);
+    document.getElementById("creds").innerHTML =
+      `<div class="row" style="margin-bottom:8px"><span class="pill ${cr.available?'ok':'err'}">Vault: ${cr.available?'ready':'unavailable'}</span><span class="pill ${afOn?'warn':'ok'}">Auto-fill: ${afOn?'ON':'OFF'}</span><span class="pill">Entries: ${esc(cr.vault_entry_count||0)}</span><button class="${afOn?'err':'ok'}" onclick="credToggle('${afOn?'disable':'enable'}')">${afOn?'Disable All Auto-Fill':'Enable Auto-Fill'}</button></div>` +
+      (cbs.length
+        ? `<table><tr><th>ID</th><th>Target</th><th>Origin / Exe</th><th>Stored</th><th>Remember</th><th>Risk</th><th>Controls</th></tr>${cbs.map(b=>`<tr><td class="mono">${esc(b.binding_id)}</td><td>${esc(b.display_name)} (${esc(b.target_kind)})</td><td class="mono">${esc(b.exact_origin||b.exe_path||'-')}</td><td>${b.vault_stored?'yes':'no'}</td><td><span class="pill ${b.remember_authorized&&!b.disabled?'warn':'ok'}">${b.disabled?'revoked':(b.remember_authorized?'active':'off')}</span></td><td>${esc(b.risk_tier)}</td><td class="row"><button onclick="credAct('${esc(b.binding_id)}','revoke')">Revoke</button><button class="err" onclick="credAct('${esc(b.binding_id)}','delete')">Remove</button></td></tr>`).join("")}</table>`
+        : `<div class="empty">No authorized credentials stored. Secrets are never shown here.</div>`);
 
     const fails = d.recent_failures || [];
     document.getElementById("fails").innerHTML = fails.length
@@ -276,6 +329,14 @@ async function decide(id, dec) {
 }
 async function missionAct(id, act) {
   try { const r = await api(`/api/missions/${encodeURIComponent(id)}/${act}`, "POST"); setMsg(`${id} -> ${r.status || act}`); refresh(); }
+  catch (e) { setMsg("Error: " + e.message); }
+}
+async function credAct(id, act) {
+  try { const r = await api(`/api/credentials/${encodeURIComponent(id)}/${act}`, "POST"); setMsg(r.message || act); refresh(); }
+  catch (e) { setMsg("Error: " + e.message); }
+}
+async function credToggle(act) {
+  try { const r = await api(`/api/credentials/autofill/${act}`, "POST"); setMsg(`Auto-fill -> ${r.auto_fill_enabled ? 'ON' : 'OFF'}`); refresh(); }
   catch (e) { setMsg("Error: " + e.message); }
 }
 async function runReplay() {
@@ -407,6 +468,33 @@ def create_dashboard_server(
                 return
             if parsed.path == "/api/mcp/probe":
                 self._send_json(HTTPStatus.OK, health_ptt.check_mcp_health(live_probe=True, timeout_s=15.0))
+                return
+            if parsed.path in {"/api/credentials/autofill/disable", "/api/credentials/autofill/enable"}:
+                from .credential_vault import set_auto_fill_enabled
+
+                want = parsed.path.endswith("/enable")
+                ok, msg = set_auto_fill_enabled(want)
+                mem.log_audit(source="dashboard", action="credential_autofill_toggle", target="global", permission="reversible", ok=ok, verifier="result_ok", detail=f"auto_fill_enabled={want}")
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": ok, "auto_fill_enabled": want, "message": msg})
+                return
+            mc = _CRED_PATH_RE.match(parsed.path)
+            if mc:
+                bid, verb = mc.group(1), mc.group(2)
+                from .credential_vault import CredentialVaultService
+
+                if verb == "revoke":
+                    ok, msg = mem.revoke_credential_permission(bid)
+                    mem.log_audit(source="dashboard", action="credential_revoke", target=bid, permission="reversible", ok=ok, verifier="result_ok", detail="revoked_from_dashboard")
+                    self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok, "binding_id": bid, "message": msg})
+                    return
+                secret_deleted = False
+                try:
+                    secret_deleted = CredentialVaultService().delete(bid)
+                except Exception:
+                    secret_deleted = False
+                ok, msg = mem.delete_credential_binding(bid)
+                mem.log_audit(source="dashboard", action="credential_delete", target=bid, permission="sensitive", ok=ok, verifier="result_ok", detail=f"secret_deleted={secret_deleted}")
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok, "binding_id": bid, "secret_deleted": secret_deleted, "message": f"{msg} (secret_deleted={secret_deleted})"})
                 return
             m = _APPROVAL_PATH_RE.match(parsed.path)
             if m:

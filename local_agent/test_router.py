@@ -263,7 +263,11 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(store.resolve("rahul sharma"), ("rahul sharma", "9876543210"))
             self.assertEqual(store.resolve("rahul shrma"), ("rahul sharma", "9876543210"))
 
-        self.assertEqual(self.router.route("pause video")[0].kind, "media_key")
+        with mock.patch("local_agent.media_agent.detect_active_media_player", return_value={"found": False, "ambiguous": False, "player": "", "candidates": []}):
+            self.assertEqual(self.router.route("pause video")[0].kind, "media_key")
+        with mock.patch("local_agent.media_agent.detect_active_media_player", return_value={"found": True, "ambiguous": False, "player": "vlc", "candidates": []}):
+            pv = self.router.route("pause video")[0]
+            self.assertEqual((pv.kind, pv.target, pv.args.get("player")), ("local_media_control", "pause", "vlc"))
         self.assertEqual(self.router.route("next song")[0].target, "next")
         self.assertEqual(self.router.route("brightness up")[0].kind, "brightness")
         self.assertEqual(self.router.route("switch to chrome")[0].kind, "focus_app")

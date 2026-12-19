@@ -251,3 +251,391 @@ def open_streaming_search(service: str, query: str, *, dry_run: bool = False) ->
         "drm_note": "Visible browser only — manual sign-in retained, zero DRM bypass.",
         "message": f"{'Would open' if dry_run else 'Opened'} {svc.title()} search for '{clean_q}'.",
     }
+
+
+SUPPORTED_LOCAL_PLAYERS: dict[str, dict[str, Any]] = {
+    "vlc": {
+        "label": "VLC",
+        "procs": frozenset({"vlc.exe"}),
+        "idle_titles": frozenset({"vlc media player", "vlc"}),
+        "suffix_re": re.compile(r"\s*[-–—]\s*vlc(?:\s+media\s+player)?$", re.I),
+        "pause_vk": 0x20,  # Space
+        "stop_vk": 0x53,   # S (VLC stop)
+    },
+    "windows media player": {
+        "label": "Windows Media Player",
+        "procs": frozenset({"wmplayer.exe", "microsoft.media.player.exe", "video.ui.exe"}),
+        "idle_titles": frozenset({"windows media player", "media player", "movies & tv", "films & tv"}),
+        "suffix_re": re.compile(r"\s*[-–—]\s*(?:(?:windows\s+)?media\s+player|movies\s*&\s*tv|films\s*&\s*tv)$", re.I),
+        "pause_vk": 0x20,
+        "stop_vk": 0xB2,
+    },
+    "mpv": {
+        "label": "mpv",
+        "procs": frozenset({"mpv.exe"}),
+        "idle_titles": frozenset({"mpv", "no file - mpv"}),
+        "suffix_re": re.compile(r"\s*[-–—]\s*mpv$", re.I),
+        "pause_vk": 0x20,
+        "stop_vk": 0xB2,
+    },
+    "potplayer": {
+        "label": "PotPlayer",
+        "procs": frozenset({"potplayermini64.exe", "potplayermini.exe", "potplayer64.exe"}),
+        "idle_titles": frozenset({"potplayer"}),
+        "suffix_re": re.compile(r"\s*[-–—]\s*potplayer.*$", re.I),
+        "pause_vk": 0x20,
+        "stop_vk": 0xB2,
+    },
+}
+
+_PLAYER_ALIASES: dict[str, str] = {
+    "vlc": "vlc",
+    "vlc media player": "vlc",
+    "vlc player": "vlc",
+    "windows media player": "windows media player",
+    "wmp": "windows media player",
+    "media player": "windows media player",
+    "mpv": "mpv",
+    "potplayer": "potplayer",
+}
+
+
+def normalize_local_player(player: str) -> str:
+    clean = " ".join((player or "").lower().split()).strip()
+    return _PLAYER_ALIASES.get(clean, "")
+
+
+def find_local_player_window(
+    player: str = "",
+    *,
+    windows: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Find a visible running local media player window (never launches a new instance)."""
+    from .window_reuse import list_visible_windows
+
+    wlist = list_visible_windows() if windows is None else windows
+    pkey = normalize_local_player(player)
+    candidates = [pkey] if pkey else list(SUPPORTED_LOCAL_PLAYERS.keys())
+    for key in candidates:
+        spec = SUPPORTED_LOCAL_PLAYERS[key]
+        procs = spec["procs"]
+        for w in wlist:
+            proc = str(w.get("proc") or "").lower()
+            if proc in procs:
+                return key, dict(w)
+    return None, None
+
+
+def extract_loaded_media_title(player_key: str, window_title: str) -> str:
+    """Return loaded media title from player window title, or '' when idle/no media loaded."""
+    spec = SUPPORTED_LOCAL_PLAYERS.get(normalize_local_player(player_key))
+    raw = " ".join((window_title or "").split()).strip()
+    if not spec or not raw:
+        return ""
+    if raw.lower() in spec["idle_titles"]:
+        return ""
+    stripped = spec["suffix_re"].sub("", raw).strip(" -–—")
+    if not stripped or stripped.lower() in spec["idle_titles"]:
+        return ""
+    return stripped
+
+
+def _default_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    if os.name != "nt" or not hwnd:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w < 120 or h < 120:
+            return None
+        # Trim window chrome & bottom seek bar so frame diff tracks actual video content.
+        margin_x = min(40, max(8, w // 12))
+        top_m = min(64, max(30, h // 10))
+        bot_m = min(96, max(48, h // 6))
+        rw = max(40, w - 2 * margin_x)
+        rh = max(40, h - top_m - bot_m)
+        return (int(rect.left) + margin_x, int(rect.top) + top_m, rw, rh)
+    except Exception:
+        return None
+
+
+def _default_tap_vk(vk: int) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        u32.keybd_event(vk, 0, 0, 0)
+        u32.keybd_event(vk, 0, 2, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _measure_motion(
+    rect: tuple[int, int, int, int] | None,
+    *,
+    capture_fn: Any,
+    diff_fn: Any,
+    sleep_fn: Any,
+    sample_gap_s: float = 0.25,
+) -> float | None:
+    if capture_fn is None or diff_fn is None:
+        return None
+    try:
+        f1 = capture_fn(rect)
+        if f1 is None:
+            return None
+        sleep_fn(sample_gap_s)
+        f2 = capture_fn(rect)
+        if f2 is None:
+            return None
+        return float(diff_fn(f1, f2))
+    except Exception:
+        return None
+
+
+def control_local_player(
+    action: str,
+    *,
+    player: str = "",
+    windows: list[dict[str, Any]] | None = None,
+    focus_fn: Any = None,
+    key_fn: Any = None,
+    get_rect_fn: Any = None,
+    capture_fn: Any = None,
+    diff_fn: Any = None,
+    sleep_fn: Any = None,
+    wait_s: float = 0.45,
+) -> dict[str, Any]:
+    """Focus and control an already-running local player (VLC/WMP/mpv/PotPlayer) with honest verification.
+
+    Never opens YouTube, a browser, or a duplicate player instance.
+    Never infers playback is active merely because the player window exists.
+    """
+    import time as _time
+
+    act = (action or "resume").strip().lower()
+    if act == "play":
+        act = "resume"
+    if act not in {"resume", "pause", "stop"}:
+        return {"ok": False, "status": "unsupported_action", "verified": False, "message": f"Unsupported local player action '{action}'."}
+
+    req_key = normalize_local_player(player)
+    req_label = SUPPORTED_LOCAL_PLAYERS[req_key]["label"] if req_key else "VLC or a local media player"
+
+    pkey, win = find_local_player_window(req_key, windows=windows)
+    if pkey is None or win is None:
+        return {
+            "ok": False,
+            "status": "player_not_running",
+            "verified": False,
+            "player": req_key or "",
+            "needs_media_choice": True,
+            "message": f"{req_label} is not running right now. Which video or movie would you like me to open?",
+        }
+
+    spec = SUPPORTED_LOCAL_PLAYERS[pkey]
+    label = spec["label"]
+    media_title = extract_loaded_media_title(pkey, str(win.get("title") or ""))
+    if not media_title:
+        return {
+            "ok": False,
+            "status": "no_media_loaded",
+            "verified": False,
+            "player": pkey,
+            "needs_media_choice": True,
+            "message": f"{label} is open, but no video is loaded right now. Which video would you like me to play in {label}?",
+        }
+
+    hwnd = int(win.get("hwnd") or 0)
+    do_sleep = sleep_fn or _time.sleep
+    do_focus = focus_fn
+    if do_focus is None:
+        from .window_reuse import focus_and_restore
+
+        do_focus = focus_and_restore
+    do_key = key_fn or _default_tap_vk
+    do_rect = get_rect_fn or _default_window_rect
+
+    if not do_focus(hwnd):
+        return {
+            "ok": False,
+            "status": "focus_failed",
+            "verified": False,
+            "player": pkey,
+            "media_title": media_title,
+            "message": f"Found '{media_title}' in {label}, but could not bring {label} to the foreground.",
+        }
+    do_sleep(0.15)
+    rect = do_rect(hwnd)
+
+    motion_threshold = 1.2
+    before_mad = _measure_motion(rect, capture_fn=capture_fn, diff_fn=diff_fn, sleep_fn=do_sleep, sample_gap_s=0.25)
+
+    # Avoid blindly toggling Space into the opposite state when we can already observe playback motion.
+    if act == "resume" and before_mad is not None and before_mad >= motion_threshold:
+        return {
+            "ok": True,
+            "status": "already_playing",
+            "verified": True,
+            "player": pkey,
+            "media_title": media_title,
+            "before_motion": round(before_mad, 3),
+            "message": f"'{media_title}' appears to already be playing in {label}.",
+        }
+    if act == "pause" and before_mad is not None and before_mad < 0.35:
+        return {
+            "ok": True,
+            "status": "already_paused",
+            "verified": True,
+            "player": pkey,
+            "media_title": media_title,
+            "before_motion": round(before_mad, 3),
+            "message": f"'{media_title}' appears to already be paused in {label}.",
+        }
+
+    vk = int(spec["stop_vk"] if act == "stop" else spec["pause_vk"])
+    if not do_key(vk):
+        return {
+            "ok": False,
+            "status": "key_failed",
+            "verified": False,
+            "player": pkey,
+            "media_title": media_title,
+            "message": f"Could not send playback control key to {label}.",
+        }
+
+    do_sleep(wait_s)
+    after_mad = _measure_motion(rect, capture_fn=capture_fn, diff_fn=diff_fn, sleep_fn=do_sleep, sample_gap_s=0.25)
+
+    if act == "resume":
+        if after_mad is not None and after_mad >= motion_threshold:
+            return {
+                "ok": True,
+                "status": "resumed",
+                "verified": True,
+                "player": pkey,
+                "media_title": media_title,
+                "after_motion": round(after_mad, 3),
+                "message": f"Resumed '{media_title}' in {label}.",
+            }
+        return {
+            "ok": False,
+            "status": "unverified_playback",
+            "verified": False,
+            "player": pkey,
+            "media_title": media_title,
+            "after_motion": round(after_mad, 3) if after_mad is not None else None,
+            "message": f"Sent Space to {label} for '{media_title}', but I could not verify that playback resumed. Please check {label}.",
+        }
+
+    if act == "pause":
+        if after_mad is not None and after_mad < motion_threshold:
+            return {
+                "ok": True,
+                "status": "paused",
+                "verified": True,
+                "player": pkey,
+                "media_title": media_title,
+                "after_motion": round(after_mad, 3),
+                "message": f"Paused '{media_title}' in {label}.",
+            }
+        return {
+            "ok": False,
+            "status": "unverified_pause",
+            "verified": False,
+            "player": pkey,
+            "media_title": media_title,
+            "after_motion": round(after_mad, 3) if after_mad is not None else None,
+            "message": f"Sent Space to {label} for '{media_title}', but I could not verify that playback paused. Please check {label}.",
+        }
+
+    return {
+        "ok": True if (after_mad is not None and after_mad < motion_threshold) else False,
+        "status": "stopped" if (after_mad is not None and after_mad < motion_threshold) else "unverified_stop",
+        "verified": bool(after_mad is not None and after_mad < motion_threshold),
+        "player": pkey,
+        "media_title": media_title,
+        "after_motion": round(after_mad, 3) if after_mad is not None else None,
+        "message": (
+            f"Stopped '{media_title}' in {label}."
+            if (after_mad is not None and after_mad < motion_threshold)
+            else f"Sent stop command to {label} for '{media_title}', but could not confirm it stopped."
+        ),
+    }
+
+
+def detect_active_media_player(
+    *,
+    windows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Detect visible running local media players for Priority-3 context disambiguation.
+
+    Never launches any player and never guesses when multiple players have loaded media.
+    """
+    from .window_reuse import list_visible_windows
+
+    wlist = list_visible_windows() if windows is None else windows
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for key, spec in SUPPORTED_LOCAL_PLAYERS.items():
+        procs = spec["procs"]
+        for w in wlist:
+            proc = str(w.get("proc") or "").lower()
+            if proc not in procs:
+                continue
+            title = str(w.get("title") or "")
+            media_title = extract_loaded_media_title(key, title)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidates.append({
+                    "player": key,
+                    "title": title,
+                    "media_title": media_title,
+                    "has_media": bool(media_title),
+                    "hwnd": w.get("hwnd"),
+                })
+            break
+
+    loaded = [c for c in candidates if c["has_media"]]
+    if len(loaded) == 1:
+        pick = loaded[0]
+        return {
+            "found": True,
+            "ambiguous": False,
+            "player": pick["player"],
+            "media_title": pick["media_title"],
+            "candidates": candidates,
+        }
+    if len(loaded) > 1:
+        return {
+            "found": False,
+            "ambiguous": True,
+            "player": "",
+            "media_title": "",
+            "candidates": loaded,
+        }
+    if len(candidates) == 1:
+        pick = candidates[0]
+        return {
+            "found": True,
+            "ambiguous": False,
+            "player": pick["player"],
+            "media_title": "",
+            "candidates": candidates,
+        }
+    return {
+        "found": False,
+        "ambiguous": len(candidates) > 1,
+        "player": "",
+        "media_title": "",
+        "candidates": candidates,
+    }

@@ -340,3 +340,176 @@ def extract_followup_items(messages: list[dict[str, Any]]) -> list[dict[str, str
                 "action": str((m.get("action_items") or ["Review and reply"])[0])[:120],
             })
     return out
+
+
+_BLOCKED_RECIPIENT_TLDS = frozenset({"invalid", "local", "localhost", "test"})
+_SENT_EVIDENCE_RE = re.compile(r"\b(?:message\s+sent|sent\s+successfully|confirmed\s+in\s+sent|labelids.*sent)\b", re.I)
+_OUTBOUND_SECRET_RE = re.compile(r"\b(?:otp|one[- ]time\s+password|cvv|pin|password|passcode)\b\s*(?:is|:|=|-)?\s*\S{3,}", re.I)
+
+
+def verify_recipient(target: str, *, contact_store: ContactStore | None = None) -> dict[str, Any]:
+    """Validate recipient email/contact safely (blocks CRLF injection and invalid domains)."""
+    raw = str(target or "")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return {"ok": False, "valid": False, "error": "Recipient contains forbidden control/newline characters."}
+    clean = raw.strip()
+    if not clean:
+        return {"ok": False, "valid": False, "error": "Missing recipient email or contact name."}
+
+    source = "literal"
+    if not is_valid_email(clean):
+        addr, err = resolve_recipient(clean, contact_store=contact_store)
+        if err or not addr:
+            return {"ok": False, "valid": False, "error": err or "Invalid recipient."}
+        source = "saved_contact"
+    else:
+        addr = clean
+
+    domain = addr.rsplit("@", 1)[-1].lower()
+    tld = domain.rsplit(".", 1)[-1] if "." in domain else ""
+    if not tld or tld in _BLOCKED_RECIPIENT_TLDS:
+        return {"ok": False, "valid": False, "email": addr, "error": f"Blocked invalid/non-routable domain '{domain}'."}
+
+    return {
+        "ok": True,
+        "valid": True,
+        "email": addr,
+        "domain": domain,
+        "source": source,
+        "requires_review": source == "literal",
+        "message": f"Verified recipient '{addr}' ({source})." + (" Confirm external spelling before sending." if source == "literal" else ""),
+    }
+
+
+def check_gmail_api_capability(environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """Inspect GMAIL_CREDENTIALS_PATH presence & OAuth library availability (zero credential contents read/leaked)."""
+    from pathlib import Path
+    import importlib.util
+
+    env = os.environ if environ is None else environ
+    cred_raw = (env.get("GMAIL_CREDENTIALS_PATH") or "").strip()
+    cred_set = bool(cred_raw)
+    cred_exists = bool(cred_raw and Path(cred_raw).expanduser().is_file())
+    oauth_lib = importlib.util.find_spec("googleapiclient") is not None
+    ready = bool(cred_exists and oauth_lib)
+    missing: list[str] = []
+    if not cred_set:
+        missing.append("GMAIL_CREDENTIALS_PATH")
+    elif not cred_exists:
+        missing.append("GMAIL_CREDENTIALS_PATH (file not found)")
+    if not oauth_lib:
+        missing.append("google-api-python-client")
+    return {
+        "ok": True,
+        "api_ready": ready,
+        "mode": "gmail_oauth" if ready else "not_configured",
+        "credentials_env_set": cred_set,
+        "credentials_file_exists": cred_exists,
+        "oauth_lib_installed": oauth_lib,
+        "missing": missing,
+        "note": "Authorized Gmail OAuth ready (explicit approval still required to send)." if ready else "Gmail OAuth not configured — local .eml reader & Gmail web compose draft remain available.",
+    }
+
+
+class GmailApiAdapter:
+    """Thin authorized Gmail OAuth adapter interface (fail-closed; never leaks credentials or auto-sends)."""
+
+    def __init__(self, *, client: Any = None, environ: dict[str, str] | None = None) -> None:
+        self._client = client
+        self._environ = environ
+
+    def status(self) -> dict[str, Any]:
+        return check_gmail_api_capability(environ=self._environ)
+
+    def send_message(
+        self,
+        to_target: str,
+        subject: str,
+        body: str,
+        *,
+        user_approved: bool = False,
+        contact_store: ContactStore | None = None,
+    ) -> dict[str, Any]:
+        if not user_approved:
+            return {"ok": False, "sent": False, "state": "awaiting_approval", "error": "Explicit user approval required before sending email."}
+        rec = verify_recipient(to_target, contact_store=contact_store)
+        if not rec.get("ok"):
+            return {"ok": False, "sent": False, "state": "invalid_recipient", "error": rec.get("error", "Invalid recipient.")}
+        combined = f"{subject} {body}"
+        if is_sensitive_memory("", combined) or _KV_SECRET_RE.search(combined) or _OUTBOUND_SECRET_RE.search(combined):
+            return {"ok": False, "sent": False, "state": "blocked_secret", "error": "Refused to send secrets, passwords, OTPs, or API keys via email."}
+        if self._client is None:
+            st = self.status()
+            return {
+                "ok": False,
+                "sent": False,
+                "state": "not_configured",
+                "missing": st["missing"],
+                "error": "Authorized Gmail OAuth client is not configured — use open_email_draft() for manual review/send.",
+            }
+        try:
+            resp = self._client.send_message(to=rec["email"], subject=scrub_secrets(subject)[:140], body=scrub_secrets(body)[:4000])
+        except Exception as exc:
+            return {"ok": False, "sent": False, "state": "api_error", "error": scrub_secrets(f"Gmail API error: {type(exc).__name__}")}
+        mid = str((resp or {}).get("id") or "").strip() if isinstance(resp, dict) else ""
+        if not mid:
+            return {"ok": False, "sent": False, "state": "unconfirmed", "error": "Gmail API returned no message id — do not assume sent."}
+        return {"ok": True, "sent": True, "state": "submitted_pending_sent_check", "message_id": mid, "to": rec["email"]}
+
+
+def verify_sent_evidence(
+    *,
+    user_approved: bool,
+    message_id: str = "",
+    sent_folder_ids: list[str] | tuple[str, ...] = (),
+    sent_log_text: str = "",
+) -> dict[str, Any]:
+    """Verify email delivery to Sent folder strictly from concrete evidence (never bare AI claims)."""
+    if not user_approved:
+        return {"ok": False, "verified_sent": False, "state": "awaiting_approval", "error": "Explicit send approval required."}
+    mid = (message_id or "").strip()
+    ids = {str(x).strip() for x in (sent_folder_ids or ()) if str(x).strip()}
+    in_sent = bool(mid and mid in ids)
+    text_ok = bool(_SENT_EVIDENCE_RE.search(sent_log_text or ""))
+    if not (in_sent or (mid and text_ok)):
+        return {
+            "ok": False,
+            "verified_sent": False,
+            "state": "unverified",
+            "error": "No Sent-folder confirmation matching message_id.",
+        }
+    return {
+        "ok": True,
+        "verified_sent": True,
+        "state": "confirmed_sent",
+        "evidence": {"message_id": mid[:120], "matched_sent_folder": in_sent, "matched_log": text_ok},
+        "message": f"Verified email '{mid[:40]}' in Sent folder.",
+    }
+
+
+def sync_followups_to_calendar(
+    memory: Any,
+    messages: list[dict[str, Any]],
+    *,
+    when: str = "tomorrow 10am",
+) -> dict[str, Any]:
+    """Extract actionable email follow-ups and create local calendar reminders."""
+    if memory is None or not hasattr(memory, "add_calendar_event"):
+        return {"ok": False, "added_count": 0, "error": "MemoryStore calendar unavailable."}
+    items = extract_followup_items(messages)
+    if not items:
+        return {"ok": True, "added_count": 0, "items": [], "message": "No actionable follow-up items found."}
+    from .calendar_ops import parse_event_when
+
+    st_ts, en_ts, p_err = parse_event_when(when)
+    if p_err or st_ts is None:
+        return {"ok": False, "added_count": 0, "error": p_err or f"Could not parse follow-up time '{when}'."}
+    added = 0
+    for it in items[:10]:
+        title = f"Email follow-up: {it['subject'][:60]}"
+        try:
+            memory.add_calendar_event(title, st_ts, en_ts or (st_ts + 1800))
+            added += 1
+        except Exception:
+            continue
+    return {"ok": True, "added_count": added, "items": items[:10], "message": f"Added {added} email follow-up reminder(s) for {when}."}

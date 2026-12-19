@@ -726,6 +726,9 @@ class WindowsExecutor:
         if k == "media_key":
             return self._media_key(intent.target)
 
+        if k == "local_media_control":
+            return self._local_media_control(intent)
+
         if k == "brightness":
             return self._brightness(intent.target, intent.args.get("level"))
 
@@ -820,6 +823,9 @@ class WindowsExecutor:
 
         if k == "dev_open_error":
             return self._dev_open_error(intent)
+
+        if k == "ide_inspect":
+            return self._ide_inspect(intent, reply_lang=reply_lang)
 
         if k == "ask_user":
             return ExecutionResult(False, intent.target.strip() or "Clarification required before continuing.", verified=True, action_taken="clarify_blocked")
@@ -1764,8 +1770,31 @@ class WindowsExecutor:
         if err:
             return ExecutionResult(False, err, verified=True)
         self._pulse_here(f"Media {action}", pulse=True)
-        self._status(f"Media: {action}", "#22c55e")
-        return ExecutionResult(True, f"Media key {action}", verified=True, action_taken="media_key")
+        self._status(f"Media: {action} (unverified)", "#f59e0b")
+        return ExecutionResult(
+            True,
+            f"Sent media key {action} (playback change unverified — no specific player confirmed).",
+            verified=False,
+            action_taken="media_key",
+        )
+
+    def _local_media_control(self, intent: Intent) -> ExecutionResult:
+        from .media_agent import control_local_player
+        from .screen_find import mean_abs_diff
+
+        act = str(intent.target or "resume").strip().lower()
+        player = str(intent.args.get("player") or "").strip().lower()
+        res = control_local_player(
+            act,
+            player=player,
+            capture_fn=frame_mad,
+            diff_fn=mean_abs_diff,
+        )
+        ok = bool(res.get("ok"))
+        verified = bool(res.get("verified"))
+        msg = str(res.get("message") or "Local player control finished.")
+        self._status(msg[:38], "#22c55e" if ok else "#f59e0b")
+        return ExecutionResult(ok, msg, verified=verified, action_taken=f"local_media_{res.get('status') or act}")
 
     def _brightness(self, direction: str, level: int | None = None) -> ExecutionResult:
         self._pulse_here("Setting brightness...", pulse=False)
@@ -2826,6 +2855,17 @@ class WindowsExecutor:
 
             self._status(f"Goal {turn}/{max_turns}: observing...", "#38bdf8")
             fg_uia, ui_labels = get_screen_context(max_labels=14)
+            from . import screen_context as _sc
+            from .visual_target import is_sensitive_window as _is_sens
+
+            if _is_sens(fg_uia) and not _sc._allow_local_only_brain(self.brain):
+                self._status("Sensitive window protected", "#f59e0b")
+                return ExecutionResult(
+                    False,
+                    f"Paused goal '{goal}': active window looks sensitive (auth/password/OTP/banking) — screenshot and OCR blocked from cloud AI.",
+                    verified=True,
+                    action_taken="goal_blocked_sensitive",
+                )
             roi_rect = get_foreground_rect()
             snap = capture_screen_frame()
             if snap is not None:
@@ -2833,12 +2873,20 @@ class WindowsExecutor:
                 fg_ocr = fg_uia
                 ocr_text = read_text_from_image(snap_img, off_x=snap_ox, off_y=snap_oy, max_chars=2200)
                 mad_before = crop_gray_roi(snap_img, roi_rect, off_x=snap_ox, off_y=snap_oy)
-                need_png = stuck_count >= 1 or (fg_uia in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)
+                need_png = (not _is_sens(fg_uia)) and (stuck_count >= 1 or (fg_uia in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20))
                 img_png = encode_png_from_image(snap_img, max_width=960) if need_png else None
             else:
                 fg_ocr, ocr_text = read_screen_text(max_chars=2200)
+                if _is_sens(fg_ocr) and not _sc._allow_local_only_brain(self.brain):
+                    self._status("Sensitive window protected", "#f59e0b")
+                    return ExecutionResult(
+                        False,
+                        f"Paused goal '{goal}': active window looks sensitive (auth/password/OTP/banking) — OCR blocked from cloud AI.",
+                        verified=True,
+                        action_taken="goal_blocked_sensitive",
+                    )
                 mad_before = frame_mad(roi_rect)
-                need_png = stuck_count >= 1 or ((fg_uia or fg_ocr or "Desktop") in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20)
+                need_png = (not _is_sens(fg_uia or fg_ocr)) and (stuck_count >= 1 or ((fg_uia or fg_ocr or "Desktop") in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20))
                 img_png = capture_screen_png(max_width=960) if need_png else None
             fg = fg_uia or fg_ocr or "Desktop"
             cdp_snap = self._goal_cdp_snapshot(fg)
@@ -2867,7 +2915,10 @@ class WindowsExecutor:
                 parts.append("CDP active — prefer cdp_click/cdp_fill/cdp_navigate with element #ID:")
                 parts.append(fence_untrusted_text("CDP DOM", dom_block, max_chars=1800))
             parts.append("UIA elements: " + (", ".join(ui_labels) if ui_labels else "(none)"))
-            parts.append(f"Visible screen text:\n{ocr_text or '(no OCR text)'}")
+            from .audit import fence_untrusted_text
+            from .brain import scrub_secrets as _scrub_goal
+
+            parts.append("Visible screen text:\n" + (fence_untrusted_text("SCREEN_OCR", _scrub_goal(ocr_text), max_chars=2200) if ocr_text else "(no OCR text)"))
             if history:
                 parts.append("Recent turns:\n" + "\n".join(history[-5:]))
             if repeat_count >= 1 or stuck_count >= 2:
@@ -3342,6 +3393,30 @@ class WindowsExecutor:
             return ExecutionResult(False, msg, verified=True, action_taken="dev_status")
         return ExecutionResult(True, str(res.get("summary") or "Git summary ready."), verified=True, action_taken="dev_status")
 
+    def _ide_inspect(self, intent: Intent, *, reply_lang: str = "hinglish") -> ExecutionResult:
+        """Strictly read-only Antigravity IDE inspection (local-only by default, zero mutations)."""
+        from .ide_inspector import inspect_antigravity_ide
+
+        mode = str(intent.args.get("mode") or intent.target or "activity").strip().lower()
+        allow_cloud = bool(intent.args.get("allow_cloud", False))
+        self._status("Inspecting Antigravity IDE...", "#38bdf8")
+        rep = inspect_antigravity_ide(
+            mode=mode,
+            brain=self.brain,
+            allow_cloud=allow_cloud,
+            reply_lang=reply_lang,
+        )
+        ok = bool(rep.get("ok"))
+        status_lbl = str(rep.get("execution_status") or "Unknown")
+        self._status(f"Antigravity: {status_lbl}", "#22c55e" if ok else "#f59e0b")
+        return ExecutionResult(
+            ok,
+            str(rep.get("message") or "Antigravity IDE inspection finished."),
+            verified=bool(ok or rep.get("blocked_sensitive")),
+            action_taken="ide_inspect",
+            data=rep,
+        )
+
     def _dev_open_error(self, intent: Intent) -> ExecutionResult:
         """Jump VS Code to the file:line from clipboard/provided error text."""
         from .dev_copilot import extract_error_location, get_active_project, open_in_vscode
@@ -3460,7 +3535,7 @@ class WindowsExecutor:
                 if p_name and p_name in low_g and p_path:
                     goal = f"{goal} ({p_path})"
                     break
-        created = eng.create_and_plan(goal)
+        created = eng.create_and_plan(goal, use_llm=bool(self.brain is not None))
         c_status = str(created.get("status") or "")
         c_tid = str(created.get("task_id") or "")
         if c_status == "CLARIFICATION":

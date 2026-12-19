@@ -370,7 +370,7 @@ def _adapt_media_find_play(params: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 "summary": f"{'Would play' if dry else 'Opened'} local video: {chosen.name}",
             }
         if source == "local":
-            return {"ok": False, "error": f"No local video matching '{query}' found in Videos/Downloads/Desktop/E:\\Downloads."}
+            return {"ok": False, "error": f"No local video matching '{query}' found in Videos/Downloads/Desktop or configured extra_media_dirs."}
 
     url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
     if not dry:
@@ -489,6 +489,39 @@ def _adapt_email_inbox(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str
     return list_authorized_inbox(source_dir=str(params.get("source_dir") or ""))
 
 
+def _adapt_email_verify_recipient(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .email_drafter import verify_recipient
+
+    return verify_recipient(str(params["to"]))
+
+
+def _adapt_email_api_status(_params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .email_drafter import check_gmail_api_capability
+
+    return check_gmail_api_capability()
+
+
+def _adapt_email_verify_sent(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    from .email_drafter import verify_sent_evidence
+
+    return verify_sent_evidence(
+        user_approved=bool(params.get("user_approved", False)),
+        message_id=str(params.get("message_id") or ""),
+        sent_folder_ids=tuple(params.get("sent_folder_ids") or ()),
+        sent_log_text=str(params.get("sent_log_text") or ""),
+    )
+
+
+def _adapt_email_sync_followups(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .email_drafter import sync_followups_to_calendar
+
+    return sync_followups_to_calendar(
+        ctx.get("memory"),
+        list(params.get("messages") or ()),
+        when=str(params.get("when") or "tomorrow 10am"),
+    )
+
+
 def _adapt_files_sort_preview(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
     from .file_ops import plan_sort_folder
 
@@ -596,6 +629,27 @@ def _adapt_media_control(params: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     return control_playback(str(params["action"]), seek_sec=int(params.get("seek_sec") or 0), dry_run=bool(ctx.get("dry_run", False)))
 
 
+def _adapt_local_player_control(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .media_agent import control_local_player
+    from .screen_find import frame_mad, mean_abs_diff
+
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "status": "dry_run",
+            "player": str(params.get("player") or ""),
+            "action": str(params.get("action") or "resume"),
+            "message": f"Would {params.get('action') or 'resume'} local player '{params.get('player') or 'auto'}'.",
+        }
+    return control_local_player(
+        str(params.get("action") or "resume"),
+        player=str(params.get("player") or ""),
+        capture_fn=frame_mad,
+        diff_fn=mean_abs_diff,
+    )
+
+
 def _adapt_media_resume(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     from .media_agent import resume_last_movie
 
@@ -641,11 +695,244 @@ def _adapt_image_history(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[s
     return {"ok": True, "items": items, "count": len(items)}
 
 
+def _adapt_office_xlsx_analysis(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .office_ops import create_xlsx_analysis, extract_table_rows_from_text
+
+    headers = list(params.get("headers") or [])
+    rows = list(params.get("rows") or [])
+    src_text = str(params.get("source_text") or "").strip()
+    numeric_extracted: bool | None = None
+    if not rows and src_text:
+        ext_h, ext_r, numeric_extracted = extract_table_rows_from_text(src_text)
+        headers = headers or ext_h
+        rows = ext_r
+    out = create_xlsx_analysis(
+        str(params.get("title") or "Aero Analysis"),
+        headers or ["Metric", "Value"],
+        rows,
+        chart_type=str(params.get("chart_type") or "bar"),
+        filename=str(params.get("filename") or ""),
+        out_dir=Path(params["out_dir"]) if params.get("out_dir") else None,
+        dry_run=bool(ctx.get("dry_run", False)),
+    )
+    if numeric_extracted is False and out.get("ok"):
+        out["numeric_extracted"] = False
+        out["note"] = "Qualitative findings extracted from research text (no numeric series invented)."
+    elif numeric_extracted is True and out.get("ok"):
+        out["numeric_extracted"] = True
+    return out
+
+
+def _adapt_office_pptx_from_data(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .office_ops import create_pptx_from_data
+
+    return create_pptx_from_data(
+        str(params.get("title") or "Aero Presentation"),
+        xlsx_path=str(params.get("xlsx_path") or ""),
+        source_text=str(params.get("source_text") or ""),
+        slides=list(params.get("slides") or ()) if params.get("slides") else None,
+        image_paths=tuple(params.get("image_paths") or ()),
+        filename=str(params.get("filename") or ""),
+        out_dir=Path(params["out_dir"]) if params.get("out_dir") else None,
+        dry_run=bool(ctx.get("dry_run", False)),
+    )
+
+
+def _adapt_office_docx_from_artifact(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .office_ops import create_docx_from_artifact
+
+    return create_docx_from_artifact(
+        str(params.get("title") or "Aero Report"),
+        source_path=str(params.get("source_path") or ""),
+        source_text=str(params.get("source_text") or ""),
+        sources=tuple(params.get("sources") or ()),
+        filename=str(params.get("filename") or ""),
+        out_dir=Path(params["out_dir"]) if params.get("out_dir") else None,
+        dry_run=bool(ctx.get("dry_run", False)),
+    )
+
+
+def _adapt_office_pdf_report(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .office_ops import create_pdf_report
+
+    return create_pdf_report(
+        str(params.get("title") or "Aero Report"),
+        sections=list(params.get("sections") or ()) if params.get("sections") else None,
+        source_text=str(params.get("source_text") or ""),
+        sources=tuple(params.get("sources") or ()),
+        filename=str(params.get("filename") or ""),
+        out_dir=Path(params["out_dir"]) if params.get("out_dir") else None,
+        dry_run=bool(ctx.get("dry_run", False)),
+    )
+
+
+def _adapt_chatgpt_or_fallback(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .cdp_client import read_web_ai_response
+    from .news import fetch_google_news_rss
+
+    query = str(params.get("prompt") or params.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "error": "Research prompt/query is required."}
+    if bool(params.get("prefer_chatgpt_cdp", True)):
+        cap = read_web_ai_response(url_hint="chatgpt.com", stability_polls=2, timeout_s=4.0)
+        if cap.get("ok") and cap.get("response_text"):
+            return {
+                "ok": True,
+                "source_used": "chatgpt_cdp",
+                "title": f"ChatGPT Research: {query[:60]}",
+                "response_text": cap["response_text"],
+                "actual_url": str(cap.get("actual_url") or ""),
+                "summary": f"Captured {cap.get('char_count', 0)} chars from ChatGPT CDP.",
+            }
+        if cap.get("auth_required"):
+            return {
+                "ok": False,
+                "auth_required": True,
+                "source_used": "chatgpt_cdp",
+                "error": str(cap.get("error") or "ChatGPT requires manual login/CAPTCHA."),
+            }
+    br = ctx.get("brain")
+    if br is not None and hasattr(br, "ask_text"):
+        rep = br.ask_text(query, system="Provide concise structured research findings with key facts and bullet points.", max_tokens=600)
+        if rep.ok and rep.text.strip():
+            return {
+                "ok": True,
+                "source_used": f"ai_api:{rep.provider}",
+                "title": f"Research: {query[:60]}",
+                "response_text": rep.text.strip(),
+                "summary": f"Research completed via {rep.provider} (ChatGPT web CDP unavailable).",
+            }
+    rss = fetch_google_news_rss(query=query, limit=5)
+    if rss.get("ok"):
+        items = list(rss.get("items") or [])
+        txt = "\n".join(f"- {it['title']} ({it.get('source','')})" for it in items)
+        return {
+            "ok": True,
+            "source_used": "google_news_rss",
+            "title": f"RSS Research: {query[:60]}",
+            "items": items,
+            "response_text": txt,
+            "summary": f"Collected {len(items)} RSS headline(s) (ChatGPT/AI API unavailable).",
+        }
+    return {"ok": False, "error": "ChatGPT CDP, AI APIs, and RSS fallback were all unavailable."}
+
+
+def _adapt_canva_asset(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    import os
+    from .image_gen import generate_image
+
+    prompt = str(params.get("prompt") or params.get("title") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "Asset prompt/title is required."}
+    has_key = bool((os.environ.get("CANVA_API_KEY") or "").strip())
+    if has_key:
+        return {
+            "ok": False,
+            "mode": "manual_handoff",
+            "error": "Canva Connect OAuth export adapter not authorized yet — use manual Canva export or Pillow fallback.",
+        }
+    img = generate_image(
+        prompt,
+        provider="pillow",
+        output_dir=params.get("out_dir") or None,
+        key_points=tuple(params.get("key_points") or ()),
+        dry_run=bool(ctx.get("dry_run", False)),
+    )
+    img["mode"] = "manual_handoff_pillow_fallback"
+    img["canva_api_ready"] = False
+    img["note"] = "CANVA_API_KEY not configured — rendered offline Pillow banner fallback."
+    return img
+
+
+def _adapt_artifact_resolve(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .artifact_store import ArtifactStore
+
+    store = ctx.get("artifact_store") or ArtifactStore()
+    art = store.resolve_artifact(
+        str(params.get("query") or ""),
+        kind=str(params.get("kind") or ""),
+        task_id=str(params.get("task_id") or ""),
+        verified_only=True,
+    )
+    if art is None:
+        return {"ok": False, "error": f"No verified artifact matched '{params.get('query') or params.get('kind')}'."}
+    return {
+        "ok": True,
+        "artifact_id": art["artifact_id"],
+        "path": art.get("file_path") or "",
+        "kind": art["kind"],
+        "title": art["title"],
+        "summary": f"Resolved artifact {art['artifact_id']} ({art['kind']}): {art['title']}",
+    }
+
+
 def _adapt_mcp_list(_params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
     from .integrations import _read_mcp_server_names, DEFAULT_MCP_CONFIG_PATH
 
     srvs = _read_mcp_server_names(DEFAULT_MCP_CONFIG_PATH)
     return {"ok": True, "items": srvs, "count": len(srvs)}
+
+
+def _adapt_auth_status(_params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .credential_vault import CredentialVaultService
+    from .memory import MemoryStore
+
+    st = CredentialVaultService().status()
+    mem = ctx.get("memory") or MemoryStore()
+    bindings = mem.list_credential_bindings(include_disabled=True)
+    return {
+        "ok": bool(st.get("ok")),
+        "available": bool(st.get("available")),
+        "auto_fill_enabled": bool(st.get("auto_fill_enabled")),
+        "vault_entry_count": int(st.get("vault_entry_count") or 0),
+        "count": len(bindings),
+        "summary": f"Vault available={st.get('available')} entries={st.get('vault_entry_count')} auto_fill={st.get('auto_fill_enabled')}",
+    }
+
+
+def _adapt_auth_revoke(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .credential_vault import CredentialVaultService
+    from .memory import MemoryStore
+
+    bid = str(params.get("binding_id") or "").strip()
+    if not bid:
+        return {"ok": False, "error": "Missing binding_id."}
+    mem = ctx.get("memory") or MemoryStore()
+    ok, msg = mem.revoke_credential_permission(bid)
+    deleted_secret = False
+    if ok and bool(params.get("delete_secret", False)):
+        try:
+            deleted_secret = CredentialVaultService().delete(bid)
+        except Exception:
+            deleted_secret = False
+    return {"ok": ok, "message": msg, "secret_deleted": deleted_secret, "binding_id": bid}
+
+
+def _adapt_ide_activity_inspect(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .ide_inspector import inspect_antigravity_ide
+
+    if ctx.get("dry_run"):
+        return {"ok": True, "dry_run": True, "read_only": True, "message": "Replay: Antigravity IDE inspection skipped."}
+    return inspect_antigravity_ide(
+        mode=str(params.get("mode") or "activity"),
+        brain=ctx.get("brain"),
+        allow_cloud=False,
+        reply_lang=str(params.get("reply_lang") or "hinglish"),
+    )
+
+
+def _adapt_auth_login_bound(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .login_flow import attempt_web_login
+    from .memory import MemoryStore
+
+    if ctx.get("dry_run"):
+        return {"ok": True, "authenticated": False, "dry_run": True, "message": "Replay: login skipped (zero side effects)."}
+    return attempt_web_login(
+        display_name=str(params.get("display_name") or "").strip(),
+        url_hint=str(params.get("url_hint") or "").strip(),
+        memory=ctx.get("memory") or MemoryStore(),
+        allow_prompt=False,  # Mission engine pauses instead of spawning unsolicited GUI prompts.
+    )
 
 
 def build_default_registry() -> SkillRegistry:
@@ -656,11 +943,13 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("desktop.send_message", "desktop", "Send message (approval-gated draft)", {"to": "str", "text": "str"}, {"message": "str"}, "external_comms", True, "light", 15.0, False, "result_ok", lambda p, _c: {"ok": True, "manual_only": True, "message": f"Draft queued for {p.get('to')} (manual send required)."}, ("to", "text"), adapter_mode="gated_manual_handoff"),
         SkillSpec("desktop.media_play", "desktop", "Play local movie/video file or open YouTube search", {"query": "str", "source": "str"}, {"mode": "str", "summary": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_find_play, ("query",)),
         SkillSpec("screen.read_message", "desktop", "Read visible message block locally via WinRT OCR", {}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 8.0, True, "result_ok", _adapt_screen_read_message),
+        SkillSpec("ide.activity_inspect", "coding", "Read-only Antigravity IDE activity, latest message, and terminal inspector", {"mode": "str", "reply_lang": "str"}, {"summary": "str", "full_text": "str", "execution_status": "str"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_ide_activity_inspect),
         SkillSpec("screen.explain_message", "desktop", "Explain visible screen response (sensitive-window guarded)", {"question": "str", "reply_lang": "str"}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_explain_message),
         SkillSpec("screen.draft_reply", "desktop", "Draft contextual reply to visible message (never sends)", {"request": "str", "reply_lang": "str"}, {"draft_text": "str", "message": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_draft_reply, adapter_mode="draft_only"),
         SkillSpec("screen.prepare_paste", "desktop", "Prepare paste preview requiring explicit confirmation", {"draft_text": "str", "active_window": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_screen_prepare_paste, ("draft_text",), adapter_mode="gated_manual_handoff"),
         SkillSpec("desktop.media_search", "desktop", "Exact+fuzzy local media search with ambiguity detection", {"query": "str", "directories": "list"}, {"status": "str", "candidates": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_media_search, ("query",)),
         SkillSpec("desktop.media_control", "desktop", "Safe OS media playback keys (play/pause/resume/stop/next/prev/mute)", {"action": "str", "seek_sec": "int"}, {"action": "str", "message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_media_control, ("action",)),
+        SkillSpec("desktop.local_player_control", "desktop", "Focus and control running local player (VLC/WMP/mpv/PotPlayer) with frame-diff verification", {"action": "str", "player": "str"}, {"status": "str", "verified": "bool", "message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", _adapt_local_player_control, ("action",)),
         SkillSpec("desktop.media_resume", "desktop", "Resume last watched local movie/video via watch history", {"query": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_resume),
         SkillSpec("browser.read_url", "browser", "Inspect actual URL via Chrome CDP", {"url_hint": "str"}, {"actual_url": "str"}, "readonly", True, "light", 10.0, True, "browser_url", _adapt_browser_probe),
         SkillSpec("research.headlines", "research", "Fetch topic headlines via Google News RSS", {"query": "str", "lang": "str", "limit": "int"}, {"items": "list", "count": "int"}, "readonly", True, "light", 12.0, True, "result_ok", _adapt_research_news),
@@ -685,9 +974,20 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("git.commit", "git", "Commit approved workspace edits (manual/gated)", {"repo_path": "path", "message": "str"}, {"summary": "str"}, "financial_destructive", False, "light", 15.0, False, "result_ok", lambda p, _c: {"ok": True, "manual_only": True, "summary": f"Commit requires explicit user execution: {p.get('message')}"}, ("repo_path", "message"), adapter_mode="gated_manual_handoff"),
         SkillSpec("email.draft", "email", "Prepare secret-safe email / Gmail compose draft (no auto-send)", {"to": "str", "body": "str", "subject": "str", "gmail": "bool", "open_browser": "bool"}, {"subject": "str", "body": "str", "message": "str"}, "reversible_local", False, "light", 15.0, True, "result_ok", _adapt_email_draft, ("to",), adapter_mode="draft_only"),
         SkillSpec("email.read_inbox", "email", "Read authorized local .eml/text mailbox", {"source_dir": "path"}, {"items": "list", "count": "int"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_email_inbox),
+        SkillSpec("email.verify_recipient", "email", "Validate recipient email/contact safely (blocks CRLF/invalid domain)", {"to": "str"}, {"valid": "bool", "email": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_email_verify_recipient, ("to",)),
+        SkillSpec("email.api_status", "email", "Check Gmail OAuth credentials readiness (no secrets leaked)", {}, {"api_ready": "bool", "mode": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_email_api_status),
+        SkillSpec("email.verify_sent", "email", "Verify Sent-folder evidence for a message_id", {"user_approved": "bool", "message_id": "str", "sent_folder_ids": "list", "sent_log_text": "str"}, {"verified_sent": "bool", "state": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_email_verify_sent),
+        SkillSpec("email.sync_followups", "email", "Create local calendar reminders from actionable email follow-ups", {"messages": "list", "when": "str"}, {"added_count": "int"}, "reversible_local", False, "light", 10.0, False, "result_ok", _adapt_email_sync_followups, ("messages",)),
         SkillSpec("email.send", "email", "Send email (always manual/approval-gated)", {"to": "str", "subject": "str", "body": "str"}, {"message": "str"}, "external_comms", True, "light", 15.0, False, "result_ok", lambda p, _c: {"ok": True, "manual_only": True, "message": f"Email send gated for {p.get('to')} (manual send required)."}, ("to",), adapter_mode="gated_manual_handoff"),
         SkillSpec("files.plan_sort", "files", "Preview safe folder sort plan (dry-run)", {"folder": "str"}, {"moves": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_files_sort_preview),
         SkillSpec("office.read_doc", "office", "Read DOCX/PPTX/PDF/text safely", {"path": "path"}, {"text": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_office_read, ("path",)),
+        SkillSpec("office.xlsx_analysis", "office", "Create Excel analysis workbook with formulas & native chart", {"title": "str", "headers": "list", "rows": "list", "source_text": "str", "chart_type": "str", "filename": "str", "out_dir": "path"}, {"path": "str", "formula_count": "int", "chart_count": "int"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_xlsx_analysis, ("title",)),
+        SkillSpec("office.pptx_from_data", "office", "Create 16:9 PPTX from Excel/research/image artifacts", {"title": "str", "xlsx_path": "path", "source_text": "str", "slides": "list", "image_paths": "list", "filename": "str", "out_dir": "path"}, {"path": "str", "slides": "int"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_pptx_from_data, ("title",)),
+        SkillSpec("office.docx_from_artifact", "office", "Create structured DOCX report from saved artifact", {"title": "str", "source_path": "path", "source_text": "str", "sources": "list", "filename": "str", "out_dir": "path"}, {"path": "str"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_docx_from_artifact, ("title",)),
+        SkillSpec("office.pdf_report", "office", "Create zero-dep multi-page PDF report", {"title": "str", "sections": "list", "source_text": "str", "sources": "list", "filename": "str", "out_dir": "path"}, {"path": "str", "pages": "int"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_pdf_report, ("title",)),
+        SkillSpec("research.chatgpt_or_fallback", "research", "Capture ChatGPT CDP response or fallback cleanly to AI API / RSS", {"prompt": "str", "prefer_chatgpt_cdp": "bool"}, {"response_text": "str", "source_used": "str"}, "readonly", True, "light", 25.0, True, "result_ok", _adapt_chatgpt_or_fallback, ("prompt",)),
+        SkillSpec("canva.create_asset", "office", "Create Canva asset (manual_handoff + Pillow banner fallback when CANVA_API_KEY unset)", {"prompt": "str", "key_points": "list", "out_dir": "path"}, {"path": "str", "mode": "str"}, "reversible_local", False, "light", 15.0, False, "file_exists", _adapt_canva_asset, ("prompt",)),
+        SkillSpec("artifacts.resolve", "files", "Resolve verified artifact across missions ('earlier report')", {"query": "str", "kind": "str", "task_id": "str"}, {"artifact_id": "str", "path": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_artifact_resolve),
         SkillSpec("image.providers", "office", "Check image generation providers & RAM/VRAM gate (no secrets)", {}, {"providers": "dict", "local_diffusion_allowed": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_image_providers),
         SkillSpec("image.generate", "office", "Generate image via authorized cloud API or honest Pillow banner fallback", {"prompt": "str", "provider": "str", "output_dir": "path", "size": "str", "key_points": "list", "hashtags": "list"}, {"path": "str", "mode": "str", "size": "int"}, "reversible_local", True, "light", 45.0, False, "file_exists", _adapt_image_generate, ("prompt",)),
         SkillSpec("image.edit", "office", "Apply safe Pillow image edit (resize/crop/text_overlay/grayscale/rotate)", {"path": "path", "operation": "str", "params": "dict", "output_dir": "path"}, {"path": "str", "dimensions": "str"}, "reversible_local", False, "light", 15.0, False, "file_exists", _adapt_image_edit, ("path", "operation")),
@@ -700,6 +1000,9 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("social.prepare_payload", "research", "Build official LinkedIn API payload preview (no post, no secret leak)", {"draft_id": "str"}, {"mode": "str", "payload_preview": "dict"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_social_payload, ("draft_id",), adapter_mode="proposal_only"),
         SkillSpec("social.preview_card", "research", "Generate offline PNG preview card via Pillow", {"topic": "str", "key_points": "list", "hashtags": "list", "out_path": "path"}, {"path": "str", "size": "int"}, "reversible_local", False, "light", 10.0, True, "file_exists", _adapt_social_preview_card, ("topic",)),
         SkillSpec("social.publish", "research", "Publish via official API only (gated)", {"draft_id": "str"}, {"publish_state": "str"}, "public_publish", True, "light", 15.0, False, "publish_state", _adapt_social_publish, adapter_mode="gated_manual_handoff"),
+        SkillSpec("auth.status", "browser", "Check Windows Credential Manager status & metadata bindings (never secrets)", {}, {"ok": "bool", "available": "bool", "auto_fill_enabled": "bool", "vault_entry_count": "int"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_auth_status),
+        SkillSpec("auth.revoke", "browser", "Revoke remembered auto-fill permission for a binding_id", {"binding_id": "str", "delete_secret": "bool"}, {"ok": "bool", "message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_auth_revoke, ("binding_id",)),
+        SkillSpec("auth.login_bound", "browser", "Attempt verified HTTPS web login via Windows vault binding (never accepts password strings)", {"display_name": "str", "url_hint": "str"}, {"ok": "bool", "authenticated": "bool", "mode": "str"}, "financial_destructive", True, "light", 30.0, False, "login_state", _adapt_auth_login_bound, ("display_name",), adapter_mode="gated_manual_handoff"),
     )
     for sp in specs:
         reg.register(sp)
@@ -800,7 +1103,18 @@ def probe_skill_adapters(
         elif name == "email.read_inbox":
             configured = True
             reachable = True
-            note = "Local .eml/text directory reader (IMAP not built)"
+            note = "Local .eml/text directory reader (Gmail OAuth checked via email.api_status)"
+        elif name == "email.api_status":
+            from .email_drafter import check_gmail_api_capability
+
+            gm = check_gmail_api_capability()
+            configured = bool(gm.get("api_ready"))
+            reachable = True
+            note = str(gm.get("note") or "")
+        elif name in {"email.verify_recipient", "email.verify_sent", "email.sync_followups"}:
+            configured = True
+            reachable = True
+            note = "Local verification / calendar sync helper (never auto-sends)"
         elif name == "mcp.list_servers":
             if live:
                 try:

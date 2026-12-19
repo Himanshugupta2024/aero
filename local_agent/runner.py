@@ -55,6 +55,7 @@ from .router import (
     combine_clarification_reply,
     detect_reply_language,
     is_barge_in_stop,
+    is_corrupted_clarify_reply,
     is_followup_decline,
     is_noise_hallucination,
     is_sleep_phrase,
@@ -264,7 +265,7 @@ from .user_config import (
 )
 
 _DEFAULT_WHISPER_PROMPT = (
-    "Hey Aero. Chrome, WhatsApp, VS Code, Brave, Edge, Spotify, "
+    "Hey Aero. Chrome, WhatsApp, Antigravity, VS Code, Brave, Edge, Spotify, "
     "Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT."
 )
 
@@ -1350,12 +1351,11 @@ async def _run_voice(
     build_stamp = _aero_build_stamp()
 
     if standby:
-        wp = _wake_phrase_hint()
         extras = [
             f"Build: {build_stamp}",
             f"Mic: {mic_label}",
             f"VAD threshold: {init_thresh:.1f} dBFS (min={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label} | Voice: {'on' if speaker_obj.enabled else 'off'}",
-            f"Wake word : '{wp}' (or '{wp}, open Chrome')",
+            f"Wake word : '{_wake_phrase_hint()}' (or '{_wake_phrase_hint()} open Chrome')",
         ]
         if ptt_active_label:
             extras.append(f"Push-to-Talk: {ptt_active_label} (press anytime to wake)")
@@ -1364,7 +1364,7 @@ async def _run_voice(
         extras.append("Sleep/Quit: 'go to sleep' / 'stop listening' / Esc x2 | 'exit aero' or Ctrl+C")
         tip = (
             "Aero Standby Ready (Local Whisper pre-wake -> Hybrid STT)",
-            f"Say '{wp}' or press Ctrl+Alt+Space to wake.",
+            f"Say '{_wake_phrase_hint()}' or press Ctrl+Alt+Space to wake.",
             "Run 'aero' then /keys to add/remove API keys or custom multimodal models.",
         )
         print(
@@ -1908,11 +1908,19 @@ async def _run_voice(
                     _log_v("clarify_cancelled", intents=[], ok=True, msg=c_ack, lang=cl_lang)
                     rearm_listening = True
                     return "ok"
-                if is_unclear_transcript(text) and not (cl_slot in {"ui_number", "timer"} and text.strip(" .!?।").isdigit()):
+                if is_corrupted_clarify_reply(text) and not (cl_slot in {"ui_number", "timer"} and text.strip(" .!?।").isdigit()):
                     pending_clarify = cur_cl
-                    print(f"[Unclear] Ignored during clarify: '{text}'", flush=True)
+                    rep_q = str(cur_cl.get("question") or "").strip()
+                    rep_msg = (
+                        f"साफ़ सुनाई नहीं दिया — कृपया दोबारा बताएं। {rep_q}".strip()
+                        if cl_lang == "hi"
+                        else (f"Saaf sunai nahi diya — please repeat karo. {rep_q}".strip() if cl_lang == "hinglish" else f"I didn't catch that clearly — could you repeat? {rep_q}".strip())
+                    )
+                    print(f"[Unclear] Preserved pending clarify on corrupted STT: '{text}'", flush=True)
+                    _log_v("clarify_repeat", intents=[], ok=True, msg=rep_msg, lang=cl_lang)
+                    await _say_reply(rep_msg, lang=cl_lang)
                     rearm_listening = True
-                    return "unclear"
+                    return "clarify_repeat"
                 woke_cl, trailing_cl = match_wake_phrase(text)
                 if woke_cl:
                     if not trailing_cl:
@@ -1931,7 +1939,12 @@ async def _run_voice(
                     paused_clarify = {**cur_cl, "paused_at": time.monotonic()}
                     print(f"\n[Clarify] Paused '{cur_cl.get('original_text', '')[:45]}' -> switched to standalone command: '{text}' (say 'resume' to continue)", flush=True)
                 else:
-                    combined = combine_clarification_reply(str(cur_cl.get("original_text") or ""), cl_slot, text)
+                    combined = combine_clarification_reply(
+                        str(cur_cl.get("original_text") or ""),
+                        cl_slot,
+                        text,
+                        app_index=router.app_index,
+                    )
                     if combined and combined != str(cur_cl.get("original_text") or ""):
                         print(f"\n[Clarify] Combined '{text}' -> '{combined}'", flush=True)
                         text = combined
@@ -1956,7 +1969,11 @@ async def _run_voice(
                 print(f"\n[Wake] Activated by '{text}'!", flush=True)
                 overlay.show_status("Active — Listening...", "#22c55e")
                 if not trailing:
-                    wake_ack = _listening_reply(raw_lang)
+                    wake_ack = (
+                        _listening_reply("hi")
+                        if raw_lang == "hi"
+                        else _listening_reply(raw_lang)
+                    )
                     await _say_reply(wake_ack, lang=raw_lang)
                     rearm_listening = True
                     return "wake"
@@ -1965,7 +1982,11 @@ async def _run_voice(
             if active and woke:
                 last_active_ts = time.monotonic()
                 if not trailing:
-                    wake_ack = _listening_reply(raw_lang)
+                    wake_ack = (
+                        _listening_reply("hi")
+                        if raw_lang == "hi"
+                        else _listening_reply(raw_lang)
+                    )
                     await _say_reply(wake_ack, lang=raw_lang)
                     rearm_listening = True
                     return "wake"
@@ -1976,7 +1997,11 @@ async def _run_voice(
             if standby and active and is_sleep_phrase(text):
                 _enter_standby_state()
                 print(f"[Standby] Returning to sleep — say '{_wake_phrase_hint()}' to wake.", flush=True)
-                slp_msg = _sleep_reply(reply_lang)
+                slp_msg = (
+                    _sleep_reply("hi")
+                    if reply_lang == "hi"
+                    else _sleep_reply(reply_lang)
+                )
                 _log_v("sleep", intents=[Intent("control", target="sleep_voice", raw_text=text)], ok=True, msg=slp_msg, lang=reply_lang)
                 await _say_reply(slp_msg, lang=reply_lang)
                 rearm_listening = True
@@ -2657,6 +2682,24 @@ def main(argv: list[str] | None = None) -> int:
                     from .cli import main as cli_main
 
                     return cli_main([])
+                if choice == "bar":
+                    from .cli import main as cli_main
+
+                    return cli_main(["bar"])
+                if choice == "dashboard":
+                    from .cli import main as cli_main
+
+                    return cli_main(["dashboard"])
+                if choice == "mic":
+                    from .cli import main as cli_main
+
+                    return cli_main(["mic", "status"])
+                if choice == "doctor":
+                    from .cli import main as cli_main
+
+                    rc_d = cli_main(["doctor"])
+                    cli_main(["eval"])
+                    return rc_d
                 if choice == "voice":
                     mutex_h = acquire_voice_mutex()
                     if mutex_h is None:
