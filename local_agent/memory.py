@@ -103,6 +103,48 @@ class MemoryStore:
                         "app TEXT NOT NULL DEFAULT '')"
                     )
                     conn.execute(
+                        "CREATE TABLE IF NOT EXISTS mission_summaries ("
+                        "task_id TEXT PRIMARY KEY, "
+                        "goal TEXT NOT NULL, "
+                        "mode TEXT NOT NULL DEFAULT 'dag', "
+                        "status TEXT NOT NULL, "
+                        "summary TEXT NOT NULL DEFAULT '', "
+                        "skills_json TEXT NOT NULL DEFAULT '[]', "
+                        "plan_json TEXT NOT NULL DEFAULT '[]', "
+                        "created_ts REAL NOT NULL)"
+                    )
+                    # Phase 4 additive columns on facts for source trust, confidence, TTL decay, tags & derivation.
+                    fact_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
+                    for col_name, col_def in (
+                        ("source", "TEXT NOT NULL DEFAULT 'user_stated'"),
+                        ("confidence", "REAL NOT NULL DEFAULT 1.0"),
+                        ("expires_at", "REAL"),
+                        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("derived_from", "TEXT NOT NULL DEFAULT ''"),
+                    ):
+                        if col_name not in fact_cols:
+                            conn.execute(f"ALTER TABLE facts ADD COLUMN {col_name} {col_def}")
+                    # Optional SQLite FTS5 index across facts, episodes, and mission summaries.
+                    try:
+                        conn.execute(
+                            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+                            "USING fts5(layer, ref_id UNINDEXED, title, body, tokenize='unicode61')"
+                        )
+                        fts_cnt = int(conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0])
+                        if fts_cnt == 0:
+                            for fk, fv, fc in conn.execute("SELECT key, value, category FROM facts").fetchall():
+                                conn.execute(
+                                    "INSERT INTO memory_fts(layer, ref_id, title, body) VALUES('fact', ?, ?, ?)",
+                                    (str(fk), f"{fk} ({fc})", str(fv)),
+                                )
+                            for eid, ec, eo, ea in conn.execute("SELECT id, command, outcome, app FROM episodes ORDER BY id DESC LIMIT 200").fetchall():
+                                conn.execute(
+                                    "INSERT INTO memory_fts(layer, ref_id, title, body) VALUES('episode', ?, ?, ?)",
+                                    (str(eid), str(ec), f"{eo} {ea}"),
+                                )
+                    except sqlite3.OperationalError:
+                        pass
+                    conn.execute(
                         "CREATE TABLE IF NOT EXISTS timers ("
                         "timer_id TEXT PRIMARY KEY, "
                         "fire_at REAL NOT NULL, "
@@ -732,26 +774,19 @@ class MemoryStore:
             except Exception:
                 return []
 
-    def remember_fact(self, key: str, value: str, *, category: str = "fact") -> tuple[bool, str]:
-        k = _norm_key(key)
-        raw_v = _NORM_WS.sub(" ", (value or "").strip())
-        if not k or not raw_v:
-            return False, "Missing memory key or value."
-        if is_sensitive_memory(k, raw_v):
-            return False, "Refused to store password or API key in plain memory."
-        v = scrub_secrets(raw_v)
-        now = time.time()
-        with self._lock:
-            try:
-                with self._db() as conn:
-                    conn.execute(
-                        "INSERT INTO facts(key, value, category, updated_at) VALUES(?, ?, ?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, category=excluded.category, updated_at=excluded.updated_at",
-                        (k, v[:300], category, now),
-                    )
-            except Exception as exc:
-                return False, f"Memory write failed: {exc}"
-        return True, f"Remembered {k}: {v[:120]}"
+    def remember_fact(self, key: str, value: str, *, category: str = "fact", source: str = "user_stated", confidence: float | None = None, ttl_s: float | None = None, derived_from: str = "") -> tuple[bool, str]:
+        from .memory_writer import write_fact
+
+        return write_fact(
+            self,
+            key,
+            value,
+            category=category,
+            source=source,
+            confidence=confidence,
+            ttl_s=ttl_s,
+            derived_from=derived_from,
+        )
 
     def save_macro(self, trigger: str, actions_text: str) -> tuple[bool, str]:
         t = _norm_key(trigger)
@@ -827,30 +862,10 @@ class MemoryStore:
                 return []
 
     def forget(self, target: str) -> tuple[bool, str]:
-        q = _norm_key(target)
-        if not q:
-            return False, "Specify what to forget."
-        with self._lock:
-            try:
-                with self._db() as conn:
-                    if q in {"all", "everything", "sab", "all memory", "memory"}:
-                        c1 = conn.execute("DELETE FROM facts").rowcount
-                        c2 = conn.execute("DELETE FROM episodes").rowcount
-                        return True, f"Cleared {c1} saved memory item(s) and {c2} history entry(s)."
-                    cur = conn.execute("DELETE FROM facts WHERE key=?", (q,))
-                    if cur.rowcount > 0:
-                        return True, f"Forgot '{q}'."
-                    rows = conn.execute("SELECT key FROM facts").fetchall()
-                    keys = [str(r[0]) for r in rows]
-                    hit = next((k for k in keys if q in k), None) or (
-                        (difflib.get_close_matches(q, keys, n=1, cutoff=0.72) or [None])[0]
-                    )
-                    if hit:
-                        conn.execute("DELETE FROM facts WHERE key=?", (hit,))
-                        return True, f"Forgot '{hit}'."
-                    return False, f"No saved memory matching '{q}'."
-            except Exception as exc:
-                return False, f"Memory delete failed: {exc}"
+        from .memory_writer import forget_with_derived
+
+        ok, msg, _counts = forget_with_derived(self, target, actor="memory")
+        return ok, msg
 
     def log_episode(self, command: str, outcome: str, *, app: str = "") -> None:
         raw_cmd = _NORM_WS.sub(" ", (command or "").strip())[:140]
@@ -867,10 +882,19 @@ class MemoryStore:
         with self._lock:
             try:
                 with self._db() as conn:
-                    conn.execute(
+                    cur = conn.execute(
                         "INSERT INTO episodes(ts, command, outcome, app) VALUES(?, ?, ?, ?)",
                         (now, cmd, out, app_clean),
                     )
+                    eid = int(cur.lastrowid or 0)
+                    try:
+                        conn.execute("DELETE FROM memory_fts WHERE layer='episode' AND ref_id=?", (str(eid),))
+                        conn.execute(
+                            "INSERT INTO memory_fts(layer, ref_id, title, body) VALUES('episode', ?, ?, ?)",
+                            (str(eid), cmd, f"{out} {app_clean}"),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
                     conn.execute(
                         "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY id DESC LIMIT ?)",
                         (self.max_episodes,),

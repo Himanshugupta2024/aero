@@ -1008,6 +1008,13 @@ class MissionEngine:
         fk = "execution" if final_status == "FAILED" else ""
         self.store.transition(task_id, final_status, summary=summary, failure_kind=fk)
         loaded = self.store.load_mission(task_id, artifact_store=self.artifacts) or {"task_id": task_id, "status": final_status}
+        if not replay and self.memory is not None and final_status in {"COMPLETED", "PARTIAL", "FAILED"}:
+            try:
+                from .memory_writer import write_mission_summary
+
+                write_mission_summary(self.memory, loaded)
+            except Exception:
+                pass
         loaded["side_effects_attempted"] = side_effects_attempted
         loaded["ok"] = final_status in {"COMPLETED"}
         return loaded
@@ -1173,10 +1180,31 @@ class MissionEngine:
             f"- {r.get('skill')}{list((r.get('param_shape') or {}).keys())}: {r.get('error_category')} ({scrub_audit_detail(str(r.get('avoid_hint') or ''), max_chars=100)})"
             for r in reflections[-max(1, max_reflections):]
         ]
+        mem_block = ""
+        if self.memory is not None:
+            try:
+                from .memory_writer import format_relevant_memory_block
+
+                mem_block = format_relevant_memory_block(self.memory, goal, limit=5, max_chars=800)
+            except Exception:
+                mem_block = ""
+        tpl_block = ""
+        if not decisions:
+            try:
+                from .memory_writer import find_similar_plan_template
+
+                tpl = find_similar_plan_template(goal, mission_store=self.store, registry=self.registry)
+                if tpl is not None:
+                    st_chain = " -> ".join(s["skill"] for s in tpl["steps"])
+                    tpl_block = f"Similar past plan template (re-validated, optional hint): {st_chain}\n"
+            except Exception:
+                tpl_block = ""
 
         header = (
             f"Goal: {scrub_audit_detail(goal, max_chars=300)}\n"
             f"{observation}\n"
+            + (f"{mem_block}\n" if mem_block else "")
+            + tpl_block
             + ("History:\n" + "\n".join(hist_parts) + "\n" if hist_parts else "")
             + ("Reflections (avoid repeating):\n" + "\n".join(ref_lines) + "\n" if ref_lines else "")
             + "Return strict JSON matching ONE of:\n"
@@ -1673,6 +1701,13 @@ class MissionEngine:
         fk = "execution" if final_status == "FAILED" else ""
         self.store.transition(tid, final_status, summary=summary, error=error_out, failure_kind=fk)
         loaded = self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid, "status": final_status}
+        if not replay and self.memory is not None and final_status in {"COMPLETED", "PARTIAL", "FAILED"}:
+            try:
+                from .memory_writer import write_mission_summary
+
+                write_mission_summary(self.memory, loaded)
+            except Exception:
+                pass
         loaded["side_effects_attempted"] = side_effects_attempted
         loaded["ok"] = final_status == "COMPLETED"
         return loaded

@@ -416,12 +416,22 @@ def create_plan(
 
     fenced_ctx, ctx_flags = _fence_text("CONTEXT", context, max_chars=3000)
     mem_raw = ""
-    if memory is not None and hasattr(memory, "format_context"):
+    if memory is not None:
         try:
-            mem_raw = str(memory.format_context(goal_clean) or "")
+            from .memory_writer import format_relevant_memory_block
+
+            mem_raw = format_relevant_memory_block(memory, goal_clean, limit=6, max_chars=1200)
         except Exception:
             mem_raw = ""
-    fenced_mem, mem_flags = _fence_text("MEMORY", mem_raw, max_chars=1200)
+        if not mem_raw and hasattr(memory, "format_context"):
+            try:
+                mem_raw = str(memory.format_context(goal_clean) or "")
+            except Exception:
+                mem_raw = ""
+    if mem_raw.startswith("[UNTRUSTED MEMORY"):
+        fenced_mem, mem_flags = mem_raw, []
+    else:
+        fenced_mem, mem_flags = _fence_text("MEMORY", mem_raw, max_chars=1200)
 
     all_flags = list(dict.fromkeys(goal_flags + ctx_flags + mem_flags))
     if all_flags:
