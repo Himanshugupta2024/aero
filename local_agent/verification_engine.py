@@ -154,8 +154,117 @@ def verify_login_state(output: dict[str, Any], expect: dict[str, Any]) -> tuple[
     }
 
 
+def verify_file_written_nonempty(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "File write failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run write simulated.", {"dry_run": True}
+    raw_p = str(output.get("path") or "").strip()
+    if not raw_p:
+        return False, "Missing output path.", {}
+    p = Path(raw_p)
+    if not p.is_file():
+        return False, f"Written file not found: {p}", {"path": str(p)}
+    sz = int(p.stat().st_size)
+    min_b = 0 if expect.get("allow_empty") else int(expect.get("min_bytes", 1))
+    if sz < min_b:
+        return False, f"Written file smaller than {min_b} byte(s): {sz}", {"path": str(p), "size": sz}
+    return True, f"Verified file written ({sz} bytes): {p.name}", {"path": str(p), "size": sz}
+
+
+def verify_file_moved_or_copied(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "File move/copy failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run move/copy simulated.", {"dry_run": True}
+    dst = Path(str(output.get("dst") or output.get("path") or ""))
+    if not str(dst) or not dst.exists():
+        return False, f"Destination missing after move/copy: {dst}", {}
+    if str(output.get("op") or "").lower() == "move" and output.get("src"):
+        src = Path(str(output["src"]))
+        if src.exists() and src.resolve(strict=False) != dst.resolve(strict=False):
+            return False, f"Source still exists after move: {src}", {}
+    return True, f"Verified file {'moved' if output.get('op') == 'move' else 'copied'} to {dst}.", {"dst": str(dst)}
+
+
+def verify_file_trashed(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Recycle Bin move failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run trash simulated.", {"dry_run": True}
+    if output.get("recycle_bin") is not True:
+        return False, "Refused trash verification without recycle_bin=True.", {}
+    src = Path(str(output.get("src") or ""))
+    if str(src) and src.exists():
+        return False, f"Target still exists after recycle bin move: {src}", {}
+    return True, f"Verified moved to Recycle Bin: {src.name}", {"src": str(src), "recycle_bin": True}
+
+
+def verify_window_present(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "App launch/focus failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run window check simulated.", {"dry_run": True}
+    title = str(output.get("window_title") or "").strip()
+    hwnd = output.get("hwnd")
+    if not (title or hwnd or output.get("matched")):
+        return False, "No window_title, hwnd, or matched evidence present.", {}
+    return True, f"Verified window present: {title or hwnd}", {"window_title": title[:120]}
+
+
+def verify_volume_changed(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Volume change failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run volume simulated.", {"dry_run": True}
+    lvl = output.get("level")
+    muted = output.get("muted")
+    if isinstance(lvl, int) and 0 <= lvl <= 100:
+        return True, f"Verified volume level: {lvl}%", {"level": lvl, "muted": muted}
+    if isinstance(muted, bool):
+        return True, f"Verified mute state: {muted}", {"muted": muted}
+    if output.get("message"):
+        return True, str(output["message"]), {"backend": str(output.get("backend") or "fallback")}
+    return False, "No volume level or mute evidence present.", {}
+
+
+def verify_folder_sorted(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Folder sort failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run sort simulated.", {"dry_run": True}
+    if not isinstance(output.get("moved"), int):
+        return False, "Missing integer 'moved' count.", {}
+    dests = [str(d) for d in (output.get("destinations") or [])]
+    missing = [d for d in dests if not Path(d).exists()]
+    if missing:
+        return False, f"Sorted destination missing: {missing[0]}", {"missing": missing[:5]}
+    return True, f"Verified {output['moved']} sorted file(s).", {"moved": output["moved"]}
+
+
+def verify_dir_exists(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Directory operation failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run directory check simulated.", {"dry_run": True}
+    raw_p = str(output.get("path") or "").strip()
+    if not raw_p:
+        return False, "Missing directory path evidence.", {}
+    p = Path(raw_p)
+    if not p.is_dir():
+        return False, f"Expected directory does not exist: {p}", {"path": str(p)}
+    return True, f"Verified directory exists: {p}", {"path": str(p)}
+
+
 VERIFIERS: dict[str, VerifierFn] = {
     "file_exists": verify_file_exists,
+    "dir_exists": verify_dir_exists,
+    "file_written_nonempty": verify_file_written_nonempty,
+    "file_moved_or_copied": verify_file_moved_or_copied,
+    "file_trashed": verify_file_trashed,
+    "window_present": verify_window_present,
+    "volume_changed": verify_volume_changed,
+    "folder_sorted": verify_folder_sorted,
     "git_diff_and_tests": verify_git_diff_and_tests,
     "browser_url": verify_browser_url,
     "job_shortlist": verify_job_shortlist,
