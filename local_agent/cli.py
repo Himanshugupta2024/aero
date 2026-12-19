@@ -505,6 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_task.add_argument("--status", dest="filter_status", default="", help="Optional status filter for 'task list'")
     p_task.add_argument("--step", default="", help="Optional step_id for 'task approve <id>'")
     p_task.add_argument("--replay", action="store_true", help="Zero-side-effect replay simulation")
+    p_task.add_argument("--budget", choices=("quick", "normal", "long"), default="normal", help="Execution budget profile (quick=60s, normal=600s, long=3600s)")
     p_task.add_argument("--live", action="store_true", help="With 'task skills', probe live reachability")
 
     p_eval = subs.add_parser("eval", help="Run unified offline routing + visual + safety evaluation suite", parents=[common])
@@ -3808,16 +3809,17 @@ def _cmd_task(args: argparse.Namespace) -> int:
             _emit(json_mode=args.json, ok=False, command="task", status="usage_error", error=f"Usage: aero task {act_low} <task_id>")
             return 2
         tid = items[0].strip()
+        budget_prof = str(getattr(args, "budget", "normal") or "normal")
         if act_low == "pause":
             res = eng.pause(tid)
         elif act_low == "cancel":
             res = eng.cancel(tid)
         elif act_low == "approve":
             step_opt = str(getattr(args, "step", "") or "")
-            res = _run_with_killswitch(lambda ks: eng.approve_step(tid, step_id=step_opt, killswitch=ks))
+            res = _run_with_killswitch(lambda ks: eng.approve_step(tid, step_id=step_opt, killswitch=ks, budget_profile=budget_prof))
         else:
             is_rep = bool(args.dry_run or getattr(args, "replay", False))
-            res = _run_with_killswitch(lambda ks: eng.run_mission(tid, dry_run=is_rep, killswitch=ks))
+            res = _run_with_killswitch(lambda ks: eng.run_mission(tid, dry_run=is_rep, killswitch=ks, budget_profile=budget_prof))
         ok_r = "error" not in res or bool(res.get("ok")) or res.get("status") in {"PAUSED", "CANCELLED", "WAITING_APPROVAL", "COMPLETED", "PARTIAL"}
         _emit(json_mode=args.json, ok=ok_r, command="task", status=str(res.get("status") or "error"), data=res, human_text=f"{res.get('task_id', tid)} -> {res.get('status')}: {res.get('result_summary', '')}", error=None if ok_r else str(res.get("error")))
         return 0 if ok_r else 1
@@ -3829,7 +3831,8 @@ def _cmd_task(args: argparse.Namespace) -> int:
     if created.get("status") in {"CLARIFICATION", "FAILED"}:
         _emit(json_mode=args.json, ok=created.get("status") == "CLARIFICATION", command="task", status=str(created.get("status")), data=created, human_text=f"[{created['status']}] {created['task_id']}: {created.get('result_summary') or created.get('error')}")
         return 0 if created.get("status") == "CLARIFICATION" else 1
-    out = _run_with_killswitch(lambda ks: eng.run_mission(str(created["task_id"]), dry_run=replay, killswitch=ks))
+    budget_prof = str(getattr(args, "budget", "normal") or "normal")
+    out = _run_with_killswitch(lambda ks: eng.run_mission(str(created["task_id"]), dry_run=replay, killswitch=ks, budget_profile=budget_prof))
     human = format_mission_report(out) if not args.json else ""
     _emit(json_mode=args.json, ok=out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}, command="task", status=str(out.get("status")), data=out, human_text=human)
     return 0 if out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"} else 1
