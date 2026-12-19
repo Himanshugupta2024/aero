@@ -319,7 +319,11 @@ def ensure_local_servers(
     wait_s: float = 10.0,
 ) -> tuple[bool, bool]:
     """Start detached local Whisper STT and Ollama servers if offline; wait briefly for Whisper."""
-    home = aero_home or Path(__file__).resolve().parent.parent
+    home = aero_home or Path(os.environ.get("AERO_HOME") or DEFAULT_HOME_DIR)
+    if aero_home is None and not (home / "whisper.cpp").exists():
+        repo_fallback = Path(__file__).resolve().parent.parent
+        if (repo_fallback / "whisper.cpp").exists():
+            home = repo_fallback
     flags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0)
         | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -416,8 +420,11 @@ def startup_shortcut_path() -> Path:
 
 def install_startup_shortcut(*, aero_home: Path | None = None, lnk_path: Path | None = None) -> tuple[bool, str]:
     """Create minimized Startup .lnk launching Aero.cmd --startup on Windows login."""
-    home = aero_home or Path(__file__).resolve().parent.parent
+    home = aero_home or Path(os.environ.get("AERO_HOME") or DEFAULT_HOME_DIR)
     aero_cmd = home / "Aero.cmd"
+    if not aero_cmd.exists():
+        home = Path(__file__).resolve().parent.parent
+        aero_cmd = home / "Aero.cmd"
     if not aero_cmd.exists():
         return False, f"Launcher not found: {aero_cmd}"
     lnk = lnk_path or startup_shortcut_path()
