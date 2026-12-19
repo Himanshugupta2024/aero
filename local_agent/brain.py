@@ -21,6 +21,7 @@ from typing import Any, Callable, MutableMapping
 import httpx
 
 from . import resources
+from .atomic_config import atomic_write_json, atomic_write_text
 
 DEFAULT_HOME_DIR = Path.home() / ".aero"
 DEFAULT_ENV_PATH = DEFAULT_HOME_DIR / ".env"
@@ -52,12 +53,14 @@ DEFAULT_CONFIG: dict[str, str] = {
     "mode": "auto",
     "cloud_first": "gemini",
     "ollama_model": "qwen3.5:2b",
+    "ollama_vlm_model": "",
     "gemini_model": "gemini-2.5-flash-lite",
     "openrouter_model": "openrouter/free",
     "groq_model": "qwen/qwen3.8-27b",
     "groq_stt_model": "whisper-large-v3-turbo",
     "ollama_url": "http://127.0.0.1:11434/api/chat",
 }
+GROQ_CHAT_FALLBACK_MODELS: tuple[str, ...] = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
 
 _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -187,7 +190,12 @@ def save_env_key(
     if not updated:
         new_lines.append(f"{var_name}={clean_val}")
 
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    def _validate_env_text(raw: str) -> tuple[bool, str]:
+        return (True, "ok") if (raw.strip() == "" or "=" in raw) else (False, "Invalid .env format.")
+
+    ok_w, err_w = atomic_write_text(env_path, "\n".join(new_lines) + "\n", validator=_validate_env_text, keep_backup=True)
+    if not ok_w:
+        raise OSError(err_w)
     env = os.environ if environ is None else environ
     env[var_name] = clean_val
     return var_name, env_path
@@ -241,7 +249,10 @@ def remove_env_key(
                     continue
             new_lines.append(line)
         if removed:
-            env_path.write_text(("\n".join(new_lines) + "\n") if new_lines else "", encoding="utf-8")
+            content = ("\n".join(new_lines) + "\n") if new_lines else ""
+            ok_w, err_w = atomic_write_text(env_path, content, keep_backup=True)
+            if not ok_w:
+                raise OSError(err_w)
     env = os.environ if environ is None else environ
     if var_name in env:
         env.pop(var_name, None)
@@ -390,6 +401,16 @@ def _http_post_multipart(
     return _http_post_raw(url, hdrs, b"".join(chunks), timeout_s=timeout_s, secrets=secrets)
 
 
+# Shared English/Hindi/Hinglish STT vocabulary hint across cloud (Groq) and local Whisper prompts.
+STT_VOCAB_PROMPT = (
+    "Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open WhatsApp, "
+    "Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Naukri, Indeed, "
+    "AutoCAD, data analyst, Gemini, ChatGPT, Claude, Perplexity, Camera, recording, "
+    "brightness 50%, volume 60%, go to sleep, stop listening, open karo, band karo, awaz kam karo, "
+    "niche scroll karo, message bhejo, Chrome kholo, Hindi mein jawab do, screen padho."
+)
+
+
 class AeroBrain:
     """Unified multi-provider brain supporting Gemini, OpenRouter, and local Ollama."""
 
@@ -408,10 +429,79 @@ class AeroBrain:
         self._fixed_mode = mode if mode in VALID_MODES else None
         self._model_override = (model_override or "").strip() or None
         self._cooldown_until: dict[str, float] = {}
+        self._last_attempts: list[tuple[str, str]] = []
+        self.last_all_failed: bool = False
+        self.last_error_summary: str = ""
         load_dotenv(self.env_path, environ=self.environ, override=False)
 
     def _is_cooled_down(self, provider: str) -> bool:
         return time.monotonic() < float(self._cooldown_until.get(provider, 0.0))
+
+    @staticmethod
+    def _parse_retry_after_s(error: str) -> float | None:
+        m = re.search(r"try\s+again\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", error or "", re.I)
+        if not m or not any(m.groups()):
+            return None
+        hours = float(m.group(1) or 0)
+        mins = float(m.group(2) or 0)
+        secs = float(m.group(3) or 0)
+        total = hours * 3600.0 + mins * 60.0 + secs
+        if total <= 0:
+            return None
+        return max(30.0, min(3600.0, total))
+
+    @staticmethod
+    def classify_provider_error(error: str) -> str:
+        """Classify a provider failure into a strict diagnostic category (404 != quota)."""
+        low = (error or "").lower()
+        if any(tok in low for tok in ("http 404", "model not found", "does not exist", "decommissioned")):
+            return "model_not_found"
+        if "http 401" in low or "http 403" in low:
+            return "auth_rejected"
+        if "quota" in low or "requests per day" in low or "rpd" in low or ("exceeded" in low and "429" in low):
+            return "quota_exhausted"
+        if "429" in low or "rate limit" in low:
+            return "rate_limited"
+        if any(tok in low for tok in ("cuda_host", "failed to allocate", "out of memory", "low ram", "low commit", "low vram")):
+            return "ollama_oom"
+        if any(tok in low for tok in ("no text returned", "empty ollama", "reasoning-only")):
+            return "empty_output"
+        if any(tok in low for tok in ("non-json", "invalid json", "json decode")):
+            return "invalid_json"
+        if any(tok in low for tok in ("timeout", "timed out", "connection", "unreachable", "refused")):
+            return "ollama_unreachable"
+        return "unknown"
+
+    @staticmethod
+    def _short_failure_tag(error: str) -> str:
+        low = (error or "").lower()
+        if "low ram" in low:
+            return "Low RAM"
+        if "low commit" in low:
+            return "Low commit memory"
+        if "low vram" in low:
+            return "Low VRAM"
+        if "not set" in low or "unavailable" in low:
+            return "not configured"
+        cat = AeroBrain.classify_provider_error(error)
+        if cat == "model_not_found":
+            return "model not found (HTTP 404)"
+        if cat == "quota_exhausted":
+            return "daily limit reached (HTTP 429)" if ("requests per day" in low or "rpd" in low) else "quota exhausted (HTTP 429)"
+        if cat == "rate_limited":
+            return "rate limited (HTTP 429)"
+        if cat == "auth_rejected":
+            return "auth/key rejected"
+        if cat == "ollama_oom":
+            return "out of memory (RAM/VRAM)"
+        if cat == "empty_output":
+            return "empty output (reasoning-only/truncated)" if "reasoning-only" in low else "empty response"
+        if cat == "invalid_json":
+            return "invalid JSON output"
+        if cat == "ollama_unreachable":
+            return "timed out" if ("timeout" in low or "timed out" in low) else "unreachable"
+        clean = " ".join((error or "failed").split())
+        return clean[:80]
 
     def _note_provider_failure(self, provider: str, error: str) -> None:
         if provider == "ollama":
@@ -423,13 +513,56 @@ class AeroBrain:
         dur = 0.0
         if "http 401" in low or "http 403" in low or "http 404" in low:
             dur = 180.0
-        elif "http 429" in low or "quota" in low:
-            dur = 300.0 if "quota" in low else 60.0
+        elif "http 429" in low or "quota" in low or "rate limit" in low:
+            parsed = self._parse_retry_after_s(err)
+            if parsed is not None:
+                dur = parsed
+            else:
+                dur = 300.0 if ("quota" in low or "rpd" in low or "requests per day" in low) else 60.0
         if dur > 0.0:
             self._cooldown_until[provider] = time.monotonic() + dur
 
     def _clear_cooldown(self, provider: str) -> None:
         self._cooldown_until.pop(provider, None)
+
+    def active_cooldowns(self) -> dict[str, int]:
+        """Return {provider: remaining_seconds} for providers currently in cooldown."""
+        now = time.monotonic()
+        return {
+            p: max(1, int(round(until - now)))
+            for p, until in self._cooldown_until.items()
+            if until > now
+        }
+
+    def provider_health_summary(self) -> dict[str, Any]:
+        """Return secret-free provider config, key presence, and active cooldowns."""
+        cfg = self.load_config()
+        cds = self.active_cooldowns()
+        return {
+            "mode": cfg["mode"],
+            "cloud_first": cfg.get("cloud_first", ""),
+            "providers": {
+                "groq": {"configured": bool(self.get_key("groq")), "model": cfg["groq_model"], "fallbacks": list(GROQ_CHAT_FALLBACK_MODELS), "cooldown_s": cds.get("groq", 0)},
+                "gemini": {"configured": bool(self.get_key("gemini")), "model": cfg["gemini_model"], "cooldown_s": cds.get("gemini", 0)},
+                "openrouter": {"configured": bool(self.get_key("openrouter")), "model": cfg["openrouter_model"], "cooldown_s": cds.get("openrouter", 0)},
+                "ollama": {"configured": True, "model": cfg["ollama_model"], "vlm_model": cfg.get("ollama_vlm_model", ""), "url": cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"])},
+            },
+        }
+
+    def format_unavailable_reason(self, lang: str = "en") -> str:
+        """Build an honest, secret-free user-facing message explaining why no AI provider answered."""
+        parts = [f"{p}: {tag}" for p, tag in self._last_attempts]
+        detail = "; ".join(parts) if parts else (self.last_error_summary or "no provider available")
+        detail = scrub_secrets(detail, self._active_secrets())
+        openrouter_missing = not self.get_key("openrouter")
+        if lang == "hi":
+            tip = "aero > /keys से मुफ़्त OpenRouter की जोड़ें या limit reset / VRAM खाली होने का इंतज़ार करें।" if openrouter_missing else "Limit reset होने या local Ollama चालू/VRAM खाली होने का इंतज़ार करें।"
+            return f"अभी कोई AI मॉडल उपलब्ध नहीं है ({detail})। {tip}"
+        if lang == "hinglish":
+            tip = "aero > /keys se free OpenRouter key add karein ya limit reset / VRAM free hone ka wait karein." if openrouter_missing else "Limit reset hone ya local Ollama/VRAM free hone ka wait karein."
+            return f"Abhi koi AI provider available nahi hai ({detail}). {tip}"
+        tip = "Add a free OpenRouter key via `aero` -> `/keys`, wait for rate-limit reset, or check local Ollama/VRAM." if openrouter_missing else "Wait for rate-limit reset or check local Ollama/VRAM."
+        return f"All AI providers are currently unavailable ({detail}). {tip}"
 
     def _load_raw_config_dict(self) -> dict[str, Any]:
         if not self.config_path.exists():
@@ -520,8 +653,14 @@ class AeroBrain:
         }
         custom_map[cname] = entry
         out_payload: dict[str, Any] = {**clean_cfg, "custom_providers": custom_map}
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        ok_w, err_w = atomic_write_json(
+            self.config_path,
+            out_payload,
+            validator=lambda d: (isinstance(d, dict) and d.get("mode") in VALID_MODES, "Invalid brain config mode."),
+            keep_backup=True,
+        )
+        if not ok_w:
+            raise OSError(err_w)
         return entry
 
     def remove_custom_provider(self, name: str, *, delete_key: bool = False) -> tuple[bool, str]:
@@ -539,8 +678,14 @@ class AeroBrain:
         out_payload: dict[str, Any] = {**clean_cfg}
         if custom_map:
             out_payload["custom_providers"] = custom_map
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        ok_w, err_w = atomic_write_json(
+            self.config_path,
+            out_payload,
+            validator=lambda d: (isinstance(d, dict) and d.get("mode") in VALID_MODES, "Invalid brain config mode."),
+            keep_backup=True,
+        )
+        if not ok_w:
+            raise OSError(err_w)
         key_note = ""
         if delete_key:
             try:
@@ -580,8 +725,14 @@ class AeroBrain:
         out_payload: dict[str, Any] = {**clean}
         if existing_custom:
             out_payload["custom_providers"] = existing_custom
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        ok_w, err_w = atomic_write_json(
+            self.config_path,
+            out_payload,
+            validator=lambda d: (isinstance(d, dict) and d.get("mode") in VALID_MODES, "Invalid brain config mode."),
+            keep_backup=True,
+        )
+        if not ok_w:
+            raise OSError(err_w)
         return clean
 
     def set_mode(self, mode: str, *, model: str | None = None) -> dict[str, str]:
@@ -732,7 +883,9 @@ class AeroBrain:
         if c_list:
             vis_n = sum(1 for c in c_list if c.get("supports_vision"))
             extra_custom = f", Custom={len(c_list)}" + (f" ({vis_n} vision)" if vis_n else "")
-        return f"{head} | Keys: Gemini={g_set}, Groq={q_set}, OpenRouter={o_set}{extra_custom}"
+        cd = self.active_cooldowns()
+        cd_part = f" | Cooldown: {', '.join(f'{p}({s}s)' for p, s in sorted(cd.items()))}" if cd else ""
+        return f"{head} | Keys: Gemini={g_set}, Groq={q_set}, OpenRouter={o_set}{extra_custom}{cd_part}"
 
     def _call_gemini(
         self,
@@ -832,6 +985,8 @@ class AeroBrain:
         else:
             txt = str(raw_content or "").strip()
         if not txt:
+            if msg_obj.get("reasoning") or choices[0].get("finish_reason") == "length":
+                return BrainReply(False, "", provider, model, f"No text returned by {provider} (reasoning-only/truncated)")
             return BrainReply(False, "", provider, model, f"No text returned by {provider}")
         return BrainReply(True, txt, provider, model)
 
@@ -846,16 +1001,18 @@ class AeroBrain:
         max_tokens: int = 450,
         timeout_s: float = 14.0,
     ) -> BrainReply:
+        or_model = cfg["openrouter_model"]
+        or_tokens = max(max_tokens, 750) if or_model == "openrouter/free" else max_tokens
         return self._call_openai_chat(
             provider="openrouter",
             url=_OPENROUTER_URL,
             key=self.get_key("openrouter"),
-            model=cfg["openrouter_model"],
+            model=or_model,
             prompt=prompt,
             system=system,
             image_png=image_png,
             json_mode=json_mode,
-            max_tokens=max_tokens,
+            max_tokens=or_tokens,
             timeout_s=timeout_s,
             extra_headers={"HTTP-Referer": "https://github.com/Himanshugupta2024/aero", "X-Title": "Aero Windows Agent"},
         )
@@ -873,26 +1030,42 @@ class AeroBrain:
     ) -> BrainReply:
         if image_png:
             return BrainReply(False, "", "groq", cfg["groq_model"], "Groq chat model is text-only")
-        model = cfg["groq_model"]
-        extra_payload: dict[str, Any] | None = None
-        tokens = max_tokens
-        if "qwen" in model:
-            extra_payload = {"reasoning_effort": "none"}
-        elif "gpt-oss" in model:
-            extra_payload = {"reasoning_effort": "low"}
-            tokens = max(max_tokens, 512)
-        return self._call_openai_chat(
-            provider="groq",
-            url=_GROQ_CHAT_URL,
-            key=self.get_key("groq"),
-            model=model,
-            prompt=prompt,
-            system=system,
-            json_mode=json_mode,
-            max_tokens=tokens,
-            timeout_s=timeout_s,
-            extra_payload=extra_payload,
-        )
+        primary = cfg["groq_model"]
+        models_to_try = [primary]
+        for alt in GROQ_CHAT_FALLBACK_MODELS:
+            if alt and alt != primary and alt not in models_to_try:
+                models_to_try.append(alt)
+        last_rep = BrainReply(False, "", "groq", primary, "Groq unavailable")
+        for idx, model in enumerate(models_to_try):
+            extra_payload: dict[str, Any] | None = None
+            tokens = max_tokens
+            if "qwen" in model:
+                extra_payload = {"reasoning_effort": "none"}
+            elif "gpt-oss" in model:
+                extra_payload = {"reasoning_effort": "low"}
+                tokens = max(max_tokens, 512)
+            rep = self._call_openai_chat(
+                provider="groq",
+                url=_GROQ_CHAT_URL,
+                key=self.get_key("groq"),
+                model=model,
+                prompt=prompt,
+                system=system,
+                json_mode=json_mode,
+                max_tokens=tokens,
+                timeout_s=timeout_s,
+                extra_payload=extra_payload,
+            )
+            if rep.ok:
+                return rep
+            last_rep = rep
+            low_e = (rep.error or "").lower()
+            if idx + 1 < len(models_to_try) and any(
+                tok in low_e for tok in ("429", "rate limit", "quota", "404", "not found", "decommissioned")
+            ):
+                continue
+            break
+        return last_rep
 
     def _call_ollama(
         self,
@@ -910,6 +1083,25 @@ class AeroBrain:
     ) -> BrainReply:
         model = cfg["ollama_model"]
         url = cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"])
+        if image_png:
+            vlm_model = (cfg.get("ollama_vlm_model") or "").strip()
+            if not vlm_model:
+                return BrainReply(False, "", "ollama", model, "local VLM not configured (set ollama_vlm_model)")
+            can_vlm, vlm_why = resources.can_run_local_llm(
+                min_ram_mb=2200,
+                min_vram_mb=1800,
+                ollama_url=url,
+                target_model=vlm_model,
+            )
+            if not can_vlm:
+                return BrainReply(False, "", "ollama", vlm_model, f"local VLM skipped ({vlm_why})")
+            if vlm_model != model:
+                try:
+                    resources.unload_ollama(model=model, url=url)
+                except Exception:
+                    pass
+            model = vlm_model
+            keep_alive = "60s"
         msgs: list[dict[str, Any]] = []
         if system.strip():
             msgs.append({"role": "system", "content": system.strip()})
@@ -991,10 +1183,18 @@ class AeroBrain:
         if norm_task not in TASK_PROVIDER_ORDER:
             norm_task = "general"
         cfg = self.load_config()
+        self._last_attempts = []
+        self.last_all_failed = False
+        self.last_error_summary = ""
         last_err = "No AI provider available"
-        for prov in self._provider_order(task_type=norm_task, allow_fallback=allow_fallback, for_vision=bool(image_png)):
+        order = self._provider_order(task_type=norm_task, allow_fallback=allow_fallback, for_vision=bool(image_png))
+        if cfg["mode"] == "auto" and not self.get_key("openrouter"):
+            self._last_attempts.append(("openrouter", "key missing"))
+        for prov in order:
             if self._is_cooled_down(prov):
-                last_err = f"{prov} in cooldown"
+                rem = max(1, int(round(self._cooldown_until.get(prov, 0.0) - time.monotonic())))
+                last_err = f"{prov} in cooldown ({rem}s)"
+                self._last_attempts.append((prov, f"cooldown {rem}s"))
                 continue
             if prov == "gemini":
                 rep = self._call_gemini(
@@ -1019,9 +1219,13 @@ class AeroBrain:
                 )
             else:
                 if cfg["mode"] != "ollama" and not self._force_local():
-                    can_run, reason = resources.can_run_local_llm()
+                    can_run, reason = resources.can_run_local_llm(
+                        ollama_url=cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"]),
+                        target_model=cfg["ollama_model"],
+                    )
                     if not can_run:
                         last_err = f"ollama skipped ({reason}); set AERO_FORCE_LOCAL=1 to override"
+                        self._last_attempts.append(("ollama", f"{self._short_failure_tag(reason)}; set AERO_FORCE_LOCAL=1 to override"))
                         continue
                 rep = self._call_ollama(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=max(timeout_s, 20.0)
@@ -1032,8 +1236,12 @@ class AeroBrain:
                 rep.last_model_used = f"{rep.provider}:{rep.model}" if (rep.provider and rep.model) else rep.model
                 return rep
             self._note_provider_failure(prov, rep.error)
+            self._last_attempts.append((prov, self._short_failure_tag(rep.error)))
             last_err = rep.error or f"{prov} failed"
-        return BrainReply(False, "", error=scrub_secrets(last_err, self._active_secrets()), last_task_type=norm_task)
+        self.last_all_failed = True
+        summary = "; ".join(f"{p}={t}" for p, t in self._last_attempts) or last_err
+        self.last_error_summary = scrub_secrets(summary, self._active_secrets())
+        return BrainReply(False, "", error=scrub_secrets(self.last_error_summary, self._active_secrets()), last_task_type=norm_task)
 
     def ask(
         self,
@@ -1075,22 +1283,41 @@ class AeroBrain:
         if norm_task not in TASK_PROVIDER_ORDER:
             norm_task = "general"
         cfg = self.load_config()
+        self._last_attempts = []
+        self.last_all_failed = False
+        self.last_error_summary = ""
         last_err = ""
-        for prov in self._provider_order(task_type=norm_task, allow_fallback=allow_fallback, for_vision=bool(image_png)):
+        order = self._provider_order(task_type=norm_task, allow_fallback=allow_fallback, for_vision=bool(image_png))
+        if cfg["mode"] == "auto" and not self.get_key("openrouter"):
+            self._last_attempts.append(("openrouter", "key missing"))
+        for prov in order:
             if self._is_cooled_down(prov):
-                last_err = f"{prov} in cooldown"
+                rem = max(1, int(round(self._cooldown_until.get(prov, 0.0) - time.monotonic())))
+                last_err = f"{prov} in cooldown ({rem}s)"
+                self._last_attempts.append((prov, f"cooldown {rem}s"))
                 continue
             if prov == "ollama":
                 if cfg["mode"] != "ollama" and not self._force_local():
-                    can_run, reason = resources.can_run_local_llm()
+                    can_run, reason = resources.can_run_local_llm(
+                        ollama_url=cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"]),
+                        target_model=cfg["ollama_model"],
+                    )
                     if not can_run:
                         last_err = f"ollama skipped ({reason}); set AERO_FORCE_LOCAL=1 to override"
+                        self._last_attempts.append(("ollama", f"{self._short_failure_tag(reason)}; set AERO_FORCE_LOCAL=1 to override"))
                         continue
                 if ollama_fn is not None and image_png is None:
-                    obj = ollama_fn()
+                    try:
+                        obj = ollama_fn()
+                    except Exception as exc:
+                        self._last_attempts.append(("ollama", f"unreachable ({type(exc).__name__})"))
+                        last_err = f"ollama unreachable ({type(exc).__name__})"
+                        continue
                     if isinstance(obj, dict):
+                        self._clear_cooldown("ollama")
                         return obj, f"ollama:{cfg['ollama_model']}"
-                    last_err = "ollama callback returned non-JSON"
+                    self._last_attempts.append(("ollama", "invalid JSON output"))
+                    last_err = "ollama callback returned invalid JSON"
                     continue
                 rep = self._call_ollama(
                     prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, schema=schema, max_tokens=max_tokens, timeout_s=max(timeout_s, 35.0)
@@ -1122,49 +1349,76 @@ class AeroBrain:
                 obj = extract_json_object(rep.text)
                 if isinstance(obj, dict):
                     return obj, f"{rep.provider}:{rep.model}"
+                self._last_attempts.append((prov, "invalid JSON output"))
                 last_err = f"{prov} returned non-JSON"
             else:
                 self._note_provider_failure(prov, rep.error)
+                self._last_attempts.append((prov, self._short_failure_tag(rep.error)))
                 last_err = rep.error or f"{prov} failed"
-        return None, scrub_secrets(last_err or "No AI provider available", self._active_secrets())
+        self.last_all_failed = True
+        summary = "; ".join(f"{p}={t}" for p, t in self._last_attempts) or last_err or "No AI provider available"
+        self.last_error_summary = scrub_secrets(summary, self._active_secrets())
+        return None, self.last_error_summary
 
-    def transcribe_audio_groq(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 12.0) -> BrainReply:
-        """Transcribe English/Hindi/Hinglish PCM16 audio via Groq whisper-large-v3-turbo."""
+    def transcribe_audio_groq(
+        self,
+        pcm: bytes,
+        rate: int = 16000,
+        *,
+        timeout_s: float = 12.0,
+        language: str = "",
+    ) -> BrainReply:
+        """Transcribe English/Hindi/Hinglish PCM16 audio via Groq Whisper (falls back to whisper-large-v3 on 429)."""
         cfg = self.load_config()
         key = self.get_key("groq")
-        model = cfg.get("groq_stt_model") or "whisper-large-v3-turbo"
+        primary_model = cfg.get("groq_stt_model") or "whisper-large-v3-turbo"
         if cfg["mode"] == "ollama" or not key:
-            return BrainReply(False, "", "groq", model, "Groq STT unavailable")
-        fields = {
-            "model": model,
-            "response_format": "json",
-            "temperature": "0",
-            "prompt": (
-                "Aero, Himanshu here. Open Chrome, Himanshu profile, Close Chrome, Open WhatsApp, Notepad, "
-                "YouTube par video chalao, Chrome open karke Himanshu profile kholkar YouTube chalao, "
-                "awaz kam karo, niche scroll karo, स्क्रीन पढ़ो."
-            ),
-        }
-        code, data, err = _http_post_multipart(
-            _GROQ_STT_URL,
-            {"Authorization": f"Bearer {key}"},
-            fields,
-            ("audio.wav", "file", _pcm_to_wav(pcm, rate), "audio/wav"),
-            timeout_s=timeout_s,
-            secrets=self._active_secrets(),
-        )
-        if err or data is None:
-            return BrainReply(False, "", "groq", model, err or f"HTTP {code}")
-        return BrainReply(True, str(data.get("text") or "").strip(), "groq", model)
+            return BrainReply(False, "", "groq", primary_model, "Groq STT unavailable")
+        models_to_try = [primary_model]
+        if primary_model != "whisper-large-v3":
+            models_to_try.append("whisper-large-v3")
+        wav_bytes = _pcm_to_wav(pcm, rate)
+        lang_hint = (language or "").strip().lower()
+        last_err = ""
+        last_model = primary_model
+        for idx, model in enumerate(models_to_try):
+            last_model = model
+            fields = {
+                "model": model,
+                "response_format": "json",
+                "temperature": "0",
+                "prompt": STT_VOCAB_PROMPT,
+            }
+            if lang_hint and lang_hint not in {"auto", "detect"}:
+                fields["language"] = lang_hint.split("-", 1)[0]
+            code, data, err = _http_post_multipart(
+                _GROQ_STT_URL,
+                {"Authorization": f"Bearer {key}"},
+                fields,
+                ("audio.wav", "file", wav_bytes, "audio/wav"),
+                timeout_s=timeout_s,
+                secrets=self._active_secrets(),
+            )
+            if not err and data is not None:
+                return BrainReply(True, str(data.get("text") or "").strip(), "groq", model)
+            last_err = err or f"HTTP {code}"
+            # Retry on secondary Groq Whisper model bucket only on HTTP 429 / quota exhaustion.
+            if idx == 0 and len(models_to_try) > 1 and ("429" in last_err or "quota" in last_err.lower()):
+                continue
+            break
+        return BrainReply(False, "", "groq", last_model, last_err)
 
     def transcribe_audio(self, pcm: bytes, rate: int = 16000, *, timeout_s: float = 10.0) -> BrainReply:
         """Transcribe English/Hindi/Hinglish PCM16 audio via Gemini Flash (offline mode skips cleanly)."""
         cfg = self.load_config()
         if cfg["mode"] == "ollama" or not self.get_key("gemini"):
             return BrainReply(False, "", error="Gemini STT unavailable")
+        from .user_config import wake_phrase
+
+        wp = wake_phrase()
         stt_prompt = (
-            "Transcribe this voice clip verbatim. The speaker talks to a Windows desktop assistant named Aero "
-            "(wake phrase: 'Aero, Himanshu here') in English, Hindi, or mixed Hinglish. Return ONLY the exact spoken words: "
+            f"Transcribe this voice clip verbatim. The speaker talks to a Windows desktop assistant named Aero "
+            f"(wake phrase: '{wp}') in English, Hindi, or mixed Hinglish. Return ONLY the exact spoken words: "
             "use natural Devanagari for pure Hindi sentences, English for English sentences, and clear Roman Hinglish "
             "or Devanagari+English app names for mixed Hinglish commands (e.g. 'WhatsApp open karo', 'Chrome band karo'). "
             "If there is only silence or noise, return an empty string."

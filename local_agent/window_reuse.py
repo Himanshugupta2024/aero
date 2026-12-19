@@ -220,3 +220,75 @@ def focus_and_restore(hwnd: int) -> bool:
         return True
     except Exception:
         return False
+
+
+# MIT-adapted from AryaBandhu/jiwa/app/open-check.js: verify launched foreground app matches expected exe.
+_EXPECTED_LAUNCH_PROCS: dict[str, frozenset[str]] = {
+    "android studio": frozenset({"studio64.exe", "studio.exe"}),
+    "cmd": frozenset({"cmd.exe", "windowsterminal.exe", "conhost.exe", "openconsole.exe"}),
+    "command prompt": frozenset({"cmd.exe", "windowsterminal.exe", "conhost.exe", "openconsole.exe"}),
+    "powershell": frozenset({"powershell.exe", "pwsh.exe", "windowsterminal.exe", "conhost.exe", "openconsole.exe"}),
+    "terminal": frozenset({"windowsterminal.exe", "conhost.exe", "openconsole.exe"}),
+    "paint": frozenset({"mspaint.exe", "paint.exe"}),
+    "task manager": frozenset({"taskmgr.exe"}),
+    "taskmanager": frozenset({"taskmgr.exe"}),
+    "snipping tool": frozenset({"snippingtool.exe", "screensketch.exe"}),
+    "powerpoint": frozenset({"powerpnt.exe"}),
+    "outlook": frozenset({"outlook.exe", "olk.exe"}),
+    "firefox": frozenset({"firefox.exe"}),
+    "brave": frozenset({"brave.exe"}),
+    "vlc": frozenset({"vlc.exe"}),
+    "chrome": frozenset({"chrome.exe"}),
+    "google chrome": frozenset({"chrome.exe"}),
+    "notepad": frozenset({"notepad.exe"}),
+    "calculator": frozenset({"calculatorapp.exe", "win32calc.exe", "applicationframehost.exe"}),
+    "calc": frozenset({"calculatorapp.exe", "win32calc.exe", "applicationframehost.exe"}),
+    "edge": frozenset({"msedge.exe"}),
+    "microsoft edge": frozenset({"msedge.exe"}),
+    "word": frozenset({"winword.exe"}),
+    "excel": frozenset({"excel.exe"}),
+    "vscode": frozenset({"code.exe"}),
+    "vs code": frozenset({"code.exe"}),
+    "slack": frozenset({"slack.exe"}),
+    "spotify": frozenset({"spotify.exe"}),
+    "whatsapp": frozenset({"whatsapp.exe", "whatsapp.root.exe", "applicationframehost.exe"}),
+    "teams": frozenset({"ms-teams.exe", "teams.exe", "applicationframehost.exe"}),
+}
+
+
+def verify_launched_app(
+    app_name: str,
+    hwnd: int,
+    title: str = "",
+    *,
+    proc_name: str | None = None,
+) -> tuple[bool | None, str]:
+    """Check whether foreground hwnd matches the expected app executable.
+
+    Returns (True, proc) on match, (False, proc) on mismatch, or (None, proc) when unknown/shared.
+    """
+    key = " ".join((app_name or "").lower().split()).strip()
+    key = re.sub(r"\s*\([^)]*\)$", "", key).strip()
+    want = _EXPECTED_LAUNCH_PROCS.get(key)
+    if not want:
+        return None, ""
+    if proc_name is not None:
+        actual = proc_name.strip().lower()
+    elif hwnd and os.name == "nt":
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        actual = _proc_name_for_pid(int(pid.value))
+    else:
+        return None, ""
+    if not actual:
+        return None, ""
+    if actual in _SHARED_HOSTS and actual not in want:
+        return None, actual
+    # Windows 11 Terminal hosts both cmd and PowerShell — disambiguate via title.
+    if actual in {"windowsterminal.exe", "conhost.exe", "openconsole.exe"} and key in {"cmd", "command prompt", "powershell"}:
+        t_low = (title or "").lower()
+        if key in {"cmd", "command prompt"} and ("powershell" in t_low or "pwsh" in t_low):
+            return False, f"{actual} ({title[:28]})"
+        if key == "powershell" and "command prompt" in t_low:
+            return False, f"{actual} ({title[:28]})"
+    return (actual in want), actual

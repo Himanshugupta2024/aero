@@ -190,7 +190,44 @@ class MemoryStore:
                         "status TEXT NOT NULL DEFAULT 'pending', "
                         "created_at REAL NOT NULL, "
                         "decided_at REAL, "
-                        "rolled_back_at REAL)"
+                        "rolled_back_at REAL, "
+                        "description TEXT NOT NULL DEFAULT '', "
+                        "workflow_group TEXT NOT NULL DEFAULT 'general', "
+                        "last_seen_at REAL, "
+                        "exec_count INTEGER NOT NULL DEFAULT 0, "
+                        "success_count INTEGER NOT NULL DEFAULT 0, "
+                        "failure_count INTEGER NOT NULL DEFAULT 0, "
+                        "last_exec_at REAL, "
+                        "last_outcome TEXT NOT NULL DEFAULT '', "
+                        "outdated_reason TEXT NOT NULL DEFAULT '', "
+                        "suggested_update_json TEXT NOT NULL DEFAULT '', "
+                        "source_macro_key TEXT NOT NULL DEFAULT '')"
+                    )
+                    # Idempotent Phase 3 additive migrations for pre-existing learning_patterns tables.
+                    existing_pat_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(learning_patterns)").fetchall()
+                    }
+                    pattern_migrations = (
+                        ("description", "TEXT NOT NULL DEFAULT ''"),
+                        ("workflow_group", "TEXT NOT NULL DEFAULT 'general'"),
+                        ("last_seen_at", "REAL"),
+                        ("exec_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("success_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("failure_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("last_exec_at", "REAL"),
+                        ("last_outcome", "TEXT NOT NULL DEFAULT ''"),
+                        ("outdated_reason", "TEXT NOT NULL DEFAULT ''"),
+                        ("suggested_update_json", "TEXT NOT NULL DEFAULT ''"),
+                        ("source_macro_key", "TEXT NOT NULL DEFAULT ''"),
+                    )
+                    for col_name, col_def in pattern_migrations:
+                        if col_name not in existing_pat_cols:
+                            conn.execute(f"ALTER TABLE learning_patterns ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "UPDATE learning_patterns SET last_seen_at=created_at WHERE last_seen_at IS NULL"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_learning_patterns_macro ON learning_patterns(macro_key, status)"
                     )
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS learning_failures ("
@@ -259,7 +296,27 @@ class MemoryStore:
                         "created_at REAL NOT NULL, "
                         "decided_at REAL, "
                         "rolled_back_at REAL, "
+                        "description TEXT NOT NULL DEFAULT '', "
+                        "reason TEXT NOT NULL DEFAULT '', "
+                        "updated_at REAL, "
+                        "hit_count INTEGER NOT NULL DEFAULT 0, "
+                        "rollback_json TEXT NOT NULL DEFAULT '{}', "
                         "UNIQUE(pref_type, pref_key))"
+                    )
+                    existing_pref_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(learning_preferences)").fetchall()
+                    }
+                    for col_name, col_def in (
+                        ("description", "TEXT NOT NULL DEFAULT ''"),
+                        ("reason", "TEXT NOT NULL DEFAULT ''"),
+                        ("updated_at", "REAL"),
+                        ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("rollback_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ):
+                        if col_name not in existing_pref_cols:
+                            conn.execute(f"ALTER TABLE learning_preferences ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "UPDATE learning_preferences SET updated_at=created_at WHERE updated_at IS NULL"
                     )
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS learning_feedback ("
@@ -273,7 +330,21 @@ class MemoryStore:
                         "item_ref TEXT NOT NULL DEFAULT '', "
                         "status TEXT NOT NULL DEFAULT 'pending', "
                         "decided_at REAL, "
-                        "rolled_back_at REAL)"
+                        "rolled_back_at REAL, "
+                        "category TEXT NOT NULL DEFAULT 'general', "
+                        "rollback_json TEXT NOT NULL DEFAULT '{}')"
+                    )
+                    existing_fb_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(learning_feedback)").fetchall()
+                    }
+                    for col_name, col_def in (
+                        ("category", "TEXT NOT NULL DEFAULT 'general'"),
+                        ("rollback_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ):
+                        if col_name not in existing_fb_cols:
+                            conn.execute(f"ALTER TABLE learning_feedback ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_learning_feedback_ref ON learning_feedback(item_ref, rating)"
                     )
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS learning_events ("
@@ -289,6 +360,52 @@ class MemoryStore:
                     )
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_learning_events_item ON learning_events(item_type, item_id, ts DESC)"
+                    )
+                    # Aero v0.5 additive watch/activity history table (non-destructive, zero cookies/passwords).
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS watch_history ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "kind TEXT NOT NULL, "
+                        "title TEXT NOT NULL, "
+                        "target TEXT NOT NULL, "
+                        "position_sec INTEGER NOT NULL DEFAULT 0, "
+                        "app TEXT NOT NULL DEFAULT '', "
+                        "ts REAL NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_watch_history_kind_ts ON watch_history(kind, ts DESC)"
+                    )
+                    # Aero 3.0 Phase 4A: local Smart Calendar + Job Application Tracker (manual apply only).
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS calendar_events ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "title TEXT NOT NULL, "
+                        "start_ts REAL NOT NULL, "
+                        "end_ts REAL NOT NULL, "
+                        "location TEXT NOT NULL DEFAULT '', "
+                        "notes TEXT NOT NULL DEFAULT '', "
+                        "status TEXT NOT NULL DEFAULT 'scheduled', "
+                        "created_ts REAL NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_ts ASC, status)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS job_applications ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "company TEXT NOT NULL, "
+                        "role TEXT NOT NULL, "
+                        "location TEXT NOT NULL DEFAULT '', "
+                        "platform TEXT NOT NULL DEFAULT '', "
+                        "url TEXT NOT NULL DEFAULT '', "
+                        "status TEXT NOT NULL DEFAULT 'shortlisted', "
+                        "applied_ts REAL, "
+                        "next_followup_ts REAL, "
+                        "notes TEXT NOT NULL DEFAULT '', "
+                        "updated_ts REAL NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_job_applications_status ON job_applications(status, next_followup_ts)"
                     )
             except Exception:
                 pass
@@ -687,6 +804,123 @@ class MemoryStore:
             except Exception:
                 return []
 
+    def record_watch(
+        self,
+        kind: str,
+        title: str,
+        target: str,
+        *,
+        position_sec: int = 0,
+        app: str = "",
+        ts: float | None = None,
+    ) -> bool:
+        """Record or refresh a watched video, opened media file, site, or project entry safely."""
+        k = (kind or "video").strip().lower()
+        if k not in {"video", "file", "site", "project"}:
+            return False
+        raw_title = _NORM_WS.sub(" ", (title or "").strip())[:180]
+        raw_target = (target or "").strip()[:1000]
+        if not raw_target:
+            return False
+        if k == "video" and not raw_target.lower().startswith(("http://", "https://")) and not Path(raw_target).suffix:
+            return False
+        if is_sensitive_memory(raw_title, raw_target):
+            return False
+        clean_title = scrub_secrets(raw_title or raw_target)[:180]
+        clean_target = scrub_secrets(raw_target)[:1000]
+        clean_app = _NORM_WS.sub(" ", (app or "").strip())[:60]
+        pos = max(0, int(position_sec or 0))
+        now = float(ts) if ts is not None else time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    prev = conn.execute(
+                        "SELECT id, ts FROM watch_history WHERE kind=? AND target=? ORDER BY ts DESC LIMIT 1",
+                        (k, clean_target),
+                    ).fetchone()
+                    if prev and (now - float(prev[1])) <= 1800.0:
+                        conn.execute(
+                            "UPDATE watch_history SET title=?, position_sec=?, app=?, ts=? WHERE id=?",
+                            (clean_title, pos, clean_app, now, int(prev[0])),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO watch_history(kind, title, target, position_sec, app, ts) VALUES(?, ?, ?, ?, ?, ?)",
+                            (k, clean_title, clean_target, pos, clean_app, now),
+                        )
+                    conn.execute(
+                        "DELETE FROM watch_history WHERE id NOT IN (SELECT id FROM watch_history ORDER BY ts DESC LIMIT 500)"
+                    )
+                return True
+            except Exception:
+                return False
+
+    def list_watch_history(self, *, kind: str = "", limit: int = 15) -> list[dict[str, object]]:
+        """List recent watch/activity history entries newest first."""
+        k = (kind or "").strip().lower()
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    if k:
+                        rows = conn.execute(
+                            "SELECT id, kind, title, target, position_sec, app, ts FROM watch_history "
+                            "WHERE kind=? ORDER BY ts DESC LIMIT ?",
+                            (k, cap),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT id, kind, title, target, position_sec, app, ts FROM watch_history "
+                            "ORDER BY ts DESC LIMIT ?",
+                            (cap,),
+                        ).fetchall()
+                return [
+                    {
+                        "id": int(r[0]),
+                        "kind": str(r[1]),
+                        "title": str(r[2]),
+                        "target": str(r[3]),
+                        "position_sec": int(r[4] or 0),
+                        "app": str(r[5]),
+                        "ts": float(r[6]),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def get_latest_watch(
+        self,
+        *,
+        kind: str = "video",
+        day_offset: int | None = None,
+        query: str = "",
+        now_ts: float | None = None,
+    ) -> dict[str, object] | None:
+        """Return newest watch entry matching kind/query, preferring local calendar day when day_offset is set."""
+        import datetime as _dt
+
+        k = (kind or "").strip().lower()
+        q_low = " ".join((query or "").lower().split()).strip()
+        rows = self.list_watch_history(kind=k, limit=100)
+        if not rows and k == "video":
+            rows = self.list_watch_history(kind="file", limit=100)
+        if q_low:
+            rows = [r for r in rows if q_low in str(r["title"]).lower() or q_low in str(r["target"]).lower()]
+        if not rows:
+            return None
+        if day_offset is not None:
+            ref = _dt.datetime.fromtimestamp(now_ts if now_ts is not None else time.time()).astimezone()
+            target_day = (ref.date() - _dt.timedelta(days=max(0, int(day_offset))))
+            day_hits = [
+                r for r in rows
+                if _dt.datetime.fromtimestamp(float(r["ts"])).astimezone().date() == target_day
+            ]
+            if day_hits:
+                return {**day_hits[0], "exact_day": True}
+            return {**rows[0], "exact_day": False}
+        return {**rows[0], "exact_day": True}
+
     def format_context(self, query: str = "", *, fact_limit: int = 6, ep_limit: int = 3) -> str:
         """Build a compact prompt-ready memory summary (user facts, shortcuts, and recent episodes)."""
         lines: list[str] = []
@@ -1045,3 +1279,260 @@ class MemoryStore:
 
         hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in hits[:lim]]
+
+    # --- Aero 3.0 Phase 4A: Smart Local Calendar ---
+    def add_calendar_event(
+        self,
+        title: str,
+        start_ts: float,
+        end_ts: float,
+        *,
+        location: str = "",
+        notes: str = "",
+    ) -> tuple[bool, int | None, str]:
+        clean_title = scrub_secrets(_NORM_WS.sub(" ", (title or "").strip()))[:160]
+        if not clean_title:
+            return False, None, "Event title is required."
+        if float(end_ts) <= float(start_ts):
+            return False, None, "Event end time must be after start time."
+        clean_loc = scrub_secrets(_NORM_WS.sub(" ", (location or "").strip()))[:160]
+        clean_notes = scrub_secrets((notes or "").strip())[:500]
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO calendar_events(title, start_ts, end_ts, location, notes, status, created_ts) "
+                        "VALUES(?, ?, ?, ?, ?, 'scheduled', ?)",
+                        (clean_title, float(start_ts), float(end_ts), clean_loc, clean_notes, now),
+                    )
+                    eid = int(cur.lastrowid or 0)
+                return True, eid, f"Added calendar event #{eid}: {clean_title}"
+            except Exception as exc:
+                return False, None, f"Calendar save failed: {type(exc).__name__}"
+
+    def list_calendar_events(
+        self,
+        *,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        include_done: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if start_ts is not None:
+            clauses.append("end_ts > ?")
+            params.append(float(start_ts))
+        if end_ts is not None:
+            clauses.append("start_ts < ?")
+            params.append(float(end_ts))
+        if not include_done:
+            clauses.append("status = 'scheduled'")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        f"SELECT id, title, start_ts, end_ts, location, notes, status, created_ts "
+                        f"FROM calendar_events {where} ORDER BY start_ts ASC LIMIT ?",
+                        (*params, lim),
+                    ).fetchall()
+                return [
+                    {
+                        "id": int(r[0]),
+                        "title": str(r[1]),
+                        "start_ts": float(r[2]),
+                        "end_ts": float(r[3]),
+                        "location": str(r[4]),
+                        "notes": str(r[5]),
+                        "status": str(r[6]),
+                        "created_ts": float(r[7]),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def update_calendar_event_status(self, event_id: int, status: str) -> tuple[bool, str]:
+        st = (status or "").strip().lower()
+        if st not in {"scheduled", "done", "cancelled"}:
+            return False, f"Invalid calendar status '{status}'."
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        "UPDATE calendar_events SET status=? WHERE id=?",
+                        (st, int(event_id)),
+                    )
+                    if (cur.rowcount or 0) != 1:
+                        return False, f"Calendar event #{event_id} not found."
+                return True, f"Calendar event #{event_id} marked {st}."
+            except Exception as exc:
+                return False, f"Calendar update failed: {type(exc).__name__}"
+
+    # --- Aero 3.0 Phase 4A: Job Application Tracker (manual apply only) ---
+    _JOB_STATUSES = frozenset({"shortlisted", "applied", "interview", "offer", "rejected", "withdrawn"})
+
+    @staticmethod
+    def _validate_job_url(url: str) -> tuple[bool, str]:
+        u = (url or "").strip()
+        if not u:
+            return True, ""
+        low = u.lower()
+        if not low.startswith("https://"):
+            return False, "Only https:// job URLs (or blank) are allowed."
+        return True, u[:400]
+
+    def upsert_job_application(
+        self,
+        company: str,
+        role: str,
+        *,
+        location: str = "",
+        platform: str = "",
+        url: str = "",
+        status: str = "shortlisted",
+        next_followup_ts: float | None = None,
+        notes: str = "",
+    ) -> tuple[bool, int | None, str]:
+        comp = scrub_secrets(_NORM_WS.sub(" ", (company or "").strip()))[:120]
+        r_txt = scrub_secrets(_NORM_WS.sub(" ", (role or "").strip()))[:160]
+        if not comp or not r_txt:
+            return False, None, "Both company and role are required."
+        st = (status or "shortlisted").strip().lower()
+        if st not in self._JOB_STATUSES:
+            return False, None, f"Invalid job status '{status}'. Allowed: {', '.join(sorted(self._JOB_STATUSES))}."
+        ok_u, clean_url = self._validate_job_url(url)
+        if not ok_u:
+            return False, None, clean_url
+        clean_loc = scrub_secrets(_NORM_WS.sub(" ", (location or "").strip()))[:120]
+        clean_plat = _NORM_WS.sub(" ", (platform or "").strip().lower())[:40]
+        clean_notes = scrub_secrets((notes or "").strip())[:500]
+        now = time.time()
+        applied_ts = now if st in {"applied", "interview", "offer"} else None
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    existing = conn.execute(
+                        "SELECT id, applied_ts FROM job_applications WHERE LOWER(company)=LOWER(?) AND LOWER(role)=LOWER(?) LIMIT 1",
+                        (comp, r_txt),
+                    ).fetchone()
+                    if existing:
+                        jid = int(existing[0])
+                        eff_applied = existing[1] if existing[1] is not None else applied_ts
+                        conn.execute(
+                            "UPDATE job_applications SET location=?, platform=?, url=?, status=?, applied_ts=?, "
+                            "next_followup_ts=?, notes=?, updated_ts=? WHERE id=?",
+                            (clean_loc, clean_plat, clean_url, st, eff_applied, next_followup_ts, clean_notes, now, jid),
+                        )
+                        return True, jid, f"Updated job #{jid}: {comp} — {r_txt} ({st})"
+                    cur = conn.execute(
+                        "INSERT INTO job_applications(company, role, location, platform, url, status, applied_ts, next_followup_ts, notes, updated_ts) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (comp, r_txt, clean_loc, clean_plat, clean_url, st, applied_ts, next_followup_ts, clean_notes, now),
+                    )
+                    jid = int(cur.lastrowid or 0)
+                    return True, jid, f"Tracked job #{jid}: {comp} — {r_txt} ({st})"
+            except Exception as exc:
+                return False, None, f"Job tracker save failed: {type(exc).__name__}"
+
+    def update_job_status(
+        self,
+        job_id: int,
+        status: str,
+        *,
+        next_followup_ts: float | None = None,
+        notes: str | None = None,
+    ) -> tuple[bool, str]:
+        st = (status or "").strip().lower()
+        if st not in self._JOB_STATUSES:
+            return False, f"Invalid job status '{status}'."
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    row = conn.execute(
+                        "SELECT applied_ts, next_followup_ts, notes FROM job_applications WHERE id=?",
+                        (int(job_id),),
+                    ).fetchone()
+                    if not row:
+                        return False, f"Job application #{job_id} not found."
+                    eff_applied = row[0] if row[0] is not None else (now if st in {"applied", "interview", "offer"} else None)
+                    eff_fu = row[1] if next_followup_ts is None else float(next_followup_ts)
+                    eff_notes = str(row[2]) if notes is None else scrub_secrets(notes.strip())[:500]
+                    conn.execute(
+                        "UPDATE job_applications SET status=?, applied_ts=?, next_followup_ts=?, notes=?, updated_ts=? WHERE id=?",
+                        (st, eff_applied, eff_fu, eff_notes, now, int(job_id)),
+                    )
+                return True, f"Job #{job_id} updated to {st}."
+            except Exception as exc:
+                return False, f"Job update failed: {type(exc).__name__}"
+
+    def list_job_applications(
+        self,
+        *,
+        status: str | None = None,
+        due_before: float | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if due_before is not None:
+            clauses.append("next_followup_ts IS NOT NULL AND next_followup_ts <= ? AND status NOT IN ('rejected','withdrawn','offer')")
+            params.append(float(due_before))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        f"SELECT id, company, role, location, platform, url, status, applied_ts, next_followup_ts, notes, updated_ts "
+                        f"FROM job_applications {where} ORDER BY updated_ts DESC LIMIT ?",
+                        (*params, lim),
+                    ).fetchall()
+                return [
+                    {
+                        "id": int(r[0]),
+                        "company": str(r[1]),
+                        "role": str(r[2]),
+                        "location": str(r[3]),
+                        "platform": str(r[4]),
+                        "url": str(r[5]),
+                        "status": str(r[6]),
+                        "applied_ts": float(r[7]) if r[7] is not None else None,
+                        "next_followup_ts": float(r[8]) if r[8] is not None else None,
+                        "notes": str(r[9]),
+                        "updated_ts": float(r[10]),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+    def job_application_stats(self, *, now_ts: float | None = None) -> dict[str, int]:
+        now = time.time() if now_ts is None else float(now_ts)
+        counts: dict[str, int] = {"total": 0, "due_followups": 0}
+        for s in sorted(self._JOB_STATUSES):
+            counts[s] = 0
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    for st, cnt in conn.execute("SELECT status, COUNT(*) FROM job_applications GROUP BY status").fetchall():
+                        key = str(st)
+                        c = int(cnt)
+                        counts[key] = c
+                        counts["total"] += c
+                    due = conn.execute(
+                        "SELECT COUNT(*) FROM job_applications WHERE next_followup_ts IS NOT NULL AND next_followup_ts <= ? "
+                        "AND status NOT IN ('rejected','withdrawn','offer')",
+                        (now,),
+                    ).fetchone()
+                    counts["due_followups"] = int(due[0] or 0) if due else 0
+            except Exception:
+                pass
+        return counts

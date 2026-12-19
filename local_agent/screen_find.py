@@ -393,11 +393,12 @@ class _PsBridge:
         p = self._proc
         self._proc = None
         if p is not None:
-            try:
-                if p.stdin:
-                    p.stdin.close()
-            except Exception:
-                pass
+            for stream in (p.stdin, p.stdout, p.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
                 p.terminate()
                 p.wait(timeout=1.0)
@@ -922,3 +923,172 @@ def find_target_xy(
         if hit is not None:
             return hit
     return None
+
+
+def collect_uia_candidates(
+    query: str,
+    *,
+    prefer_action: str = "invoke",
+    max_items: int = 12,
+    timeout_s: float = 3.5,
+) -> list[dict[str, Any]]:
+    """Collect all matching UIA candidates in the foreground window (does not click)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    try:
+        fg = int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        return []
+    if not fg:
+        return []
+    lines = _PS_BRIDGE.request({"op": "uia_find", "fg": fg}, timeout_s=timeout_s)
+    preferred = _VALUE_TYPES if prefer_action == "value" else _INVOKE_TYPES
+    out: list[dict[str, Any]] = []
+    for line in lines:
+        parts = line.split("|", 7)
+        if len(parts) != 8:
+            continue
+        try:
+            cx, cy, w, h = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
+        except ValueError:
+            continue
+        if w <= 2 or h <= 2:
+            continue
+        ct = parts[6].strip()
+        name = parts[7].strip()
+        sc = score_label_match(q, name)
+        if sc <= 0.0:
+            continue
+        if ct in preferred:
+            sc = min(1.0, sc + 0.05)
+        out.append(
+            {
+                "x": cx,
+                "y": cy,
+                "w": w,
+                "h": h,
+                "label": name,
+                "source": "uia",
+                "score": sc,
+                "control_type": ct,
+            }
+        )
+    out.sort(key=lambda d: (float(d["score"]), -(int(d["w"]) * int(d["h"]))), reverse=True)
+    return out[: max(1, int(max_items))]
+
+
+def collect_ocr_candidates(
+    query: str,
+    *,
+    max_items: int = 12,
+    timeout_s: float = 4.5,
+) -> list[dict[str, Any]]:
+    """Collect all matching non-overlapping OCR line-span candidates on screen."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    words = _ocr_screen_boxes(timeout_s=timeout_s)
+    if not words:
+        return []
+    by_line: dict[int, list[ScreenBox]] = {}
+    for w in words:
+        by_line.setdefault(w.line_id, []).append(w)
+    q_words = len(_norm(strip_ui_filler(q)).split())
+    max_span = max(1, min(6, q_words + 2))
+    raw_hits: list[dict[str, Any]] = []
+    for line_boxes in by_line.values():
+        n = len(line_boxes)
+        for i in range(n):
+            for j in range(i + 1, min(n, i + max_span) + 1):
+                span = line_boxes[i:j]
+                phrase = " ".join(b.text for b in span)
+                sc = score_label_match(q, phrase)
+                if sc <= 0.0:
+                    continue
+                x1 = min(b.x for b in span)
+                y1 = min(b.y for b in span)
+                x2 = max(b.x + b.w for b in span)
+                y2 = max(b.y + b.h for b in span)
+                raw_hits.append(
+                    {
+                        "x": (x1 + x2) // 2,
+                        "y": (y1 + y2) // 2,
+                        "w": max(8, x2 - x1),
+                        "h": max(8, y2 - y1),
+                        "label": phrase,
+                        "source": "ocr",
+                        "score": sc,
+                        "control_type": "text",
+                    }
+                )
+    raw_hits.sort(key=lambda d: (float(d["score"]), -(int(d["w"]) * int(d["h"]))), reverse=True)
+    kept: list[dict[str, Any]] = []
+    for h in raw_hits:
+        if any(abs(int(h["x"]) - int(k["x"])) < 24 and abs(int(h["y"]) - int(k["y"])) < 18 for k in kept):
+            continue
+        kept.append(h)
+        if len(kept) >= max(1, int(max_items)):
+            break
+    return kept
+
+
+def capture_roi_png(
+    rect: tuple[int, int, int, int] | None = None,
+    *,
+    max_width: int = 960,
+) -> tuple[bytes | None, tuple[int, int, int, int] | None]:
+    """Capture active window ROI (or primary monitor) as downscaled PNG with exact screen origin."""
+    import io
+
+    try:
+        import mss
+        from PIL import Image
+    except Exception:
+        return None, None
+    try:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
+            if rect and rect[2] >= 64 and rect[3] >= 64:
+                mon = {
+                    "left": int(rect[0]),
+                    "top": int(rect[1]),
+                    "width": int(rect[2]),
+                    "height": int(rect[3]),
+                }
+            else:
+                base = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                mon = {
+                    "left": int(base["left"]),
+                    "top": int(base["top"]),
+                    "width": int(base["width"]),
+                    "height": int(base["height"]),
+                }
+            raw = sct.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            if max_width > 0 and img.width > max_width:
+                nh = max(1, int(img.height * (max_width / img.width)))
+                img = img.resize((max_width, nh))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            return buf.getvalue(), (mon["left"], mon["top"], mon["width"], mon["height"])
+    except Exception:
+        return None, None
+
+
+def resolve_target_fused(
+    query: str,
+    *,
+    use_uia: bool = True,
+    use_ocr: bool = True,
+    prefer_action: str = "invoke",
+):
+    """Collect UIA + OCR candidates, fuse overlapping hits, and detect duplicate ambiguity."""
+    from .visual_target import decide_target
+
+    q = (query or "").strip()
+    if not q:
+        return decide_target([], [])
+    u_cands = collect_uia_candidates(q, prefer_action=prefer_action) if use_uia else []
+    o_cands = collect_ocr_candidates(q) if use_ocr else []
+    return decide_target(u_cands, o_cands)

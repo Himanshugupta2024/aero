@@ -30,27 +30,37 @@ def build_job_search_urls(
     *,
     location: str = "India",
     platforms: list[str] | tuple[str, ...] | None = None,
+    experience_level: str = "",
 ) -> list[dict[str, str]]:
     """Build clean search URLs across LinkedIn, Naukri, and Indeed India."""
     q_role = " ".join((role or "").split()).strip()
     if not q_role:
         return []
     q_loc = " ".join((location or "India").split()).strip() or "India"
+    exp = (experience_level or "").strip().lower()
+    if exp in {"fresher", "entry", "entry-level", "entry level", "0-1"} and "fresher" not in q_role.lower():
+        q_kw = f"{q_role} fresher"
+        is_fresher = True
+    else:
+        q_kw = q_role
+        is_fresher = exp in {"fresher", "entry", "entry-level", "entry level", "0-1"}
     chosen = [p.strip().lower() for p in (platforms or VALID_PLATFORMS) if p.strip().lower() in VALID_PLATFORMS]
     if not chosen:
         chosen = list(VALID_PLATFORMS)
 
-    role_slug = _slugify(q_role)
+    role_slug = _slugify(q_kw)
     loc_slug = _slugify(q_loc)
     out: list[dict[str, str]] = []
     for p in chosen:
         if p == "linkedin":
             url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(q_role)}&location={quote_plus(q_loc)}"
+            if is_fresher:
+                url += "&f_E=2"
         elif p == "naukri":
             url = f"https://www.naukri.com/{role_slug}-jobs-in-{loc_slug}"
         else:
-            url = f"https://in.indeed.com/jobs?q={quote_plus(q_role)}&l={quote_plus(q_loc)}"
-        out.append({"platform": p, "role": q_role, "location": q_loc, "url": url})
+            url = f"https://in.indeed.com/jobs?q={quote_plus(q_kw)}&l={quote_plus(q_loc)}"
+        out.append({"platform": p, "role": q_role, "location": q_loc, "experience_level": "fresher" if is_fresher else "", "url": url})
     return out
 
 
@@ -137,17 +147,20 @@ def search_jobs(
     *,
     location: str = "India",
     platforms: list[str] | tuple[str, ...] | None = None,
+    experience_level: str = "",
     open_browser: bool = True,
     save_report: bool = True,
+    save_session: bool = True,
+    session_path: Path | None = None,
     dry_run: bool = False,
     out_dir: Path | None = None,
     allowed_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Search jobs across LinkedIn/Naukri/Indeed, save shortlist report, and optionally open browser."""
+    """Search jobs across LinkedIn/Naukri/Indeed, persist active session & shortlist, and optionally open browser."""
     q_role = " ".join((role or "").split()).strip()
     if not q_role:
         return {"ok": False, "error": "Missing job role (e.g. 'Python developer')."}
-    urls = build_job_search_urls(q_role, location=location, platforms=platforms)
+    urls = build_job_search_urls(q_role, location=location, platforms=platforms, experience_level=experience_level)
     if not urls:
         return {"ok": False, "error": "Could not build job search URLs."}
 
@@ -175,6 +188,22 @@ def search_jobs(
             except Exception:
                 continue
 
+    if save_session and not dry_run:
+        save_job_session(
+            {
+                "role": q_role,
+                "location": location,
+                "experience_level": (experience_level or "").strip().lower(),
+                "platforms": [u["platform"] for u in urls],
+                "urls": urls,
+                "report_path": report_path,
+                "listings": listings,
+                "selected_index": None,
+                "stage": "shortlisted",
+            },
+            path=session_path,
+        )
+
     plat_list = ", ".join(u["platform"].title() for u in urls)
     msg_parts = [
         f"{'Would open' if dry_run else 'Opened'} {plat_list} job search for '{q_role}' in {location}."
@@ -189,9 +218,740 @@ def search_jobs(
         "dry_run": bool(dry_run),
         "role": q_role,
         "location": location,
+        "experience_level": (experience_level or "").strip().lower(),
         "urls": urls,
         "listings": listings,
         "opened": opened,
         "report_path": report_path,
         "message": " ".join(msg_parts),
+    }
+
+
+import json as _json
+
+DEFAULT_CANDIDATE_PROFILE_PATH = Path.home() / ".aero" / "candidate_profile.json"
+PROFILE_FIELDS = (
+    "full_name",
+    "email",
+    "phone",
+    "city",
+    "linkedin_url",
+    "github_url",
+    "portfolio_url",
+    "resume_path",
+    "years_exp",
+    "current_ctc_inr",
+    "expected_ctc_inr",
+    "notice_period",
+    "skills",
+)
+_BLOCKED_PROFILE_KEY_RE = re.compile(r"(?:password|passwd|secret|token|otp|pin|api[_-]?key|aadhaar|pan[_-]?no|ssn)", re.I)
+_SENSITIVE_VAL_RE = re.compile(r"\b(?:password|passcode|otp|api[_-]?key|bearer\s+\S+)\b", re.I)
+
+
+def load_candidate_profile(path: Path | None = None) -> dict[str, str]:
+    """Load non-secret candidate profile JSON (returns empty defaults if absent)."""
+    p = path or DEFAULT_CANDIDATE_PROFILE_PATH
+    base = {k: "" for k in PROFILE_FIELDS}
+    if not p.is_file():
+        return base
+    try:
+        raw = _json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return base
+    if not isinstance(raw, dict):
+        return base
+    for k in PROFILE_FIELDS:
+        if k in raw and raw[k] is not None:
+            base[k] = str(raw[k]).strip()[:300]
+    return base
+
+
+def save_candidate_profile(updates: dict[str, Any], *, path: Path | None = None) -> dict[str, Any]:
+    """Validate and save non-secret candidate profile fields."""
+    from .memory import is_sensitive_memory
+
+    if not isinstance(updates, dict):
+        return {"ok": False, "error": "Profile updates must be a dict."}
+    clean_updates: dict[str, str] = {}
+    for raw_k, raw_v in updates.items():
+        k = str(raw_k).strip().lower()
+        if _BLOCKED_PROFILE_KEY_RE.search(k):
+            return {"ok": False, "error": f"Refused sensitive field '{k}'. Never store passwords, OTPs, or ID numbers."}
+        if k not in PROFILE_FIELDS:
+            return {"ok": False, "error": f"Unknown profile field '{k}'. Allowed: {', '.join(PROFILE_FIELDS)}"}
+        v = str(raw_v or "").strip()[:300]
+        if v and (_SENSITIVE_VAL_RE.search(v) or is_sensitive_memory(k, v)):
+            return {"ok": False, "error": f"Refused sensitive value for '{k}'."}
+        if k in {"linkedin_url", "github_url", "portfolio_url"} and v and not v.lower().startswith(("http://", "https://")):
+            return {"ok": False, "error": f"'{k}' must start with http:// or https://."}
+        clean_updates[k] = v
+
+    p = path or DEFAULT_CANDIDATE_PROFILE_PATH
+    data = load_candidate_profile(p)
+    data.update(clean_updates)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, "path": str(p), "profile": data}
+
+
+def _match_profile_field(label: str, ftype: str, profile: dict[str, str]) -> tuple[str, str] | None:
+    """Map a visible form field label/type to a non-secret profile key+value (never guesses screening answers)."""
+    lbl = " ".join((label or "").lower().split())
+    t = (ftype or "").lower()
+    if t in {"password", "hidden", "file", "checkbox", "radio"}:
+        return None
+    full_name = profile.get("full_name", "").strip()
+    parts = full_name.split() if full_name else []
+    first_name = parts[0] if parts else ""
+    last_name = " ".join(parts[1:]) if len(parts) > 1 else ""
+
+    if ("email" in lbl or t == "email") and profile.get("email"):
+        return "email", profile["email"]
+    if (re.search(r"\b(?:phone|mobile|contact\s+number|tel)\b", lbl) or t == "tel") and profile.get("phone"):
+        return "phone", profile["phone"]
+    if re.search(r"\bfirst\s+name\b", lbl) and first_name:
+        return "first_name", first_name
+    if re.search(r"\blast\s+name|surname\b", lbl) and last_name:
+        return "last_name", last_name
+    if re.search(r"\bfull\s+name|^name$", lbl) and full_name:
+        return "full_name", full_name
+    if re.search(r"\b(?:linkedin)\b", lbl) and profile.get("linkedin_url"):
+        return "linkedin_url", profile["linkedin_url"]
+    if re.search(r"\b(?:github)\b", lbl) and profile.get("github_url"):
+        return "github_url", profile["github_url"]
+    if re.search(r"\b(?:portfolio|personal\s+website|website)\b", lbl) and profile.get("portfolio_url"):
+        return "portfolio_url", profile["portfolio_url"]
+    if re.search(r"\b(?:city|current\s+location|location)\b", lbl) and profile.get("city"):
+        return "city", profile["city"]
+    return None
+
+
+def prepare_job_application(
+    *,
+    url_hint: str = "linkedin",
+    profile: dict[str, str] | None = None,
+    profile_path: Path | None = None,
+    dry_run: bool = False,
+    port: int = 9222,
+) -> dict[str, Any]:
+    """Pre-fill safe known fields on an open Easy Apply/job form tab and ALWAYS pause before final Submit."""
+    from . import cdp_client
+
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    probe = cdp_client.detect_form_fields_and_auth(url_hint=url_hint, port=port)
+    if not probe.get("ok"):
+        return {
+            "ok": False,
+            "status": "cdp_unavailable",
+            "error": str(probe.get("error") or "Chrome Debug Profile (port 9222) not running."),
+            "message": "Open the job form in Aero Debug Chrome first (`aero web launch https://www.linkedin.com/jobs`).",
+        }
+    if probe.get("captcha"):
+        return {
+            "ok": False,
+            "status": "needs_captcha",
+            "url": str(probe.get("url") or ""),
+            "message": "CAPTCHA detected — please complete it manually, then re-run `aero jobs prefill`.",
+        }
+    if probe.get("auth_wall"):
+        return {
+            "ok": False,
+            "status": "needs_login",
+            "url": str(probe.get("url") or ""),
+            "message": "Sign-in required — please log in manually in Chrome, then re-run `aero jobs prefill`.",
+        }
+
+    filled: list[str] = []
+    skipped: list[str] = []
+    resume_status = ""
+    resume_path = prof.get("resume_path", "").strip()
+    has_file_input = False
+
+    for field in probe.get("fields") or []:
+        if not isinstance(field, dict):
+            continue
+        fid = int(field.get("id") or 0)
+        lbl = str(field.get("label") or "").strip()
+        ftype = str(field.get("type") or "").lower()
+        if ftype == "file":
+            has_file_input = True
+            continue
+        if field.get("hasValue"):
+            continue
+        match = _match_profile_field(lbl, ftype, prof)
+        if not match:
+            if lbl:
+                skipped.append(lbl[:60])
+            continue
+        key, val = match
+        if dry_run:
+            filled.append(f"{lbl or key} -> {key}")
+            continue
+        res = cdp_client.fill_element(fid, val, url_hint=url_hint, port=port)
+        if res.get("ok"):
+            filled.append(f"{lbl or key} ({key})")
+        else:
+            skipped.append(f"{lbl or key} (blocked)")
+
+    if has_file_input and resume_path:
+        rp = Path(resume_path).resolve(strict=False)
+        aero_home = (Path.home() / ".aero").resolve(strict=False)
+        safe_rp = rp.is_file() and rp.suffix.lower() in {".pdf", ".doc", ".docx"} and aero_home not in rp.parents
+        if dry_run:
+            resume_status = f"would attach {rp}" if safe_rp else f"resume invalid: {resume_path}"
+        elif safe_rp:
+            up = cdp_client.set_file_input("input[type='file']", rp, url_hint=url_hint, port=port)
+            resume_status = f"attached {rp.name}" if up.get("ok") else f"manual upload needed: {rp}"
+        else:
+            resume_status = f"manual upload needed (invalid path): {resume_path}"
+
+    parts = [
+        f"{'Would fill' if dry_run else 'Filled'} {len(filled)} safe field(s) on '{probe.get('title') or url_hint}'."
+    ]
+    if resume_status:
+        parts.append(f"Resume: {resume_status}.")
+    if skipped:
+        parts.append(f"Skipped {len(skipped)} screening/unknown field(s) for manual review.")
+    parts.append("Paused before Submit — review every field and click Submit manually.")
+    return {
+        "ok": True,
+        "status": "ready_for_manual_submit",
+        "dry_run": bool(dry_run),
+        "url": str(probe.get("url") or ""),
+        "filled": filled,
+        "skipped": skipped[:20],
+        "resume_status": resume_status,
+        "has_submit": bool(probe.get("has_submit")),
+        "message": " ".join(parts),
+    }
+
+
+DEFAULT_JOB_SESSION_PATH = Path.home() / ".aero" / "job_session.json"
+_FRESHER_RE = re.compile(r"\b(?:fresher|entry[- ]?level|junior|intern(?:ship)?|graduate|trainee|0[-– ]?1\s*(?:yr|year)s?)\b", re.I)
+
+
+def load_job_session(path: Path | None = None) -> dict[str, Any]:
+    """Load persistent active job-search/shortlist session (empty dict if none)."""
+    p = path or DEFAULT_JOB_SESSION_PATH
+    if not p.is_file():
+        return {}
+    try:
+        raw = _json.loads(p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_job_session(session: dict[str, Any], *, path: Path | None = None) -> bool:
+    """Persist active job-search/shortlist session atomically (non-secret metadata only)."""
+    import os
+    import tempfile
+
+    if not isinstance(session, dict):
+        return False
+    p = path or DEFAULT_JOB_SESSION_PATH
+    payload = dict(session)
+    payload["updated_ts"] = round(time.time(), 3)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".job_", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(_json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+                fh.flush()
+            os.replace(tmp, p)
+            return True
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+    except Exception:
+        return False
+
+
+def clear_job_session(*, path: Path | None = None) -> bool:
+    p = path or DEFAULT_JOB_SESSION_PATH
+    try:
+        p.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def filter_shortlist(
+    *,
+    experience_level: str = "",
+    location: str = "",
+    role: str = "",
+    session_path: Path | None = None,
+) -> dict[str, Any]:
+    """Filter active shortlist entries deterministically and rebuild search URLs when updated."""
+    sess = load_job_session(session_path)
+    if not sess:
+        return {"ok": False, "error": "No active job search session yet. Say 'find AutoCAD jobs in Mohali on LinkedIn' first."}
+    new_role = " ".join((role or str(sess.get("role") or "")).split()).strip()
+    new_loc = " ".join((location or str(sess.get("location") or "India")).split()).strip() or "India"
+    new_exp = (experience_level or str(sess.get("experience_level") or "")).strip().lower()
+    plats = list(sess.get("platforms") or ["linkedin"])
+    listings = list(sess.get("listings") or [])
+
+    filtered = listings
+    if new_exp in {"fresher", "entry", "entry-level", "entry level", "0-1"}:
+        filtered = [item for item in listings if _FRESHER_RE.search(str(item.get("title") or ""))]
+    urls = build_job_search_urls(new_role, location=new_loc, platforms=plats, experience_level=new_exp)
+    updated = {
+        **sess,
+        "role": new_role,
+        "location": new_loc,
+        "experience_level": new_exp,
+        "urls": urls,
+        "filtered_listings": filtered,
+        "stage": "filtered",
+    }
+    save_job_session(updated, path=session_path)
+    return {
+        "ok": True,
+        "role": new_role,
+        "location": new_loc,
+        "experience_level": new_exp,
+        "urls": urls,
+        "total_listings": len(listings),
+        "matched_count": len(filtered),
+        "matched": filtered,
+        "message": (
+            f"Updated search to '{new_role}' in {new_loc}"
+            + (f" ({new_exp})" if new_exp else "")
+            + f". Matched {len(filtered)}/{len(listings)} saved lead(s). Open the updated link or pick one job number to review."
+        ),
+    }
+
+
+def select_shortlisted_job(index: int, *, session_path: Path | None = None) -> dict[str, Any]:
+    """Select 1-based job index from active shortlist session (never auto-submits)."""
+    sess = load_job_session(session_path)
+    if not sess:
+        return {"ok": False, "error": "No active shortlist yet. Run a job search first."}
+    pool = list(sess.get("filtered_listings") if sess.get("filtered_listings") is not None else (sess.get("listings") or []))
+    if not pool:
+        pool = list(sess.get("listings") or [])
+    if not pool:
+        rep = str(sess.get("report_path") or "")
+        return {
+            "ok": False,
+            "error": f"No individual job cards were captured yet (open Chrome Debug mode for CDP scraping). Shortlist file: {rep or 'none'}.",
+        }
+    idx = int(index)
+    if idx < 1 or idx > len(pool):
+        return {"ok": False, "error": f"Job #{idx} out of range (1..{len(pool)})."}
+    chosen = dict(pool[idx - 1])
+    sess["selected_index"] = idx
+    sess["selected_job"] = chosen
+    sess["stage"] = "selected"
+    save_job_session(sess, path=session_path)
+    return {
+        "ok": True,
+        "index": idx,
+        "job": chosen,
+        "message": f"Selected job #{idx}: '{chosen.get('title') or 'listing'}'. Say 'prefill this job' once its form is open — final Submit stays manual.",
+    }
+
+
+def assess_job_suitability(
+    job_text: str,
+    *,
+    profile: dict[str, str] | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compare job text strictly against saved candidate_profile.json skills (zero fabrication)."""
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    raw_skills = str(prof.get("skills") or "").strip()
+    if not raw_skills:
+        return {
+            "ok": False,
+            "matched_skills": [],
+            "missing_info": ["candidate_profile.skills"],
+            "message": "No skills saved in candidate_profile.json yet — add real skills first (Aero never fabricates qualifications).",
+        }
+    hay = (job_text or "").lower()
+    skills = [s.strip() for s in re.split(r"[,;/|]+", raw_skills) if s.strip()]
+    matched = [s for s in skills if s.lower() in hay]
+    unmatched = [s for s in skills if s.lower() not in hay]
+    ratio = round(100.0 * len(matched) / max(1, len(skills)), 1)
+    return {
+        "ok": True,
+        "matched_skills": matched,
+        "unmatched_profile_skills": unmatched,
+        "overlap_pct": ratio,
+        "message": f"Matched {len(matched)}/{len(skills)} saved skill(s) ({ratio}%). Review the full JD before applying.",
+    }
+
+
+def prepare_application_draft(
+    job_title: str,
+    *,
+    url: str = "",
+    profile: dict[str, str] | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build an honest application preview card & cover-letter draft without inventing facts."""
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    name = prof.get("full_name") or "[USER INPUT NEEDED: full_name]"
+    skills = prof.get("skills") or "[USER INPUT NEEDED: verified skills]"
+    exp = prof.get("years_exp") or "[USER INPUT NEEDED: years of experience]"
+    title = " ".join((job_title or "this role").split()).strip()
+    missing = [k for k in ("full_name", "email", "phone", "resume_path", "skills") if not prof.get(k)]
+    cover = (
+        f"Hello Hiring Team,\n\n"
+        f"I am interested in the {title} opening. "
+        f"My background includes {exp} with verified skills in {skills}.\n\n"
+        f"Best regards,\n{name}"
+    )
+    preview = {
+        "ok": True,
+        "submitted": False,
+        "requires_user_confirmation": True,
+        "job_title": title,
+        "url": url,
+        "missing_profile_fields": missing,
+        "cover_letter_draft": cover,
+        "message": "Draft preview ready — NOT submitted. Review every field and confirm explicitly before submitting manually.",
+    }
+    return preview
+
+
+def generate_tailored_documents(
+    job: dict[str, Any],
+    *,
+    profile: dict[str, str] | None = None,
+    profile_path: Path | None = None,
+    out_dir: Path | None = None,
+    allowed_roots: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Generate truthful tailored resume-highlights & cover-letter Markdown (zero fabrication)."""
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    title = " ".join(str(job.get("title") or job.get("role") or "Target Role").split()).strip()
+    company = " ".join(str(job.get("company") or "").split()).strip() or "Hiring Team"
+    location = " ".join(str(job.get("location") or "").split()).strip()
+    desc = str(job.get("description") or "")
+    suit = assess_job_suitability(desc, profile=prof)
+    draft = prepare_application_draft(title, url=str(job.get("url") or ""), profile=prof)
+
+    slug = _slugify(f"{company}-{title}")
+    stamp = time.strftime("%Y-%m-%d")
+    dest, err = _prepare_output_path(f"app_draft_{slug}_{stamp}.md", out_dir=out_dir, allowed_roots=allowed_roots)
+    if err or dest is None:
+        return {"ok": False, "error": err or "Could not prepare application draft path."}
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "application_state": "prepared",
+            "draft_path": str(dest),
+            "path": str(dest),
+            "message": f"Would create tailored draft for {title}.",
+        }
+
+    lines = [
+        f"# Application Draft — {title} ({company})",
+        "",
+        f"> Status: **prepared** (NOT submitted — review and apply manually).",
+        f"- Location: {location or 'unspecified'}",
+        f"- URL: {job.get('url') or 'n/a'}",
+        "",
+        "## Verified Skill Overlap",
+        f"- Matched saved skills: {', '.join(suit.get('matched_skills') or []) or '[USER INPUT NEEDED: update candidate_profile.json skills]'}",
+        f"- Missing profile fields: {', '.join(draft.get('missing_profile_fields') or []) or 'none'}",
+        "",
+        "## Resume Highlights (Verified Only)",
+        f"- Name: {prof.get('full_name') or '[USER INPUT NEEDED: full_name]'}",
+        f"- Experience: {prof.get('years_exp') or '[USER INPUT NEEDED: years_exp]'}",
+        f"- Verified Skills: {prof.get('skills') or '[USER INPUT NEEDED: skills]'}",
+        f"- Resume File: {prof.get('resume_path') or '[USER INPUT NEEDED: resume_path]'}",
+        "",
+        "## Cover Letter Draft",
+        draft["cover_letter_draft"],
+    ]
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "application_state": "prepared",
+        "draft_path": str(dest),
+        "path": str(dest),
+        "missing_profile_fields": draft["missing_profile_fields"],
+        "matched_skills": suit.get("matched_skills") or [],
+        "message": f"Prepared truthful draft at {dest.name} — NOT submitted.",
+    }
+
+
+def sync_shortlist_to_tracker(
+    memory: Any,
+    listings: list[dict[str, Any]],
+    *,
+    role: str = "",
+    location: str = "",
+    platform: str = "linkedin",
+    followup_days: int = 5,
+) -> dict[str, Any]:
+    """Persist shortlisted leads into existing memory.job_applications with follow-up dates."""
+    if memory is None or not hasattr(memory, "upsert_job_application"):
+        return {"ok": False, "tracked_count": 0, "error": "MemoryStore job tracker unavailable."}
+    followup_ts = time.time() + max(1, int(followup_days)) * 86400.0
+    tracked = 0
+    for item in listings[:20]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or role or "Role").strip()
+        company = str(item.get("company") or f"{platform.title()} Lead").strip()
+        url = str(item.get("url") or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            url = ""
+        ok, _jid, _msg = memory.upsert_job_application(
+            company,
+            title,
+            location=location,
+            platform=platform,
+            url=url,
+            status="shortlisted",
+            next_followup_ts=followup_ts,
+            notes="Synced by Aero 3.0 mission (manual review/submit required).",
+        )
+        if ok:
+            tracked += 1
+    return {"ok": True, "tracked_count": tracked}
+
+
+def format_job_tracker_table(rows: list[dict[str, Any]]) -> str:
+    """Format tracked job applications cleanly for terminal CLI output."""
+    if not rows:
+        return "No tracked job applications yet."
+    import datetime as dt
+
+    lines: list[str] = []
+    for r in rows:
+        fu = ""
+        if r.get("next_followup_ts"):
+            fu = f" | follow-up: {dt.datetime.fromtimestamp(float(r['next_followup_ts'])).strftime('%Y-%m-%d')}"
+        plat = f" [{r['platform']}]" if r.get("platform") else ""
+        lines.append(f"  [#{r['id']}] {r['company']} — {r['role']} ({r['status']}){plat}{fu}")
+    return "\n".join(lines)
+
+
+def format_job_stats(stats: dict[str, int]) -> str:
+    """Format concise funnel summary from MemoryStore.job_application_stats()."""
+    return (
+        f"Tracked jobs: {stats.get('total', 0)} | "
+        f"shortlisted={stats.get('shortlisted', 0)} "
+        f"applied={stats.get('applied', 0)} "
+        f"interview={stats.get('interview', 0)} "
+        f"offer={stats.get('offer', 0)} "
+        f"rejected={stats.get('rejected', 0)} | "
+        f"due_followups={stats.get('due_followups', 0)}"
+    )
+
+
+_RESUME_EXTS = frozenset({".pdf", ".doc", ".docx"})
+_CONFIRM_EVIDENCE_RE = re.compile(
+    r"\b(?:application\s+(?:submitted|received|sent|confirmed)|thank\s+you\s+for\s+applying|"
+    r"we\s+received\s+your\s+application|confirmation\s*(?:id|number|code|#))\b",
+    re.I,
+)
+
+
+def select_resume(
+    role: str,
+    *,
+    description: str = "",
+    profile: dict[str, Any] | None = None,
+    profile_path: Path | None = None,
+    resume_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Select the best matching real resume file (never fabricates or picks protected files)."""
+    from .permission_policy import is_protected_path
+
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    raw_cands: list[tuple[str, str]] = []
+
+    resumes_map = prof.get("resumes")
+    if isinstance(resumes_map, dict):
+        for tag, fp in resumes_map.items():
+            if isinstance(fp, (str, Path)) and str(fp).strip():
+                raw_cands.append((str(tag), str(fp).strip()))
+    elif isinstance(resumes_map, (list, tuple)):
+        for fp in resumes_map:
+            if isinstance(fp, (str, Path)) and str(fp).strip():
+                raw_cands.append((Path(str(fp)).stem, str(fp).strip()))
+
+    primary = str(prof.get("resume_path") or "").strip()
+    if primary:
+        raw_cands.append(("default", primary))
+
+    if resume_dir:
+        rd = Path(resume_dir)
+        is_prot, _ = is_protected_path(rd)
+        if not is_prot and rd.is_dir():
+            for fp in sorted(rd.iterdir()):
+                if fp.is_file() and fp.suffix.lower() in _RESUME_EXTS:
+                    raw_cands.append((fp.stem, str(fp)))
+
+    seen: set[str] = set()
+    valid: list[dict[str, Any]] = []
+    hay_tokens = set(re.findall(r"[a-z0-9]+", f"{role} {description}".lower()))
+    for tag, raw_fp in raw_cands:
+        p = Path(raw_fp).expanduser().resolve(strict=False)
+        key = str(p).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        is_prot, _ = is_protected_path(p)
+        if is_prot or not p.is_file() or p.suffix.lower() not in _RESUME_EXTS:
+            continue
+        label_tokens = set(re.findall(r"[a-z0-9]+", f"{tag} {p.stem}".lower()))
+        overlap = sorted(hay_tokens & label_tokens)
+        score = len(overlap) * 10 + (1 if tag == "default" else 0)
+        valid.append({"tag": tag, "path": str(p), "name": p.name, "score": score, "matched_terms": overlap})
+
+    if not valid:
+        return {
+            "ok": False,
+            "selected_resume": "",
+            "candidates": [],
+            "message": "No valid readable resume (.pdf/.doc/.docx) found outside protected dirs.",
+        }
+    valid.sort(key=lambda x: (-int(x["score"]), x["name"].lower()))
+    best = valid[0]
+    reason = (
+        f"Matched terms: {', '.join(best['matched_terms'])}"
+        if best["matched_terms"]
+        else f"Default fallback ({best['name']})"
+    )
+    return {
+        "ok": True,
+        "selected_resume": best["path"],
+        "resume_name": best["name"],
+        "reason": reason,
+        "candidates": valid[:8],
+        "manual_upload_note": "Verify the selected resume before uploading or clicking Submit.",
+    }
+
+
+def build_application_preview_card(
+    job: dict[str, Any],
+    *,
+    profile: dict[str, Any] | None = None,
+    profile_path: Path | None = None,
+    resume_dir: Path | str | None = None,
+    form_preview: dict[str, Any] | None = None,
+    tracker_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build one consolidated pre-submission preview card (never auto-submits)."""
+    prof = profile if profile is not None else load_candidate_profile(profile_path)
+    title = " ".join(str(job.get("title") or job.get("role") or "Target Role").split()).strip()
+    company = " ".join(str(job.get("company") or "").split()).strip()
+    url = str(job.get("url") or "").strip()
+    desc = str(job.get("description") or "")
+
+    suit = assess_job_suitability(desc, profile=prof)
+    draft = prepare_application_draft(title, url=url, profile=prof)
+    res_pick = select_resume(title, description=desc, profile=prof, resume_dir=resume_dir)
+    fp = form_preview if isinstance(form_preview, dict) else {}
+
+    return {
+        "ok": True,
+        "submitted": False,
+        "requires_approval": True,
+        "application_state": "ready_for_review",
+        "job": {"title": title, "company": company, "location": str(job.get("location") or ""), "url": url},
+        "resume": {
+            "selected_path": res_pick.get("selected_resume", ""),
+            "reason": res_pick.get("reason", res_pick.get("message", "")),
+        },
+        "suitability": {
+            "matched_skills": suit.get("matched_skills") or [],
+            "overlap_pct": suit.get("overlap_pct", 0.0),
+        },
+        "filled_fields": list(fp.get("filled") or []),
+        "skipped_questions": list(fp.get("skipped") or []),
+        "missing_profile_fields": draft.get("missing_profile_fields") or [],
+        "cover_letter_draft": draft.get("cover_letter_draft") or "",
+        "tracker_status": str((tracker_row or {}).get("status") or "untracked"),
+        "safety_notice": "Manual review & Submit required. Pause immediately for OTP, CAPTCHA, or login.",
+    }
+
+
+def save_application_checkpoint(
+    task_id: str,
+    job: dict[str, Any],
+    *,
+    stage: str = "prepared",
+    resume_path: str = "",
+    draft_path: str = "",
+    skipped_questions: list[str] | None = None,
+    session_path: Path | None = None,
+) -> dict[str, Any]:
+    """Save non-secret mission-linked application progress for safe resume."""
+    sess = load_job_session(session_path)
+    ckpt = {
+        "task_id": str(task_id or "").strip(),
+        "stage": str(stage or "prepared").strip().lower(),
+        "job_title": str(job.get("title") or job.get("role") or "").strip(),
+        "company": str(job.get("company") or "").strip(),
+        "url": str(job.get("url") or "").strip(),
+        "resume_path": str(resume_path or "").strip(),
+        "draft_path": str(draft_path or "").strip(),
+        "skipped_questions": [str(q)[:160] for q in (skipped_questions or ())[:15]],
+        "saved_ts": round(time.time(), 3),
+    }
+    sess["active_application_checkpoint"] = ckpt
+    ok = save_job_session(sess, path=session_path)
+    return {"ok": ok, "checkpoint": ckpt}
+
+
+def load_application_checkpoint(*, session_path: Path | None = None) -> dict[str, Any] | None:
+    sess = load_job_session(session_path)
+    ckpt = sess.get("active_application_checkpoint")
+    return dict(ckpt) if isinstance(ckpt, dict) else None
+
+
+def verify_submission_evidence(
+    *,
+    user_approved: bool,
+    confirmation_id: str = "",
+    confirmation_url: str = "",
+    confirmation_text: str = "",
+) -> dict[str, Any]:
+    """Strict submission verifier: blocks claiming 'submitted' without approval AND real evidence."""
+    if not user_approved:
+        return {
+            "ok": False,
+            "application_state": "awaiting_approval",
+            "verified_submitted": False,
+            "error": "Explicit user approval is required before recording a submission.",
+        }
+    cid = " ".join((confirmation_id or "").split()).strip()
+    curl = (confirmation_url or "").strip()
+    ctxt = (confirmation_text or "").strip()
+    has_id = len(cid) >= 4
+    has_url = curl.startswith("https://") and any(k in curl.lower() for k in ("confirm", "applied", "submitted", "thank", "success", "receipt"))
+    has_text = bool(_CONFIRM_EVIDENCE_RE.search(ctxt))
+    if not (has_id or has_url or has_text):
+        return {
+            "ok": False,
+            "application_state": "unconfirmed",
+            "verified_submitted": False,
+            "error": "No verified confirmation evidence (confirmation ID, receipt URL, or portal confirmation text).",
+        }
+    return {
+        "ok": True,
+        "application_state": "confirmed_submitted",
+        "verified_submitted": True,
+        "evidence": {
+            "confirmation_id": cid[:80],
+            "confirmation_url": curl[:300] if has_url else "",
+            "matched_text": has_text,
+        },
+        "message": "Application submission verified with concrete confirmation evidence.",
     }

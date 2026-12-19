@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite-*
+*.jsonl
+*.log
+.env

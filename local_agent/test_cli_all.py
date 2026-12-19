@@ -619,6 +619,24 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(json.loads(out_jb)["status"], "dry_run")
             tested.add("jobs")
 
+            # 35. bar (mocked GUI launcher + --json usage error check)
+            with mock.patch("local_agent.quick_bar.run_quick_bar", return_value=0) as m_bar:
+                rc_b, _, err_b = _run_cli(["bar", "--dry-run"])
+            self.assertEqual(rc_b, 0, err_b)
+            m_bar.assert_called_once()
+            rc_bj, out_bj, _ = _run_cli(["bar", "--json"])
+            self.assertEqual(rc_bj, 2)
+            self.assertEqual(json.loads(out_bj)["status"], "usage_error")
+            tested.add("bar")
+
+            # 36. resume (temp memory store, zero real home mutation)
+            tmp_mem = MemoryStore(path=root / "resume_mem.sqlite")
+            with mock.patch.object(cli, "MemoryStore", return_value=tmp_mem):
+                rc_rl, out_rl, err_rl = _run_cli(["resume", "list", "--json"])
+            self.assertEqual(rc_rl, 0, err_rl)
+            self.assertEqual(json.loads(out_rl)["command"], "resume")
+            tested.add("resume")
+
             # 21. logs (temp jsonl + secret scrubbing)
             utt_path.write_text(
                 '{"text": "hi Bearer SuperSecretLogToken123", "status": "ok"}\n',
@@ -636,6 +654,69 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
                 rc_miss, _, _ = _run_cli(["logs", "--source", "utterances", "--json"])
             self.assertEqual(rc_miss, 1)
             tested.add("logs")
+
+            # 37. integrations (read-only status, mocked app probe)
+            with mock.patch("local_agent.integrations.probe_integrations", return_value=[{"id": "vscode", "name": "VS Code", "installed": True, "mode": "local_app", "auth_required": False, "notes": "ok"}]):
+                rc_in, out_in, err_in = _run_cli(["integrations", "status", "--json"])
+            self.assertEqual(rc_in, 0, err_in)
+            self.assertEqual(json.loads(out_in)["command"], "integrations")
+            tested.add("integrations")
+
+            # 38. eval (offline unified suite, mocked for fast smoke)
+            fake_eval = {"ok": True, "duration_ms": 1.0, "routing": {"passed": 73, "total": 73, "pct": 100.0}, "visual": {"passed": 10, "total": 10, "success_pct": 100.0, "wrong_click_pct": 0.0, "ambiguity_catch_pct": 100.0}, "safety": {"passed": 6, "total": 6, "ok": True}, "regressions": []}
+            with mock.patch("local_agent.eval_suite.run_eval_suite", return_value=fake_eval):
+                rc_ev, out_ev, err_ev = _run_cli(["eval", "--json"])
+            self.assertEqual(rc_ev, 0, err_ev)
+            self.assertEqual(json.loads(out_ev)["command"], "eval")
+            tested.add("eval")
+
+            # 39. replay (offline trace replay, mocked for fast smoke)
+            fake_rep = {"ok": True, "mode": "offline_replay", "total": 1, "passed": 1, "failed": 0, "side_effects_attempted": 0, "false_vision_count": 0, "contamination_count": 0, "cases": []}
+            with mock.patch("local_agent.trace_replay.replay_traces", return_value=fake_rep):
+                rc_rp, out_rp, err_rp = _run_cli(["replay", "--json"])
+            self.assertEqual(rc_rp, 0, err_rp)
+            self.assertEqual(json.loads(out_rp)["command"], "replay")
+            tested.add("replay")
+
+            # 40. calendar (isolated temp SQLite)
+            with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
+                rc_ca, out_ca, err_ca = _run_cli(["calendar", "add", "Team standup", "--when", "tomorrow 10am", "--json"])
+                rc_ct, out_ct, err_ct = _run_cli(["calendar", "today", "--json"])
+                rc_cf, out_cf, err_cf = _run_cli(["calendar", "conflicts", "--json"])
+            self.assertEqual(rc_ca, 0, err_ca)
+            self.assertEqual(rc_ct, 0, err_ct)
+            self.assertEqual(rc_cf, 0, err_cf)
+            self.assertEqual(json.loads(out_ca)["command"], "calendar")
+            tested.add("calendar")
+
+            # 41. dashboard (mocked server run)
+            with mock.patch("local_agent.dashboard.run_dashboard", return_value=0) as m_dash:
+                rc_db, _, err_db = _run_cli(["dashboard", "--no-open", "--port", "8799"])
+            self.assertEqual(rc_db, 0, err_db)
+            m_dash.assert_called_once_with(port=8799, open_browser=False)
+            tested.add("dashboard")
+
+            # 42. task (Aero 3.0 mission engine, isolated temp DB)
+            from local_agent.task_state import TaskStateStore
+            from local_agent.mission_engine import MissionEngine as _ME
+
+            tmp_store = TaskStateStore(root / "missions.sqlite")
+            with mock.patch("local_agent.mission_engine.MissionEngine", return_value=_ME(store=tmp_store)):
+                rc_tk1, out_tk1, err_tk1 = _run_cli(["task", "check system status", "--replay", "--json"])
+                rc_tk2, out_tk2, err_tk2 = _run_cli(["task", "list", "--json"])
+            self.assertEqual(rc_tk1, 0, err_tk1)
+            self.assertEqual(rc_tk2, 0, err_tk2)
+            self.assertEqual(json.loads(out_tk1)["command"], "task")
+            self.assertEqual(json.loads(out_tk1)["data"]["side_effects_attempted"], 0)
+            tested.add("task")
+
+            # jobs track smoke (uses isolated temp SQLite)
+            with mock.patch.object(cli, "MemoryStore", side_effect=_make_iso_mem):
+                rc_jt, out_jt, err_jt = _run_cli(["jobs", "track", "add", "Data Analyst", "--company", "Acme", "--status", "shortlisted", "--json"])
+                rc_js, out_js, err_js = _run_cli(["jobs", "track", "stats", "--json"])
+            self.assertEqual(rc_jt, 0, err_jt)
+            self.assertEqual(rc_js, 0, err_js)
+            self.assertEqual(json.loads(out_js)["data"]["total"], 1)
 
         self.assertEqual(
             tested,
@@ -1043,7 +1124,7 @@ class TestStandbyPttWake(_FakeHomeGuardMixin, unittest.TestCase):
                 transcribe_calls.append({"local_only": local_only})
                 return "open notepad"
 
-        async def _fake_mic_gen(device=None, rate: int = 16000):
+        async def _fake_mic_gen(device=None, rate: int = 16000, on_fallback=None):
             # Trigger PTT while Standby is asleep, let event loop process ptt_wake, then emit speech + silence.
             await asyncio.sleep(0.02)
             inst = captured["inst"]

@@ -398,3 +398,328 @@ def check_media_cdp(*, url_hint: str = "", resume: bool = False, port: int = DEF
         return info if isinstance(info, dict) else None
     except Exception:
         return None
+
+
+_AUTH_WALL_RE = re.compile(
+    r"\b(?:sign\s+in|log\s+in|login\s+required|enter\s+(?:your\s+)?password|two[- ]factor|2fa|verification\s+code|enter\s+otp)\b",
+    re.I,
+)
+_CAPTCHA_RE = re.compile(
+    r"\b(?:captcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|recaptcha|hcaptcha|turnstile|security\s+check)\b",
+    re.I,
+)
+
+
+def read_media_state(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any] | None:
+    """Read active HTML5 video/audio URL, title, currentTime, duration, and playing state via loopback CDP."""
+    targets = probe_cdp(port=port, timeout_s=0.2)
+    if not targets:
+        return None
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return None
+    js = (
+        "(() => {"
+        "const list = Array.from(document.querySelectorAll('video,audio'));"
+        "const v = list.find(x => !x.paused && !x.ended && x.readyState >= 2) || list.find(x => x.tagName === 'VIDEO') || list[0];"
+        "return JSON.stringify({"
+        "  url: String(location.href || ''),"
+        "  title: String(document.title || ''),"
+        "  hasMedia: Boolean(v),"
+        "  playing: Boolean(v && !v.paused && !v.ended && v.readyState >= 2),"
+        "  paused: Boolean(v && v.paused),"
+        "  currentTime: v ? Math.floor(Number(v.currentTime || 0)) : 0,"
+        "  duration: v && isFinite(v.duration) ? Math.floor(Number(v.duration || 0)) : 0"
+        "});"
+        "})()"
+    )
+    ok, val, _err = _cdp_eval(str(target["webSocketDebuggerUrl"]), js, timeout_s=1.5)
+    if not ok:
+        return None
+    try:
+        info = json.loads(val) if isinstance(val, str) else None
+        return info if isinstance(info, dict) else None
+    except Exception:
+        return None
+
+
+def play_first_youtube_video(*, port: int = DEFAULT_CDP_PORT, timeout_s: float = 4.0) -> dict[str, Any]:
+    """Click the first visible YouTube watch result and verify HTML5 video playback starts."""
+    import time as _time
+
+    targets = probe_cdp(port=port, timeout_s=0.25)
+    if not targets:
+        return {"ok": False, "verified": False, "fallback": "uia_ocr", "error": "CDP unavailable."}
+    target = _pick_target(targets, "youtube")
+    if target is None:
+        return {"ok": False, "verified": False, "error": "No YouTube tab open in debug Chrome."}
+    ws = str(target["webSocketDebuggerUrl"])
+    click_js = (
+        "(() => {"
+        "const links = Array.from(document.querySelectorAll('ytd-video-renderer a#video-title, a#video-title-link'));"
+        "for (const a of links) {"
+        "  const href = String(a.getAttribute('href') || '');"
+        "  if (!href.includes('/watch?v=')) continue;"
+        "  const r = a.getBoundingClientRect();"
+        "  if (!r || r.width < 10 || r.height < 8) continue;"
+        "  const title = (a.getAttribute('title') || a.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);"
+        "  a.scrollIntoView({block: 'center'});"
+        "  a.click();"
+        "  return JSON.stringify({clicked: true, title, href});"
+        "}"
+        "return JSON.stringify({clicked: false});"
+        "})()"
+    )
+    ok, val, err = _cdp_eval(ws, click_js, timeout_s=3.0)
+    if not ok:
+        return {"ok": False, "verified": False, "error": err}
+    info = json.loads(val) if isinstance(val, str) else {}
+    if not info.get("clicked"):
+        return {"ok": False, "verified": False, "error": "No playable YouTube watch result found."}
+
+    deadline = _time.monotonic() + max(0.5, float(timeout_s))
+    last_state: dict[str, Any] = {}
+    while _time.monotonic() < deadline:
+        st = read_media_state(url_hint="youtube", port=port)
+        if st:
+            last_state = st
+            if st.get("playing"):
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "title": str(st.get("title") or info.get("title") or ""),
+                    "url": str(st.get("url") or ""),
+                    "position_sec": int(st.get("currentTime") or 0),
+                }
+        _time.sleep(0.4)
+
+    return {
+        "ok": True,
+        "verified": False,
+        "title": str(last_state.get("title") or info.get("title") or ""),
+        "url": str(last_state.get("url") or ""),
+        "position_sec": int(last_state.get("currentTime") or 0),
+        "error": "Opened video, but playback was not confirmed yet (paused or still buffering).",
+    }
+
+
+def fill_search_box(query: str, *, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
+    """Find a visible non-secret search box via CDP, fill query, and submit Enter/form."""
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": False, "error": "Missing search query."}
+    targets = probe_cdp(port=port, timeout_s=0.25)
+    if not targets:
+        return {"ok": False, "fallback": "uia_ocr", "error": "CDP unavailable."}
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return {"ok": False, "fallback": "uia_ocr", "error": "No open page tab found."}
+    safe_q = json.dumps(q)
+    js = (
+        "(() => {"
+        "const cands = Array.from(document.querySelectorAll("
+        "  'input[type=\"search\"], [role=\"searchbox\"], input[name=\"q\"], input[name=\"k\"], input[name=\"search_query\"], input[placeholder*=\"search\" i], input[aria-label*=\"search\" i]'"
+        "));"
+        "for (const el of cands) {"
+        "  const type = (el.getAttribute('type') || '').toLowerCase();"
+        "  const ac = (el.getAttribute('autocomplete') || '').toLowerCase();"
+        "  if (type === 'password' || ac.includes('password') || type === 'hidden') continue;"
+        "  const r = el.getBoundingClientRect();"
+        "  if (!r || r.width < 20 || r.height < 12) continue;"
+        "  const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').slice(0, 60);"
+        "  el.focus();"
+        f"  el.value = {safe_q};"
+        "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+        "  el.dispatchEvent(new Event('change', {bubbles: true}));"
+        "  if (el.form && typeof el.form.requestSubmit === 'function') { el.form.requestSubmit(); }"
+        "  else if (el.form) { el.form.submit(); }"
+        "  else { el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true})); }"
+        "  return JSON.stringify({ok: true, label, url: String(location.href || '')});"
+        "}"
+        "return JSON.stringify({ok: false, error: 'No visible search box found.'});"
+        "})()"
+    )
+    ok, val, err = _cdp_eval(str(target["webSocketDebuggerUrl"]), js, timeout_s=3.0)
+    if not ok:
+        return {"ok": False, "error": err}
+    try:
+        return json.loads(val) if isinstance(val, str) else {"ok": False, "error": "Invalid CDP response."}
+    except Exception:
+        return {"ok": False, "error": "Invalid CDP response."}
+
+
+def detect_form_fields_and_auth(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
+    """Detect login/CAPTCHA walls and visible non-password form fields on loopback CDP."""
+    targets = probe_cdp(port=port, timeout_s=0.25)
+    if not targets:
+        return {"ok": False, "fallback": "uia_ocr", "error": "CDP unavailable."}
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return {"ok": False, "fallback": "uia_ocr", "error": "No open page tab found."}
+    js = (
+        "(() => {"
+        "const bodyText = String((document.body && document.body.innerText) || '').slice(0, 4000);"
+        "const hasPwd = Array.from(document.querySelectorAll('input[type=\"password\"]')).some(el => {"
+        "  const r = el.getBoundingClientRect(); return r && r.width > 2 && r.height > 2;"
+        "});"
+        "const nodes = Array.from(document.querySelectorAll('input,textarea,select,button,[role=\"button\"]'));"
+        "document.querySelectorAll('[data-aero-id]').forEach(n => n.removeAttribute('data-aero-id'));"
+        "const fields = []; let hasSubmit = false; let idx = 0;"
+        "for (const el of nodes) {"
+        "  const tag = (el.tagName || '').toLowerCase();"
+        "  const type = (el.getAttribute('type') || '').toLowerCase();"
+        "  const ac = (el.getAttribute('autocomplete') || '').toLowerCase();"
+        "  if (type === 'password' || ac.includes('password') || type === 'hidden') continue;"
+        "  const r = el.getBoundingClientRect();"
+        "  if (!r || r.width < 2 || r.height < 2) continue;"
+        "  const st = window.getComputedStyle(el);"
+        "  if (st.visibility === 'hidden' || st.display === 'none') continue;"
+        "  const lblFor = el.id ? document.querySelector('label[for=\"' + CSS.escape(el.id) + '\"]') : null;"
+        "  const label = ((lblFor && lblFor.innerText) || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80);"
+        "  if (tag === 'button' || el.getAttribute('role') === 'button' || type === 'submit') {"
+        "    if (/submit\\s+application|submit|apply\\s+now|send\\s+application/i.test(label)) hasSubmit = true;"
+        "    continue;"
+        "  }"
+        "  idx += 1;"
+        "  el.setAttribute('data-aero-id', String(idx));"
+        "  fields.push({id: idx, tag, type, label, required: el.hasAttribute('required'), hasValue: Boolean(el.value)});"
+        "  if (fields.length >= 60) break;"
+        "}"
+        "return JSON.stringify({url: String(location.href || ''), title: String(document.title || ''), hasPwd, bodyText, fields, hasSubmit});"
+        "})()"
+    )
+    ok, val, err = _cdp_eval(str(target["webSocketDebuggerUrl"]), js, timeout_s=3.0)
+    if not ok:
+        return {"ok": False, "error": err}
+    try:
+        info = json.loads(val) if isinstance(val, str) else {}
+    except Exception:
+        return {"ok": False, "error": "Invalid CDP form payload."}
+    body = str(info.get("bodyText") or "")
+    captcha = bool(_CAPTCHA_RE.search(body))
+    auth_wall = bool(info.get("hasPwd")) or (
+        bool(_AUTH_WALL_RE.search(body)) and len(info.get("fields") or []) <= 2
+    )
+    return {
+        "ok": True,
+        "url": str(info.get("url") or ""),
+        "title": str(info.get("title") or ""),
+        "auth_wall": auth_wall,
+        "captcha": captcha,
+        "fields": list(info.get("fields") or []),
+        "has_submit": bool(info.get("hasSubmit")),
+    }
+
+
+def fill_web_ai_prompt(
+    prompt: str,
+    *,
+    url_hint: str = "",
+    auto_submit: bool = False,
+    port: int = DEFAULT_CDP_PORT,
+) -> dict[str, Any]:
+    """Fill prompt into Gemini/ChatGPT/Claude/Perplexity composer via CDP; pauses on auth/CAPTCHA."""
+    text = str(prompt or "").strip()
+    if not text:
+        return {"ok": False, "error": "Missing prompt text."}
+    if _PASSWORD_RE.search(text):
+        return {"ok": False, "error": "Refused sending password/OTP/API-key text to an external AI site."}
+    probe = detect_form_fields_and_auth(url_hint=url_hint, port=port)
+    if not probe.get("ok"):
+        return probe
+    if probe.get("captcha"):
+        return {"ok": False, "needs_user": True, "reason": "captcha", "error": "CAPTCHA detected — complete it manually."}
+    if probe.get("auth_wall"):
+        return {"ok": False, "needs_user": True, "reason": "login", "error": "Sign-in required — log in manually in Chrome."}
+
+    targets = probe_cdp(port=port, timeout_s=0.25)
+    target = _pick_target(targets or [], url_hint)
+    if target is None:
+        return {"ok": False, "fallback": "uia_ocr", "error": "No open AI tab found."}
+    safe_text = json.dumps(text)
+    submit_flag = "true" if auto_submit else "false"
+    js = (
+        "(() => {"
+        "const sels = ['[contenteditable=\"true\"][role=\"textbox\"]', 'div[contenteditable=\"true\"]', 'textarea[placeholder]', 'textarea'];"
+        "let box = null;"
+        "for (const s of sels) {"
+        "  for (const el of Array.from(document.querySelectorAll(s))) {"
+        "    const r = el.getBoundingClientRect();"
+        "    if (r && r.width > 80 && r.height > 20) { box = el; break; }"
+        "  }"
+        "  if (box) break;"
+        "}"
+        "if (!box) return JSON.stringify({ok: false, error: 'Prompt composer box not found.'});"
+        "box.focus();"
+        "if (box.isContentEditable) {"
+        f"  box.textContent = {safe_text};"
+        "  box.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText'}));"
+        "} else {"
+        f"  box.value = {safe_text};"
+        "  box.dispatchEvent(new Event('input', {bubbles: true}));"
+        "  box.dispatchEvent(new Event('change', {bubbles: true}));"
+        "}"
+        "let submitted = false;"
+        f"if ({submit_flag}) {{"
+        "  const sendBtn = Array.from(document.querySelectorAll('button,[role=\"button\"]')).find(b => {"
+        "    const l = ((b.getAttribute('aria-label') || b.innerText || '')).toLowerCase();"
+        "    return /send\\s+message|send\\s+prompt|^send$|^submit$/.test(l.trim()) && !b.disabled;"
+        "  });"
+        "  if (sendBtn) { sendBtn.click(); submitted = true; }"
+        "}"
+        "return JSON.stringify({ok: true, filled: true, submitted});"
+        "})()"
+    )
+    ok, val, err = _cdp_eval(str(target["webSocketDebuggerUrl"]), js, timeout_s=3.0)
+    if not ok:
+        return {"ok": False, "error": err}
+    try:
+        return json.loads(val) if isinstance(val, str) else {"ok": False, "error": "Invalid CDP response."}
+    except Exception:
+        return {"ok": False, "error": "Invalid CDP response."}
+
+
+async def _ws_set_file_async(ws_url: str, css_selector: str, file_path: str, *, timeout_s: float = 3.0) -> tuple[bool, str]:
+    import websockets
+
+    if not ws_url.startswith(f"ws://{DEFAULT_CDP_HOST}:"):
+        return False, "Refused non-loopback CDP websocket URL."
+    try:
+        async with websockets.connect(ws_url, open_timeout=timeout_s, close_timeout=1.0) as ws:
+            async def _send(msg_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                await ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+                while True:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=timeout_s)
+                    data = json.loads(raw)
+                    if data.get("id") == msg_id:
+                        return data
+
+            doc = await _send(1, "DOM.getDocument", {"depth": 1})
+            root_id = int(((doc.get("result") or {}).get("root") or {}).get("nodeId") or 0)
+            if not root_id:
+                return False, "Could not read DOM root."
+            qs = await _send(2, "DOM.querySelector", {"nodeId": root_id, "selector": css_selector})
+            node_id = int((qs.get("result") or {}).get("nodeId") or 0)
+            if not node_id:
+                return False, "File input not found."
+            res = await _send(3, "DOM.setFileInputFiles", {"nodeId": node_id, "files": [file_path]})
+            if res.get("error"):
+                return False, str(res["error"].get("message") or "setFileInputFiles failed")
+            return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def set_file_input(css_selector: str, file_path: Path | str, *, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
+    """Attach an existing safe local resume file to an <input type='file'> via loopback CDP."""
+    p = Path(file_path).resolve(strict=False)
+    if not p.is_file() or p.suffix.lower() not in {".pdf", ".doc", ".docx"}:
+        return {"ok": False, "error": f"Resume file must be an existing PDF/DOC/DOCX: {p}"}
+    targets = probe_cdp(port=port, timeout_s=0.25)
+    if not targets:
+        return {"ok": False, "fallback": "uia_ocr", "error": "CDP unavailable."}
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return {"ok": False, "error": "No open page tab found."}
+    ok, err = asyncio.run(_ws_set_file_async(str(target["webSocketDebuggerUrl"]), css_selector, str(p)))
+    return {"ok": ok, "file": str(p), "error": err}
