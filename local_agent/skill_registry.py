@@ -417,10 +417,14 @@ def _adapt_coding_diff(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str
     return review_diff(str(params["repo_path"]))
 
 
-def _adapt_coding_check(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+def _adapt_coding_check(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     from .coding_agent import run_project_checks
 
-    return run_project_checks(str(params["repo_path"]), preset=str(params.get("preset") or "unittest"))
+    return run_project_checks(
+        str(params["repo_path"]),
+        preset=str(params.get("preset") or "unittest"),
+        killswitch=ctx.get("killswitch"),
+    )
 
 
 def _adapt_coding_locate_bug(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:

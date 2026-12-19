@@ -432,14 +432,14 @@ def install_startup_shortcut(*, aero_home: Path | None = None, lnk_path: Path | 
         f"$sc.Description = {json.dumps(f'Aero Local Voice Assistant (Standby: say {_wake_phrase_hint()})')}; "
         f"$sc.Save()"
     )
-    proc = subprocess.run(
+    from aero_core.safety.procs import run_tracked
+
+    rc, out_s, err_s = run_tracked(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-        capture_output=True,
-        text=True,
         timeout=10.0,
     )
-    if proc.returncode != 0:
-        return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    if rc != 0:
+        return False, (err_s or out_s or f"exit {rc}").strip()
     return True, f"Installed minimized startup shortcut: {lnk}"
 
 
