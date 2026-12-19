@@ -1,8 +1,33 @@
-# Aero — Local-First Windows AI Voice, Desktop, MCP & Mission Agent
+<p align="center">
+  <img src="assets/aero-banner.svg" alt="Aero — Local-First Windows AI Voice, Desktop, MCP &amp; Mission Agent" width="100%" />
+</p>
 
-**Aero** is an open-source, local-first personal AI agent for **Windows 10/11** supporting **English, Hindi, and Hinglish**. It combines wake-word & push-to-talk voice control, Windows desktop automation (UIA + OCR), multi-provider AI routing (`Groq -> Gemini -> OpenRouter -> Ollama`), Model Context Protocol (**MCP**) servers, job/office assistants, memory, and a bounded autonomous mission engine — all with strict human-in-the-loop safety gates.
+<p align="center">
+  <a href="https://github.com/Himanshugupta2024/aero/actions/workflows/ci.yml"><img src="https://github.com/Himanshugupta2024/aero/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Himanshugupta2024/aero/releases"><img src="https://img.shields.io/github/v/tag/Himanshugupta2024/aero?label=release&amp;color=38bdf8" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12-blue" alt="Python 3.11 | 3.12" />
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 | 11" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Himanshugupta2024/aero?color=22c55e" alt="MIT License" /></a>
+  <a href="https://github.com/Himanshugupta2024/aero/stargazers"><img src="https://img.shields.io/github/stars/Himanshugupta2024/aero?style=social" alt="GitHub Stars" /></a>
+</p>
 
-> **Search tags:** Windows AI agent · Local-first voice assistant · Hinglish / Hindi AI · Desktop automation · MCP client & server · Whisper · Ollama · Python
+<p align="center">
+  <strong>An open-source, local-first personal AI agent for Windows 10/11</strong> supporting <strong>English, Hindi, and Hinglish</strong>.<br/>
+  Wake-word voice · UIA + OCR desktop control · Multi-provider AI routing · MCP client &amp; server · Bounded mission engine.
+</p>
+
+---
+
+## Why Aero?
+
+| Capability | Typical Assistant | **Aero v1.0.0** |
+| --- | --- | --- |
+| **Languages** | English only | **English + Hindi + Hinglish** (mixed speech & Devanagari) |
+| **AI Providers** | Single paid API lock-in | **Free-tier & offline router:** `Groq -> Gemini -> OpenRouter -> Ollama` |
+| **Privacy** | Always-on cloud mic | **Local Whisper pre-wake** + `is_sensitive_window()` check before cloud OCR |
+| **Safety** | Blind tool execution | **No auto-send / no auto-submit / no silent uploads** + `Esc x2` kill switch |
+| **Tool Ecosystem** | Hardcoded commands | **MCP client & stdio server** + Mission Engine with verification & pause/resume |
+| **Testing & Reliability** | No offline checks | **`aero doctor --deep`** + **`aero replay --json`** (zero side effects) |
 
 ---
 
@@ -16,7 +41,7 @@
 | **Mission Engine** | `Understand -> Plan -> Validate -> Permission Check -> Execute -> Verify -> Checkpoint -> Report` with pause/resume, idempotency, and execution budgets | Local |
 | **MCP Integration** | Runs as an `aero-local` stdio MCP server **and** connects to external MCP servers (`ddg-search`, `filesystem`, `git`, `fetch`, `wikipedia`, `youtube-transcript`, etc.) | Local / Internet |
 | **Job & Career Assistant** | Search LinkedIn/Naukri/Indeed, match against your local `candidate_profile.json`, draft cover letters, track applications & follow-ups | Assisted (Manual Submit) |
-| **Office & Productivity** | Read/summarize/create DOCX, PPTX, XLSX, PDF (optional `[office]` extra), calendar events, reminders, morning briefings, news RSS | Local / Internet |
+| **Office & Productivity** | Read/summarize/create DOCX, PPTX, XLSX, PDF (`-WithOffice`), calendar events, reminders, morning briefings, news RSS | Local / Internet |
 | **Memory & Learning** | Local SQLite memory (`memory.sqlite`), facts, projects, contacts, failure learning, and habit-to-macro suggestions (review/approve required) | Local |
 | **Safety & Diagnostics** | Loopback-only token-gated dashboard (`127.0.0.1:8787`), secret redaction, protected paths, `aero doctor --deep`, offline trace replay (`aero replay --json`), `Esc x2` kill switch | Built-in |
 
@@ -40,7 +65,7 @@ flowchart LR
 
 ## Safety Guarantees (By Design)
 
-Aero is engineered to **never** perform risky side effects silently:
+Aero is built to **never** execute risky side effects silently:
 
 - **No auto-send messages or emails:** WhatsApp and Gmail compose draft the text for you; sending always requires explicit confirmation or manual click.
 - **No auto-submit job applications:** Resume file uploads (`type="file"`), password entry, and final form submission are explicitly blocked.
@@ -49,6 +74,8 @@ Aero is engineered to **never** perform risky side effects silently:
 - **Untrusted screen text fencing:** Visible screen/web text is fenced as untrusted data so embedded prompt injections cannot run commands.
 - **Loopback-only dashboard:** The local monitoring panel binds strictly to `127.0.0.1:8787` with `Host` and `X-Aero-Token` checks.
 - **Emergency stop:** Press `Esc` twice (or say `"Aero stop"`) to halt active automation immediately.
+
+See [SECURITY.md](SECURITY.md) for the full security policy.
 
 ---
 
@@ -128,19 +155,31 @@ For privacy-first local wake-word detection without sending idle mic audio to th
 ## Useful CLI Commands
 
 ```powershell
-aero doctor --deep              # Check mic, RAM/VRAM, providers, Whisper, Ollama, MCP
-aero brain status               # Inspect active AI fallback chain & cooldowns
-aero resources                  # Check RAM, Windows commit, and per-process GPU VRAM
-aero task "your multi-step goal"# Start a bounded autonomous mission
-aero task list                  # List active/paused/completed missions
-aero task skills --live         # Probe registered skill adapters
-aero jobs profile show          # View configured local candidate profile
-aero jobs track stats           # Check job application tracker stats
-aero mcp health --live          # Probe configured external MCP servers
-aero learn status               # Review failure & habit learning suggestions
-aero eval --with-logs --json    # Run routing, safety, visual & replay eval suite
-aero replay --json              # Replay sanitized historical failure traces offline
+aero doctor --deep               # Check mic, RAM/VRAM, providers, Whisper, Ollama, MCP
+aero brain status                # Inspect active AI fallback chain & cooldowns
+aero resources                   # Check RAM, Windows commit, and per-process GPU VRAM
+aero task "your multi-step goal" # Start a bounded autonomous mission
+aero task list                   # List active/paused/completed missions
+aero task skills --live          # Probe registered skill adapters
+aero jobs profile show           # View configured local candidate profile
+aero jobs track stats            # Check job application tracker stats
+aero mcp health --live           # Probe configured external MCP servers
+aero learn status                # Review failure & habit learning suggestions
+aero eval --with-logs --json     # Run routing, safety, visual & replay eval suite
+aero replay --json               # Replay sanitized historical failure traces offline
 ```
+
+---
+
+## Verified Local Benchmarks (v1.0.0)
+
+| Suite | Result | Notes |
+| --- | --- | --- |
+| Offline Trace Replay (`aero replay --json`) | **8 / 8** | `side_effects_attempted = 0` |
+| Routing Evaluation (`eval_suite --json`) | **73 / 73 (100%)** | English, Hindi & Hinglish |
+| Visual Target Evaluation | **10 / 10 (100%)** | Simulated target checks |
+| Safety Checks | **6 / 6 (100%)** | Password, OTP & secret scrubbing |
+| Unit & Regression Suite (Windows 11) | **332 / 338** initial isolated run; remaining **6** fixed & individually verified OK | Re-validated via GitHub Actions CI |
 
 ---
 
@@ -148,16 +187,20 @@ aero replay --json              # Replay sanitized historical failure traces off
 
 ```text
 aero/
+├── assets/             # SVG hero banner for README
 ├── local_agent/        # Voice runner, router, brain, executor, mission engine, CLI, dashboard, tests
 ├── aero_core/          # Core platform helpers (windowing, OCR, media, safety primitives)
-├── .github/workflows/  # Windows CI test workflow
+├── bin/                # Windows CLI launcher shim (supports .venv & voice-venv)
+├── catalog/            # MIT Hinglish phrase & app catalog
+├── .github/            # CI workflow, Dependabot, Issue & PR templates
 ├── install.ps1         # Zero-admin Windows venv + CLI shim installer
+├── Aero.cmd            # Sanitized Windows standby launcher
+├── Aero.example.cmd    # Example standby launcher with optional Whisper settings
 ├── requirements.txt    # Verified core dependencies (optional office extras commented)
 ├── pyproject.toml      # Package metadata & `aero` console script entry point
 ├── .env.example        # Blank API key placeholders
 ├── user.example.json   # Starter personalization template (wake word, name, media dirs)
-├── mcp.example.json    # Starter external MCP server configuration
-└── Aero.example.cmd    # Example standby launcher with optional Whisper settings
+└── mcp.example.json    # Starter external MCP server configuration
 ```
 
 ---
@@ -171,8 +214,11 @@ aero/
 
 ---
 
-## Contributing & License
+## Contributing & Community
 
-Pull requests, bug reports, and Hinglish/Hindi routing improvements are welcome! Please keep all tests free of personal data and API keys.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+- Review [CHANGELOG.md](CHANGELOG.md) for release notes across `v0.3.0` → `v1.0.0`.
+- Report bugs or request Hinglish/Hindi aliases via [GitHub Issues](https://github.com/Himanshugupta2024/aero/issues).
+- Report security issues privately per [SECURITY.md](SECURITY.md).
 
 Released under the [MIT License](LICENSE).

@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a voice, routing, desktop automation, MCP, or CLI bug in Aero.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and what you expected Aero to do.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Paste the exact command or spoken phrase (remove any API keys, phone numbers, or personal emails first).
+      placeholder: |
+        1. Run `aero ...` or say "Hey Aero, ..."
+        2. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics (`aero doctor --deep`)
+      description: Optional output from `aero doctor --deep` (auto-redacted, double-check before posting).
+      render: text
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options:
+        - Voice / STT / Mic
+        - Router (EN / HI / Hinglish)
+        - Desktop / Screen Context
+        - Multi-Brain AI Router (Groq / Gemini / OpenRouter / Ollama)
+        - Mission Engine / CLI
+        - MCP Integration
+        - Job / Office Assistant
+        - Installer / Docs
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Windows & Python version
+      placeholder: "Windows 11, Python 3.12, GPU/RAM"
