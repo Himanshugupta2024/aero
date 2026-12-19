@@ -267,17 +267,15 @@ def probe_gpu_process_memory(timeout_s: float = 2.5, *, limit: int = 10) -> dict
         "if ($s) { $s | Select-Object InstanceName,Path,CookedValue | ConvertTo-Json -Compress }"
     )
     try:
-        proc = subprocess.run(
+        from aero_core.safety.procs import run_tracked
+
+        rc, out_s, _err_s = run_tracked(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
             timeout=max(0.5, min(6.0, float(timeout_s))),
-            check=False,
-            creationflags=_CREATE_NO_WINDOW,
         )
-        if proc.returncode != 0 or not (proc.stdout or "").strip():
+        if rc != 0 or not out_s.strip():
             return {"ok": False, "source": "pdh", "processes": [], "reason": "counters unavailable"}
-        parsed = json.loads(proc.stdout.strip())
+        parsed = json.loads(out_s.strip())
         rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
         agg = parse_pdh_gpu_samples(rows)[: max(1, min(30, int(limit)))]
         return {"ok": True, "source": "pdh", "processes": agg}

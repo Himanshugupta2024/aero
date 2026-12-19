@@ -434,10 +434,16 @@ class _PsBridge:
                     except Exception:
                         pass
             try:
-                p.terminate()
-                p.wait(timeout=1.0)
+                from aero_core.safety.procs import kill_tree
+
+                kill_tree(p.pid, grace_s=0.2)
+                p.wait(timeout=0.5)
             except Exception:
-                pass
+                try:
+                    p.terminate()
+                    p.wait(timeout=0.5)
+                except Exception:
+                    pass
 
     def close(self) -> None:
         with self._lock:
@@ -450,8 +456,10 @@ class _PsBridge:
                 except OSError:
                     pass
 
-    def request(self, payload: dict, *, timeout_s: float = 4.5) -> list[str]:
+    def request(self, payload: dict, *, timeout_s: float = 4.5, killswitch: object = None) -> list[str]:
         with self._lock:
+            if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+                return []
             if self._proc is None or self._proc.poll() is not None or self._proc.stdin is None:
                 self._start_locked()
             proc = self._proc
@@ -473,10 +481,16 @@ class _PsBridge:
             lines: list[str] = []
             t_end = time.monotonic() + timeout_s
             while time.monotonic() < t_end:
+                if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+                    self.close_locked()
+                    return []
                 rem = max(0.05, t_end - time.monotonic())
+                slice_s = min(0.25, rem) if killswitch is not None else rem
                 try:
-                    line = self._out_q.get(timeout=rem)
+                    line = self._out_q.get(timeout=slice_s)
                 except queue.Empty:
+                    if killswitch is not None and time.monotonic() < t_end:
+                        continue
                     self.close_locked()
                     return []
                 if line is None:

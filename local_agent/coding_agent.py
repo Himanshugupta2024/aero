@@ -17,25 +17,60 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from aero_core.safety.procs import run_tracked
+
 from .atomic_config import atomic_write_text
 from .audit import scrub_audit_detail
 from .dev_copilot import _is_safe_repo_path, extract_error_location, inspect_repo
 from .permission_policy import is_protected_path
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_ALLOWED_PRESETS = ("unittest", "pytest", "ruff", "flake8")
+_ALLOWED_PRESETS = ("unittest", "pytest", "ruff", "flake8", "py_compile", "node_check", "tsc", "eslint", "npm_test", "sql_check")
+
+_IDE_PROCESSES: dict[str, str] = {
+    "antigravity.exe": "Antigravity",
+    "code.exe": "VS Code",
+    "cursor.exe": "Cursor",
+    "windsurf.exe": "Windsurf",
+    "pycharm64.exe": "PyCharm",
+}
+
+_EXT_TO_LANG: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "react",
+    ".ts": "typescript",
+    ".tsx": "react-ts",
+    ".html": "html",
+    ".htm": "html",
+    ".css": "css",
+    ".scss": "css",
+    ".sql": "sql",
+    ".json": "json",
+}
+
+_RISKY_PLAN_RE = __import__("re").compile(
+    r"\b(?:delete|remove|rm\s+-rf|drop\s+table|truncate|uninstall|install\s+(?:major|global)|"
+    r"pip\s+install|npm\s+install|pnpm\s+add|yarn\s+add|deploy|publish|push\s+--force|reset\s+--hard|"
+    r"sudo|chmod|registry|credential|secret|\.env)\b",
+    __import__("re").I,
+)
 
 
-def _git(repo: Path, args: list[str], *, timeout_s: float = 12.0) -> tuple[int, str, str]:
-    proc = subprocess.run(
+def _git(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout_s: float = 12.0,
+    killswitch: Any = None,
+) -> tuple[int, str, str]:
+    return run_tracked(
         ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
         timeout=timeout_s,
-        check=False,
-        creationflags=_NO_WINDOW,
+        killswitch=killswitch,
     )
-    return int(proc.returncode), (proc.stdout or ""), (proc.stderr or "")
 
 
 def check_workspace_safety(repo_path: str | Path) -> dict[str, Any]:
@@ -130,6 +165,7 @@ def run_project_checks(
     *,
     preset: str = "unittest",
     timeout_s: float = 60.0,
+    killswitch: Any = None,
 ) -> dict[str, Any]:
     """Run safe argument-list tests or linters inside an approved workspace (shell=False)."""
     chk = check_workspace_safety(workspace)
@@ -206,24 +242,33 @@ def run_project_checks(
 
     try:
         sub_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-        proc = subprocess.run(
+        rc, out_s, err_s = run_tracked(
             cmd,
-            cwd=str(ws),
-            capture_output=True,
-            text=True,
             timeout=max(5.0, min(180.0, float(timeout_s))),
-            check=False,
+            killswitch=killswitch,
+            cwd=ws,
             env=sub_env,
-            creationflags=_NO_WINDOW,
         )
     except Exception as exc:
         return {"ok": False, "error": scrub_audit_detail(str(exc), max_chars=240)}
 
-    combined = scrub_audit_detail(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip(), max_chars=1200)
+    if rc in (-9, -15) and "killed (" in (err_s or ""):
+        reason = scrub_audit_detail(err_s.strip(), max_chars=240)
+        return {
+            "ok": False,
+            "preset": kind,
+            "tests_exit_code": int(rc),
+            "branch": chk["branch"],
+            "diff_stat": f"dirty={chk['dirty_count']}",
+            "output": reason,
+            "error": reason,
+        }
+
+    combined = scrub_audit_detail((out_s + "\n" + err_s).strip(), max_chars=1200)
     return {
-        "ok": proc.returncode == 0,
+        "ok": rc == 0,
         "preset": kind,
-        "tests_exit_code": int(proc.returncode),
+        "tests_exit_code": int(rc),
         "branch": chk["branch"],
         "diff_stat": f"dirty={chk['dirty_count']}",
         "output": combined,

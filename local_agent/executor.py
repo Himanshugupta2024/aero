@@ -20,6 +20,7 @@ from aero_core.act.events import OSEvent
 from aero_core.act.keys import parse_combo
 from aero_core.act.windows import BUTTON_DOWN, BUTTON_UP, WindowsBackend
 from aero_core.safety.killswitch import KillSwitch
+from aero_core.safety.procs import run_tracked
 
 from .app_index import AppIndex, ContactStore
 from .brain import AeroBrain, save_env_key
@@ -1814,17 +1815,18 @@ class WindowsExecutor:
             "$m | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Timeout = [uint32]1; Brightness = $target } | Out-Null; "
             "Write-Output ([int]$target)"
         )
-        res = subprocess.run(
+        rc, out_s, err_s = run_tracked(
             ["powershell", "-NoProfile", "-InputFormat", "None", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=5.0,
+            killswitch=self.killswitch,
         )
-        if res.returncode != 0:
+        if rc != 0:
+            if "killed (esc)" in (err_s or ""):
+                self._status("Brightness stopped (Esc x2)", "#ef4444")
+                return ExecutionResult(False, "Brightness stopped by Esc x2", verified=True)
             self._status("Brightness unsupported", "#f59e0b")
             return ExecutionResult(False, "Brightness control unsupported on active display", verified=True)
-        out_level = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else str(level or direction)
+        out_level = out_s.strip().splitlines()[-1] if out_s.strip() else str(level or direction)
         self._pulse_here(f"Brightness {out_level}%", pulse=True)
         self._status(f"Brightness: {out_level}%", "#22c55e")
         return ExecutionResult(True, f"Brightness set to {out_level}%", verified=True, action_taken="brightness")
@@ -2177,25 +2179,31 @@ class WindowsExecutor:
             "--text",
             task,
         ]
-        try:
-            proc = subprocess.Popen(cmd)
-            while proc.poll() is None:
-                if self.killswitch.stopped:
-                    proc.terminate()
-                    self._status("Vision stopped (Esc x2)", "#ef4444")
-                    return ExecutionResult(False, "Vision task stopped by Esc x2", verified=True)
-                nx, ny = _cursor_pos()
-                if (nx, ny) != (cx, cy):
-                    cx, cy = nx, ny
-                    self._pointer(cx, cy, pulse=False, label="Vision acting...")
-                time.sleep(0.1)
-        except Exception as exc:
-            self._status("Vision failed", "#ef4444")
-            return ExecutionResult(False, f"Aero vision error: {exc}", verified=False)
+        ptr_pos = [cx, cy]
 
-        ok = proc.returncode == 0
-        self._status("Vision done" if ok else f"Vision exited ({proc.returncode})", "#22c55e" if ok else "#ef4444")
-        return ExecutionResult(ok, f"Aero vision finished (code={proc.returncode})", verified=ok, action_taken="vision")
+        def _track_cursor() -> None:
+            nx, ny = _cursor_pos()
+            if (nx, ny) != (ptr_pos[0], ptr_pos[1]):
+                ptr_pos[0], ptr_pos[1] = nx, ny
+                self._pointer(nx, ny, pulse=False, label="Vision acting...")
+
+        rc, _out_s, err_s = run_tracked(
+            cmd,
+            timeout=180.0,
+            killswitch=self.killswitch,
+            poll_s=0.1,
+            on_tick=_track_cursor,
+        )
+        if rc == -15 and "killed (esc)" in (err_s or ""):
+            self._status("Vision stopped (Esc x2)", "#ef4444")
+            return ExecutionResult(False, "Vision task stopped by Esc x2", verified=True)
+        if rc == -9 and "killed (timeout)" in (err_s or ""):
+            self._status("Vision timed out", "#ef4444")
+            return ExecutionResult(False, "Vision task timed out and process tree was killed", verified=True)
+
+        ok = rc == 0
+        self._status("Vision done" if ok else f"Vision exited ({rc})", "#22c55e" if ok else "#ef4444")
+        return ExecutionResult(ok, f"Aero vision finished (code={rc})", verified=ok, action_taken="vision")
 
     def _system_info(self, metric: str, *, reply_lang: str = "en") -> ExecutionResult:
         import datetime
