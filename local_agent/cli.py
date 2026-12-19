@@ -316,7 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="status",
-        choices=("status", "review", "suggest", "corrections", "patterns", "habits", "failures", "preferences", "feedback", "approve", "reject", "undo", "export"),
+        choices=("status", "review", "pending", "suggest", "corrections", "patterns", "habits", "failures", "preferences", "feedback", "approve", "reject", "undo", "export"),
     )
     p_learn.add_argument("items", nargs="*", help="Item ID (AL-1/PT-1/FL-1/PR-1/FB-1) or arguments")
     p_learn.add_argument("--propose", nargs="+", default=None, help="Propose correction (<heard> <target>) or preference (<type> <key> <value>)")
@@ -2281,7 +2281,11 @@ def _cmd_learn(args: argparse.Namespace) -> int:
     f_status = str(getattr(args, "filter_status", "") or "").strip().lower() or None
 
     if act == "status":
+        from .lesson_loop import compute_skill_reliability
+
         st = eng.status_summary()
+        rel = compute_skill_reliability(eng.memory, limit=10)
+        st["skill_reliability"] = rel
         lines = [
             f"Aliases     : pending={st['alias']['pending']} approved={st['alias']['approved']} rejected={st['alias']['rejected']} rolled_back={st['alias']['rolled_back']}",
             f"Patterns    : pending={st['pattern']['pending']} approved={st['pattern']['approved']} rejected={st['pattern']['rejected']} rolled_back={st['pattern']['rolled_back']}",
@@ -2291,6 +2295,11 @@ def _cmd_learn(args: argparse.Namespace) -> int:
             f"Highlights  : outdated_habits={st['outdated_habits']} recurring_failures={st['recurring_failures']} verified_fixes={st['verified_fixes']}",
             f"Audit events: {st['audit_events']}",
         ]
+        if rel:
+            lines.append("Skill reliability:")
+            for r in rel[:8]:
+                err_s = f" err={r['top_error_category']}" if r["top_error_category"] else ""
+                lines.append(f"  - {r['skill']:24s} ok={r['success_rate']*100:5.1f}% (n={r['total']}, avg={r['avg_latency_ms']}ms){err_s}")
         _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
         return 0
 
@@ -2305,7 +2314,7 @@ def _cmd_learn(args: argparse.Namespace) -> int:
         _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=recs, human_text="\n".join(lines))
         return 0
 
-    if act == "review":
+    if act in {"review", "pending"}:
         q = eng.review_queue(scan_habits_now=True)
         lines = ["Pending Learning Review Queue:"]
         for row in q["pending_aliases"]:

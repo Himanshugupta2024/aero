@@ -298,6 +298,19 @@ class MemoryStore:
                         "last_outcome TEXT NOT NULL DEFAULT '', "
                         "rollback_json TEXT NOT NULL DEFAULT '{}')"
                     )
+                    lf_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(learning_failures)").fetchall()
+                    }
+                    for col_name, col_def in (
+                        ("skill", "TEXT NOT NULL DEFAULT ''"),
+                        ("param_shape_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("verifier_result", "TEXT NOT NULL DEFAULT ''"),
+                        ("guard_action", "TEXT NOT NULL DEFAULT 'warn'"),
+                        ("alternative_skill", "TEXT NOT NULL DEFAULT ''"),
+                        ("origin_trust", "TEXT NOT NULL DEFAULT 'structured'"),
+                    ):
+                        if col_name not in lf_cols:
+                            conn.execute(f"ALTER TABLE learning_failures ADD COLUMN {col_name} {col_def}")
                     # Idempotent Phase 2 additive migrations for pre-existing learning_failures tables.
                     existing_cols = {
                         str(r[1]) for r in conn.execute("PRAGMA table_info(learning_failures)").fetchall()
