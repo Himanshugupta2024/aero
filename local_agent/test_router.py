@@ -1997,7 +1997,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch("local_agent.executor.find_target_xy", return_value=None),
                 mock.patch.object(ex_stuck, "_pulse_here"),
             ):
-                s_res = ex_stuck.run_one(Intent("goal_task", target="click missing", args={"max_turns": 8}))
+                s_res = ex_stuck.run_one(Intent("goal_task", target="click missing", args={"max_turns": 8, "max_llm_calls": 6}))
             self.assertFalse(s_res.ok)
             self.assertEqual(s_res.action_taken, "goal_stuck")
             self.assertEqual(stuck_brain.calls, 4)

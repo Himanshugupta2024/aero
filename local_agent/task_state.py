@@ -181,6 +181,11 @@ class TaskStateStore:
                 ("expires_ts", "REAL"),
                 ("transitions_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("failure_kind", "TEXT NOT NULL DEFAULT ''"),
+                ("mode", "TEXT NOT NULL DEFAULT 'dag'"),
+                ("decision_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("reflections_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("loop_state_json", "TEXT NOT NULL DEFAULT '{}'"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE missions ADD COLUMN {col_name} {col_def}")
@@ -195,17 +200,19 @@ class TaskStateStore:
         task_id: str | None = None,
         replay_mode: bool = False,
         ttl_s: float = 86400.0,
+        mode: str = "dag",
     ) -> str:
         tid = (task_id or f"m-{uuid.uuid4().hex[:8]}").strip()
         now = time.time()
         expires = now + max(1.0, float(ttl_s))
         clean_goal = scrub_audit_detail(" ".join((goal or "").split()).strip(), max_chars=500)
+        eff_mode = "agentic" if str(mode or "dag").strip().lower() == "agentic" else "dag"
         init_trans = [{"from": "", "to": "CREATED", "ts": round(now, 3)}]
         with self._lock, self._db() as conn:
             conn.execute(
-                "INSERT INTO missions(task_id, goal, status, created_ts, updated_ts, expires_ts, transitions_json, replay_mode) "
-                "VALUES(?, ?, 'CREATED', ?, ?, ?, ?, ?)",
-                (tid, clean_goal, now, now, expires, _safe_json(init_trans), 1 if replay_mode else 0),
+                "INSERT INTO missions(task_id, goal, status, created_ts, updated_ts, expires_ts, transitions_json, replay_mode, mode) "
+                "VALUES(?, ?, 'CREATED', ?, ?, ?, ?, ?, ?)",
+                (tid, clean_goal, now, now, expires, _safe_json(init_trans), 1 if replay_mode else 0, eff_mode),
             )
         return tid
 
@@ -354,6 +361,9 @@ class TaskStateStore:
             "verification_evidence": "verification_evidence_json",
             "recovery_history": "recovery_history_json",
             "resource_usage": "resource_usage_json",
+            "decision_history": "decision_history_json",
+            "reflections": "reflections_json",
+            "loop_state": "loop_state_json",
         }
         cols: list[str] = ["updated_ts=?"]
         vals: list[Any] = [time.time()]
@@ -379,6 +389,12 @@ class TaskStateStore:
             elif k == "elapsed_ms":
                 cols.append("elapsed_ms=?")
                 vals.append(max(0, int(v or 0)))
+            elif k == "consecutive_failures":
+                cols.append("consecutive_failures=?")
+                vals.append(max(0, int(v or 0)))
+            elif k == "mode":
+                cols.append("mode=?")
+                vals.append("agentic" if str(v or "dag").strip().lower() == "agentic" else "dag")
         vals.append(task_id)
         with self._lock, self._db() as conn:
             conn.execute(f"UPDATE missions SET {', '.join(cols)} WHERE task_id=?", tuple(vals))
@@ -418,6 +434,43 @@ class TaskStateStore:
                         now,
                     ),
                 )
+
+    def append_step(self, task_id: str, st: dict[str, Any]) -> None:
+        """Append or replace a single mission_steps row without deleting prior checkpoints."""
+        now = time.time()
+        with self._lock, self._db() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM mission_steps WHERE task_id=?", (task_id,)).fetchone()
+            seq = int(st.get("seq") or ((row[0] if row else 0) + 1))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO mission_steps(
+                    task_id, step_id, seq, title, skill, params_json, depends_on_json,
+                    permission_tier, idempotency_key, verifier, expect_json, max_retries,
+                    timeout_s, status, attempts, output_json, verification_json, error, updated_ts
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    str(st["step_id"]),
+                    seq,
+                    scrub_audit_detail(str(st.get("title") or st["step_id"]), max_chars=140),
+                    str(st["skill"]),
+                    _safe_json(st.get("params") or {}),
+                    _safe_json(list(st.get("depends_on") or [])),
+                    str(st.get("permission_tier") or "financial_destructive"),
+                    str(st["idempotency_key"]),
+                    str(st.get("verifier") or "result_ok"),
+                    _safe_json(st.get("expect") or {}),
+                    int(st.get("max_retries", 0)),
+                    float(st.get("timeout_s", 30.0)),
+                    str(st.get("status") or "pending"),
+                    int(st.get("attempts") or 0),
+                    _safe_json(st.get("output") or {}),
+                    _safe_json(st.get("verification") or {}),
+                    scrub_audit_detail(str(st.get("error") or ""), max_chars=300),
+                    now,
+                ),
+            )
 
     def update_step(
         self,
@@ -632,6 +685,11 @@ class TaskStateStore:
             "completed_ts": float(m["completed_ts"]) if ("completed_ts" in m_keys and m["completed_ts"] is not None) else None,
             "expires_ts": float(m["expires_ts"]) if ("expires_ts" in m_keys and m["expires_ts"] is not None) else None,
             "replay_mode": bool(m["replay_mode"]),
+            "mode": str(m["mode"] or "dag") if "mode" in m_keys else "dag",
+            "decision_history": _load_json(str(m["decision_history_json"]), []) if "decision_history_json" in m_keys else [],
+            "reflections": _load_json(str(m["reflections_json"]), []) if "reflections_json" in m_keys else [],
+            "consecutive_failures": int(m["consecutive_failures"] or 0) if "consecutive_failures" in m_keys else 0,
+            "loop_state": _load_json(str(m["loop_state_json"]), {}) if "loop_state_json" in m_keys else {},
             "steps": steps,
         }
 

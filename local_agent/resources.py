@@ -394,7 +394,7 @@ def preflight_local_server(
     return True, "ok", details
 
 
-DEFAULT_UTTERANCE_MAX_LLM_CALLS = 6
+DEFAULT_UTTERANCE_MAX_LLM_CALLS = 3
 
 BUDGET_PROFILES: dict[str, dict[str, float | int]] = {
     "quick": {"max_steps": 10, "max_seconds": 60.0, "max_llm_calls": 6, "max_retries": 1},

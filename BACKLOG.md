@@ -1,0 +1,8 @@
+# Aero Backlog
+
+Unrelated bugs/improvements noted during phased work (kept out of current phase scope):
+
+- Router: `"find Step by step all theory jobs on linkedin"` routes to `job_search` as a literal query (`ep211`); refine job-query sanity filter in a routing pass.
+- Router: `"antigravita"` typo fails `_match_ide_inspect` (`FL-8`).
+- Security: rotate OpenRouter API key in `C:\Users\User\.aero\.env` if not already rotated, then remove `C:\Users\User\.aero\*.bak` after verifying live runtime stability.
+- MCP: restart any host-managed `mcp_server` process so it spawns from `D:\aero-public` instead of pre-migration bytecode.
