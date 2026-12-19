@@ -394,6 +394,15 @@ def preflight_local_server(
     return True, "ok", details
 
 
+DEFAULT_UTTERANCE_MAX_LLM_CALLS = 6
+
+BUDGET_PROFILES: dict[str, dict[str, float | int]] = {
+    "quick": {"max_steps": 10, "max_seconds": 60.0, "max_llm_calls": 6, "max_retries": 1},
+    "normal": {"max_steps": 40, "max_seconds": 600.0, "max_llm_calls": 30, "max_retries": 1},
+    "long": {"max_steps": 120, "max_seconds": 3600.0, "max_llm_calls": 80, "max_retries": 2},
+}
+
+
 @dataclass(slots=True)
 class ExecutionBudget:
     """Shared execution bounds (steps, wall-clock timeout, LLM calls, retries) for agent loops."""
@@ -405,6 +414,26 @@ class ExecutionBudget:
     started_at: float = field(default_factory=time.monotonic)
     steps_used: int = 0
     llm_calls_used: int = 0
+
+    @classmethod
+    def from_profile(cls, name: str = "normal", **overrides: Any) -> "ExecutionBudget":
+        key = str(name or "normal").strip().lower()
+        if key not in BUDGET_PROFILES:
+            allowed = ", ".join(BUDGET_PROFILES)
+            raise ValueError(f"Unknown budget profile '{name}'. Allowed: {allowed}")
+        cfg: dict[str, Any] = dict(BUDGET_PROFILES[key])
+        for k, v in overrides.items():
+            if v is not None:
+                cfg[k] = v
+        return cls(
+            max_steps=int(cfg["max_steps"]),
+            max_seconds=float(cfg["max_seconds"]),
+            max_llm_calls=int(cfg["max_llm_calls"]),
+            max_retries=int(cfg["max_retries"]),
+            started_at=float(cfg.get("started_at", time.monotonic())),
+            steps_used=int(cfg.get("steps_used", 0)),
+            llm_calls_used=int(cfg.get("llm_calls_used", 0)),
+        )
 
     def check(self, *, killswitch: Any = None) -> tuple[bool, str]:
         if killswitch is not None and getattr(killswitch, "stopped", False) is True:

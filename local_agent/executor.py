@@ -417,6 +417,63 @@ def _goal_system_prompt(reply_lang: str = "en") -> str:
     )
 
 
+_OPEN_FILLER_RE = re.compile(
+    r"^(?:please\s+)?(?:open(?:\s+karo|\s+kro|\s+it|\s+app)?|kholo|khol\s+do|launch(?:\s+it)?|start(?:\s+it)?|karo|kro)$",
+    re.I,
+)
+_FAST_OPEN_CLAUSE_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:open|launch|start)\s+(.+?)|(.+?)\s+(?:open\s+karo|open\s+kro|kholo|khol\s+do|chalao))(?:\s+please)?$",
+    re.I,
+)
+_DISALLOW_FAST_OPEN_RE = re.compile(
+    r"\b(?:and\s+(?:search|find|send|message|play|type|write|click|check|read|close|fill|open\s+url)|"
+    r"search|find|send|message|whatsapp|email|gmail|linkedin|youtube|google|github|code|bug|file|folder|movie|song|video|tab|url|http|www\.)\b",
+    re.I,
+)
+
+
+def _is_open_filler_only(text: str) -> bool:
+    cleaned = " ".join((text or "").replace(".", " ").replace(",", " ").split()).strip()
+    return bool(cleaned and _OPEN_FILLER_RE.match(cleaned))
+
+
+def fast_open_app_intent(text: str, app_index: AppIndex | None = None, *, raw_text: str = "") -> Intent | None:
+    """Deterministic fast path for simple 'open <app>' / '<app> open karo' commands (0 LLM calls).
+
+    Handles redundant voice suffixes such as 'Open Antigravity, Open Karo' cleanly while
+    refusing compound commands that mention additional actions, URLs, or searches.
+    """
+    raw = " ".join((text or "").split()).strip(" .!?,")
+    if not raw:
+        return None
+    parts = [p.strip(" .!?") for p in re.split(r"[,;।]+", raw) if p.strip(" .!?")]
+    if not parts:
+        return None
+    # Allow trailing filler clauses like "Open Karo" / "kholo" after a single open-app clause.
+    core_parts = [p for p in parts if not _is_open_filler_only(p)]
+    if len(core_parts) != 1:
+        return None
+    clause = core_parts[0]
+    if _DISALLOW_FAST_OPEN_RE.search(clause):
+        return None
+    m = _FAST_OPEN_CLAUSE_RE.match(clause)
+    if not m:
+        return None
+    cand = (m.group(1) or m.group(2) or "").strip(" '\"`")
+    if not cand or _is_open_filler_only(cand):
+        return None
+    idx = app_index if app_index is not None else AppIndex()
+    entry = idx.resolve_app(cand)
+    if entry is None:
+        return None
+    return Intent(
+        "open_app",
+        target=entry.name,
+        args={"launch_target": entry.launch_target, "source": entry.source},
+        raw_text=raw_text or text,
+    )
+
+
 class WindowsExecutor:
     """Executes structured Intents reliably on Windows using the Win32 backend."""
 
@@ -510,45 +567,65 @@ class WindowsExecutor:
             time.sleep(0.012)
 
     def run_all(self, intents: list[Intent], *, reply_lang: str = "en") -> list[ExecutionResult]:
+        from .resources import DEFAULT_UTTERANCE_MAX_LLM_CALLS, ExecutionBudget
+
+        prev_ub = getattr(self, "_utterance_budget", None)
+        if prev_ub is None:
+            self._utterance_budget = ExecutionBudget(
+                max_steps=max(12, len(intents) * 4),
+                max_seconds=300.0,
+                max_llm_calls=DEFAULT_UTTERANCE_MAX_LLM_CALLS,
+            )
         results: list[ExecutionResult] = []
         last_sig: tuple[str, str] | None = None
         repeat_count = 0
-        for idx, intent in enumerate(intents):
-            if self.killswitch.stopped:
-                results.append(ExecutionResult(False, "Stopped by user (Esc x2)", verified=True))
-                break
-            from .router import EXECUTABLE_INTENT_KINDS
-
-            if intent.kind == "ask_user":
-                results.append(
-                    ExecutionResult(
-                        False,
-                        intent.target.strip() or "Clarification required before continuing.",
-                        verified=True,
-                        action_taken="clarify_blocked",
-                    )
-                )
-                break
-            if intent.kind not in EXECUTABLE_INTENT_KINDS:
-                results.append(ExecutionResult(False, f"Rejected non-executable intent: {intent.kind}", verified=True, action_taken="intent_rejected"))
-                break
-            sig = (intent.kind, intent.target)
-            if intent.kind != "wait_ms":
-                repeat_count = (repeat_count + 1) if sig == last_sig else 1
-                last_sig = sig
-                if repeat_count >= 4:
-                    results.append(ExecutionResult(False, f"RepeatGuard stopped repeated action: {intent.kind}", verified=True))
+        opened_app_in_turn = False
+        try:
+            for idx, intent in enumerate(intents):
+                if self.killswitch.stopped:
+                    results.append(ExecutionResult(False, "Stopped by user (Esc x2)", verified=True))
                     break
-            if intent.confirm and not self._confirm(intent):
-                results.append(ExecutionResult(False, f"Cancelled: {intent.raw_text}", verified=True))
-                continue
-            res = self.run_one(intent, reply_lang=reply_lang)
-            results.append(res)
-            if not res.ok:
-                break
-            # Before running a follow-up step (e.g. screen_qa/type_text), ensure the launched app actually reached foreground.
-            if intent.kind == "open_app" and idx < len(intents) - 1:
-                self._wait_foreground_for(intent.target, timeout_s=4.0)
+                from .router import EXECUTABLE_INTENT_KINDS
+
+                if intent.kind == "ask_user":
+                    results.append(
+                        ExecutionResult(
+                            False,
+                            intent.target.strip() or "Clarification required before continuing.",
+                            verified=True,
+                            action_taken="clarify_blocked",
+                        )
+                    )
+                    break
+                if intent.kind not in EXECUTABLE_INTENT_KINDS:
+                    results.append(ExecutionResult(False, f"Rejected non-executable intent: {intent.kind}", verified=True, action_taken="intent_rejected"))
+                    break
+                # Skip stray filler goal_task ("Open Karo") immediately after a successful open_app in the same utterance.
+                if opened_app_in_turn and intent.kind == "goal_task" and _is_open_filler_only(intent.target):
+                    results.append(ExecutionResult(True, "Skipped redundant 'open' filler step.", verified=True, action_taken="open_filler_skipped"))
+                    continue
+                sig = (intent.kind, intent.target)
+                if intent.kind != "wait_ms":
+                    repeat_count = (repeat_count + 1) if sig == last_sig else 1
+                    last_sig = sig
+                    if repeat_count >= 4:
+                        results.append(ExecutionResult(False, f"RepeatGuard stopped repeated action: {intent.kind}", verified=True))
+                        break
+                if intent.confirm and not self._confirm(intent):
+                    results.append(ExecutionResult(False, f"Cancelled: {intent.raw_text}", verified=True))
+                    continue
+                res = self.run_one(intent, reply_lang=reply_lang)
+                results.append(res)
+                if not res.ok:
+                    break
+                if intent.kind == "open_app" and res.ok:
+                    opened_app_in_turn = True
+                # Before running a follow-up step (e.g. screen_qa/type_text), ensure the launched app actually reached foreground.
+                if intent.kind == "open_app" and idx < len(intents) - 1:
+                    self._wait_foreground_for(intent.target, timeout_s=4.0)
+        finally:
+            if prev_ub is None:
+                self._utterance_budget = None
         macro_key = next((str(i.args.get("macro_key") or "").strip() for i in intents if i.args.get("macro_key")), "")
         if macro_key and results and self.memory is not None:
             try:
@@ -2851,11 +2928,18 @@ class WindowsExecutor:
 
     def _run_goal(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         """Closed-loop Observe -> Plan -> Safety Check -> Act -> Verify execution with bounded time/call budget."""
-        from .resources import ExecutionBudget
+        from .resources import DEFAULT_UTTERANCE_MAX_LLM_CALLS, ExecutionBudget
 
         goal = (intent.target or intent.raw_text or "").strip()
         if not goal:
             return ExecutionResult(False, "Empty goal task", verified=True)
+        app_idx = self._app_index if self._app_index is not None else AppIndex()
+        self._app_index = app_idx
+        fast_open = fast_open_app_intent(goal, app_idx, raw_text=intent.raw_text or goal)
+        if fast_open is None and _is_open_filler_only(goal) and intent.raw_text:
+            fast_open = fast_open_app_intent(intent.raw_text, app_idx, raw_text=intent.raw_text)
+        if fast_open is not None:
+            return self._open_app(fast_open)
         try:
             max_turns = max(3, min(15, int(intent.args.get("max_turns") or 12)))
         except (TypeError, ValueError):
@@ -2865,9 +2949,18 @@ class WindowsExecutor:
         except (TypeError, ValueError):
             max_seconds = 90.0
         try:
-            max_llm_calls = max(3, min(25, int(intent.args.get("max_llm_calls") or 15)))
+            explicit_llm_cap = intent.args.get("max_llm_calls")
+            max_llm_calls = (
+                max(1, min(25, int(explicit_llm_cap)))
+                if explicit_llm_cap is not None
+                else DEFAULT_UTTERANCE_MAX_LLM_CALLS
+            )
         except (TypeError, ValueError):
-            max_llm_calls = 15
+            max_llm_calls = DEFAULT_UTTERANCE_MAX_LLM_CALLS
+        ub = getattr(self, "_utterance_budget", None)
+        if ub is not None and intent.args.get("max_llm_calls") is None:
+            rem_u = max(0, int(ub.max_llm_calls) - int(ub.llm_calls_used))
+            max_llm_calls = min(max_llm_calls, rem_u)
         budget = ExecutionBudget(max_steps=max_turns, max_seconds=max_seconds, max_llm_calls=max_llm_calls)
         context_hint = str(intent.args.get("context") or "").strip()[:240]
         mem_ctx = self.memory.format_context(query=goal, fact_limit=5, ep_limit=2)
@@ -2984,6 +3077,8 @@ class WindowsExecutor:
                     action_taken="goal_budget_exceeded" if llm_why != "stopped" else "goal_stopped",
                 )
             budget.llm_calls_used += 1
+            if ub is not None:
+                ub.llm_calls_used += 1
             parsed, provider_used = self.brain.ask_json(
                 prompt,
                 system=_goal_system_prompt(reply_lang),
@@ -3001,6 +3096,8 @@ class WindowsExecutor:
                         action_taken="goal_budget_exceeded" if r_why != "stopped" else "goal_stopped",
                     )
                 budget.llm_calls_used += 1
+                if ub is not None:
+                    ub.llm_calls_used += 1
                 # If vision fallback (Ollama/Gemini) timed out or failed, retry text-only via Groq using UIA/OCR + window title.
                 parsed, provider_used = self.brain.ask_json(
                     prompt + "\nNote: screenshot vision unavailable; choose next action using Foreground window, UIA elements, OCR, open_url, or hotkey.",

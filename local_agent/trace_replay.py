@@ -184,6 +184,13 @@ def builtin_regression_traces() -> list[dict[str, Any]]:
             "expected_kinds": ["job_search"],
             "expected_target_contains": "data analyst",
         },
+        {
+            "id": "abandoned_step_no_rerun",
+            "category": "mission_timeout_safety",
+            "utterance": "abandoned step check",
+            "synthetic_check": "abandoned_step_no_rerun",
+            "expected_status": "ok",
+        },
     ]
 
 
@@ -236,6 +243,58 @@ def _run_synthetic_check(name: str) -> tuple[bool, str]:
         sub = planner.Subtask(id="s1", title="check", action="open_app", verify="result_ok")
         v_ok, why = planner.verify_step(sub, ExecutionResult(False, "failed", verified=False))
         return (not v_ok), f"rejected_failed_step={not v_ok} ({why})"
+
+    if name == "abandoned_step_no_rerun":
+        import tempfile
+        from pathlib import Path
+        from .artifact_store import ArtifactStore
+        from .mission_engine import MissionEngine
+        from .skill_registry import SkillRegistry, SkillSpec
+        from .task_state import TaskStateStore
+
+        calls = [0]
+        cancel_seen: list[bool] = []
+        reg = SkillRegistry()
+
+        def _slow(_params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+            calls[0] += 1
+            ev = ctx.get("cancel")
+            if ev is not None:
+                ev.wait(timeout=1.5)
+                cancel_seen.append(bool(ev.is_set()))
+            return {"ok": True, "evidence": "late"}
+
+        reg.register(
+            SkillSpec(
+                name="desktop.slow_probe",
+                group="desktop",
+                description="Synthetic slow step",
+                input_schema={},
+                output_schema={"ok": "bool"},
+                permission_tier="reversible_local",
+                requires_online=False,
+                resource_class="light",
+                timeout_s=0.15,
+                idempotent=False,
+                verifier="result_ok",
+                handler=_slow,
+            )
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            store = TaskStateStore(path=td_p / "m.sqlite")
+            arts = ArtifactStore(db_path=td_p / "m.sqlite", artifacts_dir=td_p / "arts")
+            eng = MissionEngine(store=store, registry=reg, artifact_store=arts)
+            created = eng.create_and_plan(
+                "slow step safety",
+                explicit_steps=[{"step_id": "s1", "title": "Slow", "skill": "desktop.slow_probe", "params": {}, "timeout_s": 0.15}],
+            )
+            r1 = eng.run_mission(created["task_id"], budget_profile="quick")
+            s1_status = r1["steps"][0]["status"]
+            r2 = eng.run_mission(created["task_id"], budget_profile="quick")
+            s2_status = r2["steps"][0]["status"]
+            ok = s1_status == "abandoned" and s2_status == "abandoned" and calls[0] == 1 and any(cancel_seen)
+            return ok, f"s1={s1_status} s2={s2_status} calls={calls[0]} cancel_seen={cancel_seen}"
     return False, f"unknown synthetic_check: {name}"
 
 

@@ -821,7 +821,10 @@ async def _run_text(
     if dry_run or not use_llm:
         intents = router.route(text)
     else:
-        intents = await asyncio.to_thread(router.route_with_llm, text)
+        from .executor import fast_open_app_intent
+
+        fast_it = fast_open_app_intent(text, getattr(router, "app_index", None), raw_text=text)
+        intents = [fast_it] if fast_it is not None else await asyncio.to_thread(router.route_with_llm, text)
     if not intents:
         if getattr(router, "last_llm_unavailable", False):
             err_msg = str(getattr(router, "last_llm_error", "") or "All AI providers are currently unavailable.")
