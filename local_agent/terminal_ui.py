@@ -43,6 +43,146 @@ _MUTED = "\x1b[38;2;148;163;184m"
 _DIM = "\x1b[38;2;100;116;139m"
 _WHITE_BOLD = "\x1b[1;38;2;241;245;249m"
 _YELLOW_BAR = "\x1b[38;2;234;179;8m"
+_GREEN = "\x1b[38;2;34;197;94m"
+_AMBER = "\x1b[38;2;245;158;11m"
+_RED = "\x1b[38;2;239;68;68m"
+_CYAN = "\x1b[38;2;56;189;248m"
+_CYAN_BOLD = "\x1b[1;38;2;56;189;248m"
+_VIOLET = "\x1b[38;2;167;139;250m"
+_SLATE = "\x1b[38;2;71;85;105m"
+_SEL_BG = "\x1b[48;2;18;42;62m"
+
+
+def _supports_unicode(stream: TextIO | None = None) -> bool:
+    """Return True when stdout encoding supports box-drawing & block glyphs safely."""
+    out = sys.stdout if stream is None else stream
+    enc = str(getattr(out, "encoding", "") or "utf-8").lower()
+    if "utf" in enc:
+        return True
+    try:
+        "┌─┐│└┘█░●◐○▸".encode(enc)
+        return True
+    except Exception:
+        return False
+
+
+def _glyphs(unicode_ok: bool) -> dict[str, str]:
+    if unicode_ok:
+        return {
+            "fill": "█", "empty": "░", "dot_on": "●", "dot_warn": "◐", "dot_off": "○",
+            "sel": "▸", "h": "─", "v": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘",
+            "sep": "·", "arrow": "->",
+        }
+    return {
+        "fill": "#", "empty": ".", "dot_on": "*", "dot_warn": "~", "dot_off": "o",
+        "sel": ">", "h": "-", "v": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+",
+        "sep": "|", "arrow": "->",
+    }
+
+
+def _vis_len(text: str) -> int:
+    return len(strip_ansi(text))
+
+
+def _pad_vis(text: str, width: int) -> str:
+    cur = _vis_len(text)
+    if cur >= width:
+        return text
+    return text + (" " * (width - cur))
+
+
+def _render_logo_rows_compact() -> list[str]:
+    """Compact 4-row half-block 'A' logo for Command Center header."""
+    rows: list[str] = []
+    # Downsample 12-row _LOGO_PIXELS by sampling pairs across 8 evenly spaced rows.
+    sample_idx = (0, 2, 4, 6, 7, 8, 10, 11)
+    for ri in range(0, len(sample_idx), 2):
+        top_row = _LOGO_PIXELS[sample_idx[ri]]
+        bot_row = _LOGO_PIXELS[sample_idx[ri + 1]]
+        parts: list[str] = []
+        for top, bot in zip(top_row, bot_row):
+            if top is None and bot is None:
+                parts.append(" ")
+            elif top is not None and bot is None:
+                parts.append(f"{_fg(top)}▀{_RESET}")
+            elif top is None and bot is not None:
+                parts.append(f"{_fg(bot)}▄{_RESET}")
+            else:
+                assert top is not None and bot is not None
+                if top == bot:
+                    parts.append(f"{_fg(top)}█{_RESET}")
+                else:
+                    parts.append(f"{_fg(top)}{_bg(bot)}▀{_RESET}")
+        rows.append("".join(parts))
+    return rows
+
+
+def _fmt_gb(mb: float) -> str:
+    return f"{mb / 1024.0:.1f}G"
+
+
+def _render_meter_bar(
+    label: str,
+    total_mb: int | None,
+    avail_mb: int | None,
+    *,
+    bar_w: int = 12,
+    use_color: bool = True,
+    unicode_ok: bool = True,
+) -> str:
+    """Render an exact RAM/VRAM/Commit progress bar (never invents missing totals)."""
+    g = _glyphs(unicode_ok)
+    lbl = f"{label:<6}"
+    if avail_mb is None or avail_mb < 0:
+        return f"  {lbl} unavailable"
+    if total_mb is None or total_mb <= 0:
+        return f"  {lbl} free: {_fmt_gb(avail_mb)} (total unavailable)"
+    tot = float(total_mb)
+    free = max(0.0, min(tot, float(avail_mb)))
+    used = max(0.0, tot - free)
+    pct = round(used * 100.0 / tot, 1)
+    filled = max(0, min(bar_w, int(round(pct * bar_w / 100.0))))
+    bar_raw = (g["fill"] * filled) + (g["empty"] * (bar_w - filled))
+    col = _GREEN if pct < 75.0 else (_AMBER if pct <= 88.0 else _RED)
+    detail = f"{pct:5.1f}%  {_fmt_gb(used)} used / {_fmt_gb(free)} free ({_fmt_gb(tot)})"
+    if use_color:
+        return f"  {_MUTED}{lbl}{_RESET} [{col}{bar_raw}{_RESET}] {col}{pct:5.1f}%{_RESET}  {_DIM}{_fmt_gb(used)} used / {_fmt_gb(free)} free ({_fmt_gb(tot)}){_RESET}"
+    return f"  {lbl} [{bar_raw}] {detail}"
+
+
+def _format_provider_pills(brain: AeroBrain, *, use_color: bool, unicode_ok: bool) -> str:
+    """Compact provider availability indicators (zero secret values)."""
+    g = _glyphs(unicode_ok)
+    cooldowns: dict[str, float] = {}
+    if hasattr(brain, "provider_health_summary"):
+        try:
+            ph = brain.provider_health_summary()
+            for pname, meta in (ph.get("providers") or {}).items():
+                cd = float(meta.get("cooldown_s") or 0)
+                if cd > 0:
+                    cooldowns[pname] = cd
+        except Exception:
+            pass
+    chain = brain.provider_chain() if hasattr(brain, "provider_chain") else []
+    pills: list[str] = []
+    for name, label in (("groq", "Groq"), ("gemini", "Gemini"), ("openrouter", "OpenRouter"), ("ollama", "Ollama (local)"), ("openai", "OpenAI")):
+        is_on = True if name == "ollama" else bool(brain.get_key(name))
+        cd = int(round(cooldowns.get(name, 0)))
+        if not is_on:
+            dot, txt, col = g["dot_off"], label, _DIM
+        elif cd > 0:
+            dot, txt, col = g["dot_warn"], f"{label} ({cd}s)", _AMBER
+        elif name == "ollama":
+            dot, txt, col = g["dot_on"], label, _VIOLET
+        else:
+            dot, txt, col = g["dot_on"], label, _GREEN
+        if use_color:
+            pills.append(f"{col}{dot} {txt}{_RESET}")
+        else:
+            pills.append(f"{dot} {txt}")
+    if "ollama" not in chain and not use_color:
+        return "  ".join(pills)
+    return "  ".join(pills)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _ENABLE_VT_PROCESSING = 0x0004
 _STD_OUTPUT_HANDLE = -11
@@ -135,12 +275,26 @@ def _truncate(text: str, max_len: int) -> str:
 def _compact_key_status(brain: AeroBrain) -> tuple[str, bool]:
     parts: list[str] = []
     any_cloud = False
+    cooldowns: dict[str, float] = {}
+    if hasattr(brain, "provider_health_summary"):
+        try:
+            ph = brain.provider_health_summary()
+            for pname, meta in (ph.get("providers") or {}).items():
+                cd = float(meta.get("cooldown_s") or 0)
+                if cd > 0:
+                    cooldowns[pname] = cd
+        except Exception:
+            cooldowns = {}
     for name, _env, _url, _tier in PROVIDER_PORTALS:
         is_set = bool(brain.get_key(name))
         if is_set:
             any_cloud = True
         label = "OpenRouter" if name == "openrouter" else ("OpenAI" if name == "openai" else name.capitalize())
-        parts.append(f"{label}={'SET' if is_set else 'off'}")
+        cd = int(round(cooldowns.get(name, 0)))
+        if is_set and cd > 0:
+            parts.append(f"{label}=429({cd}s)")
+        else:
+            parts.append(f"{label}={'SET' if is_set else 'off'}")
     custom = brain.list_custom_providers() if hasattr(brain, "list_custom_providers") else []
     if custom:
         vis_n = sum(1 for c in custom if c.get("supports_vision"))
@@ -154,18 +308,273 @@ def _active_model_label(brain: AeroBrain) -> str:
     mode = str(cfg.get("mode") or "auto").lower()
     chain = brain.provider_chain()
     names: list[str] = []
+    shown_ollama = False
     for prov in chain[:3]:
         if prov == "gemini":
             names.append(f"Gemini {cfg.get('gemini_model', 'gemini-2.5-flash-lite')}")
         elif prov == "groq":
-            names.append(f"Groq {cfg.get('groq_model', 'llama-3.3-70b-versatile')}")
+            names.append(f"Groq {cfg.get('groq_model', 'openai/gpt-oss-20b')}")
         elif prov == "openrouter":
             names.append(f"OpenRouter {cfg.get('openrouter_model', '')}".strip())
         elif prov == "ollama":
-            names.append(f"Ollama {cfg.get('ollama_model', 'qwen3.5:2b')}")
+            names.append(f"Ollama {cfg.get('ollama_model', 'qwen3.5:2b')} (local)")
+            shown_ollama = True
+    if not shown_ollama and "ollama" in chain:
+        names.append("Ollama (local)")
     if not names:
         return f"Mode: {mode}"
-    return f"{mode.capitalize()}: " + " -> ".join(names)
+    full = f"{mode.capitalize()}: " + " -> ".join(names)
+    if len(full) <= 74:
+        return full
+    # Compact form so '-> Ollama (local)' is never truncated off narrow terminals.
+    short_names = [
+        ("OpenRouter" if p == "openrouter" else ("Ollama (local)" if p == "ollama" else p.capitalize()))
+        for p in chain[:4]
+    ]
+    return f"{mode.capitalize()}: " + " -> ".join(short_names)
+
+
+def _colorize_resource_line(hw_str: str, *, use_color: bool) -> str:
+    """Color-code RAM usage % (green <75%, amber 75-88%, red >88%) without hiding text."""
+    if not hw_str or not use_color:
+        return hw_str
+    m = re.search(r"(\d+(?:\.\d+)?)%\s*used", hw_str)
+    if not m:
+        return hw_str
+    pct = float(m.group(1))
+    col = _GREEN if pct < 75.0 else (_AMBER if pct <= 88.0 else _RED)
+    return f"{col}{hw_str}{_RESET}"
+
+
+def _fast_tcp_up(port: int, timeout_s: float = 0.05) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _latest_build_stamp() -> str:
+    import time as _time
+
+    base = Path(__file__).resolve().parent
+    names = ("runner.py", "router.py", "executor.py", "mission_engine.py", "terminal_ui.py")
+    latest = 0.0
+    for nm in names:
+        fp = base / nm
+        try:
+            if fp.is_file():
+                latest = max(latest, fp.stat().st_mtime)
+        except OSError:
+            pass
+    return _time.strftime("%Y-%m-%d %H:%M", _time.localtime(latest)) if latest > 0 else "unknown"
+
+
+def _latest_build_hhmm() -> str:
+    stamp = _latest_build_stamp()
+    return stamp.split(" ", 1)[1] if " " in stamp else "--:--"
+
+
+def _pick_full_mic_name(mi: dict[str, Any]) -> str:
+    """Prefer the longest non-WDM-KS device name (avoids MME's 31-char truncation)."""
+    req = str(mi.get("resolved_label") or mi.get("requested") or "OS default").strip()
+    m_idx = re.match(r"^(IN\[[^\]]+\])\s*", req)
+    prefix = (m_idx.group(1) + " ") if m_idx else ""
+    best = req
+    for v in mi.get("variants") or []:
+        if not isinstance(v, dict):
+            continue
+        host = str(v.get("host") or "").lower()
+        if "wdm-ks" in host:
+            continue
+        nm = str(v.get("name") or "").strip()
+        if nm and len(nm) > len(re.sub(r"^IN\[[^\]]+\]\s*", "", best)):
+            best = prefix + nm
+    return best
+
+
+def _read_last_utterance_event() -> str:
+    """Read last scrubbed event summary from utterances.jsonl (zero raw secrets)."""
+    import json as _json
+    import time as _time
+
+    up = Path.home() / ".aero" / "utterances.jsonl"
+    if not up.is_file():
+        return "none"
+    try:
+        with up.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            sz = fh.tell()
+            fh.seek(max(0, sz - 4096))
+            tail = fh.read().decode("utf-8", errors="ignore").splitlines()
+        for raw in reversed(tail):
+            raw = raw.strip()
+            if not raw:
+                continue
+            obj = _json.loads(raw)
+            if isinstance(obj, dict):
+                ts = float(obj.get("ts") or 0)
+                hhmm = _time.strftime("%H:%M", _time.localtime(ts)) if ts > 0 else "--:--"
+                st = str(obj.get("status") or "event")[:24]
+                return f"{hhmm} {st}"
+    except Exception:
+        return "none"
+    return "none"
+
+
+def collect_home_pulse(
+    brain: AeroBrain,
+    *,
+    tcp_probe: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Collect instant (<1s, zero HTTP, zero secrets) Home Command Center Live Pulse snapshot."""
+    probe = tcp_probe or _fast_tcp_up
+    whisper_up = bool(probe(8178))
+    ollama_up = bool(probe(11434))
+
+    double_space = False
+    try:
+        from .runner import load_voice_settings
+
+        double_space = bool(load_voice_settings().get("double_space", False))
+    except Exception:
+        double_space = False
+
+    mic_short = "OS default"
+    mic_full = "OS default"
+    mic_warn = ""
+    try:
+        from .mic_config import inspect_input_selection
+
+        mi = inspect_input_selection()
+        raw_lbl = str(mi.get("resolved_label") or mi.get("requested") or "default")
+        req_name = str(mi.get("requested") or "").strip()
+        mic_full = _pick_full_mic_name(mi)
+        if "wdm-ks phantom only" in raw_lbl.lower() and req_name:
+            mic_short = "IN[fallback] (BT WDM-KS)"
+            mic_full = f"{mic_full} [BT WDM-KS offline]"
+            mic_warn = f"Saved mic '{req_name[:28]}' offline (WDM-KS only) -> press 6 to check"
+        elif mi.get("fallback_to_default"):
+            mic_short = _truncate(raw_lbl.split("(", 1)[0].strip(), 26) + " (fallback)"
+            mic_warn = "Saved mic unavailable — using OS fallback -> press 6 to check"
+        else:
+            mic_short = _truncate(raw_lbl, 28)
+    except Exception:
+        pass
+
+    mcp_count = 0
+    try:
+        from .integrations import DEFAULT_MCP_CONFIG_PATH, _read_mcp_server_names
+
+        mcp_count = sum(1 for s in _read_mcp_server_names(DEFAULT_MCP_CONFIG_PATH) if s.get("enabled"))
+    except Exception:
+        mcp_count = 0
+
+    approvals_n = 0
+    try:
+        from .memory import MemoryStore
+
+        approvals_n = len(MemoryStore().list_approvals(status="pending", limit=25))
+    except Exception:
+        approvals_n = 0
+
+    missions_active = 0
+    last_mission = "none"
+    try:
+        from .task_state import TaskStateStore
+
+        ms = TaskStateStore().list_missions(limit=20)
+        missions_active = sum(1 for m in ms if m.get("status") not in {"COMPLETED", "FAILED", "CANCELLED"})
+        if ms:
+            m0 = ms[0]
+            last_mission = f"{m0.get('task_id', '?')} · {m0.get('status', '?')}"
+    except Exception:
+        pass
+
+    job_label = ""
+    try:
+        from .job_assistant import load_job_session
+
+        js = load_job_session()
+        if js.get("role"):
+            loc = str(js.get("location") or "").strip()
+            job_label = f"{str(js['role'])[:20]}" + (f" ({loc[:16]})" if loc else "")
+    except Exception:
+        job_label = ""
+
+    cfg = brain.load_config()
+    chain = brain.provider_chain()
+    active_ai = chain[0] if chain else "none"
+    if active_ai == "groq":
+        active_ai_lbl = f"Groq {cfg.get('groq_model', 'openai/gpt-oss-20b')}"
+    elif active_ai == "gemini":
+        active_ai_lbl = f"Gemini {cfg.get('gemini_model', 'gemini-2.5-flash-lite')}"
+    elif active_ai == "openrouter":
+        active_ai_lbl = f"OpenRouter {cfg.get('openrouter_model', '')}".strip()
+    elif active_ai == "ollama":
+        active_ai_lbl = f"Ollama {cfg.get('ollama_model', 'qwen3.5:2b')}"
+    else:
+        active_ai_lbl = active_ai
+
+    ram_total_mb = ram_avail_mb = commit_total_mb = commit_avail_mb = 0
+    vram_total_mb: int | None = None
+    vram_free_mb: int | None = None
+    try:
+        from .resources import get_commit_totals, get_resource_snapshot
+
+        snap = get_resource_snapshot()
+        ram_total_mb = int(snap.ram_total_mb or 0)
+        ram_avail_mb = int(snap.ram_avail_mb or 0)
+        commit_avail_mb = int(snap.commit_avail_mb or 0)
+        vram_total_mb = snap.vram_total_mb
+        vram_free_mb = snap.vram_free_mb
+        ct_mb, ca_mb = get_commit_totals()
+        commit_total_mb = int(ct_mb or 0)
+        if ca_mb > 0:
+            commit_avail_mb = int(ca_mb)
+    except Exception:
+        pass
+
+    any_cloud = any(bool(brain.get_key(name)) for name, _e, _u, _t in PROVIDER_PORTALS)
+    attention = mic_warn or ("" if any_cloud else "No cloud API key set -> press 7 to add Gemini/Groq")
+
+    live_line = (
+        f"Live    : Mic {mic_short} · Whisper {'ON' if whisper_up else 'off'} "
+        f"· Ollama {'ON' if ollama_up else 'off'} · MCP {mcp_count} cfg"
+    )
+    pend_parts = [f"{approvals_n} approval{'s' if approvals_n != 1 else ''}", f"{missions_active} active mission{'s' if missions_active != 1 else ''}"]
+    if job_label:
+        pend_parts.append(f"Jobs: {job_label}")
+    pending_line = "Pending : " + " · ".join(pend_parts)
+    build_stamp = _latest_build_stamp()
+    return {
+        "build": _latest_build_hhmm(),
+        "build_stamp": build_stamp,
+        "double_space": double_space,
+        "whisper_up": whisper_up,
+        "ollama_up": ollama_up,
+        "ollama_model": str(cfg.get("ollama_model") or "qwen3.5:2b"),
+        "mic_short": mic_short,
+        "mic_full": mic_full,
+        "active_ai": active_ai_lbl,
+        "mcp_count": mcp_count,
+        "approvals_n": approvals_n,
+        "missions_active": missions_active,
+        "last_mission": last_mission,
+        "last_event": _read_last_utterance_event(),
+        "job_label": job_label,
+        "attention": attention,
+        "live_line": live_line,
+        "pending_line": pending_line,
+        "ram_total_mb": ram_total_mb,
+        "ram_avail_mb": ram_avail_mb,
+        "vram_total_mb": vram_total_mb,
+        "vram_free_mb": vram_free_mb,
+        "commit_total_mb": commit_total_mb,
+        "commit_avail_mb": commit_avail_mb,
+    }
 
 
 def render_startup_banner(
@@ -187,6 +596,7 @@ def render_startup_banner(
     model_str = _active_model_label(brain)
     hw_str = (resource_line or "").strip()
     title_line = f"Aero CLI {AERO_CLI_VERSION}" + (f" · {subtitle}" if subtitle else "")
+    show_tip_box = tip_override is None or bool(tip_override[0] or tip_override[1] or tip_override[2])
 
     if tip_override is not None:
         tip_title, tip_body, tip_hint = tip_override
@@ -217,15 +627,18 @@ def render_startup_banner(
             plain_lines.append("")
             for ln in detail_lines:
                 plain_lines.append(f"  - {_truncate(ln, max(20, term_w - 6))}")
-        plain_lines.extend(
-            [
-                "",
-                f"| {tip_title}",
-                f"| {tip_body}",
-                f"| {tip_hint}",
-                "",
-            ]
-        )
+        if show_tip_box:
+            plain_lines.extend(
+                [
+                    "",
+                    f"| {tip_title}",
+                    f"| {tip_body}",
+                    f"| {tip_hint}",
+                    "",
+                ]
+            )
+        else:
+            plain_lines.append("")
         return "\n".join(plain_lines)
 
     logo_rows = _render_logo_rows()
@@ -235,8 +648,12 @@ def render_startup_banner(
         f"{_MUTED}{_truncate(info_lines[1], right_budget)}{_RESET}",
         f"{_MUTED}{_truncate(info_lines[2], right_budget)}{_RESET}",
     ]
-    for extra in info_lines[3:]:
-        styled_info.append(f"{_DIM}{_truncate(extra, right_budget)}{_RESET}")
+    for idx_e, extra in enumerate(info_lines[3:]):
+        trunc_e = _truncate(extra, right_budget)
+        if hw_str and idx_e == 0:
+            styled_info.append(_colorize_resource_line(trunc_e, use_color=True))
+        else:
+            styled_info.append(f"{_DIM}{trunc_e}{_RESET}")
 
     out_lines: list[str] = [""]
     total_rows = max(len(logo_rows), len(styled_info))
@@ -250,16 +667,19 @@ def render_startup_banner(
         for ln in detail_lines:
             out_lines.append(f"  {_DIM}-{_RESET} {_MUTED}{_truncate(ln, max(24, term_w - 6))}{_RESET}")
 
-    bar = f"{_YELLOW_BAR}┃{_RESET}"
-    out_lines.extend(
-        [
-            "",
-            f"  {bar} {_WHITE_BOLD}{_truncate(tip_title, max(24, term_w - 6))}{_RESET}",
-            f"  {bar} {_MUTED}{_truncate(tip_body, max(24, term_w - 6))}{_RESET}",
-            f"  {bar} {_DIM}{_truncate(tip_hint, max(24, term_w - 6))}{_RESET}",
-            "",
-        ]
-    )
+    if show_tip_box:
+        bar = f"{_YELLOW_BAR}┃{_RESET}"
+        out_lines.extend(
+            [
+                "",
+                f"  {bar} {_WHITE_BOLD}{_truncate(tip_title, max(24, term_w - 6))}{_RESET}",
+                f"  {bar} {_MUTED}{_truncate(tip_body, max(24, term_w - 6))}{_RESET}",
+                f"  {bar} {_DIM}{_truncate(tip_hint, max(24, term_w - 6))}{_RESET}",
+                "",
+            ]
+        )
+    else:
+        out_lines.append("")
     return "\n".join(out_lines)
 
 
@@ -305,6 +725,10 @@ def _read_nav_key() -> str:
         return "down"
     if low == "q":
         return "quit"
+    if low == "r":
+        return "refresh"
+    if ch == "/":
+        return "palette"
     if ch.isdigit() and ch != "0":
         return ch
     return ""
@@ -327,27 +751,38 @@ def select_menu(
     print_fn: Callable[[str], Any] | None = None,
     color: bool | None = None,
     stream: TextIO | None = None,
-) -> int | None:
-    """Interactive Up/Down/Enter/Esc menu (pure stdlib msvcrt on Windows, numbered fallback otherwise)."""
+    numbered: bool = False,
+    groups: dict[int, str] | None = None,
+    exit_label: str = "cancel",
+    extra_keys: set[str] | None = None,
+) -> Any:
+    """Interactive Up/Down/Enter/Esc menu (returns int index, None on cancel, or extra_key token)."""
     if not options:
         return None
     out = sys.stdout if stream is None else stream
     use_color = should_use_truecolor(stream=out) if color is None else bool(color)
     interactive = (key_reader is not None) or (input_fn is None and print_fn is None and _can_use_arrow_menu())
+    label_w = max((len(lbl) for lbl, _d in options), default=12) + 2 if numbered else 0
 
     if not interactive:
         pfn = print_fn or print
         ifn = input_fn or input
-        pfn(f"\n{title}")
-        for i, (label, detail) in enumerate(options, 1):
+        if title:
+            pfn(f"\n{title}")
+        for i, (label, detail) in enumerate(options):
+            if groups and i in groups:
+                pfn(f"  {groups[i]}")
+            pad = f"{label:<{label_w}}" if numbered else label
             tail = f"  ({detail})" if detail else ""
-            pfn(f"  [{i}] {label}{tail}")
+            pfn(f"  [{i + 1}] {pad}{tail}")
         try:
-            raw = (ifn(f"Select 1-{len(options)} (Enter/q to cancel): ") or "").strip().lower()
+            raw = (ifn(f"Select 1-{len(options)} (Enter/q to {exit_label}): ") or "").strip().lower()
         except (EOFError, KeyboardInterrupt):
             return None
         if not raw or raw in {"q", "quit", "exit", "back"}:
             return None
+        if raw == "r" and extra_keys and "refresh" in extra_keys:
+            return "refresh"
         if raw.isdigit():
             idx = int(raw) - 1
             if 0 <= idx < len(options):
@@ -356,30 +791,53 @@ def select_menu(
 
     reader = key_reader or _read_nav_key
     idx = 0
-    total_lines = len(options) + 2
+    hdr_count = (1 if title else 0) + (len(groups) if groups else 0)
+    total_lines = len(options) + hdr_count + 1 + (1 if groups else 0)
 
     def _draw(first: bool = False) -> None:
         lines: list[str] = []
-        hdr = f"  {_WHITE_BOLD}{title}{_RESET}" if use_color else f"  {title}"
-        lines.append(hdr)
+        if title:
+            lines.append(f"  {_WHITE_BOLD}{title}{_RESET}" if use_color else f"  {title}")
         for i, (label, detail) in enumerate(options):
+            if groups and i in groups:
+                if i > 0:
+                    lines.append("")
+                g_txt = f"  {groups[i]}"
+                lines.append(f"{_CYAN}{g_txt}{_RESET}" if use_color else g_txt)
+            elif groups and i == len(options) - 1 and label.strip().lower() == "exit":
+                lines.append("")
             selected = i == idx
+            num_prefix = f"{i + 1}  " if numbered else ""
+            shown_lbl = f"{label:<{label_w}}" if numbered else label
             if use_color:
                 if selected:
-                    lines.append(f"  {_BOLD_BLUE}❯ {label}{_RESET}  {_MUTED}{detail}{_RESET}" if detail else f"  {_BOLD_BLUE}❯ {label}{_RESET}")
+                    lines.append(
+                        f"  {_BOLD_BLUE}❯ {num_prefix}{shown_lbl}{_RESET}{_MUTED}{detail}{_RESET}"
+                        if detail
+                        else f"  {_BOLD_BLUE}❯ {num_prefix}{shown_lbl}{_RESET}"
+                    )
                 else:
-                    lines.append(f"    {_MUTED}{label}{_RESET}  {_DIM}{detail}{_RESET}" if detail else f"    {_MUTED}{label}{_RESET}")
+                    lines.append(
+                        f"    {_DIM}{num_prefix}{_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{detail}{_RESET}"
+                        if detail
+                        else f"    {_DIM}{num_prefix}{_RESET}{_MUTED}{shown_lbl}{_RESET}"
+                    )
             else:
                 mark = ">" if selected else " "
-                lines.append(f"  {mark} {label}  ({detail})" if detail else f"  {mark} {label}")
-        hint = "  ↑/↓ move · Enter select · 1-9 jump · Esc/q cancel"
+                lines.append(f"  {mark} {num_prefix}{shown_lbl}{detail}" if detail else f"  {mark} {num_prefix}{label}")
+        refresh_bit = " · r refresh" if (extra_keys and "refresh" in extra_keys) else ""
+        hint = f"  ↑/↓ move · Enter select · 1-{min(9, len(options))} jump{refresh_bit} · Esc/q {exit_label}"
+        if groups:
+            lines.append("")
         lines.append(f"{_DIM}{hint}{_RESET}" if use_color else hint)
 
         if print_fn is not None:
             print_fn("\n".join(lines))
             return
+        nonlocal total_lines
         if not first:
             out.write(f"\x1b[{total_lines}A")
+        total_lines = len(lines)
         for ln in lines:
             out.write(f"\r\x1b[2K{ln}\n")
         out.flush()
@@ -397,6 +855,8 @@ def select_menu(
             return idx
         elif tok in {"esc", "quit"}:
             return None
+        elif extra_keys and tok in extra_keys:
+            return tok
         elif tok.isdigit():
             jump = int(tok) - 1
             if 0 <= jump < len(options):
@@ -720,6 +1180,210 @@ def run_keys_wizard(
     return changes
 
 
+_PALETTE_ALIASES: dict[str, str] = {
+    "standby": "standby", "wake": "standby", "1": "standby",
+    "voice": "voice", "mic-live": "voice", "2": "voice",
+    "bar": "bar", "floating": "bar", "3": "bar",
+    "cli": "cli", "repl": "cli", "4": "cli",
+    "dash": "dashboard", "dashboard": "dashboard", "missions": "dashboard", "tasks": "dashboard", "5": "dashboard",
+    "mic": "mic", "audio": "mic", "6": "mic",
+    "keys": "keys", "api": "keys", "7": "keys",
+    "doctor": "doctor", "eval": "doctor", "health": "doctor", "8": "doctor",
+    "exit": "exit", "quit": "exit", "q": "exit", "9": "exit",
+}
+
+
+def _resolve_palette_command(raw: str) -> str | None:
+    key = (raw or "").strip().lstrip("/").lower()
+    if not key:
+        return None
+    if key in _PALETTE_ALIASES:
+        return _PALETTE_ALIASES[key]
+    for alias, target in _PALETTE_ALIASES.items():
+        if len(alias) >= 3 and alias.startswith(key):
+            return target
+    return None
+
+
+def _build_right_panel_lines(
+    pulse: dict[str, Any],
+    *,
+    panel_w: int,
+    use_color: bool,
+    unicode_ok: bool,
+) -> list[str]:
+    """Render boxed right-side Live Status panel for wide (>=100 col) terminals."""
+    import textwrap
+
+    g = _glyphs(unicode_ok)
+    inner = max(24, panel_w - 4)
+    w_state = f"{g['dot_on']} UP" if pulse.get("whisper_up") else f"{g['dot_off']} off"
+    o_mod = _truncate(str(pulse.get("ollama_model") or ""), 14)
+    o_state = (f"{g['dot_on']} ON ({o_mod})" if o_mod else f"{g['dot_on']} ON") if pulse.get("ollama_up") else f"{g['dot_off']} off"
+    mcp_lbl = f"{g['dot_on']} {int(pulse.get('mcp_count') or 0)} configured"
+    mic_full = str(pulse.get("mic_full") or pulse.get("mic_short") or "OS default")
+    active_ai = _truncate(str(pulse.get("active_ai") or "none"), inner - 14)
+    pend_txt = f"{int(pulse.get('approvals_n') or 0)} appr {g['sep']} {int(pulse.get('missions_active') or 0)} active"
+    job_txt = _truncate(str(pulse.get("job_label") or "none"), inner - 14)
+    last_m = _truncate(str(pulse.get("last_mission") or "none"), inner - 14)
+    last_ev = _truncate(str(pulse.get("last_event") or "none"), inner - 14)
+
+    rows: list[tuple[str, str, str]] = [
+        ("Whisper :8178", w_state, _GREEN if pulse.get("whisper_up") else _DIM),
+        ("Ollama :11434", o_state, _GREEN if pulse.get("ollama_up") else _DIM),
+        ("MCP Servers", mcp_lbl, _CYAN if pulse.get("mcp_count") else _DIM),
+        ("Active AI", active_ai, _VIOLET),
+        ("Pending", pend_txt, _AMBER if (pulse.get("approvals_n") or pulse.get("missions_active")) else _MUTED),
+        ("Job Shortlist", job_txt, _MUTED),
+        ("Last Mission", last_m, _GREEN if "COMPLETED" in last_m else _MUTED),
+        ("Last Event", last_ev, _DIM),
+    ]
+
+    title_tag = " Live Status "
+    top_fill = max(1, panel_w - 3 - len(title_tag))
+    top_raw = f"{g['tl']}{g['h']}{title_tag}{g['h'] * top_fill}{g['tr']}"
+    bot_raw = f"{g['bl']}{g['h'] * (panel_w - 2)}{g['br']}"
+    lines: list[str] = [f"{_SLATE}{g['tl']}{g['h']}{_RESET}{_CYAN_BOLD}{title_tag}{_RESET}{_SLATE}{g['h'] * top_fill}{g['tr']}{_RESET}" if use_color else top_raw]
+
+    def _box_line(content: str) -> str:
+        padded = _pad_vis(content, inner)
+        if use_color:
+            return f"{_SLATE}{g['v']}{_RESET} {padded} {_SLATE}{g['v']}{_RESET}"
+        return f"{g['v']} {padded} {g['v']}"
+
+    for k, v, col in rows:
+        k_s = f"{k:<13}"
+        if use_color:
+            lines.append(_box_line(f"{_DIM}{k_s}{_RESET} {col}{_truncate(v, inner - 14)}{_RESET}"))
+        else:
+            lines.append(_box_line(f"{k_s} {_truncate(v, inner - 14)}"))
+
+    mic_wrapped = textwrap.wrap(mic_full, width=max(12, inner - 14))[:4] or ["OS default"]
+    for mi_i, chunk in enumerate(mic_wrapped):
+        k_s = f"{'Mic' if mi_i == 0 else '':<13}"
+        col = _AMBER if "offline" in mic_full.lower() or "fallback" in mic_full.lower() else _MUTED
+        if use_color:
+            lines.append(_box_line(f"{_DIM}{k_s}{_RESET} {col}{chunk}{_RESET}"))
+        else:
+            lines.append(_box_line(f"{k_s} {chunk}"))
+
+    lines.append(f"{_SLATE}{bot_raw}{_RESET}" if use_color else bot_raw)
+    return lines
+
+
+def render_command_center_frame(
+    brain: AeroBrain,
+    pulse: dict[str, Any],
+    options: list[tuple[str, str]],
+    groups: dict[int, str],
+    selected_idx: int,
+    *,
+    width: int | None = None,
+    color: bool | None = None,
+    unicode_ok: bool | None = None,
+    cwd: str | Path | None = None,
+) -> str:
+    """Render responsive Aero Command Center (two-column >=100 cols, single-column <100 cols)."""
+    use_color = should_use_truecolor() if color is None else bool(color)
+    uni_ok = _supports_unicode() if unicode_ok is None else bool(unicode_ok)
+    g = _glyphs(uni_ok)
+    term_w = int(width) if width is not None else shutil.get_terminal_size((100, 28)).columns
+    two_col = term_w >= 112
+    cwd_str = str(cwd if cwd is not None else os.getcwd()).replace("\\", "/")
+    build_lbl = f"Build {pulse.get('build_stamp') or pulse.get('build') or 'unknown'}"
+    pills = _format_provider_pills(brain, use_color=use_color, unicode_ok=uni_ok)
+    cfg_mode = str(brain.load_config().get("mode") or "auto").capitalize()
+
+    out: list[str] = []
+    # 1. Header (compact 4-row logo on wide/color terminals, clean ASCII fallback otherwise).
+    title_l = f"Aero Command Center {g['sep']} v{AERO_CLI_VERSION}"
+    meta_l = f"{cfg_mode} {g['sep']} {cwd_str}"
+    if use_color and term_w >= 58:
+        logo = _render_logo_rows_compact()
+        rb = max(32, term_w - 17)
+        gap_title = max(2, rb - len(title_l) - len(build_lbl))
+        hdr_rows = [
+            f"{_CYAN_BOLD}{title_l}{_RESET}" + (" " * gap_title) + f"{_DIM}{build_lbl}{_RESET}",
+            pills,
+            f"{_DIM}{_truncate(meta_l, rb)}{_RESET}",
+            "",
+        ]
+        out.append("")
+        for i in range(4):
+            out.append(f"  {logo[i]}   {hdr_rows[i]}" if hdr_rows[i] else f"  {logo[i]}")
+    else:
+        out.append(f"  [A]  {title_l}  ({build_lbl})")
+        out.append(f"       {strip_ansi(pills)}")
+        out.append(f"       {_truncate(meta_l, max(24, term_w - 8))}")
+
+    out.append("")
+    # 2. Exact Resource Bars (never approximates missing totals).
+    bar_w = 14 if two_col else 10
+    out.append(_render_meter_bar("RAM", pulse.get("ram_total_mb"), pulse.get("ram_avail_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok))
+    out.append(_render_meter_bar("VRAM", pulse.get("vram_total_mb"), pulse.get("vram_free_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok))
+    out.append(_render_meter_bar("Commit", pulse.get("commit_total_mb"), pulse.get("commit_avail_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok))
+
+    if pulse.get("attention"):
+        att = f"! {pulse['attention']}"
+        out.append(f"  {_AMBER}{_truncate(att, max(28, term_w - 4))}{_RESET}" if use_color else f"  {_truncate(att, max(28, term_w - 4))}")
+
+    out.append("")
+    # 3. Main Menu Lines
+    if two_col:
+        panel_w = min(46, max(36, term_w // 2 - 4))
+        left_w = max(46, term_w - panel_w - 4)
+        lbl_w = max((len(l) for l, _d in options), default=18) + 2
+        desc_budget = max(12, left_w - lbl_w - 7)
+        left_lines: list[str] = [f"{_SLATE}{g['h'] * (left_w - 2)}{_RESET}" if use_color else (g["h"] * (left_w - 2))]
+        for i, (label, detail) in enumerate(options):
+            if i in groups:
+                if i > 0:
+                    left_lines.append("")
+                g_hdr = f"  {groups[i]}"
+                left_lines.append(f"{_VIOLET}{g_hdr}{_RESET}" if use_color else g_hdr)
+            elif i == len(options) - 1 and label.strip().lower() == "exit":
+                left_lines.append(f"  {_SLATE}{g['h'] * (left_w - 4)}{_RESET}" if use_color else f"  {g['h'] * (left_w - 4)}")
+            short_d = _truncate(detail, desc_budget)
+            shown_lbl = f"{label:<{lbl_w}}"
+            if i == selected_idx:
+                raw_row = f"  {g['sel']} {i + 1}  {shown_lbl}{short_d}"
+                left_lines.append(f"  {_SEL_BG}{_CYAN_BOLD}{g['sel']} {i + 1}  {shown_lbl}{_RESET}{_SEL_BG}{_WHITE_BOLD}{_pad_vis(short_d, desc_budget)}{_RESET}" if use_color else raw_row)
+            else:
+                if use_color:
+                    left_lines.append(f"    {_DIM}{i + 1}  {_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{short_d}{_RESET}")
+                else:
+                    left_lines.append(f"    {i + 1}  {shown_lbl}{short_d}")
+        right_lines = _build_right_panel_lines(pulse, panel_w=panel_w, use_color=use_color, unicode_ok=uni_ok)
+        max_rows = max(len(left_lines), len(right_lines))
+        for ri in range(max_rows):
+            lv = _pad_vis(left_lines[ri] if ri < len(left_lines) else "", left_w)
+            rv = right_lines[ri] if ri < len(right_lines) else ""
+            out.append(f"{lv}  {rv}" if rv else lv)
+    else:
+        lbl_w = max((len(l) for l, _d in options), default=16) + 2
+        out.append(f"  {_SLATE}{g['h'] * max(20, term_w - 4)}{_RESET}" if use_color else f"  {g['h'] * max(20, term_w - 4)}")
+        out.append(f"  {_MUTED}{_truncate(str(pulse.get('live_line') or ''), max(24, term_w - 4))}{_RESET}" if use_color else f"  {_truncate(str(pulse.get('live_line') or ''), max(24, term_w - 4))}")
+        out.append(f"  {_DIM}{_truncate(str(pulse.get('pending_line') or ''), max(24, term_w - 4))}{_RESET}" if use_color else f"  {_truncate(str(pulse.get('pending_line') or ''), max(24, term_w - 4))}")
+        for i, (label, detail) in enumerate(options):
+            if i in groups:
+                out.append("")
+                out.append(f"  {_VIOLET}{groups[i]}{_RESET}" if use_color else f"  {groups[i]}")
+            elif i == len(options) - 1 and label.strip().lower() == "exit":
+                out.append("")
+            desc_b = max(8, term_w - lbl_w - 10)
+            sd = _truncate(detail, desc_b)
+            shown_lbl = f"{label:<{lbl_w}}"
+            if i == selected_idx:
+                out.append(f"  {_SEL_BG}{_CYAN_BOLD}{g['sel']} {i + 1}  {shown_lbl}{_RESET}{_SEL_BG}{_WHITE_BOLD}{sd}{_RESET}" if use_color else f"  {g['sel']} {i + 1}  {shown_lbl}{sd}")
+            else:
+                out.append(f"    {_DIM}{i + 1}  {_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{sd}{_RESET}" if use_color else f"    {i + 1}  {shown_lbl}{sd}")
+
+    out.append("")
+    footer = f"  {('↑/↓' if uni_ok else 'up/dn')} move {g['sep']} Enter select {g['sep']} 1-9 jump {g['sep']} / palette {g['sep']} r refresh {g['sep']} Esc/q exit"
+    out.append(f"{_DIM}{footer}{_RESET}" if use_color else footer)
+    return "\n".join(out)
+
+
 def run_home_menu(
     brain: AeroBrain,
     *,
@@ -730,48 +1394,144 @@ def run_home_menu(
     secret_fn: Callable[[str], str] | None = None,
     print_fn: Callable[[str], Any] | None = None,
     color: bool | None = None,
+    pulse_fn: Callable[[AeroBrain], dict[str, Any]] | None = None,
+    width: int | None = None,
+    unicode_ok: bool | None = None,
+    stream: TextIO | None = None,
 ) -> str:
-    """Interactive Aero launcher menu: returns 'standby'|'voice'|'cli'|'exit' (loops on API Keys)."""
+    """Interactive Aero Command Center launcher (responsive, zero flicker, live bars, '/' palette)."""
     pfn = print_fn or print
-    options = [
-        ("Start Standby Voice", "already running — opens CLI instead" if standby_running else "Wake word · Ctrl+Alt+Space · Double-Space"),
-        ("Start Continuous Voice", "Mic always active (English / Hinglish / Hindi)"),
-        ("API Keys & Multimodal Models", "Add or remove Gemini, Groq, OpenRouter, custom vision APIs"),
-        ("Open Aero CLI (REPL)", "Type tasks, /plan, /news, /office, /keys"),
-        ("Exit", "Close this window"),
-    ]
+    ifn = input_fn or input
+    out = sys.stdout if stream is None else stream
+    get_pulse = pulse_fn or collect_home_pulse
+    interactive = (key_reader is not None) or (input_fn is None and print_fn is None and _can_use_arrow_menu())
+    reader = key_reader or _read_nav_key
+
+    def _build_opts(ds_on: bool) -> list[tuple[str, str]]:
+        return [
+            ("Start Standby Voice", "already running — opens CLI" if standby_running else f"Wake word {('·' if (unicode_ok if unicode_ok is not None else _supports_unicode(out)) else '|')} Double-Space: {'on' if ds_on else 'off'}"),
+            ("Start Continuous Voice", "Mic active (EN / Hinglish / HI)"),
+            ("Floating Control Bar", "Always-on-top mini bar + Stop"),
+            ("Open Aero CLI (REPL)", "/task, /plan, /jobs, /news, /office"),
+            ("Missions & Dashboard", "Tasks, artifacts & approvals"),
+            ("Mic & Audio Check", "Switch mic, test dBFS, BT check"),
+            ("API Keys & Multimodal Models", "Gemini, Groq, OpenRouter, VLM"),
+            ("Doctor & Quick Eval", "Whisper, Ollama, MCP, cooldowns"),
+            ("Exit", "Close this window"),
+        ]
+
+    groups = {0: "VOICE", 3: "WORKSPACE", 5: "SETUP & HEALTH"}
+
     while True:
-        if print_fn is None and _can_use_arrow_menu():
-            os.system("cls" if os.name == "nt" else "clear")
-        pfn(
-            render_startup_banner(
-                brain,
-                resource_line=resource_line,
-                subtitle="Home",
-                color=color,
-                tip_override=(
-                    "Use ↑ / ↓ arrows and Enter to choose",
-                    "Pick 'API Keys & Multimodal Models' to add/remove keys or custom vision APIs.",
-                    "Press Esc or q to exit.",
-                ),
+        pulse = get_pulse(brain)
+        options = _build_opts(bool(pulse.get("double_space")))
+        if not interactive:
+            frame = render_command_center_frame(
+                brain, pulse, options, groups, 0, width=width, color=color, unicode_ok=unicode_ok
             )
-        )
-        pick = select_menu(
-            "What would you like to do?",
-            options,
-            key_reader=key_reader,
-            input_fn=input_fn,
-            print_fn=print_fn,
-            color=color,
-        )
-        if pick is None or pick == 4:
+            pfn(frame)
+            try:
+                raw = (ifn("Select 1-9, /command, r=refresh, or q=exit: ") or "").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                return "exit"
+            if not raw or raw in {"q", "quit", "exit"}:
+                return "exit"
+            if raw == "r":
+                continue
+            if raw.startswith("/"):
+                pal = _resolve_palette_command(raw)
+                if pal == "keys":
+                    run_keys_wizard(brain, input_fn=input_fn, secret_fn=secret_fn, print_fn=print_fn, key_reader=key_reader)
+                    continue
+                if pal is not None:
+                    return "cli" if (pal == "standby" and standby_running) else pal
+                continue
+            if raw.isdigit():
+                idx = int(raw) - 1
+                if 0 <= idx < len(options):
+                    if idx == 6:
+                        run_keys_wizard(brain, input_fn=input_fn, secret_fn=secret_fn, print_fn=print_fn, key_reader=key_reader)
+                        continue
+                    return {0: "cli" if standby_running else "standby", 1: "voice", 2: "bar", 3: "cli", 4: "dashboard", 5: "mic", 7: "doctor", 8: "exit"}.get(idx, "exit")
             return "exit"
-        if pick == 2:
+
+        idx = 0
+        prev_lines = 0
+
+        def _draw(first: bool = False) -> None:
+            nonlocal prev_lines
+            frame = render_command_center_frame(
+                brain, pulse, options, groups, idx, width=width, color=color, unicode_ok=unicode_ok
+            )
+            if print_fn is not None:
+                print_fn(frame)
+                return
+            lines = frame.split("\n")
+            if first:
+                os.system("cls" if os.name == "nt" else "clear")
+            elif prev_lines > 0:
+                out.write(f"\x1b[{prev_lines}A")
+            for ln in lines:
+                out.write(f"\r\x1b[2K{ln}\n")
+            if len(lines) < prev_lines:
+                for _ in range(prev_lines - len(lines)):
+                    out.write("\r\x1b[2K\n")
+            out.flush()
+            prev_lines = max(prev_lines, len(lines))
+
+        _draw(first=True)
+        pick: int | None = None
+        do_refresh = False
+        while True:
+            tok = reader()
+            if tok == "up":
+                idx = (idx - 1) % len(options)
+                _draw(first=False)
+            elif tok == "down":
+                idx = (idx + 1) % len(options)
+                _draw(first=False)
+            elif tok == "enter":
+                pick = idx
+                break
+            elif tok in {"esc", "quit"}:
+                return "exit"
+            elif tok == "refresh":
+                do_refresh = True
+                break
+            elif tok == "palette":
+                if print_fn is None:
+                    out.write("\r\x1b[2K  ")
+                    out.flush()
+                try:
+                    raw_pal = (ifn("/") or "").strip()
+                except (EOFError, KeyboardInterrupt):
+                    raw_pal = ""
+                pal = _resolve_palette_command(raw_pal)
+                if pal == "keys":
+                    pick = 6
+                    break
+                if pal is not None:
+                    return "cli" if (pal == "standby" and standby_running) else pal
+                do_refresh = True
+                break
+            elif tok.isdigit():
+                jump = int(tok) - 1
+                if 0 <= jump < len(options):
+                    pick = jump
+                    break
+        if do_refresh:
+            continue
+        if pick is None or pick == 8:
+            return "exit"
+        if pick == 6:
             run_keys_wizard(brain, input_fn=input_fn, secret_fn=secret_fn, print_fn=print_fn, key_reader=key_reader)
             continue
-        if pick == 0:
-            return "cli" if standby_running else "standby"
-        if pick == 1:
-            return "voice"
-        if pick == 3:
-            return "cli"
+        return {
+            0: "cli" if standby_running else "standby",
+            1: "voice",
+            2: "bar",
+            3: "cli",
+            4: "dashboard",
+            5: "mic",
+            7: "doctor",
+        }.get(int(pick), "exit")

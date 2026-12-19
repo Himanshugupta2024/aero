@@ -48,6 +48,12 @@ _APP_PROC_MAP: dict[str, frozenset[str]] = {
     "whatsapp": frozenset({"whatsapp.exe", "whatsapp.root.exe", "applicationframehost.exe"}),
     "teams": frozenset({"ms-teams.exe", "teams.exe", "applicationframehost.exe"}),
     "spotify": frozenset({"spotify.exe"}),
+    "vlc": frozenset({"vlc.exe"}),
+    "windows media player": frozenset({"wmplayer.exe", "microsoft.media.player.exe", "video.ui.exe"}),
+    "wmp": frozenset({"wmplayer.exe", "microsoft.media.player.exe", "video.ui.exe"}),
+    "media player": frozenset({"microsoft.media.player.exe", "wmplayer.exe", "video.ui.exe"}),
+    "mpv": frozenset({"mpv.exe"}),
+    "potplayer": frozenset({"potplayermini64.exe", "potplayermini.exe", "potplayer64.exe"}),
     "vscode": frozenset({"code.exe"}),
     "vs code": frozenset({"code.exe"}),
     "google chrome": frozenset({"chrome.exe"}),
@@ -58,7 +64,8 @@ _APP_PROC_MAP: dict[str, frozenset[str]] = {
 }
 
 
-def _proc_name_for_pid(pid: int) -> str:
+def get_process_exe_path(pid: int) -> str:
+    """Return normalized full executable path for a PID on Windows, or '' on failure."""
     if os.name != "nt" or pid <= 0:
         return ""
     k32 = ctypes.windll.kernel32
@@ -66,15 +73,46 @@ def _proc_name_for_pid(pid: int) -> str:
     if not h:
         return ""
     try:
-        size = wintypes.DWORD(512)
-        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(1024)
         if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return os.path.basename(buf.value).lower()
+            return os.path.normcase(os.path.realpath(buf.value))
     except Exception:
         return ""
     finally:
         k32.CloseHandle(h)
     return ""
+
+
+def _proc_name_for_pid(pid: int) -> str:
+    full = get_process_exe_path(pid)
+    return os.path.basename(full).lower() if full else ""
+
+
+def verify_hwnd_identity(
+    hwnd: int,
+    expected_exe_path: str,
+    *,
+    actual_exe_path: str | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed check verifying an active HWND belongs to the exact resolved executable path."""
+    exp_raw = str(expected_exe_path or "").strip()
+    if not exp_raw:
+        return False, "Missing expected executable path."
+    exp_norm = os.path.normcase(os.path.realpath(exp_raw))
+    if actual_exe_path is not None:
+        act_norm = os.path.normcase(os.path.realpath(actual_exe_path)) if actual_exe_path.strip() else ""
+    elif hwnd and os.name == "nt":
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        act_norm = get_process_exe_path(int(pid.value))
+    else:
+        return False, "Unable to inspect target window process."
+    if not act_norm:
+        return False, "Process executable path unavailable (fail-closed)."
+    if act_norm != exp_norm:
+        return False, f"Executable mismatch: active '{act_norm}' != expected '{exp_norm}'."
+    return True, act_norm
 
 
 def list_visible_windows() -> list[dict[str, Any]]:
@@ -94,7 +132,7 @@ def list_visible_windows() -> list[dict[str, Any]]:
         buf = ctypes.create_unicode_buffer(length + 1)
         u32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if not title or title in {"AeroOverlay", "AeroPointer", "AeroNumbers", "Program Manager"}:
+        if not title or title in {"AeroOverlay", "AeroPointer", "AeroNumbers", "Aero Control Bar", "Program Manager"}:
             return True
         pid = wintypes.DWORD(0)
         u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))

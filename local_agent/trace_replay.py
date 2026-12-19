@@ -129,7 +129,7 @@ def builtin_regression_traces() -> list[dict[str, Any]]:
             "id": "hindi_dev_changes",
             "category": "hindi_not_understood",
             "utterance": "अभी मेरी जो अंटी ग्रेविटी कोड है इसमें क्या क्या फिक्स किया गया है बताओ।",
-            "expected_kinds": ["dev_status"],
+            "expected_kinds": ["ide_inspect"],
             "expected_target_contains": "changes",
         },
         {

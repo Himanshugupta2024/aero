@@ -96,6 +96,29 @@ def _probe_memory() -> tuple[int, int, float, int]:
         return 0, 0, 0.0, 0
 
 
+def get_commit_totals() -> tuple[int, int]:
+    """Return exact (commit_total_mb, commit_avail_mb) from GlobalMemoryStatusEx (0, 0 if unavailable)."""
+    if sys.platform != "win32":
+        return 0, 0
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 0, 0
+    try:
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        fn = windll.kernel32.GlobalMemoryStatusEx
+        fn.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+        fn.restype = ctypes.c_int
+        if not fn(ctypes.byref(stat)):
+            return 0, 0
+        return (
+            int(stat.ullTotalPageFile // (1024 * 1024)),
+            int(stat.ullAvailPageFile // (1024 * 1024)),
+        )
+    except Exception:
+        return 0, 0
+
+
 def _probe_vram_csv(timeout_s: float = 1.5) -> tuple[int | None, int | None]:
     """Probe first NVIDIA GPU memory via nvidia-smi CSV output."""
     try:

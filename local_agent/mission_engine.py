@@ -6,14 +6,25 @@ permission_policy, task_state, and verification_engine.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import re
 import time
 from typing import Any
 
 from . import permission_policy, planner, resources, verification_engine
-from .skill_registry import SkillRegistry, build_default_registry
-from .task_state import TaskStateStore
+from .artifact_store import ArtifactStore
+from .skill_registry import SkillRegistry, build_default_registry, validate_skill_inputs
+from .task_state import DEFAULT_MISSIONS_DB_PATH, TaskStateStore
+
+MAX_STEP_RETRIES = 3
+MIN_STEP_TIMEOUT_S = 1.0
+MAX_STEP_TIMEOUT_S = 180.0
+MAX_PLAN_STEPS = 12
+_EXPLICIT_STATUS_RE = re.compile(
+    r"\b(?:system\s+status|host\s+status|resource(?:s|\s+status)?|ram\b|vram\b|cpu\b|battery|disk\s+space|system\s+health)\b",
+    re.I,
+)
 
 
 def _make_idempotency_key(task_id: str, step_id: str, skill: str, params: dict[str, Any]) -> str:
@@ -21,8 +32,13 @@ def _make_idempotency_key(task_id: str, step_id: str, skill: str, params: dict[s
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def _resolve_placeholders(obj: Any, outputs_by_step: dict[str, dict[str, Any]]) -> Any:
-    """Resolve '$step.<step_id>.<field>' references from verified prior step outputs."""
+def _resolve_placeholders(
+    obj: Any,
+    outputs_by_step: dict[str, dict[str, Any]],
+    artifacts_by_step: dict[str, list[dict[str, Any]]] | None = None,
+    artifact_store: ArtifactStore | None = None,
+) -> Any:
+    """Resolve '$step.<step_id>.<field>' and '$artifact.<step_id|latest>.<kind|path|id>' refs."""
     if isinstance(obj, str) and obj.startswith("$step."):
         parts = obj.split(".", 2)
         if len(parts) == 3:
@@ -31,10 +47,29 @@ def _resolve_placeholders(obj: Any, outputs_by_step: dict[str, dict[str, Any]]) 
             if fld in src:
                 return src[fld]
         return ""
+    if isinstance(obj, str) and obj.startswith("$artifact."):
+        parts = obj.split(".", 2)
+        if len(parts) == 3:
+            _prefix, sid, selector = parts
+            sel = selector.strip().lower()
+            cand: dict[str, Any] | None = None
+            if sid == "latest" and artifact_store is not None:
+                cand = artifact_store.resolve_artifact(kind="" if sel in {"path", "id", "any"} else sel, verified_only=True)
+            elif artifacts_by_step:
+                step_arts = list(artifacts_by_step.get(sid) or [])
+                if sel in {"path", "id", "any"} and step_arts:
+                    cand = step_arts[0]
+                else:
+                    cand = next((a for a in step_arts if str(a.get("kind") or "").lower() == sel), None)
+            if cand is not None:
+                if sel == "id":
+                    return str(cand.get("artifact_id") or "")
+                return str(cand.get("file_path") or cand.get("url") or cand.get("artifact_id") or "")
+        return ""
     if isinstance(obj, dict):
-        return {k: _resolve_placeholders(v, outputs_by_step) for k, v in obj.items()}
+        return {k: _resolve_placeholders(v, outputs_by_step, artifacts_by_step, artifact_store) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_resolve_placeholders(v, outputs_by_step) for v in obj]
+        return [_resolve_placeholders(v, outputs_by_step, artifacts_by_step, artifact_store) for v in obj]
     return obj
 
 
@@ -49,14 +84,20 @@ def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], li
         if not role and "autocad" in low:
             role = "AutoCAD"
         m_loc = re.search(r"\bin\s+([a-z][a-z ]{1,24})(?:,|\band\b|\bfor\b|$)", raw, re.I)
-        loc = (m_loc.group(1).strip().title() if m_loc else "India")
+        if m_loc:
+            loc = m_loc.group(1).strip().title()
+            loc_source = "user"
+        else:
+            from .job_assistant import resolve_default_job_location
+
+            loc, loc_source = resolve_default_job_location()
         exp = "fresher" if "fresher" in low else ""
         if not role:
-            return {"domain": "jobs", "location": loc}, ["job_role"], []
+            return {"domain": "jobs", "location": loc, "location_source": loc_source}, ["job_role"], []
         steps = [
             {
                 "step_id": "search_jobs",
-                "title": f"Search {role} jobs in {loc}",
+                "title": f"Search {role} jobs in {loc}" + (f" (default from {loc_source})" if loc_source != "user" else ""),
                 "skill": "jobs.search",
                 "params": {"role": role, "location": loc, "experience_level": exp, "platforms": ["linkedin", "naukri", "indeed"], "open_browser": False},
                 "depends_on": [],
@@ -76,7 +117,7 @@ def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], li
                 "depends_on": ["check_suitability"],
             },
         ]
-        return {"domain": "jobs", "role": role, "location": loc, "experience_level": exp}, [], steps
+        return {"domain": "jobs", "role": role, "location": loc, "location_source": loc_source, "experience_level": exp}, [], steps
 
     if any(tok in low for tok in ("linkedin post", "social post", "engineering post", "draft post", "post about")):
         m_topic = re.search(r"\babout\s+(.+)$", raw, re.I)
@@ -115,7 +156,7 @@ def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], li
         ]
         return {"domain": "media", "query": m_q}, [], steps
 
-    if any(tok in low for tok in ("repo", "github", "diff", "bug", "test suite", "regression test")):
+    if re.search(r"\b(?:repo|repository|github|git\s+diff|bug|test\s+suite|regression\s+test)\b", low) and "report" not in low:
         m_path = re.search(r'([A-Za-z]:\\[^"\']+)', raw)
         repo_p = m_path.group(1).strip() if m_path else ""
         if not repo_p:
@@ -138,6 +179,82 @@ def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], li
         ]
         return {"domain": "coding", "repo_path": repo_p}, [], steps
 
+    if any(tok in low for tok in ("earlier", "previous", "last")) and any(tok in low for tok in ("report", "research", "analysis", "document")) and any(tok in low for tok in ("presentation", "powerpoint", "pptx", "deck", "slides")):
+        q_hint = "report" if "report" in low else ("analysis" if "analysis" in low else "research")
+        steps = [
+            {
+                "step_id": "find_prior",
+                "title": f"Resolve earlier verified {q_hint} artifact",
+                "skill": "artifacts.resolve",
+                "params": {"query": q_hint},
+                "depends_on": [],
+            },
+            {
+                "step_id": "build_deck",
+                "title": "Build PowerPoint presentation from prior artifact",
+                "skill": "office.pptx_from_data",
+                "params": {"title": raw[:60], "xlsx_path": "$artifact.find_prior.xlsx", "source_text": "$step.find_prior.summary"},
+                "depends_on": ["find_prior"],
+            },
+        ]
+        return {"domain": "cross_app_reuse", "query": q_hint}, [], steps
+
+    if "research" in low and any(tok in low for tok in ("excel", "xlsx", "spreadsheet")) and any(tok in low for tok in ("powerpoint", "presentation", "pptx", "slides", "deck")):
+        m_topic = re.search(r"research\s+(?:the\s+)?(.+?)(?:,|;|\band\b|\btake\b|\bprepare\b|\bcreate\b|$)", raw, re.I)
+        topic = (m_topic.group(1).strip(" .") if m_topic else raw[:60]).strip()
+        steps = [
+            {
+                "step_id": "research",
+                "title": f"Research: {topic[:40]}",
+                "skill": "research.chatgpt_or_fallback",
+                "params": {"prompt": f"Research {topic} with key trends and numeric metrics.", "prefer_chatgpt_cdp": "chatgpt" in low},
+                "depends_on": [],
+            },
+            {
+                "step_id": "excel_analysis",
+                "title": f"Prepare Excel analysis for {topic[:32]}",
+                "skill": "office.xlsx_analysis",
+                "params": {
+                    "title": f"{topic[:32]} Analysis",
+                    "source_text": "$step.research.response_text",
+                },
+                "depends_on": ["research"],
+            },
+            {
+                "step_id": "powerpoint_deck",
+                "title": f"Create PowerPoint deck for {topic[:32]}",
+                "skill": "office.pptx_from_data",
+                "params": {
+                    "title": topic[:50],
+                    "xlsx_path": "$artifact.excel_analysis.xlsx",
+                    "source_text": "$step.research.response_text",
+                },
+                "depends_on": ["research", "excel_analysis"],
+            },
+        ]
+        return {"domain": "cross_app_research_deck", "topic": topic}, [], steps
+
+    if "research" in low and "pdf" in low:
+        m_topic = re.search(r"research\s+(?:the\s+)?(.+?)(?:,|;|\band\b|\bprepare\b|\bcreate\b|\bpdf\b|$)", raw, re.I)
+        topic = (m_topic.group(1).strip(" .") if m_topic else raw[:60]).strip()
+        steps = [
+            {
+                "step_id": "research",
+                "title": f"Research: {topic[:40]}",
+                "skill": "research.chatgpt_or_fallback",
+                "params": {"prompt": topic, "prefer_chatgpt_cdp": "chatgpt" in low},
+                "depends_on": [],
+            },
+            {
+                "step_id": "pdf_report",
+                "title": f"Export PDF report for {topic[:36]}",
+                "skill": "office.pdf_report",
+                "params": {"title": topic[:50], "source_text": "$step.research.response_text"},
+                "depends_on": ["research"],
+            },
+        ]
+        return {"domain": "cross_app_research_pdf", "topic": topic}, [], steps
+
     if any(tok in low for tok in ("inbox", "email", "mail")):
         steps = [
             {
@@ -150,16 +267,20 @@ def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], li
         ]
         return {"domain": "email"}, [], steps
 
-    steps = [
-        {
-            "step_id": "system_status",
-            "title": "Check host resources before planning",
-            "skill": "desktop.system_status",
-            "params": {"metric": "resources"},
-            "depends_on": [],
-        }
-    ]
-    return {"domain": "general", "raw_goal": raw}, [], steps
+    if _EXPLICIT_STATUS_RE.search(low):
+        steps = [
+            {
+                "step_id": "system_status",
+                "title": "Check host resources and system status",
+                "skill": "desktop.system_status",
+                "params": {"metric": "resources"},
+                "depends_on": [],
+            }
+        ]
+        return {"domain": "system_status", "raw_goal": raw}, [], steps
+
+    # Never silently convert an unrecognized general goal into desktop.system_status!
+    return {"domain": "unsupported", "raw_goal": raw}, [], []
 
 
 class MissionEngine:
@@ -172,32 +293,171 @@ class MissionEngine:
         registry: SkillRegistry | None = None,
         memory: Any = None,
         brain: Any = None,
+        artifact_store: ArtifactStore | None = None,
     ) -> None:
         self.store = store or TaskStateStore()
         self.registry = registry or build_default_registry()
         self.memory = memory
         self.brain = brain
+        self.artifacts = artifact_store or ArtifactStore(db_path=self.store.path)
 
-    def _llm_plan_steps(self, goal: str) -> list[dict[str, Any]] | None:
-        """Ask the configured AI brain for ordered registered-skill steps (fail-safe, zero dynamic code)."""
+    def _llm_plan_steps(
+        self,
+        goal: str,
+        *,
+        budget: resources.ExecutionBudget | None = None,
+    ) -> tuple[list[dict[str, Any]] | None, str]:
+        """Ask the configured AI brain for ordered registered-skill steps (strict, zero silent dropping)."""
         if self.brain is None or not hasattr(self.brain, "ask_json"):
-            return None
+            return None, "AI planner unavailable."
+        if budget is not None:
+            ok_b, b_why = budget.check()
+            if not ok_b:
+                return None, f"Planning budget exceeded ({b_why})."
+            budget.llm_calls_used += 1
         allowed_specs = self.registry.list_specs()
-        catalog = ", ".join(f"{s['name']}({','.join(s['input_schema'].keys())})" for s in allowed_specs[:24])
+        # Include ALL registered skills compactly so office/research/social/email/artifact skills are never dropped.
+        catalog = "; ".join(
+            f"{s['name']}({','.join(s['input_schema'].keys())})[{s['permission_tier']}]"
+            for s in allowed_specs
+        )
         prompt = (
             f"Goal: {goal}\n"
             f"Registered skills ONLY: {catalog}\n"
-            'Return strict JSON ONLY: {"steps":[{"step_id":"s1","title":"...","skill":"registered.name","params":{},"depends_on":[]}]}. '
-            "Never invent unregistered skills or grant permissions."
+            f"Return strict JSON ONLY (max {MAX_PLAN_STEPS} steps): "
+            '{"steps":[{"step_id":"s1","title":"...","skill":"registered.name","params":{},"depends_on":[]}]}. '
+            "Never invent unregistered skills, skip critical subtasks, or claim elevated permissions. "
+            'If the goal cannot be planned using these skills, return {"steps":[],"error":"reason"}.'
         )
         try:
-            obj, _used = self.brain.ask_json(prompt, system="Plan strictly using registered Aero skills as JSON.", max_tokens=512, task_type="json")
-        except Exception:
-            return None
+            obj, _used = self.brain.ask_json(
+                prompt,
+                system="Plan strictly using registered Aero skills as JSON. Do not omit required subtasks.",
+                max_tokens=1024,
+                task_type="json",
+            )
+        except Exception as exc:
+            return None, f"AI planner failed ({type(exc).__name__})."
         if not isinstance(obj, dict) or not isinstance(obj.get("steps"), list):
-            return None
-        raw = [x for x in obj["steps"][:8] if isinstance(x, dict) and x.get("skill")]
-        return raw or None
+            return None, "AI planner returned invalid JSON structure."
+        if obj.get("error"):
+            return None, str(obj["error"])[:240]
+        raw_list = obj["steps"]
+        if not raw_list:
+            return None, "AI planner could not decompose this goal into registered skills."
+        if len(raw_list) > MAX_PLAN_STEPS:
+            return None, f"AI plan exceeded max step limit ({MAX_PLAN_STEPS})."
+        validated_raw: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_list, start=1):
+            if not isinstance(item, dict) or not str(item.get("skill") or "").strip():
+                return None, f"AI plan step #{idx} is incomplete or missing 'skill' — rejected instead of skipping."
+            validated_raw.append(item)
+        return validated_raw, ""
+
+    def _validate_step_list(
+        self,
+        tid: str,
+        raw_steps: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+        """Validate skill allowlist, params/types, retry/timeout bounds, permissions, and full DAG."""
+        validated_steps: list[dict[str, Any]] = []
+        selected_skills: list[str] = []
+        validation_errors: list[str] = []
+        seen_ids: set[str] = set()
+
+        if len(raw_steps) > MAX_PLAN_STEPS:
+            validation_errors.append(f"Plan has {len(raw_steps)} steps (max allowed: {MAX_PLAN_STEPS}).")
+            return [], [], validation_errors
+
+        for idx, rs in enumerate(raw_steps, start=1):
+            if not isinstance(rs, dict):
+                validation_errors.append(f"Step #{idx}: must be an object.")
+                continue
+            sid = str(rs.get("step_id") or f"s{idx}").strip()
+            if not sid:
+                validation_errors.append(f"Step #{idx}: empty step_id.")
+                continue
+            if sid in seen_ids:
+                validation_errors.append(f"Duplicate step_id '{sid}'.")
+                continue
+            seen_ids.add(sid)
+            sname = str(rs.get("skill") or "").strip().lower()
+            raw_params = rs.get("params")
+            if raw_params is None:
+                params: dict[str, Any] = {}
+            elif isinstance(raw_params, dict):
+                params = dict(raw_params)
+            else:
+                validation_errors.append(f"Step '{sid}': params must be a dict.")
+                continue
+            spec = self.registry.get(sname)
+            if spec is None:
+                validation_errors.append(f"Step '{sid}': unregistered skill '{sname}' rejected.")
+                continue
+            in_ok, in_err = validate_skill_inputs(spec, params)
+            if not in_ok:
+                validation_errors.append(f"Step '{sid}': {in_err}")
+                continue
+            # Ignore any LLM-supplied 'permission' / 'permission_tier' downgrade completely!
+            dec = permission_policy.classify_skill_permission(sname, params, declared_tier=spec.permission_tier)
+            if dec.blocked:
+                validation_errors.append(f"Step '{sid}': blocked by policy ({dec.reason}).")
+                continue
+            try:
+                max_retries = max(0, min(MAX_STEP_RETRIES, int(rs.get("max_retries", 1))))
+            except (TypeError, ValueError):
+                validation_errors.append(f"Step '{sid}': max_retries must be an integer.")
+                continue
+            try:
+                raw_to = float(rs.get("timeout_s", spec.timeout_s))
+                timeout_s = max(MIN_STEP_TIMEOUT_S, min(MAX_STEP_TIMEOUT_S, raw_to))
+            except (TypeError, ValueError):
+                validation_errors.append(f"Step '{sid}': timeout_s must be numeric.")
+                continue
+            raw_deps = rs.get("depends_on")
+            if raw_deps is None:
+                deps: list[str] = []
+            elif isinstance(raw_deps, (list, tuple)):
+                deps = [str(d).strip() for d in raw_deps if str(d).strip()]
+            else:
+                validation_errors.append(f"Step '{sid}': depends_on must be a list.")
+                continue
+            ik = str(rs.get("idempotency_key") or _make_idempotency_key(tid, sid, sname, params))
+            validated_steps.append({
+                "step_id": sid,
+                "title": str(rs.get("title") or spec.description),
+                "skill": sname,
+                "params": params,
+                "depends_on": deps,
+                "permission_tier": dec.tier,
+                "idempotency_key": ik,
+                "verifier": str(rs.get("verifier") or spec.verifier),
+                "expect": dict(rs.get("expect") or {}) if isinstance(rs.get("expect"), dict) else {},
+                "max_retries": max_retries,
+                "timeout_s": timeout_s,
+                "status": "pending",
+                "attempts": 0,
+            })
+            selected_skills.append(sname)
+
+        if not validation_errors and validated_steps:
+            subtasks = [
+                planner.Subtask(
+                    id=s["step_id"],
+                    title=s["title"],
+                    action=s["skill"],
+                    params=s["params"],
+                    depends_on=s["depends_on"],
+                    permission=s["permission_tier"],
+                )
+                for s in validated_steps
+            ]
+            try:
+                planner._topo_order(subtasks)
+            except ValueError as exc:
+                validation_errors.append(str(exc))
+
+        return validated_steps, selected_skills, validation_errors
 
     def _estimate_resources(self, validated_steps: list[dict[str, Any]]) -> dict[str, Any]:
         heavy = sum(
@@ -220,74 +480,56 @@ class MissionEngine:
         task_id: str | None = None,
         ttl_s: float = 86400.0,
         use_llm: bool = False,
+        budget: resources.ExecutionBudget | None = None,
     ) -> dict[str, Any]:
         """Create, understand, plan, and validate a mission without executing side effects."""
         tid = self.store.create_mission(goal, task_id=task_id, replay_mode=replay, ttl_s=ttl_s)
         self.store.transition(tid, "UNDERSTANDING")
         structured, missing, det_steps = _build_deterministic_steps(goal)
+        plan_err = ""
+        plan_budget = budget or resources.ExecutionBudget(max_steps=MAX_PLAN_STEPS * 2, max_seconds=120.0, max_llm_calls=15)
 
         if explicit_steps is not None:
-            raw_steps = list(explicit_steps)
+            raw_steps: list[dict[str, Any]] | None = list(explicit_steps)
             missing = []
-        elif structured.get("domain") == "general" and use_llm:
-            ai_steps = self._llm_plan_steps(goal)
-            raw_steps = ai_steps if ai_steps else det_steps
+        elif structured.get("domain") == "unsupported":
+            if use_llm:
+                raw_steps, plan_err = self._llm_plan_steps(goal, budget=plan_budget)
+            else:
+                raw_steps = None
+                plan_err = (
+                    "Unsupported or unrecognized task without AI planner enabled — "
+                    "refused to fall back silently to desktop.system_status."
+                )
         else:
             raw_steps = det_steps
 
         if missing:
             self.store.update_mission(tid, structured_goal=structured, required_inputs=missing)
             self.store.transition(tid, "CLARIFICATION", summary=f"Missing required input(s): {', '.join(missing)}")
-            return self.store.load_mission(tid) or {"task_id": tid, "status": "CLARIFICATION"}
+            return self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid, "status": "CLARIFICATION"}
 
         self.store.transition(tid, "PLANNING")
         self.store.update_mission(tid, structured_goal=structured, required_inputs=[])
         self.store.transition(tid, "VALIDATION")
 
-        validated_steps: list[dict[str, Any]] = []
-        selected_skills: list[str] = []
-        validation_errors: list[str] = []
+        if not raw_steps:
+            err_msg = plan_err or "No valid executable steps could be planned for this goal."
+            self.store.transition(tid, "FAILED", error=err_msg, summary=err_msg, failure_kind="validation")
+            return self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid, "status": "FAILED", "failure_kind": "validation", "error": err_msg}
 
-        for idx, rs in enumerate(raw_steps, start=1):
-            sid = str(rs.get("step_id") or f"s{idx}").strip()
-            sname = str(rs.get("skill") or "").strip().lower()
-            params = dict(rs.get("params") or {})
-            spec = self.registry.get(sname)
-            if spec is None:
-                validation_errors.append(f"Step '{sid}': unregistered skill '{sname}' rejected.")
-                continue
-            # Ignore any LLM-supplied 'permission' / 'permission_tier' downgrade completely!
-            dec = permission_policy.classify_skill_permission(sname, params, declared_tier=spec.permission_tier)
-            if dec.blocked:
-                validation_errors.append(f"Step '{sid}': blocked by policy ({dec.reason}).")
-                continue
-            ik = str(rs.get("idempotency_key") or _make_idempotency_key(tid, sid, sname, params))
-            validated_steps.append({
-                "step_id": sid,
-                "title": str(rs.get("title") or spec.description),
-                "skill": sname,
-                "params": params,
-                "depends_on": list(rs.get("depends_on") or []),
-                "permission_tier": dec.tier,
-                "idempotency_key": ik,
-                "verifier": str(rs.get("verifier") or spec.verifier),
-                "expect": dict(rs.get("expect") or {}),
-                "max_retries": int(rs.get("max_retries", 1)),
-                "timeout_s": float(rs.get("timeout_s", spec.timeout_s)),
-                "status": "pending",
-                "attempts": 0,
-            })
-            selected_skills.append(sname)
+        validated_steps, selected_skills, validation_errors = self._validate_step_list(tid, raw_steps)
 
         if validation_errors:
             err_msg = "; ".join(validation_errors)
             self.store.save_steps(tid, validated_steps)
             self.store.update_mission(tid, plan=validated_steps, selected_skills=selected_skills)
-            self.store.transition(tid, "FAILED", error=err_msg, summary=err_msg)
-            return self.store.load_mission(tid) or {"task_id": tid, "status": "FAILED", "error": err_msg}
+            self.store.transition(tid, "FAILED", error=err_msg, summary=err_msg, failure_kind="validation")
+            return self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid, "status": "FAILED", "failure_kind": "validation", "error": err_msg}
 
         self.store.save_steps(tid, validated_steps)
         est = self._estimate_resources(validated_steps)
+        est["llm_calls_used"] = int(plan_budget.llm_calls_used)
         self.store.update_mission(tid, plan=validated_steps, selected_skills=selected_skills, resource_usage=est)
         self.store.append_checkpoint(tid, f"Validated {len(validated_steps)} step(s).")
 
@@ -306,7 +548,7 @@ class MissionEngine:
                     except Exception:
                         pass
             self.store.transition(tid, "WAITING_APPROVAL", summary="Awaiting explicit approval for gated step(s).")
-        return self.store.load_mission(tid) or {"task_id": tid}
+        return self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid}
 
     def run_mission(
         self,
@@ -315,17 +557,36 @@ class MissionEngine:
         dry_run: bool = False,
         approve_step_ids: tuple[str, ...] | set[str] = (),
         killswitch: Any = None,
+        pause_event: Any = None,
         max_seconds: float = 120.0,
+        budget: resources.ExecutionBudget | None = None,
     ) -> dict[str, Any]:
-        """Execute validated mission steps in topological order with verification & resume."""
+        """Execute validated mission steps in topological order with timeouts, pause safety, verification & resume."""
         self.store.expire_stale_missions()
-        mission = self.store.load_mission(task_id)
+        mission = self.store.load_mission(task_id, artifact_store=self.artifacts)
         if mission is None:
             return {"ok": False, "error": f"Mission '{task_id}' not found."}
-        if mission["status"] in {"COMPLETED", "CANCELLED"}:
+        if mission["status"] in {"COMPLETED", "CANCELLED", "CLARIFICATION"}:
             return mission
-        if mission["status"] == "FAILED" and "expired" in str(mission.get("error") or "").lower():
-            return mission
+        fkind = str(mission.get("failure_kind") or "").lower()
+        if mission["status"] == "FAILED" and (
+            fkind in {"validation", "expired"}
+            or "expired" in str(mission.get("error") or "").lower()
+            or any((t.get("from") == "VALIDATION" and t.get("to") == "FAILED") for t in (mission.get("transitions") or []))
+        ):
+            return {**mission, "ok": False}
+
+        steps = list(mission.get("steps") or [])
+        if not steps:
+            return {**mission, "ok": False, "error": "Mission has no validated steps to execute."}
+
+        # Re-verify saved plan integrity before resuming/executing any mission.
+        re_val_steps, _re_skills, re_errors = self._validate_step_list(task_id, steps)
+        if re_errors:
+            err_msg = f"Saved plan failed re-validation: {'; '.join(re_errors)}"
+            self.store.transition(task_id, "FAILED", error=err_msg, summary=err_msg, failure_kind="validation")
+            loaded_err = self.store.load_mission(task_id, artifact_store=self.artifacts) or {"task_id": task_id, "status": "FAILED", "error": err_msg}
+            return {**loaded_err, "ok": False}
 
         t0 = time.monotonic()
         replay = bool(dry_run or mission.get("replay_mode"))
@@ -335,8 +596,7 @@ class MissionEngine:
             if str(a.get("decision") or "").lower() == "approved"
         }
 
-        steps = list(mission.get("steps") or [])
-        # Reuse planner._topo_order() for dependency ordering.
+        # Reuse planner._topo_order() / group_topo_waves() for dependency ordering.
         subtasks = [
             planner.Subtask(
                 id=s["step_id"],
@@ -348,15 +608,30 @@ class MissionEngine:
             )
             for s in steps
         ]
-        ordered_ids = [st.id for st in planner._topo_order(subtasks)]
+        ordered_waves = planner.group_topo_waves(subtasks)
+        ordered_ids = [st.id for wave in ordered_waves for st in wave]
         by_id = {s["step_id"]: dict(s) for s in steps}
 
-        budget = resources.ExecutionBudget(max_steps=max(1, len(steps) * 2), max_seconds=max(5.0, float(max_seconds)), max_llm_calls=15)
+        prev_res = dict(mission.get("resource_usage") or {})
+        eff_budget = budget or resources.ExecutionBudget(
+            max_steps=max(1, len(steps) * 2),
+            max_seconds=max(1.0, float(max_seconds)),
+            max_llm_calls=15,
+            llm_calls_used=int(prev_res.get("llm_calls_used") or 0),
+        )
         outputs_by_step: dict[str, dict[str, Any]] = {
             s["step_id"]: dict(s.get("output") or {})
             for s in steps
-            if s.get("status") == "completed"
+            if s.get("status") == "completed" and isinstance(s.get("output"), dict)
         }
+        artifacts_by_step: dict[str, list[dict[str, Any]]] = {}
+        try:
+            for art in self.artifacts.list_artifacts(task_id=task_id, limit=100):
+                sid_a = str(art.get("step_id") or "")
+                if sid_a:
+                    artifacts_by_step.setdefault(sid_a, []).append(art)
+        except Exception:
+            artifacts_by_step = {}
         evidence_map: dict[str, Any] = dict(mission.get("verification_evidence") or {})
         rec_hist: list[dict[str, Any]] = list(mission.get("recovery_history") or [])
         side_effects_attempted = 0
@@ -368,27 +643,93 @@ class MissionEngine:
         failed_n = 0
         waiting_n = 0
         cancelled = False
+        paused_hit = False
 
+        def _exec_with_timeout(skill_name: str, params_d: dict[str, Any], ctx_d: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+            eff_to = max(0.5, min(float(timeout_s), max(0.5, eff_budget.remaining_s())))
+            pool = ThreadPoolExecutor(max_workers=1)
+            fut = pool.submit(self.registry.execute, skill_name, params_d, ctx_d)
+            try:
+                return fut.result(timeout=eff_to)
+            except TimeoutError:
+                pool.shutdown(wait=False, cancel_futures=True)
+                return {"ok": False, "timed_out": True, "error": f"Step timed out after {eff_to:.1f}s."}
+            except Exception as exc:
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                pool.shutdown(wait=False)
+
+        def _run_readonly_probe(s_dict: dict[str, Any], res_p: dict[str, Any]) -> dict[str, Any]:
+            return _exec_with_timeout(
+                s_dict["skill"],
+                res_p,
+                {"memory": self.memory, "brain": self.brain, "dry_run": False, "task_id": task_id, "artifact_store": self.artifacts, "budget": eff_budget},
+                float(s_dict.get("timeout_s") or 30.0),
+            )
+
+        def _is_pause_requested() -> bool:
+            if pause_event is not None and getattr(pause_event, "is_set", None) and pause_event.is_set():
+                return True
+            cur = (self.store.load_mission(task_id, hydrate_artifacts=False) or {}).get("status")
+            return cur == "PAUSED"
+
+        # Execute wave-by-wave: prefetch >=2 independent readonly/light steps concurrently (max_workers=2).
+        wave_by_first_id: dict[str, list[Any]] = {w[0].id: w for w in ordered_waves if len(w) >= 2}
+        prefetched_outputs: dict[str, dict[str, Any]] = {}
         for sid in ordered_ids:
-            st = by_id[sid]
             if killswitch is not None and getattr(killswitch, "stopped", False) is True:
                 cancelled = True
                 break
-            cur_state = (self.store.load_mission(task_id) or {}).get("status")
+            cur_state = (self.store.load_mission(task_id, hydrate_artifacts=False) or {}).get("status")
             if cur_state == "CANCELLED":
                 cancelled = True
                 break
+            if cur_state == "PAUSED" or (pause_event is not None and getattr(pause_event, "is_set", None) and pause_event.is_set()):
+                paused_hit = True
+                break
+
+            if not replay and sid in wave_by_first_id:
+                ro_batch: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+                for wst in wave_by_first_id[sid]:
+                    sd = by_id[wst.id]
+                    if sd["status"] == "completed":
+                        continue
+                    sp_w = self.registry.get(sd["skill"])
+                    if sp_w and sp_w.permission_tier == "readonly" and sp_w.resource_class == "light":
+                        rp_w = _resolve_placeholders(sd["params"], outputs_by_step, artifacts_by_step, self.artifacts)
+                        dc_w = permission_policy.classify_skill_permission(sd["skill"], rp_w, declared_tier=sp_w.permission_tier)
+                        if not dc_w.blocked and not dc_w.requires_approval and all(d in outputs_by_step for d in sd["depends_on"]):
+                            ro_batch.append((wst.id, sd, rp_w))
+                if len(ro_batch) >= 2:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        futs = {sid_b: pool.submit(_run_readonly_probe, sd_b, rp_b) for sid_b, sd_b, rp_b in ro_batch}
+                        for sid_b, fut in futs.items():
+                            prefetched_outputs[sid_b] = fut.result()
+            st = by_id[sid]
 
             if st["status"] == "completed":
                 completed_n += 1
                 continue
 
-            # Idempotency / duplicate external action protection across restarts & resumes.
+            # Idempotency / duplicate external action protection across restarts & crash windows.
             if not replay:
-                prev_exec = self.store.has_executed_key(st["idempotency_key"])
+                prev_exec = self.store.has_executed_key(st["idempotency_key"], artifact_store=self.artifacts)
                 if prev_exec is not None:
+                    if prev_exec.get("state") == "in_flight":
+                        err_inf = "Previous run crashed mid-execution (in-flight idempotency marker); manual reconciliation required to avoid duplicate action."
+                        self.store.update_step(task_id, sid, status="waiting_approval", attempts=int(st["attempts"]), error=err_inf)
+                        waiting_n += 1
+                        continue
                     outputs_by_step[sid] = dict(prev_exec["output"] or {})
-                    self.store.update_step(task_id, sid, status="completed", attempts=int(st["attempts"]), output=outputs_by_step[sid], verification={"ok": True, "reason": "skipped_duplicate_idempotency_key"})
+                    self.store.update_step(
+                        task_id,
+                        sid,
+                        status="completed",
+                        attempts=int(st["attempts"]),
+                        output=outputs_by_step[sid],
+                        verification={"ok": True, "reason": "skipped_duplicate_idempotency_key"},
+                        artifact_store=self.artifacts,
+                    )
                     completed_n += 1
                     continue
 
@@ -399,7 +740,7 @@ class MissionEngine:
                 continue
 
             # Re-evaluate permission authoritatively before execution.
-            resolved_params = _resolve_placeholders(st["params"], outputs_by_step)
+            resolved_params = _resolve_placeholders(st["params"], outputs_by_step, artifacts_by_step, self.artifacts)
             dec = permission_policy.classify_skill_permission(st["skill"], resolved_params, declared_tier=spec.permission_tier)
             if dec.blocked:
                 self.store.update_step(task_id, sid, status="failed", attempts=1, error=dec.reason)
@@ -425,68 +766,143 @@ class MissionEngine:
                 completed_n += 1
                 continue
 
-            ok_b, b_why = budget.check(killswitch=killswitch)
+            ok_b, b_why = eff_budget.check(killswitch=killswitch)
             if not ok_b:
                 cancelled = "stop" in b_why.lower() or "esc" in b_why.lower()
+                if not cancelled:
+                    failed_n += 1
                 rec_hist.append({"step_id": sid, "reason": b_why, "ts": round(time.time(), 3)})
                 break
-            budget.steps_used += 1
 
             attempts = int(st["attempts"])
             run_attempts = 0
-            max_att = max(1, int(st["max_retries"]) + 1)
+            max_att = max(1, min(MAX_STEP_RETRIES, int(st["max_retries"])) + 1)
             step_ok = False
             last_out: dict[str, Any] = {}
             last_ver: dict[str, Any] = {}
             last_err = ""
+            need_idem_guard = (not spec.idempotent or dec.tier != "readonly")
             while run_attempts < max_att:
                 if killswitch is not None and getattr(killswitch, "stopped", False) is True:
                     cancelled = True
                     break
+                if _is_pause_requested():
+                    paused_hit = True
+                    break
+                ok_a, a_why = eff_budget.check(killswitch=killswitch)
+                if not ok_a:
+                    cancelled = "stop" in a_why.lower() or "esc" in a_why.lower()
+                    last_err = a_why
+                    rec_hist.append({"step_id": sid, "reason": a_why, "ts": round(time.time(), 3)})
+                    break
+                eff_budget.steps_used += 1
                 run_attempts += 1
                 attempts += 1
                 if dec.tier != "readonly":
                     side_effects_attempted += 1
-                try:
-                    last_out = self.registry.execute(
+                if need_idem_guard:
+                    self.store.mark_inflight_key(st["idempotency_key"], task_id, sid)
+                if sid in prefetched_outputs and run_attempts == 1:
+                    last_out = prefetched_outputs.pop(sid)
+                else:
+                    last_out = _exec_with_timeout(
                         st["skill"],
                         resolved_params,
-                        {"memory": self.memory, "brain": self.brain, "dry_run": False, "task_id": task_id},
+                        {"memory": self.memory, "brain": self.brain, "dry_run": False, "task_id": task_id, "artifact_store": self.artifacts, "budget": eff_budget},
+                        float(st.get("timeout_s") or spec.timeout_s),
                     )
-                except Exception as exc:
-                    last_out = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                self.store.transition(task_id, "VERIFYING")
+                if _is_pause_requested():
+                    paused_hit = True
+                if not paused_hit:
+                    self.store.transition(task_id, "VERIFYING")
+                if bool(last_out.get("needs_user")):
+                    if need_idem_guard:
+                        self.store.clear_inflight_key(st["idempotency_key"])
+                    pause_msg = str(last_out.get("error") or f"User action required ({last_out.get('reason') or 'auth'}).")
+                    self.store.update_step(task_id, sid, status="waiting_approval", attempts=attempts, output=last_out, verification={"ok": False, "reason": pause_msg, "evidence": {}}, error=pause_msg, artifact_store=self.artifacts)
+                    waiting_n += 1
+                    if not paused_hit:
+                        self.store.transition(task_id, "EXECUTING")
+                    break
                 v_ok, v_msg, v_ev = verification_engine.verify_step_output(st["verifier"], last_out, st.get("expect"))
                 last_ver = {"ok": v_ok, "reason": v_msg, "evidence": v_ev}
                 if v_ok:
                     step_ok = True
                     break
+                if need_idem_guard and not last_out.get("timed_out"):
+                    self.store.clear_inflight_key(st["idempotency_key"])
                 last_err = v_msg
                 rec_hist.append({"step_id": sid, "attempt": attempts, "error": v_msg, "ts": round(time.time(), 3)})
+                if paused_hit:
+                    break
                 self.store.transition(task_id, "EXECUTING")
+                if last_out.get("timed_out"):
+                    break
 
             if cancelled:
                 break
+            if bool(last_out.get("needs_user")):
+                if paused_hit:
+                    break
+                continue
             if step_ok:
+                parent_arts: list[str] = []
+                for dep_id in st["depends_on"]:
+                    for pa in artifacts_by_step.get(dep_id) or []:
+                        if pa.get("artifact_id"):
+                            parent_arts.append(str(pa["artifact_id"]))
+                try:
+                    captured = self.artifacts.capture_step_artifacts(
+                        task_id,
+                        sid,
+                        st["skill"],
+                        last_out,
+                        parent_ids=parent_arts,
+                        allow_protected_override=bool(self.store.path != DEFAULT_MISSIONS_DB_PATH),
+                    )
+                    if captured:
+                        artifacts_by_step.setdefault(sid, []).extend(captured)
+                        last_out["artifact_ids"] = [str(a["artifact_id"]) for a in captured]
+                except Exception as exc:
+                    rec_hist.append({"step_id": sid, "reason": f"artifact_capture_error: {type(exc).__name__}", "ts": round(time.time(), 3)})
                 outputs_by_step[sid] = last_out
                 evidence_map[sid] = last_ver
-                self.store.update_step(task_id, sid, status="completed", attempts=attempts, output=last_out, verification=last_ver)
-                if not spec.idempotent or dec.tier != "readonly":
-                    self.store.record_executed_key(st["idempotency_key"], task_id, sid, last_out)
+                self.store.complete_step_atomic(
+                    task_id,
+                    sid,
+                    attempts=attempts,
+                    output=last_out,
+                    verification=last_ver,
+                    idempotency_key=st["idempotency_key"],
+                    record_idempotency=need_idem_guard,
+                    artifact_store=self.artifacts,
+                    parent_ids=parent_arts,
+                )
                 self.store.append_checkpoint(task_id, f"Verified {sid}", step_id=sid)
                 completed_n += 1
+                if paused_hit:
+                    break
                 self.store.transition(task_id, "EXECUTING")
+            elif paused_hit:
+                self.store.update_step(task_id, sid, status="pending", attempts=attempts, output=last_out, verification=last_ver, error="Paused at safe boundary.", artifact_store=self.artifacts)
+                break
             else:
-                self.store.update_step(task_id, sid, status="failed", attempts=attempts, output=last_out, verification=last_ver, error=last_err)
+                self.store.update_step(task_id, sid, status="failed", attempts=attempts, output=last_out, verification=last_ver, error=last_err, artifact_store=self.artifacts)
                 failed_n += 1
                 self.store.transition(task_id, "EXECUTING")
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         snap = resources.get_resource_snapshot()
-        res_usage = dict(mission.get("resource_usage") or {})
-        res_usage.update({"ram_avail_mb": snap.ram_avail_mb, "vram_free_mb": snap.vram_free_mb})
+        res_usage = dict(prev_res)
+        res_usage.update({
+            "ram_avail_mb": snap.ram_avail_mb,
+            "vram_free_mb": snap.vram_free_mb,
+            "steps_used": int(eff_budget.steps_used),
+            "llm_calls_used": int(eff_budget.llm_calls_used),
+        })
         self.store.update_mission(
             task_id,
+            artifact_store=self.artifacts,
             results=outputs_by_step,
             verification_evidence=evidence_map,
             recovery_history=rec_hist[-20:],
@@ -498,6 +914,9 @@ class MissionEngine:
         if cancelled:
             final_status = "CANCELLED"
             summary = f"Cancelled ({completed_n}/{total} verified)."
+        elif paused_hit:
+            final_status = "PAUSED"
+            summary = f"Paused safely ({completed_n}/{total} verified)."
         elif waiting_n > 0:
             final_status = "WAITING_APPROVAL"
             summary = f"Waiting approval ({waiting_n} step(s)); {completed_n}/{total} verified."
@@ -511,8 +930,9 @@ class MissionEngine:
             final_status = "FAILED"
             summary = f"Failed ({failed_n}/{total} failed)."
 
-        self.store.transition(task_id, final_status, summary=summary)
-        loaded = self.store.load_mission(task_id) or {"task_id": task_id, "status": final_status}
+        fk = "execution" if final_status == "FAILED" else ""
+        self.store.transition(task_id, final_status, summary=summary, failure_kind=fk)
+        loaded = self.store.load_mission(task_id, artifact_store=self.artifacts) or {"task_id": task_id, "status": final_status}
         loaded["side_effects_attempted"] = side_effects_attempted
         loaded["ok"] = final_status in {"COMPLETED"}
         return loaded

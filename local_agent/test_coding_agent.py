@@ -121,12 +121,13 @@ class TestAutonomousCodingAgent(unittest.TestCase):
             self.assertEqual(dec.tier, want_tier)
 
         me = MissionEngine(store=TaskStateStore(self.root / "m.sqlite"), registry=reg, memory=MemoryStore(path=self.root / "mem.sqlite"))
-        m = me.create_and_plan(
-            "coding test dry run",
-            explicit_steps=[{"step_id": "ct1", "skill": "coding.create_test", "params": {"repo_path": str(self.repo), "rel_path": "test_dry.py", "test_source": "x = 1\n"}}],
-            replay=True,
-        )
-        out = me.run_mission(m["task_id"], dry_run=True)
+        with mock.patch("local_agent.permission_policy.is_protected_path", return_value=(False, "")):
+            m = me.create_and_plan(
+                "coding test dry run",
+                explicit_steps=[{"step_id": "ct1", "skill": "coding.create_test", "params": {"repo_path": str(self.repo), "rel_path": "test_dry.py", "test_source": "x = 1\n"}}],
+                replay=True,
+            )
+            out = me.run_mission(m["task_id"], dry_run=True)
         self.assertEqual(out["status"], "COMPLETED")
         self.assertEqual(out["side_effects_attempted"], 0)
 

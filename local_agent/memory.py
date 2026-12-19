@@ -407,6 +407,28 @@ class MemoryStore:
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_job_applications_status ON job_applications(status, next_followup_ts)"
                     )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS credential_bindings ("
+                        "binding_id TEXT PRIMARY KEY, "
+                        "target_kind TEXT NOT NULL, "
+                        "display_name TEXT NOT NULL, "
+                        "exact_origin TEXT NOT NULL DEFAULT '', "
+                        "login_host TEXT NOT NULL DEFAULT '', "
+                        "approved_subdomains_json TEXT NOT NULL DEFAULT '[]', "
+                        "exe_path TEXT NOT NULL DEFAULT '', "
+                        "exe_sha256 TEXT NOT NULL DEFAULT '', "
+                        "form_fingerprint TEXT NOT NULL DEFAULT '', "
+                        "vault_stored INTEGER NOT NULL DEFAULT 0, "
+                        "remember_authorized INTEGER NOT NULL DEFAULT 0, "
+                        "risk_tier TEXT NOT NULL DEFAULT 'standard', "
+                        "disabled INTEGER NOT NULL DEFAULT 0, "
+                        "created_at REAL NOT NULL, "
+                        "last_used_at REAL, "
+                        "last_verified_at REAL)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_cred_bindings_kind_host ON credential_bindings(target_kind, login_host, disabled)"
+                    )
             except Exception:
                 pass
 
@@ -1536,3 +1558,211 @@ class MemoryStore:
             except Exception:
                 pass
         return counts
+
+    # --- Metadata-only credential bindings (ZERO secrets ever stored here) ---
+
+    @staticmethod
+    def _row_to_cred_binding(r: tuple[object, ...]) -> dict[str, object]:
+        return {
+            "binding_id": str(r[0]),
+            "target_kind": str(r[1]),
+            "display_name": str(r[2]),
+            "exact_origin": str(r[3]),
+            "login_host": str(r[4]),
+            "approved_subdomains": _decode_str_list(r[5]),
+            "exe_path": str(r[6]),
+            "exe_sha256": str(r[7]),
+            "form_fingerprint": str(r[8]),
+            "vault_stored": bool(r[9]),
+            "remember_authorized": bool(r[10]),
+            "risk_tier": str(r[11]),
+            "disabled": bool(r[12]),
+            "created_at": float(r[13]),
+            "last_used_at": float(r[14]) if r[14] is not None else None,
+            "last_verified_at": float(r[15]) if r[15] is not None else None,
+        }
+
+    def upsert_credential_binding(
+        self,
+        *,
+        binding_id: str,
+        target_kind: str,
+        display_name: str,
+        exact_origin: str = "",
+        login_host: str = "",
+        approved_subdomains: list[str] | tuple[str, ...] | None = None,
+        exe_path: str = "",
+        exe_sha256: str = "",
+        form_fingerprint: str = "",
+        vault_stored: bool = False,
+        remember_authorized: bool = False,
+        risk_tier: str = "standard",
+        disabled: bool = False,
+    ) -> tuple[bool, str]:
+        """Store non-secret credential binding & authorization metadata (never accepts secrets)."""
+        bid = str(binding_id or "").strip()
+        kind = str(target_kind or "").strip().lower()
+        name = _NORM_WS.sub(" ", str(display_name or "").strip())[:100]
+        tier = str(risk_tier or "standard").strip().lower()
+        if not bid or not re.fullmatch(r"[A-Za-z0-9._-]{4,80}", bid):
+            return False, "Invalid binding_id."
+        if kind not in {"web", "desktop"}:
+            return False, "target_kind must be 'web' or 'desktop'."
+        if not name:
+            return False, "Missing display_name."
+        if tier not in {"standard", "high_risk"}:
+            return False, "Invalid risk_tier."
+        if "*" in exact_origin or "*" in login_host:
+            return False, "Wildcard domains are prohibited."
+        # High-risk targets can NEVER store persistent silent auto-fill permission.
+        rem_flag = 1 if (remember_authorized and vault_stored and tier == "standard") else 0
+        subs_clean = [str(s).strip().lower() for s in (approved_subdomains or ()) if str(s).strip() and "*" not in str(s)]
+        blob_check = " ".join((name, exact_origin, login_host, exe_path, form_fingerprint))
+        if _SECRET_RE.search(blob_check):
+            return False, "Refused secret-like value in credential binding metadata."
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        "INSERT INTO credential_bindings("
+                        "binding_id, target_kind, display_name, exact_origin, login_host, approved_subdomains_json, "
+                        "exe_path, exe_sha256, form_fingerprint, vault_stored, remember_authorized, risk_tier, "
+                        "disabled, created_at"
+                        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(binding_id) DO UPDATE SET "
+                        "display_name=excluded.display_name, exact_origin=excluded.exact_origin, "
+                        "login_host=excluded.login_host, approved_subdomains_json=excluded.approved_subdomains_json, "
+                        "exe_path=excluded.exe_path, exe_sha256=excluded.exe_sha256, "
+                        "form_fingerprint=excluded.form_fingerprint, vault_stored=excluded.vault_stored, "
+                        "remember_authorized=excluded.remember_authorized, risk_tier=excluded.risk_tier, "
+                        "disabled=excluded.disabled",
+                        (
+                            bid,
+                            kind,
+                            name,
+                            str(exact_origin or "").strip().lower().rstrip("/"),
+                            str(login_host or "").strip().lower().rstrip("."),
+                            json.dumps(subs_clean),
+                            str(exe_path or "").strip()[:500],
+                            str(exe_sha256 or "").strip().lower()[:64],
+                            str(form_fingerprint or "").strip().lower()[:64],
+                            1 if vault_stored else 0,
+                            rem_flag,
+                            tier,
+                            1 if disabled else 0,
+                            now,
+                        ),
+                    )
+                return True, bid
+            except Exception as exc:
+                return False, f"Credential binding write failed: {type(exc).__name__}"
+
+    def get_credential_binding(self, binding_id: str) -> dict[str, object] | None:
+        bid = str(binding_id or "").strip()
+        if not bid:
+            return None
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    r = conn.execute(
+                        "SELECT binding_id, target_kind, display_name, exact_origin, login_host, "
+                        "approved_subdomains_json, exe_path, exe_sha256, form_fingerprint, vault_stored, "
+                        "remember_authorized, risk_tier, disabled, created_at, last_used_at, last_verified_at "
+                        "FROM credential_bindings WHERE binding_id=?",
+                        (bid,),
+                    ).fetchone()
+                return self._row_to_cred_binding(r) if r else None
+            except Exception:
+                return None
+
+    def list_credential_bindings(self, *, target_kind: str = "", include_disabled: bool = True) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if target_kind:
+            clauses.append("target_kind=?")
+            params.append(target_kind.strip().lower())
+        if not include_disabled:
+            clauses.append("disabled=0")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    rows = conn.execute(
+                        "SELECT binding_id, target_kind, display_name, exact_origin, login_host, "
+                        "approved_subdomains_json, exe_path, exe_sha256, form_fingerprint, vault_stored, "
+                        "remember_authorized, risk_tier, disabled, created_at, last_used_at, last_verified_at "
+                        f"FROM credential_bindings {where} ORDER BY created_at DESC",
+                        tuple(params),
+                    ).fetchall()
+                return [self._row_to_cred_binding(r) for r in rows]
+            except Exception:
+                return []
+
+    def find_web_credential_binding(self, url_or_origin: str, *, include_disabled: bool = False) -> dict[str, object] | None:
+        """Find an exact web binding matching url_or_origin (no wildcard matching)."""
+        from urllib.parse import urlparse
+
+        raw = str(url_or_origin or "").strip()
+        if not raw:
+            return None
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        scheme = (parsed.scheme or "").lower()
+        port_s = f":{parsed.port}" if parsed.port else ""
+        origin = f"{scheme}://{host}{port_s}" if scheme and host else ""
+        for item in self.list_credential_bindings(target_kind="web", include_disabled=include_disabled):
+            exp_origin = str(item.get("exact_origin") or "").lower().rstrip("/")
+            exp_host = str(item.get("login_host") or "").lower().rstrip(".")
+            subs = {str(s).lower().rstrip(".") for s in (item.get("approved_subdomains") or ())}  # type: ignore[union-attr]
+            if origin and origin == exp_origin:
+                return item
+            if host and scheme == urlparse(exp_origin).scheme and parsed.port == urlparse(exp_origin).port and (host == exp_host or host in subs):
+                return item
+        return None
+
+    def revoke_credential_permission(self, binding_id: str) -> tuple[bool, str]:
+        """Revoke remembered auto-fill permission without deleting the vault secret."""
+        bid = str(binding_id or "").strip()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute(
+                        "UPDATE credential_bindings SET remember_authorized=0, disabled=1 WHERE binding_id=?",
+                        (bid,),
+                    )
+                    if not cur.rowcount:
+                        return False, f"Binding '{bid}' not found."
+                return True, f"Revoked remembered permission for '{bid}'."
+            except Exception as exc:
+                return False, f"Revoke failed: {type(exc).__name__}"
+
+    def delete_credential_binding(self, binding_id: str) -> tuple[bool, str]:
+        bid = str(binding_id or "").strip()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    cur = conn.execute("DELETE FROM credential_bindings WHERE binding_id=?", (bid,))
+                    if not cur.rowcount:
+                        return False, f"Binding '{bid}' not found."
+                return True, f"Removed binding '{bid}'."
+            except Exception as exc:
+                return False, f"Delete failed: {type(exc).__name__}"
+
+    def touch_credential_binding(self, binding_id: str, *, verified: bool = False) -> None:
+        now = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    if verified:
+                        conn.execute(
+                            "UPDATE credential_bindings SET last_used_at=?, last_verified_at=? WHERE binding_id=?",
+                            (now, now, str(binding_id or "").strip()),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE credential_bindings SET last_used_at=? WHERE binding_id=?",
+                            (now, str(binding_id or "").strip()),
+                        )
+            except Exception:
+                pass

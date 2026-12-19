@@ -233,5 +233,33 @@ class TestDesktopExperienceP3(unittest.TestCase):
         self.assertGreaterEqual(y2, 16)
 
 
+    def test_11_floating_bar_drag_persistence_multimonitor_and_anchor(self) -> None:
+        pos_file = self.root / "desktop_bar.json"
+        self.assertIsNone(quick_bar.load_bar_position(pos_file))
+        self.assertTrue(quick_bar.save_bar_position(140, 88, pos_file))
+        self.assertEqual(quick_bar.load_bar_position(pos_file), (140, 88))
+
+        # Corrupt JSON fails gracefully.
+        pos_file.write_text("{bad", encoding="utf-8")
+        self.assertIsNone(quick_bar.load_bar_position(pos_file))
+
+        # Clamps off-screen coordinates cleanly inside virtual screen (including left secondary monitor).
+        self.assertEqual(quick_bar.clamp_position(-5000, -200, 580, 86, vx=-1920, vy=0, vw=3840, vh=1080), (-1912, 8))
+        self.assertEqual(quick_bar.clamp_position(9999, 9999, 580, 86, vx=0, vy=0, vw=1920, vh=1080), (1332, 986))
+        self.assertEqual(quick_bar._format_geometry(580, 86, -120, 40), "580x86-120+40")
+
+        # Top-half anchor expands downward without snapping to bottom-center.
+        tx, ty, tw, th = quick_bar.compute_anchored_bounds(120, 90, 640, 340, vw=1920, vh=1080, prev_h=86, grow_up=False)
+        self.assertEqual((tx, ty, tw, th), (120, 90, 640, 340))
+        bx, by, _, _ = quick_bar.compute_anchored_bounds(tx, ty, 580, 86, vw=1920, vh=1080, prev_h=th, grow_up=False)
+        self.assertEqual((bx, by), (120, 90))
+
+        # Lower-half anchor expands upward and collapses right back to original Y.
+        ux, uy, _, uh = quick_bar.compute_anchored_bounds(80, 600, 640, 340, vw=1920, vh=1080, prev_h=86, grow_up=True)
+        self.assertEqual((ux, uy), (80, 346))
+        rx, ry, _, _ = quick_bar.compute_anchored_bounds(ux, uy, 580, 86, vw=1920, vh=1080, prev_h=uh, grow_up=True)
+        self.assertEqual((rx, ry), (80, 600))
+
+
 if __name__ == "__main__":
     unittest.main()

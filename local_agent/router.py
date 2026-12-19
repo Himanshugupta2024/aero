@@ -16,9 +16,23 @@ from aero_core.act.keys import parse_combo
 
 from .app_index import AppIndex
 from .brain import AeroBrain
+from .context_state import ConversationContext
 from .hinglish import apply_jiwa_phrase_aliases
+from .intent_schema import (
+    ALLOWED_LLM_TOOLS as _CANONICAL_ALLOWED_LLM_TOOLS,
+    EXECUTABLE_LEGACY_KINDS as _CANONICAL_EXECUTABLE_KINDS,
+    READONLY_PRE_CLARIFY_KINDS as _CANONICAL_READONLY_PRE_CLARIFY,
+    CanonicalRoute,
+    ClarificationRequest,
+    RoutingEnvelope,
+    canonical_from_intent,
+)
 from .memory import MemoryStore
 from .models import Intent
+from .multilingual_aliases import (
+    GENERAL_HINDI_MAP_NFC as _HINDI_WORD_MAP,
+    WAKE_HINDI_MAP_NFC as _WAKE_HINDI_WORD_MAP,
+)
 from .screen_find import get_foreground_title, get_screen_context, read_screen_text
 
 _POLITE_PREFIX = re.compile(
@@ -33,280 +47,6 @@ _WHISPER_TAG_ONLY = re.compile(r"^\s*(?:\[[^\]]+\]|\([^)]+\)|\*[^*]+\*|[♪♫\s
 _DEVANAGARI_WORD_RE = re.compile(r"[\u0900-\u097f]+")
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९।", "0123456789.")
 
-# Minimal Devanagari Hindi command/app normalization -> Hinglish/English router vocabulary.
-_HINDI_WORD_MAP: dict[str, str] = {
-    "नोटपैड": "notepad",
-    "नोटपड": "notepad",
-    "क्रोम": "chrome",
-    "गूगल": "google",
-    "यूट्यूब": "youtube",
-    "व्हाट्सएप": "whatsapp",
-    "वाट्सएप": "whatsapp",
-    "वॉट्सऐप": "whatsapp",
-    "ब्रेव": "brave",
-    "एज": "edge",
-    "कैलकुलेटर": "calculator",
-    "सेटिंग्स": "settings",
-    "सेटिंग": "settings",
-    "फाइल": "file",
-    "फाइल्स": "files",
-    "मैनेजर": "manager",
-    "टर्मिनल": "terminal",
-    "जीमेल": "gmail",
-    "एग्जिट": "exit",
-    "एग्ज़िट": "exit",
-    "एजिट": "exit",
-    "जिट": "jit",
-    "एरो": "aero",
-    "ऐरो": "aero",
-    "खोलो": "kholo",
-    "खोल": "khol",
-    "खोलिए": "kholo",
-    "चलाओ": "chalao",
-    "चला": "chala",
-    "चलाएं": "chalao",
-    "बंद": "band",
-    "करो": "karo",
-    "करें": "karo",
-    "कीजिए": "karo",
-    "कर": "kar",
-    "दो": "do",
-    "दीजिए": "do",
-    "लिखो": "likho",
-    "टाइप": "type",
-    "भेजो": "bhejo",
-    "भेज": "bhejo",
-    "भेजें": "bhejo",
-    "मैसेज": "message",
-    "संदेश": "message",
-    "क्लिक": "click",
-    "दबाओ": "press",
-    "दबाएं": "press",
-    "स्क्रॉल": "scroll",
-    "रोको": "pause",
-    "रोक": "pause",
-    "पॉज़": "pause",
-    "पॉज": "pause",
-    "अगला": "next",
-    "अगले": "next",
-    "पिछला": "prev",
-    "पिछले": "prev",
-    "गाना": "song",
-    "संगीत": "music",
-    "वीडियो": "video",
-    "टैब": "tab",
-    "नया": "new",
-    "नए": "new",
-    "पेज": "page",
-    "रीलोड": "reload",
-    "रिफ्रेश": "refresh",
-    "आवाज़": "awaz",
-    "आवाज": "awaz",
-    "वॉल्यूम": "volume",
-    "साउंड": "volume",
-    "ध्वनि": "volume",
-    "रोशनी": "brightness",
-    "ब्राइटनेस": "brightness",
-    "तेज़": "badhao",
-    "तेज": "badhao",
-    "बढ़ाओ": "badhao",
-    "बढ़ा": "badhao",
-    "ज़्यादा": "badhao",
-    "ज्यादा": "badhao",
-    "कम": "kam",
-    "घटाओ": "kam",
-    "धीमा": "kam",
-    "धीमी": "kam",
-    "म्यूट": "mute",
-    "चुप": "mute",
-    "ऊपर": "upar",
-    "नीचे": "niche",
-    "वापस": "back",
-    "पीछे": "back",
-    "सर्च": "search",
-    "खोजो": "search",
-    "ढूंढो": "search",
-    "लॉक": "lock",
-    "स्क्रीन": "screen",
-    "इस्क्रिन": "screen",
-    "इस्क्रीन": "screen",
-    "बटन": "button",
-    "चल": "chal",
-    "रहा": "raha",
-    "रही": "rahi",
-    "रहे": "rahe",
-    "दिख": "dikh",
-    "दिखा": "dikha",
-    "देख": "dekh",
-    "देखो": "dekho",
-    "पढ़": "padh",
-    "रोको": "roko",
-    "रुको": "ruko",
-    "बस": "bas",
-    "इस": "is",
-    "ये": "ye",
-    "यह": "yeh",
-    "बता": "bata",
-    "बताना": "batao",
-    "बंद": "band",
-    "वेबसाइट": "website",
-    "लिंक्डइन": "linkedin",
-    "फुल": "full",
-    "पूरा": "full",
-    "आधा": "half",
-    "को": "ko",
-    "पर": "par",
-    "पे": "par",
-    "में": "in",
-    "से": "from",
-    "और": "aur",
-    "फिर": "phir",
-    "कि": "that",
-    "कृपया": "please",
-    "ज़रा": "zara",
-    "जरा": "zara",
-    "भाई": "bhai",
-    "यार": "yaar",
-    "प्रतिशत": "%",
-    "परसेंट": "%",
-    "बोलना": "bolna",
-    "शुरू": "shuru",
-    "सुनना": "sunna",
-    "एयरो": "aero",
-    "एरो": "aero",
-    "ऐरो": "aero",
-    "आरो": "aero",
-    "ईरो": "ero",
-    "हीरो": "hero",
-    "हे": "hey",
-    "ओके": "ok",
-    "वर्क": "work",
-    "हियर": "here",
-    "हिर": "here",
-    "यहाँ": "here",
-    "यहा": "here",
-    "मैं": "i am",
-    "हूँ": "here",
-    "हूं": "here",
-    "लेटेस्ट": "latest",
-    "डाउनलोड": "download",
-    "स्क्रीनशॉट": "screenshot",
-    "समझाओ": "samjhao",
-    "पढ़ो": "padho",
-    "क्लिपबोर्ड": "clipboard",
-    "रिप्लाई": "reply",
-    "क्या": "kya",
-    "लिखा": "likha",
-    "है": "hai",
-    "कितना": "kitna",
-    "तुम": "tum",
-    "आप": "aap",
-    "कैसे": "kaise",
-    "हो": "ho",
-    "कौन": "kaun",
-    "सकते": "sakte",
-    "सकती": "sakte",
-    "बताओ": "batao",
-    "दिखाओ": "dikhao",
-    "खोलना": "kholo",
-    "खोलकर": "kholkar",
-    "खोलके": "kholke",
-    "खोलें": "kholo",
-    "ओपन": "open",
-    "करके": "karke",
-    "करना": "karo",
-    "प्रोफाइल": "profile",
-    "चलाना": "chalao",
-    "चलो": "chalao",
-    "लगाओ": "chalao",
-    "बजाओ": "chalao",
-    "मेरा": "mera",
-    "मेरी": "meri",
-    "मेरे": "mere",
-    "मुझे": "mujhe",
-    "फोटो": "image",
-    "फ़ोटो": "image",
-    "तस्वीर": "image",
-    "समय": "time",
-    "तारीख": "date",
-    "बैटरी": "battery",
-    "मदद": "help",
-    "नहीं": "nahi",
-    "हाँ": "haan",
-    "ब्राउज़र": "browser",
-    "ब्राउजर": "browser",
-    "फ़ाइल": "file",
-    "फोल्डर": "folder",
-    "विंडो": "window",
-    "ऐप": "app",
-    "लिंक": "link",
-    "ईमेल": "email",
-    "टास्क": "task",
-    "माउस": "mouse",
-    "कीबोर्ड": "keyboard",
-    "अपलोड": "upload",
-    "चैनल": "channel",
-    "ऑप्शन": "option",
-    "बॉक्स": "box",
-    "एरर": "error",
-    "इंटरनेट": "internet",
-    "वेबसाइट": "website",
-    "अकाउंट": "account",
-    "डेस्कटॉप": "desktop",
-    "राइट": "right",
-    "लेफ्ट": "left",
-    "डबल": "double",
-    "मिनिमाइज़": "minimize",
-    "मिनिमाइज": "minimize",
-    "स्क्रोल": "scroll",
-    "कोड": "code",
-    "कोडिंग": "coding",
-    "फिक्स": "fix",
-    "फ़िक्स": "fix",
-    "चेंज": "change",
-    "चेंजेस": "changes",
-    "बदलाव": "change",
-    "अंटी": "anti",
-    "एंटी": "anti",
-    "आंटी": "anti",
-    "ग्रेविटी": "gravity",
-    "ग्रैविटी": "gravity",
-    "प्रोजेक्ट": "project",
-    "रिपो": "repo",
-    "गिट": "git",
-    "डिफ": "diff",
-    "कमिट": "commit",
-    "स्टेटस": "status",
-    "नौकरी": "naukri",
-    "जॉब": "job",
-    "जॉब्स": "jobs",
-    "अभी": "abhi",
-    "जो": "jo",
-    "इसमें": "ismein",
-    "इसके": "iske",
-    "किया": "kiya",
-    "गया": "gaya",
-    "हुआ": "hua",
-    "हुई": "hui",
-    "दोबारा": "dobara",
-    "क्रेविटी": "gravity",
-    "स्क्रीन": "screen",
-    "मैसेज": "message",
-    "संदेश": "message",
-    "रिस्पॉंस": "response",
-    "रिप्लाई": "reply",
-    "पढ़ो": "padho",
-    "पढ़": "padh",
-    "ऊपर": "upar",
-    "उपर": "upar",
-    "लिखना": "likhna",
-    "लिखूं": "likhoon",
-    "लिखूँ": "likhoon",
-    "लिखे": "likhe",
-    "लिखा": "likha",
-    "तरब": "taraf",
-    "तरफ": "taraf",
-}
 
 _STRONG_HINGLISH_RE = re.compile(
     r"\b(?:karo|kholo|bhejo|samjhao|padho|batao|likho|chalao|kitna|kitni|kaise|kyun|kya|"
@@ -335,17 +75,22 @@ def _is_devanagari_char(ch: str) -> bool:
     return "\u0900" <= ch <= "\u097f"
 
 
-def hindi_to_hinglish(text: str) -> str:
-    """Convert Devanagari digits and recognized Hindi command/app words into Hinglish tokens."""
+def hindi_to_hinglish(text: str, *, wake_mode: bool = False) -> str:
+    """Convert Devanagari digits and recognized Hindi command/app words into conservative Hinglish tokens.
+
+    `wake_mode=True` enables wake-phrase-only phonetic overrides ('मैं'->'i am', 'हूँ'->'here')
+    strictly inside `match_wake_phrase()`.
+    """
     if not text:
         return ""
-    s = text.translate(_DEVANAGARI_DIGITS)
+    s = unicodedata.normalize("NFC", text.translate(_DEVANAGARI_DIGITS))
     if not _DEVANAGARI_WORD_RE.search(s):
         return s
+    wmap = _WAKE_HINDI_WORD_MAP if wake_mode else _HINDI_WORD_MAP
 
     def _repl(match: re.Match[str]) -> str:
         word = match.group(0)
-        return _HINDI_WORD_MAP.get(word, word)
+        return wmap.get(word, word)
 
     return _DEVANAGARI_WORD_RE.sub(_repl, s)
 
@@ -522,6 +267,7 @@ _PLACEHOLDER_CONTACTS = frozenset(
 
 _STEP_VERBS = (
     r"open|launch|start|close|quit|switch|focus|type|write|likho|search|youtube|google|"
+    r"find|prepare|draft|create|read|summarize|summarise|explain|inspect|fix|generate|show|list|"
     r"press|play|go\s+to|scroll|volume|brightness|mute|unmute|click|(?:double|right)[\s-]+click|"
     r"check|set|adjust|fill|enter|remind|schedule|wait|pause|resume|next|prev|previous|"
     r"send|message|msg|whatsapp|email|mail"
@@ -702,7 +448,7 @@ def match_wake_phrase(text: str) -> tuple[bool, str]:
     """Match configured wake phrase (or default 'Hey Aero') and return (matched, trailing_command)."""
     from .user_config import custom_wake_regexes
 
-    s = hindi_to_hinglish(text or "")
+    s = hindi_to_hinglish(text or "", wake_mode=True)
     s = " ".join(s.replace("’", "'").split())
     for pat in (*custom_wake_regexes(), _WAKE_PHRASE_RE):
         m = pat.match(s)
@@ -845,7 +591,7 @@ def normalize_spoken(text: str) -> str:
 
 _PROMPT_ECHO_RE = re.compile(
     r"(?:go\s+to\s+sleep[, ]+open\s+karo[, ]+band\s+karo|open\s+karo[, ]+band\s+karo[, ]+message\s+bhejo|"
-    r"open\s+chrome[, ]+close\s+chrome|awaz\s+kam\s+karo[, ]+niche\s+scroll\s+karo)",
+    r"open\s+chrome[, ]+work\s+profile[, ]+close\s+chrome|awaz\s+kam\s+karo[, ]+niche\s+scroll\s+karo)",
     re.I,
 )
 
@@ -914,6 +660,37 @@ def is_unclear_transcript(text: str) -> bool:
         if all(not any(v in w for v in _VOWELS) and w not in _KNOWN_SHORT_ACRONYMS for w in ascii_words):
             return True
 
+    return False
+
+
+_CORRUPTED_CLARIFY_ELLIPSIS_RE = re.compile(r"(?:\.{3}|…)\s*$")
+_VALID_SHORT_CLARIFY_RE = re.compile(
+    r"^(?:yes|yeah|yep|haan|ha|no|nope|nahi|ok|okay|cancel|stop|skip|resume|continue|pause|back|"
+    r"one|two|three|four|five|six|first|second|third|fourth|fifth|\d+|"
+    r"pdf|doc|docx|xlsx|pptx|csv|txt|ide|app)$",
+    re.I,
+)
+
+
+def is_corrupted_clarify_reply(text: str) -> bool:
+    """True when a reply during pending_clarify looks like truncated/garbled STT noise."""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    stripped = raw.strip(" .!?।…")
+    if not stripped:
+        return True
+    if _VALID_SHORT_CLARIFY_RE.match(stripped):
+        return False
+    if is_unclear_transcript(raw):
+        return True
+    # Trailing ellipsis on a short fragment like "Jawab it..." indicates cut-off / low-confidence STT.
+    words = stripped.split()
+    if _CORRUPTED_CLARIFY_ELLIPSIS_RE.search(raw) and len(words) <= 3:
+        return True
+    # Known garbled stub patterns (e.g., "Jawab it", broken trailing pronoun-only filler).
+    if re.match(r"^(?:jawab|java|jawa|uh+|um+|hmm+|er+|ah+)\s+(?:it|this|that)?$", stripped, re.I):
+        return True
     return False
 
 
@@ -986,41 +763,23 @@ def _eval_quick_math(text: str) -> str | None:
     return _format_number(res)
 
 
-_ALLOWED_LLM_TOOLS = frozenset({
-    "open_app", "close_app", "focus_app", "open_folder", "play_media", "open_url",
-    "youtube_search", "google_search", "media_key", "volume", "brightness",
-    "click_target", "fill_field", "scroll", "hotkey", "type_text", "send_message",
-    "screen_qa", "clipboard_ai", "find_file", "system_info", "memory", "goal_task",
-    "mcp_call", "answer", "ask_user", "lock", "none",
-})
+_ALLOWED_LLM_TOOLS = _CANONICAL_ALLOWED_LLM_TOOLS
 _BAD_ANSWER_PLACEHOLDERS = frozenset({
     "concise", "reply", "answer", "response", "text",
     "short reply", "helpful reply", "1-2 sentence reply", "none",
 })
 _FAST_PATH_KINDS = frozenset({
     "open_app", "close_app", "focus_app", "open_folder", "open_url",
-    "volume", "brightness", "media_key", "scroll", "hotkey", "system_info",
-    "control", "answer", "type_text",
+    "volume", "brightness", "media_key", "local_media_control", "scroll", "hotkey", "system_info",
+    "control", "answer", "type_text", "site_search", "job_search", "screen_qa", "resume_media", "ide_inspect",
 })
 
-# Authoritative executable intent kinds matching WindowsExecutor._run_one_raw().
+# Authoritative executable intent kinds derived from intent_schema.INTENT_SPECS.
 # 'ask_user' and 'none' are strictly runner-level metadata and NEVER executable.
-EXECUTABLE_INTENT_KINDS = frozenset({
-    "wait_ms", "open_app", "close_app", "focus_app", "open_folder", "play_media",
-    "open_url", "hotkey", "type_text", "fill_field", "scroll", "click",
-    "click_target", "schedule", "move", "volume", "media_key", "brightness",
-    "add_contact", "send_message", "control", "vision_task", "system_info",
-    "answer", "screen_qa", "clipboard_ai", "find_file", "brain_config",
-    "mic_config", "memory", "goal_task", "mcp_call", "file_ops", "news",
-    "ui_numbers", "office_ops", "learn", "email_draft", "job_search",
-    "calendar_op", "mission_op", "resume_media", "site_search", "job_prefill",
-    "job_workflow", "dev_project", "dev_status", "dev_open_error",
-})
+EXECUTABLE_INTENT_KINDS = _CANONICAL_EXECUTABLE_KINDS
 
 
-_READONLY_PRE_CLARIFY_KINDS = frozenset({
-    "screen_qa", "answer", "system_info", "dev_status", "find_file",
-})
+_READONLY_PRE_CLARIFY_KINDS = _CANONICAL_READONLY_PRE_CLARIFY
 
 
 def split_executable_and_clarify(intents: list[Intent]) -> tuple[list[Intent], Intent | None, list[str]]:
@@ -1376,7 +1135,12 @@ def _match_screen_qa(text: str) -> Intent | None:
     if wants_msg_read and not re.search(r"\b(?:whatsapp|rahul|akash|mummy|papa|bhai|ko\s+message\s+bhejo|send\s+(?:a\s+)?message\s+to)\b", low):
         return Intent("screen_qa", target="read_message", args={"prompt": s}, raw_text=s)
 
-    if has_screen_ctx and re.search(r"(?:स्क्रीन\s+(?:देख|देखो|देखे|पढ़ो|बताओ)|screen\s+(?:par|pe)\s+kya\s+(?:chal|dikh|aa|response))", s, re.I):
+    if has_screen_ctx and re.search(
+        r"(?:स्क्रीन\s+(?:देख|देखो|देखे|पढ़ो|पढो|बताओ|(?:पर|पे|में)\s+क्या\s+(?:चल|दिख|लिखा|आ|हो))|"
+        r"screen\s+(?:par|pe)\s+kya\s+(?:chal|dikh|aa|response))",
+        s,
+        re.I,
+    ):
         # Preserve the exact user request (including compound "what's on screen AND what should I reply?").
         tgt = "draft_reply" if wants_reply_draft else "read"
         return Intent("screen_qa", target=tgt, args={"prompt": s}, raw_text=s)
@@ -1390,7 +1154,7 @@ def _match_screen_qa(text: str) -> Intent | None:
         r"screen\s+(?:padho|padh\s+do|read\s+karo))$",
         low_core,
     ):
-        return Intent("screen_qa", target="read", args={"prompt": "Read and briefly summarize what is currently visible on the screen."}, raw_text=s)
+        return Intent("screen_qa", target="read", args={"prompt": s}, raw_text=s)
 
     if re.match(
         r"^(?:(?:explain|fix|solve|debug)\s+(?:this|the)\s+(?:error|bug|issue|popup)|"
@@ -1840,6 +1604,86 @@ def _match_job_prefill(text: str) -> Intent | None:
     return None
 
 
+_LOCAL_PLAYER_ALT = r"vlc(?:\s+media\s+player|\s+player)?|windows\s+media\s+player|wmp|media\s+player|mpv|potplayer"
+_LOCAL_PLAYER_NAME_RE = re.compile(rf"\b({_LOCAL_PLAYER_ALT})\b", re.I)
+_ONLINE_MEDIA_RE = re.compile(r"\b(?:youtube|yt|google|spotify|netflix|hotstar|prime|online|internet|web|browser|search(?:\s+for)?|dhundho|dhoondho)\b", re.I)
+
+
+def _match_local_media_control(text: str, *, active_player_fn: Any = None) -> Intent | None:
+    """Prioritize explicit local players (VLC, WMP, mpv, PotPlayer) and verified active player over YouTube/web search."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not s:
+        return None
+    s_clean = re.sub(r"^(?:(?:can|could|would)\s+you|please|plz|kindly|zara|hey\s+aero|aero|abhi)\s+", "", s, flags=re.I).strip()
+    low = s_clean.lower()
+    if _ONLINE_MEDIA_RE.search(low):
+        return None
+
+    m_player = _LOCAL_PLAYER_NAME_RE.search(low)
+    if m_player:
+        raw_p = " ".join(m_player.group(1).lower().split())
+        if raw_p.startswith("vlc"):
+            player = "vlc"
+        elif raw_p in {"wmp", "media player", "windows media player"}:
+            player = "windows media player"
+        else:
+            player = raw_p
+        # Preserve open_app / close_app routes ("open vlc", "close vlc", "vlc kholo", "vlc band karo").
+        if re.match(rf"^(?:open|launch|start|close|exit|quit|kill)\s+(?:{_LOCAL_PLAYER_ALT})$", low) or re.match(
+            rf"^(?:{_LOCAL_PLAYER_ALT})\s+(?:kholo|open\s+karo|band\s+karo|close\s+karo)$", low
+        ):
+            return None
+        if re.search(r"\b(?:pause|roko|ruk\s+ja|hold)\b", low):
+            return Intent("local_media_control", target="pause", args={"player": player}, raw_text=s)
+        if re.search(r"\b(?:stop)\b", low):
+            return Intent("local_media_control", target="stop", args={"player": player}, raw_text=s)
+        if re.search(r"\b(?:play|resume|continue|unpause|chalao|chalu(?:\s+karo)?|chala\s+do|bajao|start\s+again)\b", low):
+            return Intent("local_media_control", target="resume", args={"player": player}, raw_text=s)
+        return None
+
+    # Generic active-video pause/continue/resume (English/Hinglish) — detect verified player first!
+    # Keep "play my movie/video" out of here so resolve_media() can still match local files first.
+    is_pause_generic = bool(
+        re.match(
+            r"^(?:pause\s+(?:my\s+|the\s+|this\s+)?(?:video|movie|playback|media)|"
+            r"(?:video|movie|playback)\s+(?:pause|roko)(?:\s+karo|\s+kar\s+do)?)$",
+            low,
+        )
+    )
+    is_resume_generic = bool(
+        re.match(
+            r"^(?:(?:video|movie|playback)\s+(?:continue|resume|unpause)(?:\s+karo|\s+kar\s+do)?|"
+            r"(?:continue|resume|unpause)\s+(?:my\s+|the\s+|this\s+)?(?:video|movie|playback))$",
+            low,
+        )
+    )
+    if is_pause_generic or is_resume_generic:
+        act = "pause" if is_pause_generic else "resume"
+        det: dict[str, Any] = {}
+        try:
+            if callable(active_player_fn):
+                det = active_player_fn() or {}
+            else:
+                from .media_agent import detect_active_media_player
+
+                det = detect_active_media_player()
+        except Exception:
+            det = {}
+        if det.get("ambiguous"):
+            cands = ", ".join(str(c.get("player") or "").upper() for c in (det.get("candidates") or []) if c.get("player"))
+            return Intent(
+                "ask_user",
+                target=f"Multiple media players are open ({cands}). Which one should I {act}?",
+                args={"slot": "media_player", "original_text": s},
+                raw_text=s,
+            )
+        detected_player = str(det.get("player") or "")
+        if detected_player or is_resume_generic:
+            return Intent("local_media_control", target=act, args={"player": detected_player}, raw_text=s)
+        return Intent("media_key", target="play_pause", raw_text=s)
+    return None
+
+
 def _match_resume_video(text: str) -> Intent | None:
     """Match 'resume yesterday's video' / 'kal jo video dekh rahe the wo chalao' / 'last watched video'."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
@@ -1891,6 +1735,7 @@ def _match_site_search(text: str) -> Intent | None:
         query, site = m_bare.group(1).strip(), m_bare.group(2).strip()
     else:
         return None
+    query = re.sub(r"^(?:for|about)\s+", "", query, flags=re.I).strip()
     if not query or len(query) < 2:
         return None
     low_q = query.lower()
@@ -1900,8 +1745,68 @@ def _match_site_search(text: str) -> Intent | None:
     return Intent("site_search", target=site.lower(), args={"site": site.lower(), "query": query}, raw_text=s)
 
 
+def _match_ide_inspect(text: str) -> Intent | None:
+    """Route Antigravity IDE activity, latest agent message, and terminal output to ide.activity_inspect.
+
+    Explicit Git/commit/branch/diff/repository-status requests stay on dev.status.
+    Outbound WhatsApp/email commands stay on messaging routes.
+    """
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not raw:
+        return None
+    norm = normalize_spoken(raw) or raw
+    low = norm.lower()
+
+    # Never hijack explicit Git / repo status queries.
+    if re.search(r"\b(?:git|commits?|branch(?:es)?|diffs?|repository|repo\s+status|git\s+status)\b", low):
+        return None
+    # Never hijack explicit WhatsApp/email messaging or app launch/close commands.
+    if re.search(r"\b(?:whatsapp|email|gmail|send\s+(?:a\s+)?message\s+to|ko\s+message\s+bhejo|ko\s+hello\s+bhejo)\b", low):
+        return None
+    if re.match(r"^(?:open|launch|start|close|exit|quit|focus|switch\s+to)\s+anti\s*gravity\b", low):
+        return None
+
+    has_ag = bool(re.search(r"(?:\banti\s*gravity\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)", raw, re.I) or re.search(r"\banti\s*gravity\b", low))
+    has_terminal = bool(re.search(r"\b(?:terminal|console|shell)\b", low) and re.search(r"\b(?:output|error|log|result|aaya|aya|kya|show|read|check|batao|bata|dikhao)\b", low))
+    has_last_msg = bool(
+        re.search(
+            r"\b(?:last|latest|recent|pichl[ae]|upper|upar)\s+(?:agent\s+|ai\s+)?(?:message|msg|response|reply|output)\b|"
+            r"\b(?:last|latest)\s+message\s+(?:ka|ki|ke)\s+(?:output|response|summary|result)\b|"
+            r"\b(?:latest|last)\s+(?:response|reply|output)\s+(?:read|padho|samjhao|batao|bata|show|check)\b",
+            low,
+        )
+    )
+    has_process_q = bool(
+        re.search(
+            r"\b(?:kya\s+process|kya\s+task|task\s+execute|coding\s+complete|complete\s+hui|"
+            r"running\s+hai|pending\s+hai|abhi\s+running|still\s+running|kya\s+chal\s+raha|"
+            r"kya\s+ho\s+raha|kya\s+kar\s+raha|kya\s+changes|kya\s+fix|changes\s+kiye|fix\s+kiya)\b",
+            low,
+        )
+    )
+    # Explicit "read message above / is message ka reply" without Antigravity/IDE cues stay on screen_qa!
+    if has_ag and (has_terminal or has_last_msg or has_process_q or re.search(r"\b(?:status|process|task|output|message|response|reply|read|padho|samjhao|batao|check|coding|code|changes?|fix(?:ed|es)?|result|complete|pending|running)\b", low)):
+        if has_terminal:
+            mode = "terminal"
+        elif has_last_msg or re.search(r"\b(?:message|response|reply|output)\b", low):
+            mode = "last_message"
+        elif re.search(r"\b(?:changes?|fix(?:ed|es)?|badlav|modified)\b", low):
+            mode = "changes"
+        else:
+            mode = "activity"
+        return Intent("ide_inspect", target=mode, args={"app": "antigravity", "mode": mode, "allow_cloud": False}, raw_text=raw)
+
+    if has_terminal:
+        return Intent("ide_inspect", target="terminal", args={"app": "antigravity", "mode": "terminal", "allow_cloud": False}, raw_text=raw)
+    if has_last_msg:
+        return Intent("ide_inspect", target="last_message", args={"app": "antigravity", "mode": "last_message", "allow_cloud": False}, raw_text=raw)
+    if has_process_q and re.search(r"\b(?:process|task\s+execute|coding\s+complete|complete\s+hui|pending\s+hai|running\s+hai)\b", low):
+        return Intent("ide_inspect", target="activity", args={"app": "antigravity", "mode": "activity", "allow_cloud": False}, raw_text=raw)
+    return None
+
+
 def _match_dev_copilot(text: str) -> Intent | None:
-    """Match coding project switching, read-only code/git-change summaries, and VS Code error jumps."""
+    """Match coding project switching, explicit Git/repo status summaries, and VS Code error jumps."""
     raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
     if not raw:
         return None
@@ -1914,18 +1819,8 @@ def _match_dev_copilot(text: str) -> Intent | None:
         return Intent("dev_project", target="", raw_text=raw)
     if re.match(r"^(?:open\s+(?:this\s+|the\s+)?error\s+in\s+vs\s*code|jump\s+to\s+(?:this\s+)?error(?:\s+line)?)$", low):
         return Intent("dev_open_error", target="", raw_text=raw)
-    # Read-only code/git-change inspection (EN / Hinglish / Devanagari-normalized)
-    if re.match(r"^(?:git\s+(?:status|diff|log)|(?:show|check)\s+git\s+(?:status|diff|commits)|recent\s+commits(?:\s+batao|\s+dikhao)?)$", low):
-        return Intent("dev_status", target="changes", args={"project_hint": ""}, raw_text=raw)
-    has_code_ctx = bool(re.search(r"\b(?:code|coding|repo|git|commit|diff|anti\s*gravity|project)\b", low))
-    has_change_q = bool(
-        re.search(
-            r"\b(?:fix(?:ed|es)?|chang(?:e|ed|es)|badlav|update(?:d|s)?|commit(?:s)?|diff|status|modified)\b",
-            low,
-        )
-    )
-    has_ask_cue = bool(re.search(r"\b(?:what|which|kya|batao|bata|dikhao|show|check|summary|summarize|list|hua|hui|kiya|gaya)\b", low))
-    if has_code_ctx and has_change_q and has_ask_cue:
+    # Only route to Git status when the user explicitly asks about Git, commits, branches, diffs, or repo status.
+    if re.search(r"\b(?:git|commits?|branch(?:es)?|diffs?|repository|repo\s+status|git\s+status|git\s+log)\b", low):
         hint = "antigravity" if re.search(r"\banti\s*gravity\b", low) else ""
         return Intent("dev_status", target="changes", args={"project_hint": hint}, raw_text=raw)
     return None
@@ -2536,7 +2431,13 @@ def _match_clarify_slot(text: str, reply_lang: str = "en") -> Intent | None:
     return None
 
 
-def combine_clarification_reply(original_text: str, slot: str, reply_text: str) -> str:
+def combine_clarification_reply(
+    original_text: str,
+    slot: str,
+    reply_text: str,
+    *,
+    app_index: AppIndex | None = None,
+) -> str:
     """Merge a user's follow-up answer with the original incomplete request for clean re-routing."""
     orig = " ".join((original_text or "").split()).strip()
     rep = " ".join((reply_text or "").split()).strip(" .!?")
@@ -2568,8 +2469,21 @@ def combine_clarification_reply(original_text: str, slot: str, reply_text: str) 
         return f"search {rep}"
     if slot == "folder":
         return rep if "folder" in low_rep else f"open {rep} folder"
-    if slot == "file":
-        return rep if re.match(r"^(?:open|find|summarize)\b", low_rep) else f"open {rep} pdf"
+    if slot in {"file", "app"}:
+        if re.match(r"^(?:open|find|summarize|launch|focus|switch\s+to)\b", low_rep):
+            return rep
+        # Strip trailing type hints like ", IDE" or " app" before checking installed apps.
+        app_cand = re.sub(r"(?:,\s*|\s+)(?:ide|app|application|software|editor|program)\s*$", "", rep, flags=re.I).strip(" ,")
+        if app_index is not None and app_cand:
+            resolved_app = app_index.resolve_app(app_cand)
+            if resolved_app is not None:
+                return f"open {resolved_app.name}"
+        if app_cand and re.fullmatch(r"anti[\s-]*gravity", app_cand, re.I):
+            return "open Antigravity"
+        # Preserve explicit PDF/document requests without unconditionally appending " pdf".
+        if re.search(r"\b(?:pdf|docx?|xlsx?|pptx?|csv|txt)\b", low_rep) or re.search(r"\.[a-z0-9]{2,5}\b", low_rep):
+            return f"open {rep}"
+        return f"open {app_cand or rep}"
     if slot == "image_prompt":
         m_site = re.search(rf"\bon\s+({_AI_SITE_ALT})\b", orig, re.I)
         site = m_site.group(1) if m_site else "gemini"
@@ -2650,12 +2564,14 @@ class IntentRouter:
         self.last_llm_unavailable: bool = False
         self.last_llm_error: str = ""
         self.last_app: str = ""
+        self._last_app_fresh: bool = False
         self.last_folder: str = ""
         self.last_file: str = ""
         self.active_project: str = ""
+        self.context: ConversationContext = ConversationContext()
 
     def remember_context(self, intents: list[Intent], *, ok: bool = True) -> None:
-        """Track last opened app/folder/media/file so follow-up pronouns resolve accurately."""
+        """Track last opened app/folder/media/file/search/shortlist so follow-up pronouns resolve accurately."""
         if not ok:
             return
         for it in intents:
@@ -2663,17 +2579,60 @@ class IntentRouter:
             t = (it.target or "").strip()
             if k != "wait_ms":
                 self._recent_actions.append(f"{k}({t[:40]})" if t else k)
+            if k in {"job_search", "site_search", "play_media", "email_draft", "office_ops", "open_folder", "open_url"}:
+                # Unrelated task clears IDE freshness so stale Antigravity context isn't reused.
+                if not (k == "open_url" and "antigravity" in t.lower()):
+                    self._last_app_fresh = False
             if k in {"open_app", "focus_app"} and t:
                 self.last_app = t
+                self.context.last_app = t
+                self._last_app_fresh = True
+                if any(p in t.lower() for p in ("vlc", "mpv", "potplayer", "media player")):
+                    self.context.last_player = "vlc" if "vlc" in t.lower() else t.lower()
+            elif k == "ide_inspect":
+                self.last_app = "Antigravity"
+                self.context.last_app = "Antigravity"
+                self._last_app_fresh = True
+            elif k == "close_app" and t:
+                if self.last_app and t.lower() in self.last_app.lower():
+                    self.last_app = ""
+                    self.context.last_app = ""
+                    self._last_app_fresh = False
+            elif k == "local_media_control":
+                pl = str(it.args.get("player") or "").strip().lower()
+                if pl:
+                    self.context.last_player = pl
             elif k == "open_folder" and t:
                 self.last_folder = t
+                self.context.last_folder = t
             elif k == "play_media" and t:
                 self.last_file = t
+                self.context.last_file = t
+                self.context.last_player = "vlc"
                 p = Path(t)
                 if p.parent.is_dir():
                     self.last_folder = str(p.parent)
+                    self.context.last_folder = str(p.parent)
             elif k == "find_file" and t and ("\\" in t or "/" in t):
                 self.last_file = t
+                self.context.last_file = t
+            elif k == "job_search" and t:
+                self.context.last_search = {
+                    "kind": "job_search",
+                    "query": t,
+                    "location": str(it.args.get("location") or ""),
+                    "platforms": list(it.args.get("platforms") or ["linkedin"]),
+                }
+            elif k == "site_search" and t:
+                self.context.last_search = {
+                    "kind": "site_search",
+                    "site": str(it.args.get("site") or t),
+                    "query": str(it.args.get("query") or ""),
+                }
+            elif k == "mission_op" and it.args.get("op") == "start" and t:
+                self.context.active_mission_id = t[:40]
+            elif k == "open_url" and t:
+                self.context.last_url = t
 
     def _next_media_in_last_folder(self) -> str | None:
         if not self.last_folder or not Path(self.last_folder).is_dir():
@@ -2695,12 +2654,146 @@ class IntentRouter:
                     return str(files[i + 1]) if i + 1 < len(files) else None
         return str(files[0])
 
+    def _match_open_and_check(self, text: str) -> list[Intent] | None:
+        """Split compound 'open <app> and check' into ordered launch/verify/inspect steps."""
+        raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        if not raw:
+            return None
+        m = re.match(
+            r"^(?:open|launch|start|focus|switch\s+to)\s+(.+?)\s+"
+            r"(?:and|aur|then|phir)\s+"
+            r"(?:check(?:\s+(?:it|this|that|result|status|output|latest(?:\s+response|\s+result)?|karo|kar\s+do))?|"
+            r"see(?:\s+what\s+happened)?|dekho|batao|inspect(?:\s+it)?)$",
+            raw,
+            re.I,
+        )
+        if not m:
+            return None
+        app_raw = m.group(1).strip(" ,")
+        app_cand = re.sub(r"(?:,\s*|\s+)(?:ide|app|application|software|editor|program)\s*$", "", app_raw, flags=re.I).strip(" ,")
+        app = self.app_index.resolve_app(app_cand) if app_cand else None
+        if app is None:
+            return None
+        steps: list[Intent] = [
+            Intent(
+                "open_app",
+                target=app.name,
+                args={"launch_target": app.launch_target, "source": app.source, "verify_window": True},
+                raw_text=raw,
+            ),
+            Intent("wait_ms", target="800", args={"ms": 800}, raw_text="wait"),
+        ]
+        if "antigravity" in app.name.lower():
+            steps.append(
+                Intent(
+                    "ide_inspect",
+                    target="last_message",
+                    args={"app": "antigravity", "mode": "last_message", "allow_cloud": False},
+                    raw_text=raw,
+                )
+            )
+        else:
+            steps.append(Intent("screen_qa", target="read", args={"allow_cloud": False}, raw_text=raw))
+        return steps
+
+    def _match_contextual_result_inspect(self, text: str) -> Intent | None:
+        """Resolve 'isme/iska/uska last result' strictly when recent app context is unambiguous and fresh."""
+        raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        if not raw:
+            return None
+        low = raw.lower()
+        rom_match = bool(
+            re.search(
+                r"\b(?:isme|is\s+mein|is\s+me|iska|iski|ispe|usme|us\s+mein|uska|uski|usi\s+ki)\b",
+                low,
+            )
+            and re.search(
+                r"\b(?:last|latest|recent|result|output|status|kya\s+hua|kya\s+aaya|kya\s+aya|response|reply|message)\b",
+                low,
+            )
+        )
+        hi_latest_result = bool(
+            re.search(
+                r"(?:लास्ट.*?(?:रिजल्ट|रिज़ल्ट|आउटपुट|जवाब|रिप्लाई|कमांड).*?(?:क्या\s+आया|क्या\s+हुआ|बताओ|दिखाओ|चेक))|"
+                r"(?:(?:इसमें|इसके|उसमें|उसके|उसका|इसका).*?(?:लास्ट|लेटेस्ट|रिजल्ट|रिज़ल्ट|आउटपुट|क्या\s+हुआ|क्या\s+आया))",
+                raw,
+            )
+        )
+        if not (rom_match or hi_latest_result):
+            return None
+        # Only bind to Antigravity when context is explicitly fresh & unambiguous (never stale after app switch).
+        last_low = (self.last_app or "").strip().lower()
+        if self._last_app_fresh and "antigravity" in last_low:
+            mode = "terminal" if re.search(r"\b(?:terminal|console|shell)\b|टर्मिनल", raw, re.I) else "last_message"
+            return Intent(
+                "ide_inspect",
+                target=mode,
+                args={"app": "antigravity", "mode": mode, "allow_cloud": False},
+                raw_text=raw,
+            )
+        return None
+
     def _match_context_pronoun(self, text: str) -> Intent | None:
         s = " ".join((text or "").replace("’", "'").split()).strip(" .!?")
         if not s:
             return None
         low = s.lower()
         lang = self.last_reply_lang if self.last_reply_lang in {"hi", "hinglish", "en"} else "en"
+
+        if re.match(r"^(?:resume|continue)\s+(?:it|that|this)$|^(?:isko|ise)\s+(?:resume|continue|chalu)\s*(?:karo|kar\s+do)?$", low):
+            if self.context.last_player:
+                return Intent("local_media_control", target="resume", args={"player": self.context.last_player}, raw_text=s)
+            if self.context.active_mission_id:
+                return Intent("mission_op", target="latest", args={"op": "resume", "task_id": ""}, raw_text=s)
+            if self.context.last_file and Path(self.context.last_file).is_file():
+                return Intent(
+                    "play_media",
+                    target=self.context.last_file,
+                    args={"player_exe": self.app_index.resolve_vlc_exe(), "label": Path(self.context.last_file).name},
+                    raw_text=s,
+                )
+            q = {"hi": "क्या रिज़्यूम करूँ — कोई वीडियो, गाना या मिशन?", "hinglish": "Kya resume karoon — koi video, song ya mission?", "en": "What should I resume — media playback or a paused mission?"}[lang]
+            return Intent("ask_user", target=q, args={"slot": "detail", "original_text": s}, raw_text=s)
+
+        if re.match(r"^(?:read\s+(?:this|it|that)|(?:isko|ise|yeh|ye)\s+(?:padho|padh\s+do|read\s+karo))$", low):
+            return Intent("screen_qa", target="read", args={"prompt": s}, raw_text=s)
+
+        if re.match(r"^(?:find|search|show)\s+more\s+(?:like\s+(?:this|that)|similar)(?:\s+ones?)?$|^aur\s+(?:aise|is\s+jaisa)\s+(?:dikhao|dhoondho|dhundho)$", low):
+            ls = self.context.last_search or {}
+            if ls.get("kind") == "job_search" and ls.get("query"):
+                return Intent(
+                    "job_search",
+                    target=str(ls["query"]),
+                    args={"location": str(ls.get("location") or ""), "platforms": list(ls.get("platforms") or ["linkedin"]), "more_like_last": True},
+                    raw_text=s,
+                )
+            if ls.get("kind") == "site_search" and ls.get("site") and ls.get("query"):
+                return Intent(
+                    "site_search",
+                    target=str(ls["site"]),
+                    args={"site": str(ls["site"]), "query": str(ls["query"]), "more_like_last": True},
+                    raw_text=s,
+                )
+            q = {"hi": "किस चीज़ के जैसे और परिणाम ढूँढूँ?", "hinglish": "Kis cheez ke jaise aur results dhoondhun?", "en": "What previous search or job role should I find more like?"}[lang]
+            return Intent("ask_user", target=q, args={"slot": "search", "original_text": s}, raw_text=s)
+
+        m_apply_ord = re.match(
+            r"^(?:apply|prepare|open)\s+(?:to\s+|for\s+)?(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|pehla|pehli|dusra|dusri|doosra|teesra|teesri|[1-5])(?:\s+one|\s+job|\s+wala)?$",
+            low,
+        )
+        if m_apply_ord:
+            ord_map = {
+                "first": 1, "1st": 1, "pehla": 1, "pehli": 1, "1": 1,
+                "second": 2, "2nd": 2, "dusra": 2, "dusri": 2, "doosra": 2, "2": 2,
+                "third": 3, "3rd": 3, "teesra": 3, "teesri": 3, "3": 3,
+                "fourth": 4, "4th": 4, "4": 4,
+                "fifth": 5, "5th": 5, "5": 5,
+            }
+            n = ord_map.get(m_apply_ord.group(1), 0)
+            if n and (self.context.last_shortlist or (self.context.last_search or {}).get("kind") == "job_search"):
+                return Intent("job_workflow", target=f"select:{n}", args={"op": "select", "index": n, "manual_submit": True}, raw_text=s)
+            q = {"hi": "अभी कोई जॉब शॉर्टलिस्ट नहीं खुली है। पहले कौन सी जॉब ढूँढूँ?", "hinglish": "Abhi koi job shortlist active nahi hai. Pehle kaunsi jobs dhoondhun?", "en": "No active job shortlist found. Which role should I search first?"}[lang]
+            return Intent("ask_user", target=q, args={"slot": "job_role", "original_text": s}, raw_text=s)
 
         if re.match(r"^(?:close\s+(?:it|that|this(?:\s+app)?)|(?:isko|ise|isey)\s+(?:close|band)\s*(?:karo|kar\s+do)?|इसे\s+बंद\s+करो)$", low):
             if self.last_app:
@@ -2768,18 +2861,29 @@ class IntentRouter:
 
     def _build_llm_context(self, query: str = "") -> str:
         parts: list[str] = []
+        fg_is_sensitive = False
         try:
+            from .visual_target import is_sensitive_window
+
             fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
-            if fg_title:
-                parts.append(f"Active window: {fg_title[:70]}")
-            if labels:
-                parts.append("Visible controls: " + ", ".join(labels[:10]))
+            if fg_title and is_sensitive_window(fg_title):
+                fg_is_sensitive = True
+                parts.append("Active window: [sensitive window redacted]")
+            else:
+                if fg_title:
+                    parts.append(f"Active window: {fg_title[:70]}")
+                if labels:
+                    parts.append("Visible controls: " + ", ".join(labels[:10]))
         except Exception:
             pass
-        if needs_screen_ocr_context(query):
+        if needs_screen_ocr_context(query) and not fg_is_sensitive:
             try:
+                from .visual_target import is_sensitive_window
+
                 _t, ocr_txt = read_screen_text(max_chars=900, timeout_s=1.8)
-                if ocr_txt:
+                if _t and is_sensitive_window(_t):
+                    fg_is_sensitive = True
+                elif ocr_txt:
                     from .audit import fence_untrusted_text
 
                     fenced_ocr = fence_untrusted_text("SCREEN_OCR", ocr_txt, max_chars=900)
@@ -2846,13 +2950,25 @@ class IntentRouter:
         if mem_it is not None:
             return [mem_it]
 
+        ide_raw = _match_ide_inspect(text)
+        if ide_raw is not None:
+            return [ide_raw]
+
+        open_chk = self._match_open_and_check(text)
+        if open_chk is not None:
+            return open_chk
+
+        ctx_res = self._match_contextual_result_inspect(text)
+        if ctx_res is not None:
+            return [ctx_res]
+
         dc_raw = _match_dev_copilot(text)
         if dc_raw is not None:
             return [dc_raw]
 
         # Match conversational screen-message & reply-draft requests on RAW text so Devanagari stays intact.
         sq_raw = _match_screen_qa(text)
-        if sq_raw is not None and sq_raw.target in {"read_message", "draft_reply", "read", "explain", "summarize"}:
+        if sq_raw is not None:
             return [sq_raw]
 
         if is_unclear_transcript(text):
@@ -2953,15 +3069,14 @@ class IntentRouter:
         if _SPOKEN_SECRET_RE.search(cleaned) or _ENTER_SECRET_CMD_RE.search(cleaned):
             msg = "सुरक्षा के लिए मैं पासवर्ड, PIN या OTP टाइप या स्टोर नहीं करता।" if self.last_reply_lang == "hi" else ("Safety ke liye main password, PIN ya OTP type ya store nahi karta." if self.last_reply_lang == "hinglish" else "For your safety, I never enter, store, or forward passwords, PINs, or OTPs.")
             return [Intent("answer", target=msg, raw_text=redact_spoken_secrets(cleaned))]
-        jw_fast = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
-        if jw_fast is not None:
-            return jw_fast
         miss_fast = _match_mission_op(cleaned)
         if miss_fast is not None:
             return [miss_fast]
-        js_fast = _match_job_search(cleaned)
-        if js_fast is not None and js_fast.kind == "job_search":
-            return [js_fast]
+        has_compound = len(self._split_compound(cleaned)) > 1
+        if not has_compound:
+            js_fast = _match_job_search(cleaned)
+            if js_fast is not None and js_fast.kind == "job_search":
+                return [js_fast]
         cal_fast = _match_calendar_op(cleaned)
         if cal_fast is not None:
             return [cal_fast]
@@ -2985,11 +3100,31 @@ class IntentRouter:
         if cleaned.lower() in {"unmute voice", "unmute assistant", "speak replies", "assistant voice on", "bolna shuru karo", "awaz shuru karo"}:
             return [Intent("control", target="tts_on", raw_text=cleaned)]
 
-        # Split compound "open X and type Y" / "chrome open kar ke work profile khol kar youtube par video chalao" safely.
+        # Split compound "open X and type Y" / "crome open kar ke work profile khol kar youtube par video chalo" safely.
         parts = self._split_compound(cleaned)
         if len(parts) > 1:
             sub_lists: list[list[Intent]] = []
             for idx, part in enumerate(parts):
+                if re.match(r"^(?:prepare|make|create|save|build|organize|organise)\s+(?:a\s+|the\s+)?(?:job\s+)?shortlist$", part.strip(), re.I):
+                    # Attach shortlist flag cleanly to a preceding job_search in the same compound command.
+                    attached = False
+                    for prev_i in range(len(sub_lists) - 1, -1, -1):
+                        prev_sub = sub_lists[prev_i]
+                        for j, pit in enumerate(prev_sub):
+                            if pit.kind == "job_search":
+                                prev_sub[j] = Intent(
+                                    pit.kind,
+                                    target=pit.target,
+                                    args={**pit.args, "shortlist": True},
+                                    confirm=pit.confirm,
+                                    raw_text=cleaned,
+                                )
+                                attached = True
+                                break
+                        if attached:
+                            break
+                    if attached:
+                        continue
                 sub = self._route_single(part)
                 if not sub or any(i.kind == "vision_task" for i in sub):
                     if len(parts) == 2:
@@ -3338,7 +3473,8 @@ class IntentRouter:
         return []
 
     def route_with_llm(self, text: str, *, llm_url: str = "http://127.0.0.1:11434/api/chat", model: str = "qwen3.5:2b") -> list[Intent]:
-        """LLM-first routing: exact short fast path -> structured JSON plan (schema validated) -> fallback router."""
+        """LLM-first routing with lossless raw-text preservation and consistent Priority 0-6 ordering."""
+        orig_text = redact_spoken_secrets(text or "")
         self.last_reply_lang = detect_reply_language(text)
         self.last_llm_unavailable = False
         self.last_llm_error = ""
@@ -3347,55 +3483,22 @@ class IntentRouter:
             if not trailing_cmd:
                 return [Intent("control", target="wake_voice", raw_text="wake")]
             text = trailing_cmd
+            orig_text = redact_spoken_secrets(text)
 
+        # Priority 0: Safety, session controls, brain config (never shadowed by macros/LLM).
         brain_cfg = _match_brain_config(text)
         if brain_cfg is not None:
             return [brain_cfg]
-
-        sp_it = _match_spotify_song(text, reply_lang=self.last_reply_lang, app_index=self.app_index)
-        if sp_it is not None:
-            return [sp_it]
-        mem_it = _match_memory_intent(text, self.memory)
-        if mem_it is not None:
-            return [mem_it]
-        office_it = _match_office_ops(text)
-        if office_it is not None:
-            return [office_it]
-        em_it = _match_email_draft(text)
-        if em_it is not None:
-            return [em_it]
-        jb_it = _match_job_search(text)
-        if jb_it is not None:
-            return [jb_it]
-        jbp_it = _match_job_prefill(text)
-        if jbp_it is not None:
-            return [jbp_it]
-        rv_it = _match_resume_video(text)
-        if rv_it is not None:
-            return [rv_it]
-        ss_it = _match_site_search(text)
-        if ss_it is not None:
-            return [ss_it]
-        dc_it = _match_dev_copilot(text)
-        if dc_it is not None:
-            return [dc_it]
-        ui_num_it = _match_ui_numbers(text)
-        if ui_num_it is not None:
-            return [ui_num_it]
-        news_it = _match_news(text)
-        if news_it is not None:
-            return [news_it]
-        file_it = _match_file_ops(text)
-        if file_it is not None:
-            return [file_it]
         if is_unclear_transcript(text):
             return []
-
         cleaned = normalize_spoken(text)
         if not cleaned or is_unclear_transcript(cleaned):
             return []
+        ctrl_prio = _match_compound_control_priority(self._split_compound(cleaned), orig_text)
+        if ctrl_prio is not None:
+            return ctrl_prio
 
-        # Custom voice shortcut/macro & approved learned alias expansion stays deterministic before LLM calls.
+        # Exact user-approved macros & learned aliases run before general regex/LLM (cannot override Priority 0).
         macro_hit = self.memory.resolve_macro(cleaned)
         if macro_hit is not None:
             expanded = self.route(macro_hit[1], _macro_depth=1)
@@ -3410,6 +3513,62 @@ class IntentRouter:
             pass
         if self._history and re.match(r"^(?:no[, ]+\s*i\s+meant|galat\s+tha[, ]+\s*(?:mera\s+matlab)?)\s+.+$", cleaned, re.I):
             return self.route(cleaned)
+
+        # Priority 1-2: Deterministic domain matchers preserving raw Devanagari text.
+        sp_it = _match_spotify_song(text, reply_lang=self.last_reply_lang, app_index=self.app_index)
+        if sp_it is not None:
+            return [sp_it]
+        mem_it = _match_memory_intent(text, self.memory)
+        if mem_it is not None:
+            return [mem_it]
+        ide_it = _match_ide_inspect(text)
+        if ide_it is not None:
+            return [ide_it]
+        sq_raw = _match_screen_qa(text)
+        if sq_raw is not None:
+            return [sq_raw]
+        dc_it = _match_dev_copilot(text)
+        if dc_it is not None:
+            return [dc_it]
+        office_it = _match_office_ops(text)
+        if office_it is not None:
+            return [office_it]
+        em_it = _match_email_draft(text)
+        if em_it is not None:
+            return [em_it]
+        miss_it = _match_mission_op(cleaned)
+        if miss_it is not None:
+            return [miss_it]
+        jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
+        if jw_it is not None:
+            return jw_it
+        jb_it = _match_job_search(text) if len(self._split_compound(cleaned)) == 1 else None
+        if jb_it is not None:
+            return [jb_it]
+        jbp_it = _match_job_prefill(text)
+        if jbp_it is not None:
+            return [jbp_it]
+        lmc_it = _match_local_media_control(cleaned)
+        if lmc_it is not None:
+            return [lmc_it]
+        rv_it = _match_resume_video(cleaned)
+        if rv_it is not None:
+            return [rv_it]
+        ss_it = _match_site_search(cleaned)
+        if ss_it is not None:
+            return [ss_it]
+        cal_it = _match_calendar_op(cleaned)
+        if cal_it is not None:
+            return [cal_it]
+        ui_num_it = _match_ui_numbers(cleaned)
+        if ui_num_it is not None:
+            return [ui_num_it]
+        news_it = _match_news(cleaned)
+        if news_it is not None:
+            return [news_it]
+        file_it = _match_file_ops(cleaned)
+        if file_it is not None:
+            return [file_it]
 
         fast = self._fast_path(text)
         if fast:
@@ -3434,17 +3593,17 @@ class IntentRouter:
         )
         ok_schema, plan_steps = validate_llm_plan(picked)
         if ok_schema:
-            resolved = self._resolve_llm_pick({"steps": plan_steps}, raw_text=cleaned)
+            resolved = self._resolve_llm_pick({"steps": plan_steps}, raw_text=orig_text)
             if resolved:
                 return resolved
-        # Schema invalid, empty, or LLM unavailable -> fall back safely to deterministic regex router,
+        # Schema invalid, empty, or LLM unavailable -> fall back safely to deterministic router,
         # then hybrid prefix+goal chaining for compound commands whose leading clause is deterministic.
         fallback = self.route(text)
         if fallback:
             return fallback
         parts = self._split_compound(cleaned)
         if len(parts) > 1:
-            hyb = self._build_hybrid_prefix_goal(parts, cleaned)
+            hyb = self._build_hybrid_prefix_goal(parts, orig_text)
             if hyb:
                 return hyb
         if picked is None and getattr(self.brain, "last_all_failed", False):
@@ -3454,6 +3613,95 @@ class IntentRouter:
                 str(fmt_fn(reply_lang)) if callable(fmt_fn) else str(_used or "All AI providers unavailable.")
             )
         return []
+
+    def resolve(
+        self,
+        text: str,
+        *,
+        use_llm: bool = False,
+        llm_url: str = "http://127.0.0.1:11434/api/chat",
+        model: str = "qwen3.5:2b",
+    ) -> RoutingEnvelope:
+        """Canonical routing API returning a secret-scrubbed RoutingEnvelope with full diagnostics."""
+        orig = redact_spoken_secrets(" ".join((text or "").split()).strip())
+        norm = redact_spoken_secrets(normalize_spoken(text or ""))
+        lang = detect_reply_language(text or "")
+        raw_intents = (
+            self.route_with_llm(text, llm_url=llm_url, model=model)
+            if use_llm
+            else self.route(text)
+        )
+        exec_intents, ask_it, rejected = split_executable_and_clarify(raw_intents)
+        ctx_snap = self.context.snapshot()
+        cands = tuple(
+            {"kind": it.kind, "target": it.target[:80], "confirm": bool(it.confirm)}
+            for it in raw_intents[:6]
+        )
+        routes_list: list[CanonicalRoute] = []
+        for it in exec_intents:
+            k = it.kind
+            if k == "control":
+                reason = "priority_0_control"
+                conf = 0.99
+            elif k == "local_media_control" and it.args.get("player"):
+                reason = f"priority_1_explicit_or_verified_player:{it.args.get('player')}"
+                conf = 0.95
+            elif k == "job_search":
+                reason = "priority_1_job_search_service"
+                conf = 0.95
+            elif k == "site_search":
+                reason = f"priority_1_explicit_site_search:{it.args.get('site') or it.target}"
+                conf = 0.92
+            elif k == "screen_qa":
+                reason = f"priority_2_screen_context:{it.target}"
+                conf = 0.92
+            elif k == "media_key":
+                reason = "priority_3_generic_media_key_unverified"
+                conf = 0.60
+            else:
+                reason = "deterministic_llm_route" if use_llm else "deterministic_route"
+                conf = 0.85
+            routes_list.append(
+                canonical_from_intent(
+                    it,
+                    original_user_text=orig,
+                    normalized_text=norm,
+                    language=lang,
+                    routing_reason=reason,
+                    confidence=conf,
+                    conversation_context=ctx_snap,
+                    candidate_intents=cands,
+                )
+            )
+        clar_req: ClarificationRequest | None = None
+        if ask_it is not None:
+            clar_req = ClarificationRequest(
+                question=str(ask_it.target or "Could you clarify?"),
+                slot=str(ask_it.args.get("slot") or "detail"),
+                original_task=str(ask_it.args.get("original_text") or orig),
+                context_snapshot=ctx_snap,
+            )
+        env_reason = (
+            routes_list[0].routing_reason
+            if routes_list
+            else (
+                "priority_6_clarification"
+                if clar_req is not None
+                else ("ai_unavailable" if self.last_llm_unavailable else "no_match")
+            )
+        )
+        return RoutingEnvelope(
+            routes=tuple(routes_list),
+            clarification=clar_req,
+            rejected=tuple(rejected),
+            original_user_text=orig,
+            normalized_text=norm,
+            language=lang,
+            routing_reason=env_reason,
+            candidate_intents=cands,
+            llm_unavailable=bool(self.last_llm_unavailable),
+            llm_error=str(self.last_llm_error or ""),
+        )
 
     def _llm_system_prompt(self, reply_lang: str = "en") -> str:
         if reply_lang == "hi":
@@ -3720,6 +3968,9 @@ class IntentRouter:
                     raw_text=raw_text,
                 )
             ]
+        if tool == "ide_inspect":
+            m = arg.lower() if arg.lower() in {"activity", "last_message", "terminal", "changes"} else "activity"
+            return [Intent("ide_inspect", target=m, args={"app": "antigravity", "mode": m, "allow_cloud": False}, raw_text=raw_text)]
         if tool == "ask_user" and arg:
             return [Intent("ask_user", target=arg[:240], args={"slot": extra or "detail", "original_text": raw_text}, raw_text=raw_text)]
         if tool == "lock":
@@ -3757,7 +4008,7 @@ class IntentRouter:
         if gj_single is not None:
             return gj_single
 
-        for matcher in (_match_brain_config, _match_mic_config, _match_screen_qa, _match_clipboard_ai, _match_email_draft, _match_job_search, _match_job_prefill, _match_resume_video, _match_site_search, _match_dev_copilot, _match_office_ops, _match_ui_numbers, _match_news, _match_file_ops, _match_find_file):
+        for matcher in (_match_brain_config, _match_mic_config, _match_ide_inspect, _match_screen_qa, _match_clipboard_ai, _match_email_draft, _match_job_search, _match_job_prefill, _match_local_media_control, _match_resume_video, _match_site_search, _match_dev_copilot, _match_office_ops, _match_ui_numbers, _match_news, _match_file_ops, _match_find_file):
             hit = matcher(text)
             if hit is not None:
                 return [hit]
@@ -4317,6 +4568,12 @@ class IntentRouter:
         m = re.match(r"^play\s+(.+)$", text, re.I)
         if m:
             play_target = m.group(1).strip()
+            # Explicit local player names always stay on local player control (never open a second instance or YouTube).
+            pm_local = _LOCAL_PLAYER_NAME_RE.search(play_target)
+            if pm_local:
+                rp = " ".join(pm_local.group(1).lower().split())
+                p_name = "vlc" if rp.startswith("vlc") else ("windows media player" if rp in {"wmp", "media player", "windows media player"} else rp)
+                return [Intent("local_media_control", target="resume", args={"player": p_name}, raw_text=text)]
             local_media = self.app_index.resolve_media(play_target)
             if local_media:
                 return [
@@ -4327,11 +4584,37 @@ class IntentRouter:
                         raw_text=text,
                     )
                 ]
+            if play_target.lower() in {"video", "my video", "the video", "this video", "movie", "my movie", "the movie"}:
+                return [Intent("local_media_control", target="resume", args={"player": ""}, raw_text=text)]
             yt_url = self.app_index.resolve_url(play_target)
             if yt_url in {"https://music.youtube.com", "https://www.youtube.com"}:
                 return [Intent("open_url", target=yt_url, args={"label": play_target}, raw_text=text)]
-            url = f"https://www.youtube.com/results?search_query={quote_plus(play_target)}"
-            return [Intent("open_url", target=url, args={"label": f"YouTube: {play_target}", "verify_video": True}, raw_text=text)]
+            # Phase 7 search fallback gate: do NOT silently convert ambiguous 'play X' into YouTube search
+            # unless the user signaled music/song/video/online media intent.
+            if re.search(
+                r"\b(?:songs?|music|track|gaana|gana|playlist|album|lofi|lo-fi|remix|bhajan|podcast|trailer|video|videos|youtube|spotify|by\s+\w+)\b",
+                play_target,
+                re.I,
+            ):
+                url = f"https://www.youtube.com/results?search_query={quote_plus(play_target)}"
+                return [Intent("open_url", target=url, args={"label": f"YouTube: {play_target}", "verify_video": True}, raw_text=text)]
+            q_msg = (
+                f"'{play_target}' लोकल मीडिया में नहीं मिला। क्या इसे YouTube पर सर्च करूँ?"
+                if self.last_reply_lang == "hi"
+                else (
+                    f"'{play_target}' local media mein nahi mila — kya YouTube par search karoon?"
+                    if self.last_reply_lang == "hinglish"
+                    else f"I didn't find '{play_target}' in local media — should I search for it on YouTube?"
+                )
+            )
+            return [
+                Intent(
+                    "ask_user",
+                    target=q_msg,
+                    args={"slot": "search", "original_text": f"youtube {play_target}"},
+                    raw_text=text,
+                )
+            ]
 
         m = re.match(
             r"^(?:search(?:\s+(?:on\s+)?google)?(?:\s+for)?|google(?:\s+search)?(?:\s+for)?)\s+(.+)$",

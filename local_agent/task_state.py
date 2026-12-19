@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .audit import scrub_audit_detail
-from .brain import DEFAULT_HOME_DIR
+from .brain import DEFAULT_HOME_DIR, scrub_secrets
 
 DEFAULT_MISSIONS_DB_PATH = DEFAULT_HOME_DIR / "missions.sqlite"
 
@@ -53,12 +53,37 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 
 
-def _safe_json(obj: Any, cap: int = 8000) -> str:
+def _scrub_json_value(obj: Any) -> Any:
+    """Recursively scrub secrets from JSON values without truncating or corrupting JSON syntax."""
+    if isinstance(obj, str):
+        return scrub_secrets(obj)
+    if isinstance(obj, dict):
+        return {str(k): _scrub_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_scrub_json_value(v) for v in obj]
+    if isinstance(obj, (bool, int, float)) or obj is None:
+        return obj
+    if isinstance(obj, Path):
+        return scrub_secrets(str(obj))
+    return scrub_secrets(str(obj))
+
+
+def _safe_json(obj: Any, *, validate: bool = True) -> str:
+    """Serialize obj to strictly valid UTF-8 JSON with recursive secret scrubbing (NEVER slices JSON)."""
+    cleaned = _scrub_json_value(obj)
     try:
-        raw = json.dumps(obj, ensure_ascii=False)
+        raw = json.dumps(cleaned, ensure_ascii=False, allow_nan=False)
     except Exception:
-        raw = "{}"
-    return scrub_audit_detail(raw, max_chars=cap)
+        # Handle NaN/Inf or unusual objects deterministically while keeping valid JSON.
+        raw = json.dumps(cleaned, ensure_ascii=False, default=str)
+        raw = raw.replace("NaN", "null").replace("Infinity", "null").replace("-Infinity", "null")
+    if validate:
+        json.loads(raw)
+    return raw
+
+
+def _is_artifact_ref(obj: Any) -> bool:
+    return isinstance(obj, dict) and obj.get("__aero_artifact__") is True and bool(obj.get("artifact_id"))
 
 
 def _load_json(raw: str, default: Any) -> Any:
@@ -144,7 +169,8 @@ class TaskStateStore:
                     task_id TEXT NOT NULL,
                     step_id TEXT NOT NULL,
                     output_json TEXT NOT NULL DEFAULT '{}',
-                    verified_ts REAL NOT NULL
+                    verified_ts REAL NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'verified'
                 );
                 """
             )
@@ -154,9 +180,13 @@ class TaskStateStore:
                 ("completed_ts", "REAL"),
                 ("expires_ts", "REAL"),
                 ("transitions_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("failure_kind", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE missions ADD COLUMN {col_name} {col_def}")
+            ek_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(executed_keys)").fetchall()}
+            if "state" not in ek_cols:
+                conn.execute("ALTER TABLE executed_keys ADD COLUMN state TEXT NOT NULL DEFAULT 'verified'")
 
     def create_mission(
         self,
@@ -197,7 +227,7 @@ class TaskStateStore:
                     trans = []
                 trans.append({"from": str(r["status"]), "to": "FAILED", "ts": round(cur_ts, 3), "note": "expired"})
                 conn.execute(
-                    "UPDATE missions SET status='FAILED', error='Mission expired (TTL exceeded).', "
+                    "UPDATE missions SET status='FAILED', failure_kind='expired', error='Mission expired (TTL exceeded).', "
                     "result_summary='Mission expired before completion.', completed_ts=?, updated_ts=?, transitions_json=? "
                     "WHERE task_id=?",
                     (cur_ts, cur_ts, _safe_json(trans[-50:]), str(r["task_id"])),
@@ -205,30 +235,103 @@ class TaskStateStore:
                 count += 1
         return count
 
-    def transition(self, task_id: str, new_status: str, *, error: str = "", summary: str = "") -> bool:
+    def _encode_payload(
+        self,
+        task_id: str,
+        obj: Any,
+        *,
+        label: str,
+        step_id: str = "",
+        artifact_store: Any = None,
+        parent_ids: list[str] | tuple[str, ...] = (),
+        threshold: int = 7500,
+    ) -> str:
+        """Return valid inline JSON, or offload large payloads to ArtifactStore and store a valid pointer envelope."""
+        encoded = _safe_json(obj)
+        if len(encoded) <= threshold or artifact_store is None or _is_artifact_ref(obj):
+            return encoded
+        try:
+            saved = artifact_store.save_inline_artifact(
+                task_id,
+                _scrub_json_value(obj),
+                kind="json",
+                step_id=step_id,
+                source_app="task_state",
+                title=label,
+                parent_ids=parent_ids,
+                allow_protected_override=bool(self.path != DEFAULT_MISSIONS_DB_PATH),
+            )
+            art = saved.get("artifact") if isinstance(saved, dict) else None
+            if saved.get("ok") and isinstance(art, dict) and art.get("artifact_id"):
+                env = {
+                    "__aero_artifact__": True,
+                    "artifact_id": str(art["artifact_id"]),
+                    "sha256": str(art.get("sha256") or ""),
+                    "size_bytes": int(art.get("size_bytes") or 0),
+                    "label": label[:80],
+                    "preview": scrub_audit_detail(encoded, max_chars=240),
+                }
+                return _safe_json(env)
+        except Exception:
+            pass
+        # Fallback: NEVER truncate serialized JSON; keep full valid JSON inline in SQLite TEXT.
+        return encoded
+
+    def _hydrate_payload(self, val: Any, *, artifact_store: Any = None) -> Any:
+        if not _is_artifact_ref(val) or artifact_store is None:
+            return val
+        aid = str(val["artifact_id"])
+        expected_sha = str(val.get("sha256") or "")
+        try:
+            loaded = artifact_store.load_artifact_content(aid, fenced=False)
+            if loaded.get("ok"):
+                art = loaded.get("artifact") or {}
+                if expected_sha and art.get("sha256") and str(art["sha256"]) != expected_sha:
+                    return val
+                return loaded.get("content")
+        except Exception:
+            pass
+        return val
+
+    def transition(
+        self,
+        task_id: str,
+        new_status: str,
+        *,
+        error: str = "",
+        summary: str = "",
+        failure_kind: str = "",
+    ) -> bool:
         want = (new_status or "").strip().upper()
         if want not in MISSION_STATES:
             raise ValueError(f"Unknown mission status '{new_status}'.")
         now = time.time()
         with self._lock, self._db() as conn:
-            row = conn.execute("SELECT status, transitions_json FROM missions WHERE task_id=?", (task_id,)).fetchone()
+            row = conn.execute("SELECT status, transitions_json, failure_kind FROM missions WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 return False
             cur = str(row["status"])
+            cur_fkind = str(row["failure_kind"] or "") if "failure_kind" in set(row.keys()) else ""
             if cur == want:
                 return True
             if want not in ALLOWED_TRANSITIONS.get(cur, frozenset()):
                 raise ValueError(f"Invalid mission transition {cur} -> {want}")
+            if cur == "FAILED" and want == "EXECUTING" and cur_fkind in {"validation", "expired"}:
+                raise ValueError(f"Cannot resume mission '{task_id}' after {cur_fkind} failure.")
             trans = _load_json(str(row["transitions_json"]), [])
             if not isinstance(trans, list):
                 trans = []
             trans.append({"from": cur, "to": want, "ts": round(now, 3)})
             done_ts = now if want in {"COMPLETED", "FAILED", "CANCELLED"} else None
+            eff_fkind = failure_kind.strip().lower() if want == "FAILED" else ("" if want == "EXECUTING" else cur_fkind)
+            if want == "FAILED" and not eff_fkind and cur == "VALIDATION":
+                eff_fkind = "validation"
             conn.execute(
-                "UPDATE missions SET status=?, error=?, result_summary=?, updated_ts=?, "
+                "UPDATE missions SET status=?, failure_kind=?, error=?, result_summary=?, updated_ts=?, "
                 "completed_ts=COALESCE(?, completed_ts), transitions_json=? WHERE task_id=?",
                 (
                     want,
+                    eff_fkind,
                     scrub_audit_detail(error, max_chars=400) if error else "",
                     scrub_audit_detail(summary, max_chars=500) if summary else "",
                     now,
@@ -239,7 +342,7 @@ class TaskStateStore:
             )
         return True
 
-    def update_mission(self, task_id: str, **fields: Any) -> None:
+    def update_mission(self, task_id: str, *, artifact_store: Any = None, **fields: Any) -> None:
         json_map = {
             "structured_goal": "structured_goal_json",
             "required_inputs": "required_inputs_json",
@@ -257,8 +360,20 @@ class TaskStateStore:
         for k, v in fields.items():
             if k in json_map:
                 cols.append(f"{json_map[k]}=?")
-                vals.append(_safe_json(v))
-            elif k in {"current_step_id", "result_summary", "error"}:
+                if k == "results" and artifact_store is not None and isinstance(v, dict):
+                    compact: dict[str, Any] = {}
+                    for sk, sv in v.items():
+                        enc_s = _safe_json(sv)
+                        if len(enc_s) > 7500 and not _is_artifact_ref(sv):
+                            compact[sk] = json.loads(
+                                self._encode_payload(task_id, sv, label=f"result_{sk}", step_id=str(sk), artifact_store=artifact_store)
+                            )
+                        else:
+                            compact[sk] = sv
+                    vals.append(_safe_json(compact))
+                else:
+                    vals.append(_safe_json(v))
+            elif k in {"current_step_id", "result_summary", "error", "failure_kind"}:
                 cols.append(f"{k}=?")
                 vals.append(scrub_audit_detail(str(v or ""), max_chars=500))
             elif k == "elapsed_ms":
@@ -314,7 +429,17 @@ class TaskStateStore:
         output: dict[str, Any] | None = None,
         verification: dict[str, Any] | None = None,
         error: str = "",
+        artifact_store: Any = None,
+        parent_ids: list[str] | tuple[str, ...] = (),
     ) -> None:
+        out_json = self._encode_payload(
+            task_id,
+            output or {},
+            label=f"step_output_{step_id}",
+            step_id=step_id,
+            artifact_store=artifact_store,
+            parent_ids=parent_ids,
+        )
         with self._lock, self._db() as conn:
             conn.execute(
                 """
@@ -325,7 +450,7 @@ class TaskStateStore:
                 (
                     str(status),
                     int(attempts),
-                    _safe_json(output or {}),
+                    out_json,
                     _safe_json(verification or {}),
                     scrub_audit_detail(error, max_chars=300),
                     time.time(),
@@ -334,26 +459,90 @@ class TaskStateStore:
                 ),
             )
 
-    def has_executed_key(self, idempotency_key: str) -> dict[str, Any] | None:
+    def complete_step_atomic(
+        self,
+        task_id: str,
+        step_id: str,
+        *,
+        attempts: int,
+        output: dict[str, Any],
+        verification: dict[str, Any],
+        idempotency_key: str = "",
+        record_idempotency: bool = False,
+        artifact_store: Any = None,
+        parent_ids: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        """Atomically persist verified step completion AND idempotency ledger record in one transaction."""
+        out_json = self._encode_payload(
+            task_id,
+            output or {},
+            label=f"step_output_{step_id}",
+            step_id=step_id,
+            artifact_store=artifact_store,
+            parent_ids=parent_ids,
+        )
+        now = time.time()
+        with self._lock, self._db() as conn:
+            conn.execute(
+                """
+                UPDATE mission_steps
+                SET status='completed', attempts=?, output_json=?, verification_json=?, error='', updated_ts=?
+                WHERE task_id=? AND step_id=?
+                """,
+                (int(attempts), out_json, _safe_json(verification or {}), now, task_id, step_id),
+            )
+            if record_idempotency and idempotency_key:
+                conn.execute(
+                    "INSERT OR REPLACE INTO executed_keys(idempotency_key, task_id, step_id, output_json, verified_ts, state) "
+                    "VALUES(?, ?, ?, ?, ?, 'verified')",
+                    (idempotency_key, task_id, step_id, out_json, now),
+                )
+
+    def mark_inflight_key(self, idempotency_key: str, task_id: str, step_id: str) -> None:
+        """Record an in-flight non-idempotent side effect BEFORE invocation to detect crash windows."""
+        with self._lock, self._db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO executed_keys(idempotency_key, task_id, step_id, output_json, verified_ts, state) "
+                "VALUES(?, ?, ?, '{}', ?, 'in_flight')",
+                (idempotency_key, task_id, step_id, time.time()),
+            )
+
+    def clear_inflight_key(self, idempotency_key: str) -> None:
+        """Clear an in-flight marker only when an execution cleanly failed before committing side effects."""
+        with self._lock, self._db() as conn:
+            conn.execute("DELETE FROM executed_keys WHERE idempotency_key=? AND state='in_flight'", (idempotency_key,))
+
+    def has_executed_key(self, idempotency_key: str, *, artifact_store: Any = None) -> dict[str, Any] | None:
         with self._lock, self._db() as conn:
             row = conn.execute(
-                "SELECT task_id, step_id, output_json, verified_ts FROM executed_keys WHERE idempotency_key=?",
+                "SELECT task_id, step_id, output_json, verified_ts, state FROM executed_keys WHERE idempotency_key=?",
                 (idempotency_key,),
             ).fetchone()
         if row is None:
             return None
+        rkeys = set(row.keys())
+        raw_out = _load_json(str(row["output_json"]), {})
         return {
             "task_id": str(row["task_id"]),
             "step_id": str(row["step_id"]),
-            "output": _load_json(str(row["output_json"]), {}),
+            "output": self._hydrate_payload(raw_out, artifact_store=artifact_store),
             "verified_ts": float(row["verified_ts"]),
+            "state": str(row["state"] or "verified") if "state" in rkeys else "verified",
         }
 
-    def record_executed_key(self, idempotency_key: str, task_id: str, step_id: str, output: dict[str, Any]) -> None:
+    def record_executed_key(self, idempotency_key: str, task_id: str, step_id: str, output: dict[str, Any], *, artifact_store: Any = None) -> None:
+        out_json = self._encode_payload(
+            task_id,
+            output or {},
+            label=f"idem_{step_id}",
+            step_id=step_id,
+            artifact_store=artifact_store,
+        )
         with self._lock, self._db() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO executed_keys(idempotency_key, task_id, step_id, output_json, verified_ts) VALUES(?, ?, ?, ?, ?)",
-                (idempotency_key, task_id, step_id, _safe_json(output), time.time()),
+                "INSERT OR REPLACE INTO executed_keys(idempotency_key, task_id, step_id, output_json, verified_ts, state) "
+                "VALUES(?, ?, ?, ?, ?, 'verified')",
+                (idempotency_key, task_id, step_id, out_json, time.time()),
             )
 
     def append_checkpoint(self, task_id: str, note: str, step_id: str = "") -> None:
@@ -372,7 +561,7 @@ class TaskStateStore:
         apps.append({"step_id": step_id, "decision": decision, "actor": actor, "ts": round(time.time(), 3)})
         self.update_mission(task_id, approvals=apps[-40:])
 
-    def load_mission(self, task_id: str) -> dict[str, Any] | None:
+    def load_mission(self, task_id: str, *, artifact_store: Any = None, hydrate_artifacts: bool = True) -> dict[str, Any] | None:
         with self._lock, self._db() as conn:
             m = conn.execute("SELECT * FROM missions WHERE task_id=?", (task_id,)).fetchone()
             if m is None:
@@ -381,6 +570,7 @@ class TaskStateStore:
                 "SELECT * FROM mission_steps WHERE task_id=? ORDER BY seq ASC",
                 (task_id,),
             ).fetchall()
+        art_store = artifact_store if hydrate_artifacts else None
         steps = [
             {
                 "step_id": str(r["step_id"]),
@@ -397,12 +587,17 @@ class TaskStateStore:
                 "timeout_s": float(r["timeout_s"]),
                 "status": str(r["status"]),
                 "attempts": int(r["attempts"]),
-                "output": _load_json(str(r["output_json"]), {}),
+                "output": self._hydrate_payload(_load_json(str(r["output_json"]), {}), artifact_store=art_store),
                 "verification": _load_json(str(r["verification_json"]), {}),
                 "error": str(r["error"]),
             }
             for r in step_rows
         ]
+        raw_results = _load_json(str(m["results_json"]), {})
+        if isinstance(raw_results, dict) and art_store is not None:
+            results_map = {k: self._hydrate_payload(v, artifact_store=art_store) for k, v in raw_results.items()}
+        else:
+            results_map = raw_results if isinstance(raw_results, dict) else {}
         completed_ids = [s["step_id"] for s in steps if s["status"] in {"completed", "dry_run"}]
         pending_ids = [s["step_id"] for s in steps if s["status"] not in {"completed", "dry_run", "failed"}]
         perm_reqs = sorted({s["permission_tier"] for s in steps})
@@ -413,6 +608,7 @@ class TaskStateStore:
             "goal": str(m["goal"]),
             "structured_goal": _load_json(str(m["structured_goal_json"]), {}),
             "status": str(m["status"]),
+            "failure_kind": str(m["failure_kind"] or "") if "failure_kind" in m_keys else "",
             "required_inputs": _load_json(str(m["required_inputs_json"]), []),
             "plan": _load_json(str(m["plan_json"]), []),
             "selected_skills": _load_json(str(m["selected_skills_json"]), []),
@@ -424,7 +620,7 @@ class TaskStateStore:
             "approvals": _load_json(str(m["approvals_json"]), []),
             "checkpoints": _load_json(str(m["checkpoints_json"]), []),
             "transitions": _load_json(str(m["transitions_json"]), []) if "transitions_json" in m_keys else [],
-            "results": _load_json(str(m["results_json"]), {}),
+            "results": results_map,
             "verification_evidence": _load_json(str(m["verification_evidence_json"]), {}),
             "recovery_history": _load_json(str(m["recovery_history_json"]), []),
             "resource_usage": _load_json(str(m["resource_usage_json"]), {}),

@@ -317,3 +317,454 @@ def merge_pdfs(
     finally:
         writer.close()
     return {"ok": True, "op": "pdf_merge", "path": str(dest), "count": len(resolved_list), "message": f"Merged {len(resolved_list)} PDFs -> {dest}"}
+
+
+def extract_table_rows_from_text(
+    text: str,
+    *,
+    max_rows: int = 12,
+) -> tuple[list[str], list[list[Any]], bool]:
+    """Extract real Markdown tables or numeric metric lines from research text (never invents numbers)."""
+    raw_lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return ["Finding", "Notes"], [], False
+
+    # 1) Markdown pipe table
+    pipe_lines = [ln for ln in raw_lines if ln.startswith("|") and ln.count("|") >= 3]
+    if len(pipe_lines) >= 2:
+        parsed_rows: list[list[str]] = []
+        for ln in pipe_lines:
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
+                continue
+            parsed_rows.append(cells)
+        if len(parsed_rows) >= 2:
+            headers = parsed_rows[0]
+            body: list[list[Any]] = []
+            has_num = False
+            for r in parsed_rows[1 : 1 + max_rows]:
+                row_out: list[Any] = []
+                for idx, val in enumerate(r):
+                    m_num = re.fullmatch(r"[$₹€£]?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*%?", val)
+                    if m_num and idx > 0:
+                        try:
+                            num = float(m_num.group(1).replace(",", ""))
+                            row_out.append(int(num) if num.is_integer() and "." not in m_num.group(1) else num)
+                            has_num = True
+                            continue
+                        except ValueError:
+                            pass
+                    row_out.append(val)
+                body.append(row_out)
+            if body:
+                return headers, body, has_num
+
+    # 2) Label: <number> / bullet metric pairs (e.g., "India added: 25 GW" or "Growth - 28%")
+    metric_rows: list[list[Any]] = []
+    num_re = re.compile(r"^[-*•\d.)\s]*([^:–—]{2,60}?)[\s]*[:–—]\s*[$₹€£]?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|GB|MB|x|X|B|M|K|Cr|crore|billion|million|YoY)?(.*)$")
+    for ln in raw_lines:
+        m = num_re.match(ln)
+        if m:
+            lbl = m.group(1).strip(" *`")
+            try:
+                val = float(m.group(2).replace(",", ""))
+                num_v: int | float = int(val) if val.is_integer() and "." not in m.group(2) else val
+            except ValueError:
+                continue
+            unit = (m.group(3) or "").strip()
+            tail = (m.group(4) or "").strip(" .,;-")
+            note = " ".join(x for x in (unit, tail) if x).strip()
+            metric_rows.append([lbl, num_v, note])
+            if len(metric_rows) >= max_rows:
+                break
+    if metric_rows:
+        return ["Metric", "Value", "Unit / Notes"], metric_rows, True
+
+    # 3) Pure qualitative prose — keep honest text findings with NO fabricated numbers!
+    qual_rows: list[list[Any]] = []
+    for i, ln in enumerate(raw_lines, start=1):
+        cleaned = re.sub(r"^[-*•\d.)]+\s*", "", ln).strip()
+        if len(cleaned) < 8:
+            continue
+        qual_rows.append([f"Finding {len(qual_rows) + 1}", cleaned[:240], "Qualitative (no numeric value extracted)"])
+        if len(qual_rows) >= max_rows:
+            break
+    return ["Item", "Finding", "Notes"], qual_rows, False
+
+
+def create_xlsx_analysis(
+    title: str,
+    headers: list[str],
+    rows: list[list[Any]],
+    *,
+    value_col_idx: int | None = None,
+    chart_type: str = "bar",
+    filename: str = "",
+    out_dir: Path | None = None,
+    allowed_roots: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Create an Excel analysis workbook with live SUM/AVERAGE/MIN/MAX/% Growth formulas and native chart."""
+    clean_title = (title or "Aero Analysis").strip()
+    fname = _safe_filename(clean_title, ".xlsx", explicit=filename)
+    dest, err = _prepare_output_path(fname, out_dir=out_dir, allowed_roots=allowed_roots)
+    if err or dest is None:
+        return {"ok": False, "op": "xlsx_analysis", "message": err}
+    hdrs = list(headers or ["Label", "Value"])
+    data_rows = [list(r) for r in (rows or []) if isinstance(r, (list, tuple))]
+    if not data_rows:
+        return {"ok": False, "op": "xlsx_analysis", "message": "At least one data row is required for Excel analysis."}
+    if dry_run:
+        return {"ok": True, "op": "xlsx_analysis", "dry_run": True, "path": str(dest), "message": f"Would create Excel analysis workbook: {dest}"}
+
+    try:
+        from openpyxl import Workbook
+        from openpyxl.chart import BarChart, LineChart, Reference
+        from openpyxl.styles import Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        return {"ok": False, "op": "xlsx_analysis", "message": "openpyxl is not installed in voice-venv."}
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = re.sub(r'[\[\]:*?/\\]+', " ", clean_title)[:31].strip() or "Analysis"
+    ws.append(hdrs)
+    header_fill = PatternFill(fill_type="solid", fgColor="1E293B")
+    header_font = Font(bold=True, color="FFFFFF")
+    for ci in range(1, len(hdrs) + 1):
+        c = ws.cell(row=1, column=ci)
+        c.font = header_font
+        c.fill = header_fill
+
+    for r in data_rows:
+        ws.append(r)
+
+    # Auto-detect numeric value column if not specified.
+    v_col = value_col_idx
+    if v_col is None:
+        for ci in range(1, len(hdrs)):
+            if any(ci < len(r) and isinstance(r[ci], (int, float)) and not isinstance(r[ci], bool) for r in data_rows):
+                v_col = ci
+                break
+    if v_col is None:
+        v_col = 1 if len(hdrs) > 1 else 0
+
+    n_rows = len(data_rows)
+    last_data_row = 1 + n_rows
+    col_letter = get_column_letter(v_col + 1)
+    rng = f"{col_letter}2:{col_letter}{last_data_row}"
+    formula_count = 0
+
+    kpi_start = last_data_row + 2
+    ws.cell(row=kpi_start, column=1, value="Total").font = Font(bold=True)
+    ws.cell(row=kpi_start, column=v_col + 1, value=f"=SUM({rng})")
+    formula_count += 1
+
+    ws.cell(row=kpi_start + 1, column=1, value="Average").font = Font(bold=True)
+    ws.cell(row=kpi_start + 1, column=v_col + 1, value=f"=AVERAGE({rng})")
+    formula_count += 1
+
+    ws.cell(row=kpi_start + 2, column=1, value="Min").font = Font(bold=True)
+    ws.cell(row=kpi_start + 2, column=v_col + 1, value=f"=MIN({rng})")
+    formula_count += 1
+
+    ws.cell(row=kpi_start + 3, column=1, value="Max").font = Font(bold=True)
+    ws.cell(row=kpi_start + 3, column=v_col + 1, value=f"=MAX({rng})")
+    formula_count += 1
+
+    if n_rows >= 2:
+        ws.cell(row=kpi_start + 4, column=1, value="First->Last Growth (%)").font = Font(bold=True)
+        ws.cell(row=kpi_start + 4, column=v_col + 1, value=f"=IF({col_letter}2=0,0,({col_letter}{last_data_row}-{col_letter}2)/{col_letter}2*100)")
+        formula_count += 1
+
+    for ci, col_name in enumerate(hdrs, start=1):
+        max_len = max([len(str(col_name))] + [len(str(r[ci - 1])) for r in data_rows if ci - 1 < len(r)])
+        ws.column_dimensions[get_column_letter(ci)].width = min(48, max(14, max_len + 4))
+
+    chart_count = 0
+    if n_rows >= 1 and len(hdrs) >= 2:
+        chart = LineChart() if (chart_type or "bar").lower() == "line" else BarChart()
+        chart.title = clean_title[:60]
+        chart.y_axis.title = str(hdrs[v_col])
+        chart.x_axis.title = str(hdrs[0])
+        data_ref = Reference(ws, min_col=v_col + 1, min_row=1, max_row=last_data_row)
+        cats_ref = Reference(ws, min_col=1, min_row=2, max_row=last_data_row)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        anchor_col = get_column_letter(max(4, len(hdrs) + 2))
+        ws.add_chart(chart, f"{anchor_col}2")
+        chart_count = 1
+
+    num_vals = [float(r[v_col]) for r in data_rows if v_col < len(r) and isinstance(r[v_col], (int, float)) and not isinstance(r[v_col], bool)]
+    kpis = {
+        "row_count": n_rows,
+        "metric": str(hdrs[v_col]),
+        "total": round(sum(num_vals), 2) if num_vals else 0.0,
+        "average": round(sum(num_vals) / len(num_vals), 2) if num_vals else 0.0,
+    }
+    wb.save(str(dest))
+    return {
+        "ok": True,
+        "op": "xlsx_analysis",
+        "path": str(dest),
+        "formula_count": formula_count,
+        "chart_count": chart_count,
+        "kpis": kpis,
+        "message": f"Created Excel analysis ({n_rows} rows, {formula_count} formulas, {chart_count} chart): {dest}",
+    }
+
+
+def create_pptx_from_data(
+    title: str,
+    *,
+    xlsx_path: str = "",
+    source_text: str = "",
+    slides: list[dict[str, Any]] | None = None,
+    image_paths: list[str] | tuple[str, ...] = (),
+    filename: str = "",
+    out_dir: Path | None = None,
+    allowed_roots: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Create a 16:9 PowerPoint deck directly from Excel/research artifacts (KPIs + table + visuals)."""
+    clean_title = (title or "Aero Presentation").strip()
+    fname = _safe_filename(clean_title, ".pptx", explicit=filename)
+    dest, err = _prepare_output_path(fname, out_dir=out_dir, allowed_roots=allowed_roots)
+    if err or dest is None:
+        return {"ok": False, "op": "pptx_from_data", "message": err}
+    if dry_run:
+        return {"ok": True, "op": "pptx_from_data", "dry_run": True, "path": str(dest), "message": f"Would create data presentation: {dest}"}
+
+    try:
+        from pptx import Presentation
+        from pptx.util import Inches, Pt
+    except ImportError:
+        return {"ok": False, "op": "pptx_from_data", "message": "python-pptx is not installed in voice-venv."}
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+
+    ts = prs.slides.add_slide(prs.slide_layouts[0])
+    ts.shapes.title.text = clean_title
+    if len(ts.placeholders) > 1:
+        ts.placeholders[1].text = "Generated by Aero Cross-App Orchestrator"
+
+    has_table = False
+    if xlsx_path and Path(xlsx_path).is_file():
+        try:
+            from openpyxl import load_workbook
+
+            wb = load_workbook(xlsx_path, read_only=True, data_only=False)
+            try:
+                ws = wb.active
+                raw_rows = [list(r) for r in ws.iter_rows(values_only=True) if any(c is not None for c in r)]
+            finally:
+                wb.close()
+            if len(raw_rows) >= 2:
+                headers = [str(x or "") for x in raw_rows[0][:6]]
+                body = [[str(x if x is not None else "") for x in r[:6]] for r in raw_rows[1:9]]
+                s_tbl = prs.slides.add_slide(prs.slide_layouts[5])
+                s_tbl.shapes.title.text = "Data Summary (from Excel)"
+                tbl_shape = s_tbl.shapes.add_table(1 + len(body), len(headers), Inches(0.6), Inches(1.4), Inches(12.1), Inches(0.6 * (1 + len(body))))
+                tbl = tbl_shape.table
+                for ci, h in enumerate(headers):
+                    cell = tbl.cell(0, ci)
+                    cell.text = h[:32]
+                    for p in cell.text_frame.paragraphs:
+                        for run in p.runs:
+                            run.font.bold = True
+                            run.font.size = Pt(13)
+                for ri, row in enumerate(body, start=1):
+                    for ci in range(len(headers)):
+                        val = row[ci] if ci < len(row) else ""
+                        cell = tbl.cell(ri, ci)
+                        cell.text = val[:36]
+                        for p in cell.text_frame.paragraphs:
+                            for run in p.runs:
+                                run.font.size = Pt(12)
+                has_table = True
+        except Exception:
+            pass
+
+    if source_text.strip():
+        lines = [ln.strip(" -*\t") for ln in source_text.splitlines() if ln.strip()]
+        chunks = [lines[i : i + 5] for i in range(0, min(len(lines), 15), 5)]
+        for idx, ch in enumerate(chunks, start=1):
+            sl = prs.slides.add_slide(prs.slide_layouts[1])
+            sl.shapes.title.text = f"Key Insights ({idx})"
+            tf = sl.placeholders[1].text_frame
+            tf.clear()
+            for bi, b in enumerate(ch):
+                p = tf.paragraphs[0] if bi == 0 else tf.add_paragraph()
+                p.text = b[:140]
+
+    for spec in list(slides or [])[:8]:
+        if not isinstance(spec, dict):
+            continue
+        sl = prs.slides.add_slide(prs.slide_layouts[1])
+        sl.shapes.title.text = str(spec.get("title") or "Slide")[:80]
+        tf = sl.placeholders[1].text_frame
+        tf.clear()
+        for bi, b in enumerate(list(spec.get("bullets") or [])[:6]):
+            p = tf.paragraphs[0] if bi == 0 else tf.add_paragraph()
+            p.text = str(b)[:140]
+
+    images_embedded = 0
+    for img_p in list(image_paths or ())[:4]:
+        ip = Path(str(img_p))
+        if ip.is_file() and ip.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+            sl = prs.slides.add_slide(prs.slide_layouts[5])
+            sl.shapes.title.text = ip.stem.replace("_", " ")[:60]
+            try:
+                sl.shapes.add_picture(str(ip), Inches(0.8), Inches(1.3), width=Inches(11.7))
+                images_embedded += 1
+            except Exception:
+                pass
+
+    prs.save(str(dest))
+    return {
+        "ok": True,
+        "op": "pptx_from_data",
+        "path": str(dest),
+        "slides": len(prs.slides),
+        "has_table": has_table,
+        "images_embedded": images_embedded,
+        "message": f"Created data presentation ({len(prs.slides)} slides, table={has_table}, images={images_embedded}): {dest}",
+    }
+
+
+def _pdf_escape(text: str) -> str:
+    safe = (text or "").encode("latin-1", "replace").decode("latin-1")
+    return safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def create_pdf_report(
+    title: str,
+    *,
+    sections: list[dict[str, Any]] | None = None,
+    source_text: str = "",
+    sources: list[str] | tuple[str, ...] = (),
+    filename: str = "",
+    out_dir: Path | None = None,
+    allowed_roots: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Create a valid multi-page PDF 1.4 report in pure Python (0 external deps)."""
+    import textwrap
+
+    clean_title = (title or "Aero Report").strip()
+    fname = _safe_filename(clean_title, ".pdf", explicit=filename)
+    dest, err = _prepare_output_path(fname, out_dir=out_dir, allowed_roots=allowed_roots)
+    if err or dest is None:
+        return {"ok": False, "op": "pdf_report", "message": err}
+    if dry_run:
+        return {"ok": True, "op": "pdf_report", "dry_run": True, "path": str(dest), "message": f"Would create PDF report: {dest}"}
+
+    # Build styled logical lines: (font_tag, size, text)
+    lines: list[tuple[str, int, str]] = [("F2", 18, clean_title), ("F1", 10, "Generated by Aero")]
+    lines.append(("F1", 10, ""))
+    for sec in list(sections or []):
+        if not isinstance(sec, dict):
+            continue
+        hd = str(sec.get("heading") or "").strip()
+        if hd:
+            lines.append(("F2", 13, hd))
+        body = str(sec.get("body") or "").strip()
+        if body:
+            for wl in textwrap.wrap(body, width=86):
+                lines.append(("F1", 11, wl))
+        for b in list(sec.get("bullets") or []):
+            for wl in textwrap.wrap(f"- {b}", width=84):
+                lines.append(("F1", 11, wl))
+        lines.append(("F1", 10, ""))
+    if source_text.strip():
+        for raw_ln in source_text.splitlines():
+            s = raw_ln.strip()
+            if not s:
+                lines.append(("F1", 10, ""))
+                continue
+            for wl in textwrap.wrap(s, width=86):
+                lines.append(("F1", 11, wl))
+    if sources:
+        lines.append(("F1", 10, ""))
+        lines.append(("F2", 13, "Sources"))
+        for src in list(sources)[:20]:
+            for wl in textwrap.wrap(f"- {src}", width=84):
+                lines.append(("F1", 10, wl))
+
+    # Paginate (~44 lines per page on US Letter 612x792).
+    per_page = 44
+    pages_lines = [lines[i : i + per_page] for i in range(0, max(1, len(lines)), per_page)]
+    objects: list[bytes] = []
+
+    def _add_obj(data: bytes) -> int:
+        objects.append(data)
+        return len(objects)
+
+    catalog_id = _add_obj(b"")  # placeholder 1
+    pages_id = _add_obj(b"")    # placeholder 2
+    f1_id = _add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    f2_id = _add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+
+    page_ids: list[int] = []
+    for plines in pages_lines:
+        cmds = ["BT", "54 742 Td"]
+        for font_tag, fsz, txt in plines:
+            cmds.append(f"/{font_tag} {fsz} Tf")
+            cmds.append(f"({_pdf_escape(txt)}) Tj")
+            cmds.append(f"0 -{fsz + 5} Td")
+        cmds.append("ET")
+        stream = "\n".join(cmds).encode("latin-1", "replace")
+        c_id = _add_obj(f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream")
+        p_id = _add_obj(
+            f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Contents {c_id} 0 R >>".encode("ascii")
+        )
+        page_ids.append(p_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii")
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, obj in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(obj)
+        buf.extend(b"\nendobj\n")
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    dest.write_bytes(bytes(buf))
+    return {"ok": True, "op": "pdf_report", "path": str(dest), "pages": len(page_ids), "message": f"Created PDF report ({len(page_ids)} page(s)): {dest}"}
+
+
+def create_docx_from_artifact(
+    title: str,
+    *,
+    source_path: str = "",
+    source_text: str = "",
+    sources: list[str] | tuple[str, ...] = (),
+    filename: str = "",
+    out_dir: Path | None = None,
+    allowed_roots: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Create a structured Word report from a saved text/markdown/json artifact."""
+    txt = (source_text or "").strip()
+    if not txt and source_path and Path(source_path).is_file():
+        try:
+            txt = Path(source_path).read_text(encoding="utf-8", errors="replace").strip()
+        except Exception as exc:
+            return {"ok": False, "op": "docx_from_artifact", "message": f"Could not read source artifact: {type(exc).__name__}"}
+    if not txt:
+        return {"ok": False, "op": "docx_from_artifact", "message": "Source text or artifact path required."}
+    bullets = [ln.strip(" -*\t") for ln in txt.splitlines() if ln.strip()][:15]
+    sections: list[dict[str, Any]] = [{"heading": "Executive Summary", "body": txt[:800], "bullets": bullets[:6]}]
+    if sources:
+        sections.append({"heading": "Sources", "bullets": [str(s) for s in sources[:15]]})
+    return create_docx(title, sections, filename=filename, out_dir=out_dir, allowed_roots=allowed_roots, dry_run=dry_run)

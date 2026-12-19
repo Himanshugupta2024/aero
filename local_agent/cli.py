@@ -387,6 +387,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = subs.add_parser("resources", help="Show host RAM/VRAM headroom or unload Ollama", parents=[common])
     p_res.add_argument("--unload", action="store_true", help="Unload active Ollama model (keep_alive=0)")
 
+    p_route = subs.add_parser("route", help="Inspect routing decisions without executing actions", parents=[common])
+    p_route.add_argument("action", choices=("debug",), help="Routing diagnostic action")
+    p_route.add_argument("query", nargs="+", help="Utterance or command text to diagnose")
+    p_route.add_argument("--llm", action="store_true", help="Include LLM-first routing pass (still zero execution)")
+
     p_aud = subs.add_parser("audit", help="Inspect secret-scrubbed action audit log", parents=[common])
     p_aud.add_argument("--limit", type=int, default=30)
     p_aud.add_argument("--action", default="", help="Filter by action name")
@@ -486,8 +491,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_int.add_argument("name", nargs="?", default="", help="Integration name (vscode, chrome, whatsapp, spotify, explorer, github, notion, linear)")
     p_int.add_argument("--query", default="", help="Optional search/folder argument")
 
-    p_task = subs.add_parser("task", help="Aero 3.0 autonomous mission engine (plan, run, pause, resume, approve, cancel, report, skills)", parents=[common])
-    p_task.add_argument("action", nargs="?", default="list", help="Subcommand (status|list|pause|resume|cancel|approve|report|skills) or a natural-language goal")
+    p_apps = subs.add_parser("apps", help="Inspect cross-app capability & auth readiness registry", parents=[common])
+    p_apps.add_argument("action", nargs="?", default="status", choices=("status",))
+
+    p_creds = subs.add_parser("credentials", help="Manage Windows Credential Manager vault bindings & authorization (never shows secrets)", parents=[common])
+    p_creds.add_argument("action", nargs="?", default="status", choices=("list", "status", "revoke", "test", "enable", "disable"))
+    p_creds.add_argument("binding_id", nargs="?", default="", help="Binding ID for 'revoke'")
+    p_creds.add_argument("--delete-secret", action="store_true", help="With 'revoke', also remove the secret from Windows Credential Manager")
+
+    p_task = subs.add_parser("task", help="Aero 3.0 autonomous mission engine (plan, run, pause, resume, approve, cancel, report, skills, artifacts)", parents=[common])
+    p_task.add_argument("action", nargs="?", default="list", help="Subcommand (status|list|pause|resume|cancel|approve|report|skills|artifacts) or a natural-language goal")
     p_task.add_argument("items", nargs="*", help="Mission ID or goal words")
     p_task.add_argument("--status", dest="filter_status", default="", help="Optional status filter for 'task list'")
     p_task.add_argument("--step", default="", help="Optional step_id for 'task approve <id>'")
@@ -3660,6 +3673,16 @@ def _cmd_task(args: argparse.Namespace) -> int:
         _emit(json_mode=args.json, ok=True, command="task", status="ok", data=rows, human_text="\n".join(lines))
         return 0
 
+    if act_low == "artifacts":
+        tid = items[0].strip() if items else ""
+        rows = eng.artifacts.list_artifacts(task_id=tid, limit=30)
+        lines = [
+            f"  [{a['artifact_id']}] ({a['kind']}, {'verified' if a['verified'] else 'unverified'}) {a['title']} <- {a['parents'] or '-'}"
+            for a in rows
+        ] if rows else ["No artifacts recorded yet."]
+        _emit(json_mode=args.json, ok=True, command="task", status="ok", data=rows, human_text="\n".join(lines))
+        return 0
+
     if act_low == "list":
         rows = eng.store.list_missions(status=str(getattr(args, "filter_status", "") or ""), limit=20)
         lines = [
@@ -3675,7 +3698,7 @@ def _cmd_task(args: argparse.Namespace) -> int:
             rows = eng.store.list_missions(limit=1)
             m = rows[0] if rows else None
         else:
-            m = eng.store.load_mission(tid)
+            m = eng.store.load_mission(tid, artifact_store=eng.artifacts)
         if m is None:
             _emit(json_mode=args.json, ok=False, command="task", status="not_found", error=f"Mission '{tid or 'latest'}' not found.")
             return 1
@@ -3731,7 +3754,7 @@ def _cmd_task(args: argparse.Namespace) -> int:
     # Default: treat action + items as a natural-language goal.
     goal = " ".join([act_raw, *items]).strip()
     replay = bool(args.dry_run or getattr(args, "replay", False))
-    created = eng.create_and_plan(goal, replay=replay)
+    created = eng.create_and_plan(goal, replay=replay, use_llm=bool(not replay and getattr(eng, "brain", None) is not None))
     if created.get("status") in {"CLARIFICATION", "FAILED"}:
         _emit(json_mode=args.json, ok=created.get("status") == "CLARIFICATION", command="task", status=str(created.get("status")), data=created, human_text=f"[{created['status']}] {created['task_id']}: {created.get('result_summary') or created.get('error')}")
         return 0 if created.get("status") == "CLARIFICATION" else 1
@@ -3745,6 +3768,132 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     from .dashboard import run_dashboard
 
     return run_dashboard(port=int(getattr(args, "port", 8787) or 8787), open_browser=not bool(getattr(args, "no_open", False)))
+
+
+def _cmd_credentials(args: argparse.Namespace) -> int:
+    from .credential_vault import CredentialVaultService, set_auto_fill_enabled
+
+    act = str(getattr(args, "action", "status") or "status").lower()
+    vault = CredentialVaultService()
+    mem = MemoryStore()
+    if act == "status":
+        st = vault.status()
+        bindings = mem.list_credential_bindings(include_disabled=True)
+        data = {
+            **st,
+            "bindings_total": len(bindings),
+            "remembered_count": sum(1 for b in bindings if b.get("remember_authorized") and not b.get("disabled")),
+            "high_risk_count": sum(1 for b in bindings if b.get("risk_tier") == "high_risk"),
+        }
+        lines = [
+            f"Vault backend     : {data['backend']} (available={data['available']})",
+            f"Vault entries     : {data['vault_entry_count']}",
+            f"Auto-fill enabled : {data['auto_fill_enabled']}",
+            f"Bindings          : {data['bindings_total']} total | {data['remembered_count']} remembered | {data['high_risk_count']} high-risk",
+            f"Status            : {data['message']}",
+        ]
+        _emit(json_mode=args.json, ok=bool(data["ok"]), command="credentials", status="ok" if data["ok"] else "unavailable", data=data, human_text="\n".join(lines))
+        return 0 if data["ok"] else 3
+    if act == "list":
+        bindings = mem.list_credential_bindings(include_disabled=True)
+        lines = [f"Credential Bindings ({len(bindings)}) — metadata only, never values:"]
+        for b in bindings:
+            tgt = b.get("exact_origin") or b.get("exe_path") or "-"
+            lines.append(
+                f"  {b['binding_id']} | {b['target_kind']} | {b['display_name']} | {tgt} | "
+                f"stored={b['vault_stored']} remember={b['remember_authorized']} risk={b['risk_tier']} disabled={b['disabled']}"
+            )
+        if not bindings:
+            lines.append("  (none enrolled)")
+        _emit(json_mode=args.json, ok=True, command="credentials", status="ok", data={"bindings": bindings}, human_text="\n".join(lines))
+        return 0
+    if act == "revoke":
+        bid = str(getattr(args, "binding_id", "") or "").strip()
+        if not bid:
+            _emit(json_mode=args.json, ok=False, command="credentials", status="usage_error", error="Usage: aero credentials revoke <binding_id> [--delete-secret]")
+            return 2
+        ok, msg = mem.revoke_credential_permission(bid)
+        secret_deleted = False
+        if ok and bool(getattr(args, "delete_secret", False)):
+            try:
+                secret_deleted = vault.delete(bid)
+            except Exception as exc:
+                _emit(json_mode=args.json, ok=False, command="credentials", status="vault_error", error=str(exc))
+                return 3
+        mem.log_audit(source="cli", action="credential_revoke", target=bid, permission="reversible", ok=ok, verifier="result_ok", detail=f"secret_deleted={secret_deleted}")
+        _emit(
+            json_mode=args.json,
+            ok=ok,
+            command="credentials",
+            status="ok" if ok else "not_found",
+            data={"binding_id": bid, "revoked": ok, "secret_deleted": secret_deleted},
+            human_text=f"{msg} (secret_deleted={secret_deleted})",
+        )
+        return 0 if ok else 4
+    if act == "test":
+        res = vault.self_test()
+        lines = [
+            f"Vault self-test : {'PASS' if res.get('ok') else 'FAIL'}",
+            f"Backend         : {res.get('backend', '-')}",
+            f"Round-trip OK   : {res.get('roundtrip_ok', False)}",
+            f"Cleanup OK      : {res.get('cleanup_ok', False)}",
+        ]
+        if res.get("error"):
+            lines.append(f"Error           : {res['error']}")
+        _emit(json_mode=args.json, ok=bool(res.get("ok")), command="credentials", status="ok" if res.get("ok") else "error", data=res, human_text="\n".join(lines))
+        return 0 if res.get("ok") else 3
+    if act in {"enable", "disable"}:
+        want = act == "enable"
+        ok, msg = set_auto_fill_enabled(want)
+        mem.log_audit(source="cli", action="credential_autofill_toggle", target="global", permission="reversible", ok=ok, verifier="result_ok", detail=f"auto_fill_enabled={want}")
+        _emit(
+            json_mode=args.json,
+            ok=ok,
+            command="credentials",
+            status="ok" if ok else "error",
+            data={"auto_fill_enabled": want},
+            human_text=f"Global credential auto-fill set to {want}." if ok else msg,
+        )
+        return 0 if ok else 1
+    _emit(json_mode=args.json, ok=False, command="credentials", status="usage_error", error=f"Unknown credentials action '{act}'.")
+    return 2
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    text = " ".join(args.query or []).strip()
+    if not text:
+        _emit(json_mode=bool(args.json), ok=False, command="route", status="error", error="Provide command text to debug.")
+        return 2
+    router = IntentRouter()
+    env = router.resolve(text, use_llm=bool(getattr(args, "llm", False)))
+    dbg = env.to_debug_dict()
+    lines = [
+        f"Original   : {dbg['original_transcript']}",
+        f"Normalized : {dbg['normalized_transcript']}",
+        f"Language   : {dbg['language']}",
+        f"Intent     : {dbg['selected_intent']} (action={dbg['selected_action']})",
+        f"Target App : {dbg['selected_target_application'] or '-'}",
+        f"Entity     : {dbg['selected_target_entity'] or '-'}",
+        f"Reason     : {dbg['routing_reason']} | Confidence: {dbg['confidence']}",
+        f"Clarify    : {dbg['requires_clarification']}",
+    ]
+    if dbg.get("clarification"):
+        lines.append(f"  Question : {dbg['clarification']['question']} (slot={dbg['clarification']['slot']})")
+    if dbg.get("rejected_intents"):
+        lines.append(f"  Rejected : {', '.join(dbg['rejected_intents'])}")
+    if len(dbg.get("steps") or []) > 1:
+        lines.append(f"Steps ({len(dbg['steps'])}):")
+        for idx, st in enumerate(dbg["steps"], 1):
+            lines.append(f"  [{idx}] {st['intent']}({st['target_entity']}) app={st['target_application'] or '-'} perm={st['permission_level']}")
+    _emit(
+        json_mode=bool(args.json),
+        ok=True,
+        command="route",
+        status="ok",
+        data=dbg,
+        human_text="\n".join(lines),
+    )
+    return 0
 
 
 def _dispatch_sync_command(args: argparse.Namespace) -> int:
@@ -3773,6 +3922,17 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_dev(args)
     if cmd == "integrations":
         return _cmd_integrations(args)
+    if cmd == "apps":
+        from .app_registry import probe_app_capabilities
+
+        rows = probe_app_capabilities()
+        lines = [f"App Capability Registry ({len(rows)} apps):"]
+        for r in rows:
+            lines.append(
+                f"  {r['app_id']:14s} [{r['active_method']:14s}] auth={str(r['auth_ready']):10s} rel={r['reliability']:6s} — {r['note']}"
+            )
+        _emit(json_mode=args.json, ok=True, command="apps", status="ok", data=rows, human_text="\n".join(lines))
+        return 0
     if cmd == "eval":
         return _cmd_eval(args)
     if cmd == "tray":
@@ -3793,6 +3953,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_calendar(args)
     if cmd == "dashboard":
         return _cmd_dashboard(args)
+    if cmd == "credentials":
+        return _cmd_credentials(args)
     if cmd == "task":
         return _cmd_task(args)
     if cmd == "resume":
@@ -3801,6 +3963,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_mcp(args)
     if cmd == "resources":
         return _cmd_resources(args)
+    if cmd == "route":
+        return _cmd_route(args)
     if cmd == "audit":
         return _cmd_audit(args)
     if cmd == "project":

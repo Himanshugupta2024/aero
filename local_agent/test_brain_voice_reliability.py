@@ -257,18 +257,18 @@ class TestBrainVoiceReliability(unittest.TestCase):
             self.assertEqual(len(sq), 1, phrase)
             self.assertEqual(sq[0].kind, "screen_qa", phrase)
 
-        # 3) Antigravity / code-change question routes to dev_status and preserves raw Devanagari
+        # 3) Antigravity IDE inspection routes to ide_inspect (never hijacked to git dev_status) and preserves raw Devanagari
         raw_q = "अभी मेरी जो अंटी ग्रेविटी कोड है इसमें क्या क्या फिक्स किया गया है बताओ।"
         ds = self.router.route(raw_q)
         self.assertEqual(len(ds), 1)
-        self.assertEqual(ds[0].kind, "dev_status")
-        self.assertEqual(ds[0].args.get("project_hint"), "antigravity")
+        self.assertEqual(ds[0].kind, "ide_inspect")
+        self.assertEqual(ds[0].args.get("app"), "antigravity")
         self.assertIn("अंटी ग्रेविटी कोड", ds[0].raw_text)
 
-        # 4) English & Hinglish code-change variants
-        self.assertEqual(self.router.route("mere code mein kya fix hua")[0].kind, "dev_status")
-        self.assertEqual(self.router.route("what changed in my code")[0].kind, "dev_status")
+        # 4) Explicit Git / repository status queries stay strictly on dev_status
         self.assertEqual(self.router.route("git status")[0].kind, "dev_status")
+        self.assertEqual(self.router.route("git diff")[0].kind, "dev_status")
+        self.assertEqual(self.router.route("recent commits batao")[0].kind, "dev_status")
 
     def test_dev_copilot_git_summary_and_protected_path_block(self):
         # Protected ~/.aero path must stay refused

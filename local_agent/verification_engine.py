@@ -136,6 +136,24 @@ def verify_result_ok(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bo
     return True, "Verified structured step output.", {"keys": sorted(output.keys())[:8]}
 
 
+def verify_login_state(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify web login outcome strictly from DOM auth-wall state (no cookies/tokens/passwords)."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Post-login probe failed."), {}
+    if output.get("captcha"):
+        return False, "CAPTCHA challenge active — manual completion required.", {"challenge": "captcha"}
+    if output.get("mfa_challenge"):
+        return False, "OTP/MFA challenge active — manual verification required.", {"challenge": "mfa"}
+    if output.get("has_password_field"):
+        return False, "Login form is still visible (authentication not confirmed).", {"has_password_field": True}
+    actual_url = str(output.get("url") or "")
+    exp_host = str(expect.get("expected_host") or "").strip().lower()
+    return True, "Verified authenticated state (login wall cleared).", {
+        "actual_url": actual_url[:200],
+        "expected_host": exp_host,
+    }
+
+
 VERIFIERS: dict[str, VerifierFn] = {
     "file_exists": verify_file_exists,
     "git_diff_and_tests": verify_git_diff_and_tests,
@@ -143,6 +161,7 @@ VERIFIERS: dict[str, VerifierFn] = {
     "job_shortlist": verify_job_shortlist,
     "application_state": verify_application_state,
     "publish_state": verify_publish_state,
+    "login_state": verify_login_state,
     "result_ok": verify_result_ok,
 }
 
