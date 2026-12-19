@@ -8,13 +8,21 @@
 #>
 param(
     [switch]$WithOffice,
-    [switch]$SkipDoctor
+    [switch]$SkipDoctor,
+    [string]$VenvName = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AeroHome = Join-Path $env:USERPROFILE ".aero"
-$VenvDir  = Join-Path $AeroHome ".venv"
+if (-not $VenvName) {
+    if (Test-Path (Join-Path $AeroHome "voice-venv\Scripts\python.exe")) {
+        $VenvName = "voice-venv"
+    } else {
+        $VenvName = ".venv"
+    }
+}
+$VenvDir  = Join-Path $AeroHome $VenvName
 $ShimDir  = Join-Path $env:USERPROFILE ".local\bin"
 $ShimPath = Join-Path $ShimDir "aero.cmd"
 
@@ -70,17 +78,29 @@ foreach ($t in $Templates) {
     }
 }
 
-# 4. Create global aero.cmd shim
+# 4. Create global aero.cmd shim & record repo_path (single source of truth: repo = code, ~/.aero = data)
+foreach ($shadow in @("local_agent", "aero_core")) {
+    $sp = Join-Path $AeroHome $shadow
+    if (Test-Path $sp) {
+        Write-Host "WARNING: $sp exists inside .aero and may shadow $RepoRoot. Move/rename it after backing up." -ForegroundColor Yellow
+    }
+}
+$InstallMeta = @{ repo_path = $RepoRoot; venv_path = $VenvDir } | ConvertTo-Json -Depth 3
+Set-Content -LiteralPath (Join-Path $AeroHome "install.json") -Value $InstallMeta -Encoding UTF8
+
 $ShimContent = @"
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
+chcp 65001 >nul
 set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "AERO_HOME=$AeroHome"
 set "PYTHONPATH=$RepoRoot;%PYTHONPATH%"
 "$VenvPy" -m local_agent.cli %*
-endlocal
+exit /b %ERRORLEVEL%
 "@
 Set-Content -LiteralPath $ShimPath -Value $ShimContent -Encoding ASCII
-Write-Host "==> Installed CLI shim at $ShimPath" -ForegroundColor Green
+Write-Host "==> Installed CLI shim at $ShimPath (code=$RepoRoot, data=$AeroHome)" -ForegroundColor Green
 
 # 5. PATH hint
 if ($env:PATH -notlike "*$ShimDir*") {
