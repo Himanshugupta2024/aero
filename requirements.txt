@@ -10,6 +10,7 @@ anyio>=4.6.0
 websockets>=14.0
 pywin32>=308
 certifi>=2024.12.14
+psutil>=5.9.0
 
 # Optional Office & PDF automation extras (uncomment or install via `pip install .[office]`)
 # python-docx>=1.1.0

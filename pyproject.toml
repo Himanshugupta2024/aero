@@ -46,6 +46,7 @@ dependencies = [
     "websockets>=14.0",
     "pywin32>=308",
     "certifi>=2024.12.14",
+    "psutil>=5.9.0",
 ]
 
 [project.optional-dependencies]
