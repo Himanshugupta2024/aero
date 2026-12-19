@@ -2263,6 +2263,38 @@ class WindowsExecutor:
             self._status("Sensitive window protected", "#f59e0b")
             return ExecutionResult(False, str(blk["message"]), verified=True, action_taken="screen_qa_blocked")
 
+        # Enrich IDE windows with compact UIA header/tab labels so open filenames stay visible even when OCR misses dark tabs.
+        if win_info["app_category"] in {"antigravity", "vscode", "ide"} and not win_info["sensitive"]:
+            try:
+                import ctypes as _ct
+
+                from .screen_find import _PS_BRIDGE
+
+                _fg = int(_ct.windll.user32.GetForegroundWindow())
+                if _fg:
+                    _raw_els = _PS_BRIDGE.request({"op": "uia_hwnd_dump", "hwnd": _fg}, timeout_s=2.5)
+                    _hdrs: list[str] = []
+                    _seen_h: set[str] = set()
+                    for _ln in _raw_els:
+                        _parts = _ln.split("|", 5)
+                        if len(_parts) != 6:
+                            continue
+                        _ct_name, _txt = _parts[4].strip(), _parts[5].strip()
+                        if not _txt or len(_txt) > 90:
+                            continue
+                        if _ct_name in {"TabItem", "TitleBar", "Window"} or screen_context._FILE_EXT_HINT_RE.search(_txt):
+                            _k = _txt.lower()
+                            if _k not in _seen_h:
+                                _seen_h.add(_k)
+                                _hdrs.append(_txt)
+                        if sum(len(x) + 2 for x in _hdrs) >= 420:
+                            break
+                    if _hdrs:
+                        _hdr_block = "VISIBLE UIA HEADERS/TABS:\n" + " | ".join(_hdrs)
+                        ocr_text = f"{_hdr_block}\n{ocr_text}".strip()
+            except Exception:
+                pass
+
         img_png = None
         if mode != "read_message" and not win_info["sensitive"] and len(ocr_text) < 40:
             img_png = capture_screen_png(max_width=1024)

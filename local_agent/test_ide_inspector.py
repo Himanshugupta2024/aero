@@ -219,6 +219,88 @@ class TestAntigravityIdeInspector(unittest.TestCase):
         plain = ExecutionResult(True, "ok")
         self.assertIsNone(plain.data)
 
+    def test_06_live_voice_and_bar_regressions(self) -> None:
+        from local_agent import runner, screen_find
+
+        # 1) Exact Hinge/Hinglish Antigravity status query routes to ide_inspect, not dev.status.
+        q_ag = "kya tum mere antigravity me jo coding ho rahi hai uska status dekh sakte ho"
+        self.assertEqual(self.router.resolve(q_ag).to_debug_dict()["selected_intent"], "ide.activity_inspect")
+
+        # 2) Screen coding review routes straight to screen_qa (explain) without unnecessary clarification.
+        q_sc = "See my screen and review the coding."
+        its_sc = self.router.route(q_sc)
+        self.assertEqual(len(its_sc), 1)
+        self.assertEqual(its_sc[0].kind, "screen_qa")
+        self.assertEqual(its_sc[0].target, "explain")
+
+        # 3) Local-only inspection with no Ollama includes verbatim tail excerpt (never metadata only).
+        wins = [{"hwnd": 300, "proc": "antigravity.exe", "title": "Portfolio", "minimized": False}]
+        rep = ide_inspector.inspect_antigravity_ide(
+            mode="last_message",
+            brain=None,
+            allow_cloud=False,
+            reply_lang="en",
+            windows=wins,
+            uia_dump_fn=lambda _h: [],
+            rect_fn=lambda _h: (0, 0, 1280, 720),
+            ocr_fn=lambda _h: "Header line\nFinal visible agent conclusion ready for review.",
+        )
+        self.assertTrue(rep["ok"])
+        self.assertIn("Final visible agent conclusion ready for review.", rep["summary"])
+
+        # 4) PowerShell UIA dump must force string concat before '|'.
+        self.assertIn('"" + [int]$r.X + "|"', screen_find._PS_WARM_PREAMBLE)
+
+        # 5) quick_bar packs right-side Speak/View Full buttons BEFORE left-expanded status label.
+        qb_src = Path(quick_bar.__file__).read_text(encoding="utf-8")
+        self.assertLess(qb_src.index('speak_btn.pack(side="right"'), qb_src.index('status_lbl.pack(side="left"'))
+        self.assertLess(qb_src.index('view_full_btn.pack(side="right"'), qb_src.index('status_lbl.pack(side="left"'))
+
+        # 6) runner preserves active clarification on unroutable Devanagari background speech.
+        rn_src = Path(runner.__file__).read_text(encoding="utf-8")
+        self.assertIn("Ignored non-command background speech during clarify:", rn_src)
+        self.assertIn(r're.search(r"[\u0900-\u097F]", text)', rn_src)
+
+    def test_07_voice_log_regressions_media_headers_compound_and_draft(self) -> None:
+        from local_agent import screen_context
+
+        # 1) Fuzzy media matcher must NOT match stopword-heavy nonsense to a local movie.
+        vdir = self.root / "Videos"
+        vdir.mkdir()
+        (vdir / "Heart.of.the.Beast.2026.2160p.mkv").write_bytes(b"")
+        (vdir / "Demon.School.S03E01.mkv").write_bytes(b"")
+        idx = AppIndex()
+        self.assertIsNone(idx.resolve_media("the option is the top of the car", folder=str(vdir)))
+        hit = idx.resolve_media("demon school", folder=str(vdir))
+        self.assertIsNotNone(hit)
+        self.assertIn("Demon.School", str(hit))
+
+        # 2) IDE screen header preservation keeps top tab/file names even when OCR body is long.
+        ocr = "VISIBLE UIA HEADERS/TABS:\napp.tsx | router.py\n" + ("\n".join(f"Output line {i}: processing module result details here." for i in range(60)))
+        reg = screen_context.extract_relevant_message_region(ocr, app_category="antigravity", max_chars=900, preserve_headers=True)
+        self.assertIn("router.py", reg)
+        self.assertIn("app.tsx", reg)
+
+        # 3) "Open Antigravity, check" must chain open_app -> wait_ms -> ide_inspect (never drop 'check').
+        idx_ag = AppIndex()
+        from local_agent.models import AppEntry
+        idx_ag.apps = {"antigravity": AppEntry(name="Antigravity", launch_target="C:\\fake\\Antigravity.lnk", source="start_menu")}
+        r_ag = IntentRouter(idx_ag, memory=self.mem)
+        steps = r_ag.route("Open Antigravity, check")
+        self.assertEqual([s.kind for s in steps], ["open_app", "wait_ms", "ide_inspect"])
+
+        # 4) "current file, jo anti gravity me open a" routes to read-only ide_inspect.
+        its_file = self.router.route("current file, jo anti gravity me open a")
+        self.assertEqual(len(its_file), 1)
+        self.assertEqual(its_file[0].kind, "ide_inspect")
+
+        # 5) Hinglish screen analyze + 'ask anything ... likkar send karo' routes to DRAFT-ONLY screen_qa (never auto-send).
+        q_draft = "tu me Aerson perform karna hai, jo abhi screen pe dekhra hai usko analyze karo, ause pe bhiya par isme ask anything hai usme likkar send karo."
+        its_d = self.router.route(q_draft)
+        self.assertEqual(len(its_d), 1)
+        self.assertEqual(its_d[0].kind, "screen_qa")
+        self.assertEqual(its_d[0].target, "draft_reply")
+
 
 if __name__ == "__main__":
     unittest.main()

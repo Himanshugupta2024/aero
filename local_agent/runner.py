@@ -1935,6 +1935,17 @@ async def _run_voice(
                     "folder", "file", "image_prompt", "ui_number", "job_role", "job_select", "app", "contact",
                 }
                 if cl_slot not in _MERGEABLE_SLOTS or is_standalone_command(text):
+                    # Preserve active clarification on unroutable Devanagari background chatter (e.g. room speech).
+                    if (
+                        not is_standalone_command(text)
+                        and re.search(r"[\u0900-\u097F]", text)
+                        and not router.route(text)
+                    ):
+                        pending_clarify = cur_cl
+                        print(f"[Unclear] Ignored non-command background speech during clarify: '{text}'", flush=True)
+                        _log_v("clarify_repeat", intents=[], ok=True, msg="Ignored non-command background speech during clarify.", lang=cl_lang)
+                        rearm_listening = True
+                        return "clarify_repeat"
                     # Preserve paused clarification context cleanly (never discard silently & never merge transcripts!).
                     paused_clarify = {**cur_cl, "paused_at": time.monotonic()}
                     print(f"\n[Clarify] Paused '{cur_cl.get('original_text', '')[:45]}' -> switched to standalone command: '{text}' (say 'resume' to continue)", flush=True)
@@ -2060,7 +2071,13 @@ async def _run_voice(
                 return "ok"
 
             t_route0 = time.monotonic()
-            intents = await asyncio.to_thread(router.route_with_llm, text) if use_llm else router.route(text)
+            if use_llm:
+                from .executor import fast_open_app_intent
+
+                fast_it = fast_open_app_intent(text, getattr(router, "app_index", None), raw_text=text)
+                intents = [fast_it] if fast_it is not None else await asyncio.to_thread(router.route_with_llm, text)
+            else:
+                intents = router.route(text)
             route_ms = int((time.monotonic() - t_route0) * 1000)
             from .router import split_executable_and_clarify
 
