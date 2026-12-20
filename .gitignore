@@ -4,6 +4,7 @@
 !.env.example
 *.key
 *.pem
+credentials*
 brain.json
 contacts.json
 candidate_profile.json
@@ -14,8 +15,12 @@ mcp_cache.json
 file_undo.json
 job_session.json
 desktop_state.json
+memory_export*.json
+resumes/
+*resume*.pdf
+*Resume*.pdf
 
-# Databases, logs, traces, and generated drafts
+# Databases, logs, traces, screenshots, and generated drafts
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
@@ -24,6 +29,7 @@ desktop_state.json
 *.log
 *.bak
 runs/
+screenshots/
 social_drafts/
 
 # Python / virtualenv / IDE caches
