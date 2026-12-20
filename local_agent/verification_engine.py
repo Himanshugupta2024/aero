@@ -242,6 +242,47 @@ def verify_folder_sorted(output: dict[str, Any], _expect: dict[str, Any]) -> tup
     return True, f"Verified {output['moved']} sorted file(s).", {"moved": output["moved"]}
 
 
+def verify_largest_files_result(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify files.find_largest output and flag/fail truncated scans presented as complete."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Largest-files scan failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run largest-files scan simulated.", {"dry_run": True}
+    items = output.get("items")
+    scanned = output.get("scanned_count")
+    truncated = output.get("truncated")
+    if not isinstance(items, list):
+        return False, "Missing 'items' list in largest-files result.", {}
+    if isinstance(scanned, bool) or not isinstance(scanned, int) or scanned < 0:
+        return False, "Missing integer 'scanned_count' in largest-files result.", {}
+    if not isinstance(truncated, bool):
+        return False, "Missing boolean 'truncated' flag in largest-files result.", {}
+    if truncated:
+        allow_partial = bool(expect.get("allow_truncated", False))
+        complete_claim = bool(output.get("complete_claim", False))
+        summary_low = str(output.get("summary") or "").lower()
+        claims_complete = complete_claim or (
+            summary_low
+            and not any(tok in summary_low for tok in ("truncat", "partial", "incomplete", "cap reached", "stopped early"))
+        )
+        if claims_complete or not allow_partial:
+            return (
+                False,
+                f"Scan was truncated at {scanned} file(s); results are incomplete and cannot be presented as complete.",
+                {"scanned_count": scanned, "truncated": True, "count": len(items)},
+            )
+        return (
+            True,
+            f"Verified partial (truncated) scan of {scanned} file(s) ({len(items)} returned).",
+            {"scanned_count": scanned, "truncated": True, "partial": True, "count": len(items)},
+        )
+    return (
+        True,
+        f"Verified complete scan of {scanned} file(s) ({len(items)} returned).",
+        {"scanned_count": scanned, "truncated": False, "count": len(items)},
+    )
+
+
 def verify_dir_exists(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     if not isinstance(output, dict) or not output.get("ok"):
         return False, str((output or {}).get("error") or "Directory operation failed."), {}
@@ -259,6 +300,7 @@ def verify_dir_exists(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[
 VERIFIERS: dict[str, VerifierFn] = {
     "file_exists": verify_file_exists,
     "dir_exists": verify_dir_exists,
+    "largest_files_result": verify_largest_files_result,
     "file_written_nonempty": verify_file_written_nonempty,
     "file_moved_or_copied": verify_file_moved_or_copied,
     "file_trashed": verify_file_trashed,

@@ -6,7 +6,7 @@ Aero modules so zero domain logic is duplicated.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -54,6 +54,7 @@ class SkillSpec:
     handler: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]
     required_inputs: tuple[str, ...] = ()
     adapter_mode: str = "live"  # live | gated_manual_handoff | draft_only | proposal_only
+    param_descriptions: dict[str, str] = field(default_factory=dict)
 
 
 def validate_skill_inputs(spec: SkillSpec, params: dict[str, Any]) -> tuple[bool, str]:
@@ -117,6 +118,8 @@ class SkillRegistry:
                 "idempotent": s.idempotent,
                 "verifier": s.verifier,
                 "adapter_mode": s.adapter_mode,
+                "required_inputs": list(s.required_inputs),
+                "param_descriptions": dict(s.param_descriptions),
             })
         return out
 
@@ -1153,31 +1156,219 @@ def build_default_registry() -> SkillRegistry:
     from . import pc_skills
 
     pc_specs = (
-        SkillSpec("files.list", "files", "List non-protected files/folders in a directory", {"path": "path", "folder": "str", "pattern": "str", "recursive": "bool", "limit": "int"}, {"items": "list", "count": "int"}, "readonly", False, "light", 10.0, True, "result_ok", pc_skills.skill_files_list),
-        SkillSpec("files.stat", "files", "Inspect metadata (size, mtime, type) of a path", {"path": "path"}, {"size_bytes": "int", "is_dir": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", pc_skills.skill_files_stat, ("path",)),
-        SkillSpec("files.find_largest", "files", "Find largest non-protected files under a directory/drive", {"path": "path", "root": "path", "limit": "int", "max_files": "int", "max_seconds": "float"}, {"items": "list", "count": "int", "scanned": "int"}, "readonly", False, "light", 20.0, True, "result_ok", pc_skills.skill_files_find_largest),
-        SkillSpec("files.read", "files", "Read bounded UTF-8 text file (secret-scrubbed, fenced)", {"path": "path", "max_chars": "int"}, {"content": "str", "size_bytes": "int"}, "readonly", False, "light", 5.0, True, "result_ok", pc_skills.skill_files_read, ("path",)),
-        SkillSpec("files.write", "files", "Atomically write text file inside allowed non-protected path", {"path": "path", "content": "str", "overwrite": "bool"}, {"path": "str", "size": "int"}, "reversible_local", False, "light", 5.0, False, "file_written_nonempty", pc_skills.skill_files_write, ("path", "content")),
-        SkillSpec("files.mkdir", "files", "Create directory inside allowed non-protected path", {"path": "path"}, {"path": "str"}, "reversible_local", False, "light", 5.0, True, "dir_exists", pc_skills.skill_files_mkdir, ("path",)),
-        SkillSpec("files.copy", "files", "Copy file safely without overwriting by default", {"src": "path", "dst": "path", "overwrite": "bool"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 15.0, False, "file_moved_or_copied", pc_skills.skill_files_copy, ("src", "dst")),
-        SkillSpec("files.move", "files", "Move file safely with undo record", {"src": "path", "dst": "path"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 15.0, False, "file_moved_or_copied", pc_skills.skill_files_move, ("src", "dst")),
-        SkillSpec("files.rename", "files", "Rename file in place with undo record", {"src": "path", "new_name": "str"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 10.0, False, "file_moved_or_copied", pc_skills.skill_files_rename, ("src", "new_name")),
-        SkillSpec("files.trash", "files", "Move file/folder to Recycle Bin via send2trash (never permanent delete)", {"path": "path"}, {"src": "str", "recycle_bin": "bool"}, "reversible_local", False, "light", 10.0, False, "file_trashed", pc_skills.skill_files_trash, ("path",)),
-        SkillSpec("files.apply_sort", "files", "Organize top-level files by type with undo record", {"folder": "str", "path": "path"}, {"folder": "str", "moved": "int", "destinations": "list"}, "reversible_local", False, "light", 20.0, False, "folder_sorted", pc_skills.skill_files_apply_sort),
-        SkillSpec("desktop.open_app", "desktop", "Launch or focus an installed application", {"app": "str", "name": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 10.0, True, "window_present", pc_skills.skill_desktop_open_app),
-        SkillSpec("desktop.focus_app", "desktop", "Bring an open application window to the foreground", {"app": "str", "name": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 6.0, True, "window_present", pc_skills.skill_desktop_focus_app),
-        SkillSpec("desktop.close_app", "desktop", "Close an application cleanly", {"app": "str", "name": "str"}, {"message": "str"}, "reversible_local", False, "light", 8.0, False, "result_ok", pc_skills.skill_desktop_close_app),
-        SkillSpec("desktop.open_folder", "desktop", "Open a non-protected folder in Explorer", {"path": "path", "folder": "str"}, {"path": "str", "message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", pc_skills.skill_desktop_open_folder),
-        SkillSpec("desktop.hotkey", "desktop", "Send a safe keyboard shortcut combo", {"combo": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, False, "result_ok", pc_skills.skill_desktop_hotkey, ("combo",)),
-        SkillSpec("desktop.type_text", "desktop", "Type text into the active non-sensitive window", {"text": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok", pc_skills.skill_desktop_type_text, ("text",)),
-        SkillSpec("desktop.fill_field", "desktop", "Fill a non-secret named UI field", {"field": "str", "text": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok", pc_skills.skill_desktop_fill_field, ("field",)),
-        SkillSpec("desktop.scroll", "desktop", "Scroll the active window up/down/left/right", {"direction": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, False, "result_ok", pc_skills.skill_desktop_scroll),
-        SkillSpec("desktop.click_target", "desktop", "Click a visible UIA/OCR target label", {"target": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok", pc_skills.skill_desktop_click_target, ("target",)),
-        SkillSpec("desktop.window_list", "desktop", "List visible top-level windows (sensitive titles masked)", {}, {"items": "list", "count": "int"}, "readonly", False, "light", 5.0, True, "result_ok", pc_skills.skill_desktop_window_list),
-        SkillSpec("desktop.clipboard_read", "desktop", "Read secret-scrubbed clipboard text", {}, {"content": "str"}, "readonly", False, "light", 4.0, True, "result_ok", pc_skills.skill_desktop_clipboard_read),
-        SkillSpec("desktop.clipboard_write", "desktop", "Write bounded text to clipboard", {"text": "str"}, {"count": "int"}, "reversible_local", False, "light", 4.0, True, "result_ok", pc_skills.skill_desktop_clipboard_write, ("text",)),
-        SkillSpec("desktop.volume", "desktop", "Get/set/mute system volume (pycaw on Windows with Win32 fallback)", {"level": "int", "direction": "str", "step": "int"}, {"level": "int", "muted": "bool"}, "reversible_local", False, "light", 5.0, True, "volume_changed", pc_skills.skill_desktop_volume),
-        SkillSpec("desktop.brightness", "desktop", "Adjust display brightness (run_tracked WMI)", {"level": "int", "direction": "str"}, {"message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", pc_skills.skill_desktop_brightness),
+        SkillSpec(
+            "files.list", "files", "List non-protected files/folders in a directory",
+            {"path": "path", "pattern": "str", "recursive": "bool", "max_results": "int"},
+            {"items": "list", "count": "int"}, "readonly", False, "light", 10.0, True, "result_ok",
+            pc_skills.skill_files_list,
+            param_descriptions={
+                "path": "Folder alias ('downloads', 'documents', 'desktop', 'pictures', 'videos'), '~/Downloads', or full Windows path. Defaults to 'downloads'.",
+                "pattern": "Glob filter such as '*.pdf' or '*'. Defaults to '*'.",
+                "recursive": "True to include subdirectories, False for top-level only (default False).",
+                "max_results": "Maximum number of entries to return (1-500, default 100).",
+            },
+        ),
+        SkillSpec(
+            "files.stat", "files", "Inspect metadata (size, mtime, type) of a file or folder",
+            {"path": "path"}, {"size_bytes": "int", "is_dir": "bool"}, "readonly", False, "light", 5.0, True, "result_ok",
+            pc_skills.skill_files_stat, ("path",),
+            param_descriptions={
+                "path": "File or folder path (alias like 'downloads', '~/Downloads/file.pdf', or full Windows path).",
+            },
+        ),
+        SkillSpec(
+            "files.find_largest", "files", "Find the top_n largest non-protected files across a directory/drive",
+            {"path": "path", "top_n": "int", "scan_limit": "int", "max_seconds": "float"},
+            {"items": "list", "count": "int", "scanned_count": "int", "truncated": "bool"}, "readonly", False, "light", 20.0, True, "largest_files_result",
+            pc_skills.skill_files_find_largest,
+            param_descriptions={
+                "path": "Root directory to scan: alias ('downloads', 'documents', 'desktop', 'pictures', 'videos'), '~/Downloads', or full Windows path (e.g. 'D:\\').",
+                "top_n": "How many largest files to return (1-50, default 5). Example: 5 for '5 largest files'.",
+                "scan_limit": "Maximum total files to inspect before stopping (default 50000, floor max(top_n, 100), cap 100000). NOT the number of results to return.",
+                "max_seconds": "Scan time cap in seconds (1-30, default 15.0).",
+            },
+        ),
+        SkillSpec(
+            "files.read", "files", "Read bounded UTF-8 text file (secret-scrubbed, fenced)",
+            {"path": "path", "max_chars": "int"}, {"content": "str", "size_bytes": "int"}, "readonly", False, "light", 5.0, True, "result_ok",
+            pc_skills.skill_files_read, ("path",),
+            param_descriptions={
+                "path": "UTF-8 text file path (e.g. '~/Documents/notes.txt' or 'D:\\proj\\README.md').",
+                "max_chars": "Max characters to return (64-24000, default 8000).",
+            },
+        ),
+        SkillSpec(
+            "files.write", "files", "Atomically write UTF-8 text file inside an allowed non-protected path",
+            {"path": "path", "content": "str", "overwrite": "bool"}, {"path": "str", "size": "int"}, "reversible_local", False, "light", 5.0, False, "file_written_nonempty",
+            pc_skills.skill_files_write, ("path", "content"),
+            param_descriptions={
+                "path": "Destination file path (e.g. '~/Documents/summary.md').",
+                "content": "Full UTF-8 text content to write.",
+                "overwrite": "Set True to replace an existing file (default False).",
+            },
+        ),
+        SkillSpec(
+            "files.mkdir", "files", "Create a directory inside an allowed non-protected path",
+            {"path": "path"}, {"path": "str"}, "reversible_local", False, "light", 5.0, True, "dir_exists",
+            pc_skills.skill_files_mkdir, ("path",),
+            param_descriptions={
+                "path": "Directory path to create (e.g. '~/Documents/Reports').",
+            },
+        ),
+        SkillSpec(
+            "files.copy", "files", "Copy a file safely without overwriting by default",
+            {"src": "path", "dst": "path", "overwrite": "bool"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 15.0, False, "file_moved_or_copied",
+            pc_skills.skill_files_copy, ("src", "dst"),
+            param_descriptions={
+                "src": "Existing source file path (e.g. '~/Downloads/report.pdf').",
+                "dst": "Destination file or folder path (e.g. '~/Documents/report.pdf').",
+                "overwrite": "Set True to overwrite destination if it exists (default False).",
+            },
+        ),
+        SkillSpec(
+            "files.move", "files", "Move a file or folder safely with an undo record",
+            {"src": "path", "dst": "path"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 15.0, False, "file_moved_or_copied",
+            pc_skills.skill_files_move, ("src", "dst"),
+            param_descriptions={
+                "src": "Existing source file or folder path.",
+                "dst": "Destination file or folder path (auto-renamed if destination exists).",
+            },
+        ),
+        SkillSpec(
+            "files.rename", "files", "Rename a file or folder in place with an undo record",
+            {"src": "path", "new_name": "str"}, {"src": "str", "dst": "str"}, "reversible_local", False, "light", 10.0, False, "file_moved_or_copied",
+            pc_skills.skill_files_rename, ("src", "new_name"),
+            param_descriptions={
+                "src": "Existing file or folder path to rename.",
+                "new_name": "New basename only with extension, no slashes (e.g. 'invoice_2026.pdf').",
+            },
+        ),
+        SkillSpec(
+            "files.trash", "files", "Move a file or folder to Recycle Bin via send2trash (never permanent delete)",
+            {"path": "path"}, {"src": "str", "recycle_bin": "bool"}, "reversible_local", False, "light", 10.0, False, "file_trashed",
+            pc_skills.skill_files_trash, ("path",),
+            param_descriptions={
+                "path": "File or folder path to send to Recycle Bin (e.g. '~/Downloads/old.zip').",
+            },
+        ),
+        SkillSpec(
+            "files.apply_sort", "files", "Organize top-level files into category subfolders with an undo record",
+            {"folder": "str"}, {"folder": "str", "moved": "int", "destinations": "list"}, "reversible_local", False, "light", 20.0, False, "folder_sorted",
+            pc_skills.skill_files_apply_sort,
+            param_descriptions={
+                "folder": "Folder alias ('downloads', 'documents', 'desktop') or full Windows path to organize (default 'downloads').",
+            },
+        ),
+        SkillSpec(
+            "desktop.open_app", "desktop", "Launch or focus an installed application",
+            {"app": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 10.0, True, "window_present",
+            pc_skills.skill_desktop_open_app, ("app",),
+            param_descriptions={
+                "app": "Application name to open or focus (e.g. 'Google Chrome', 'Notepad', 'Antigravity', 'VLC').",
+            },
+        ),
+        SkillSpec(
+            "desktop.focus_app", "desktop", "Bring an already-open application window to the foreground",
+            {"app": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 6.0, True, "window_present",
+            pc_skills.skill_desktop_focus_app, ("app",),
+            param_descriptions={
+                "app": "Running application or window title substring to focus (e.g. 'Chrome', 'VS Code').",
+            },
+        ),
+        SkillSpec(
+            "desktop.close_app", "desktop", "Close an application window cleanly",
+            {"app": "str"}, {"message": "str"}, "reversible_local", False, "light", 8.0, False, "result_ok",
+            pc_skills.skill_desktop_close_app, ("app",),
+            param_descriptions={
+                "app": "Running application name to close cleanly (e.g. 'Notepad').",
+            },
+        ),
+        SkillSpec(
+            "desktop.open_folder", "desktop", "Open a non-protected folder in Windows File Explorer",
+            {"path": "path"}, {"path": "str", "message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok",
+            pc_skills.skill_desktop_open_folder, ("path",),
+            param_descriptions={
+                "path": "Folder alias ('downloads', 'documents', 'desktop', 'pictures', 'videos'), '~/Downloads', or full Windows path.",
+            },
+        ),
+        SkillSpec(
+            "desktop.hotkey", "desktop", "Send a safe keyboard shortcut combo to the active window",
+            {"combo": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, False, "result_ok",
+            pc_skills.skill_desktop_hotkey, ("combo",),
+            param_descriptions={
+                "combo": "Plus-separated shortcut combo (e.g. 'ctrl+s', 'ctrl+c', 'alt+tab'). Dangerous combos like ctrl+alt+del are blocked.",
+            },
+        ),
+        SkillSpec(
+            "desktop.type_text", "desktop", "Type plain text into the active non-sensitive window",
+            {"text": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok",
+            pc_skills.skill_desktop_type_text, ("text",),
+            param_descriptions={
+                "text": "Plain text to type into the currently focused non-sensitive field. Never enter passwords or OTPs.",
+            },
+        ),
+        SkillSpec(
+            "desktop.fill_field", "desktop", "Fill a non-secret named UI input field",
+            {"field": "str", "text": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok",
+            pc_skills.skill_desktop_fill_field, ("field",),
+            param_descriptions={
+                "field": "Visible UI label of the non-secret field (e.g. 'Search', 'Subject'). Password/OTP/PIN fields are refused.",
+                "text": "Text value to enter into the field.",
+            },
+        ),
+        SkillSpec(
+            "desktop.scroll", "desktop", "Scroll the active window vertically or horizontally",
+            {"direction": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, False, "result_ok",
+            pc_skills.skill_desktop_scroll,
+            param_descriptions={
+                "direction": "Scroll direction: 'up', 'down', 'left', or 'right' (default 'down').",
+            },
+        ),
+        SkillSpec(
+            "desktop.click_target", "desktop", "Click a visible UIA/OCR target label on screen",
+            {"target": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, False, "result_ok",
+            pc_skills.skill_desktop_click_target, ("target",),
+            param_descriptions={
+                "target": "Exact visible button, link, or tab label to click (e.g. 'Downloads', 'Refresh').",
+            },
+        ),
+        SkillSpec(
+            "desktop.window_list", "desktop", "List visible top-level windows (sensitive titles masked)",
+            {}, {"items": "list", "count": "int"}, "readonly", False, "light", 5.0, True, "result_ok",
+            pc_skills.skill_desktop_window_list,
+        ),
+        SkillSpec(
+            "desktop.clipboard_read", "desktop", "Read secret-scrubbed plain text from the clipboard",
+            {}, {"content": "str"}, "readonly", False, "light", 4.0, True, "result_ok",
+            pc_skills.skill_desktop_clipboard_read,
+        ),
+        SkillSpec(
+            "desktop.clipboard_write", "desktop", "Write bounded plain text to the clipboard",
+            {"text": "str"}, {"count": "int"}, "reversible_local", False, "light", 4.0, True, "result_ok",
+            pc_skills.skill_desktop_clipboard_write, ("text",),
+            param_descriptions={
+                "text": "Plain text to copy to the system clipboard (max 16000 chars).",
+            },
+        ),
+        SkillSpec(
+            "desktop.volume", "desktop", "Get, set, step, mute, or unmute system volume (pycaw on Windows)",
+            {"level": "int", "direction": "str", "step": "int"}, {"level": "int", "muted": "bool"}, "reversible_local", False, "light", 5.0, True, "volume_changed",
+            pc_skills.skill_desktop_volume,
+            param_descriptions={
+                "level": "Absolute volume percentage 0-100 (e.g. 30). Omit when using direction='up'/'down'/'mute'/'unmute'/'get'.",
+                "direction": "Relative or state action: 'get', 'up', 'down', 'mute', or 'unmute'.",
+                "step": "Percent step size when direction is 'up' or 'down' (default 10).",
+            },
+        ),
+        SkillSpec(
+            "desktop.brightness", "desktop", "Adjust display brightness via WMI",
+            {"level": "int", "direction": "str"}, {"message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok",
+            pc_skills.skill_desktop_brightness,
+            param_descriptions={
+                "level": "Absolute display brightness percentage 5-100 (e.g. 60).",
+                "direction": "Relative action when level is omitted: 'set', 'up', or 'down'.",
+            },
+        ),
     )
     for sp in specs + pc_specs:
         reg.register(sp)

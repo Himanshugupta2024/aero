@@ -125,9 +125,11 @@ class Phase2SkillsTests(unittest.TestCase):
             (root / "mid.pdf").write_bytes(b"b" * 1024)
             (root / "tiny.jpg").write_bytes(b"c" * 128)
             with self._allow_only_tmp(root):
-                r_lg = self.reg.execute("files.find_largest", {"path": str(root), "limit": 2}, {})
+                r_lg = self.reg.execute("files.find_largest", {"path": str(root), "top_n": 2}, {})
                 self.assertTrue(r_lg["ok"])
                 self.assertEqual(r_lg["count"], 2)
+                self.assertEqual(r_lg["scanned_count"], 3)
+                self.assertFalse(r_lg["truncated"])
                 self.assertTrue(r_lg["items"][0]["path"].endswith("big.bin"))
                 self.assertTrue(r_lg["items"][1]["path"].endswith("mid.pdf"))
 
