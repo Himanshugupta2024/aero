@@ -62,10 +62,35 @@ def identify_active_window(*, title_override: str | None = None) -> dict[str, An
     }
 
 
-def extract_screen_text(*, max_chars: int = 3600, timeout_s: float = 4.5) -> dict[str, Any]:
-    """Extract visible screen text via local 0-VRAM WinRT OCR + active window metadata."""
-    fg_title, ocr_raw = read_screen_text(max_chars=max_chars, timeout_s=timeout_s)
+def extract_screen_text(*, max_chars: int = 3600, timeout_s: float = 4.5, allow_sensitive: bool = False) -> dict[str, Any]:
+    """Extract visible screen text via local 0-VRAM WinRT OCR + active window metadata.
+
+    Checks is_sensitive_window() BEFORE capturing any screenshot, writing temp PNG, or running OCR.
+    """
+    fg_title = get_foreground_title()
     win = identify_active_window(title_override=fg_title)
+    if win["sensitive"] and not allow_sensitive:
+        return {
+            "ok": False,
+            "blocked_sensitive": True,
+            "active_window": win["title"],
+            "app_category": win["app_category"],
+            "sensitive": True,
+            "text": "",
+            "char_count": 0,
+        }
+    fg_after, ocr_raw = read_screen_text(max_chars=max_chars, timeout_s=timeout_s)
+    win = identify_active_window(title_override=fg_after or fg_title)
+    if win["sensitive"] and not allow_sensitive:
+        return {
+            "ok": False,
+            "blocked_sensitive": True,
+            "active_window": win["title"],
+            "app_category": win["app_category"],
+            "sensitive": True,
+            "text": "",
+            "char_count": 0,
+        }
     clean_text = scrub_secrets(ocr_raw or "")
     return {
         "ok": bool(clean_text.strip()),
@@ -310,7 +335,12 @@ def read_visible_message(
 ) -> dict[str, Any]:
     """Read and isolate the visible message block (pure local OCR, zero cloud upload)."""
     if ocr_text is None or active_window is None:
+        pre_win = identify_active_window(title_override=active_window)
+        if pre_win["sensitive"]:
+            return _sensitive_block_result("read_message", pre_win["title"], reply_lang)
         ext = extract_screen_text()
+        if ext.get("blocked_sensitive"):
+            return _sensitive_block_result("read_message", ext["active_window"], reply_lang)
         active_window = ext["active_window"] if active_window is None else active_window
         ocr_text = ext["text"] if ocr_text is None else ocr_text
     win = identify_active_window(title_override=active_window)
@@ -335,9 +365,15 @@ def explain_visible_message(
     reply_lang: str = "en",
     op: str = "explain_message",
 ) -> dict[str, Any]:
-    """Explain the visible screen message safely (sensitive-window check runs before ANY cloud call)."""
+    """Explain the visible screen message safely (sensitive-window check runs before ANY capture or cloud call)."""
     if ocr_text is None or active_window is None:
-        ext = extract_screen_text()
+        pre_win = identify_active_window(title_override=active_window)
+        local_only = _allow_local_only_brain(brain)
+        if pre_win["sensitive"] and not local_only:
+            return _sensitive_block_result(op, pre_win["title"], reply_lang)
+        ext = extract_screen_text(allow_sensitive=local_only)
+        if ext.get("blocked_sensitive"):
+            return _sensitive_block_result(op, ext["active_window"], reply_lang)
         active_window = ext["active_window"] if active_window is None else active_window
         ocr_text = ext["text"] if ocr_text is None else ocr_text
     win = identify_active_window(title_override=active_window)
@@ -364,7 +400,13 @@ def draft_contextual_reply(
 ) -> dict[str, Any]:
     """Draft a reply to the visible message WITHOUT copying, pasting, or sending automatically."""
     if ocr_text is None or active_window is None:
-        ext = extract_screen_text()
+        pre_win = identify_active_window(title_override=active_window)
+        local_only = _allow_local_only_brain(brain)
+        if pre_win["sensitive"] and not local_only:
+            return _sensitive_block_result("draft_reply", pre_win["title"], reply_lang)
+        ext = extract_screen_text(allow_sensitive=local_only)
+        if ext.get("blocked_sensitive"):
+            return _sensitive_block_result("draft_reply", ext["active_window"], reply_lang)
         active_window = ext["active_window"] if active_window is None else active_window
         ocr_text = ext["text"] if ocr_text is None else ocr_text
     win = identify_active_window(title_override=active_window)

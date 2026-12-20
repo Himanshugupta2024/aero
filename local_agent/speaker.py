@@ -51,7 +51,10 @@ def pick_neural_voice(text: str, lang_hint: str = "auto") -> str:
 
 def _mci(cmd: str) -> tuple[int, str]:
     buf = ctypes.create_unicode_buffer(256)
-    rc = int(ctypes.windll.winmm.mciSendStringW(cmd, buf, 255, None))
+    fn = ctypes.windll.winmm.mciSendStringW
+    fn.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+    fn.restype = ctypes.c_uint
+    rc = int(fn(cmd, buf, 255, None))
     return rc, buf.value.strip()
 
 
@@ -158,8 +161,10 @@ class Speaker:
         self._voice_factory = voice_factory
         self._use_neural = bool(use_neural) and (voice_factory is None) and (edge_tts is not None)
         self._neural_cooldown_until = 0.0
-        self._q: queue.Queue[tuple[str, float, threading.Event, str] | None] = queue.Queue()
+        self._q: queue.Queue[tuple[str, float, threading.Event, str, int, threading.Event] | None] = queue.Queue()
         self._cancel_evt = threading.Event()
+        self._gen_lock = threading.Lock()
+        self._utterance_gen = 0
         self._stop_evt = threading.Event()
         self._ready_evt = threading.Event()
         self._available = False
@@ -196,13 +201,42 @@ class Speaker:
         voice.Volume = self._volume
         return voice
 
-    def _synth_neural_mp3(self, text: str, *, timeout_s: float, lang: str = "auto") -> str | None:
+    def _begin_utterance(self) -> tuple[int, threading.Event]:
+        """Allocate a fresh generation + cancel event so prior cancel() calls cannot be erased."""
+        with self._gen_lock:
+            self._utterance_gen += 1
+            gen = self._utterance_gen
+            evt = threading.Event()
+            self._cancel_evt = evt
+            return gen, evt
+
+    def _is_cancelled(self, gen: int | None = None, evt: threading.Event | None = None) -> bool:
+        if self._stop_evt.is_set():
+            return True
+        if evt is not None and evt.is_set():
+            return True
+        if gen is not None:
+            with self._gen_lock:
+                if gen != self._utterance_gen:
+                    return True
+        elif self._cancel_evt.is_set():
+            return True
+        return False
+
+    def _synth_neural_mp3(
+        self,
+        text: str,
+        *,
+        timeout_s: float,
+        lang: str = "auto",
+        cancel_evt: threading.Event | None = None,
+    ) -> str | None:
         """Synthesize text via Edge Neural TTS to a temp MP3 file; return path or None."""
         if not self._use_neural or edge_tts is None:
             return None
         if time.monotonic() < self._neural_cooldown_until:
             return None
-        if self._stop_evt.is_set() or self._cancel_evt.is_set():
+        if self._is_cancelled(evt=cancel_evt):
             return None
         voice_name = pick_neural_voice(text, lang)
         fd, mp3_path = tempfile.mkstemp(prefix="aero_tts_", suffix=".mp3")
@@ -213,14 +247,14 @@ class Speaker:
                 await asyncio.wait_for(comm.save(mp3_path), timeout=min(5.0, float(timeout_s)))
 
             asyncio.run(_gen())
-            if self._stop_evt.is_set() or self._cancel_evt.is_set():
+            if self._is_cancelled(evt=cancel_evt):
                 try:
                     os.remove(mp3_path)
                 except OSError:
                     pass
                 return None
             if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 128:
-                self._neural_cooldown_until = time.monotonic() + 120.0
+                self._neural_cooldown_until = time.monotonic() + 25.0
                 try:
                     os.remove(mp3_path)
                 except OSError:
@@ -229,8 +263,8 @@ class Speaker:
             self._neural_cooldown_until = 0.0
             return mp3_path
         except Exception:
-            if not (self._stop_evt.is_set() or self._cancel_evt.is_set()):
-                self._neural_cooldown_until = time.monotonic() + 120.0
+            if not self._is_cancelled(evt=cancel_evt):
+                self._neural_cooldown_until = time.monotonic() + 25.0
             try:
                 if os.path.exists(mp3_path):
                     os.remove(mp3_path)
@@ -244,12 +278,13 @@ class Speaker:
         *,
         timeout_s: float,
         on_start: Callable[[], None] | None = None,
+        cancel_evt: threading.Event | None = None,
     ) -> bool:
         """Play an MP3 file via Win32 MCI with 40ms cancel polling and guaranteed cleanup."""
         alias = f"aero_tts_{threading.get_ident()}"
         opened = False
         try:
-            if self._stop_evt.is_set() or self._cancel_evt.is_set():
+            if self._is_cancelled(evt=cancel_evt):
                 return False
             rc, _ = _mci(f'open "{mp3_path}" type mpegvideo alias {alias}')
             if rc != 0:
@@ -266,14 +301,14 @@ class Speaker:
                 except Exception:
                     pass
             deadline = time.monotonic() + max(1.0, float(timeout_s))
-            while not self._stop_evt.is_set() and not self._cancel_evt.is_set():
+            while not self._is_cancelled(evt=cancel_evt):
                 if time.monotonic() >= deadline:
                     break
                 _, mode = _mci(f"status {alias} mode")
                 if mode.lower() != "playing":
                     return True
                 time.sleep(0.04)
-            return not self._cancel_evt.is_set()
+            return not self._is_cancelled(evt=cancel_evt)
         except Exception:
             return False
         finally:
@@ -287,12 +322,57 @@ class Speaker:
             except OSError:
                 pass
 
-    def _speak_neural_sync(self, text: str, *, timeout_s: float, lang: str = "auto") -> bool:
+    @staticmethod
+    def _accepts_kwarg(fn: object, name: str) -> bool:
+        target = getattr(fn, "side_effect", None)
+        cand = target if callable(target) else fn
+        try:
+            params = inspect.signature(cand).parameters  # type: ignore[arg-type]
+        except Exception:
+            return False
+        return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _call_synth_neural(
+        self,
+        text: str,
+        *,
+        timeout_s: float,
+        lang: str = "auto",
+        cancel_evt: threading.Event | None = None,
+    ) -> str | None:
+        kw: dict[str, object] = {"timeout_s": timeout_s, "lang": lang}
+        if cancel_evt is not None and self._accepts_kwarg(self._synth_neural_mp3, "cancel_evt"):
+            kw["cancel_evt"] = cancel_evt
+        return self._synth_neural_mp3(text, **kw)  # type: ignore[arg-type]
+
+    def _call_play_mp3(
+        self,
+        mp3_path: str,
+        *,
+        timeout_s: float,
+        on_start: Callable[[], None] | None = None,
+        cancel_evt: threading.Event | None = None,
+    ) -> bool:
+        kw: dict[str, object] = {"timeout_s": timeout_s}
+        if on_start is not None:
+            kw["on_start"] = on_start
+        if cancel_evt is not None and self._accepts_kwarg(self._play_mp3_sync, "cancel_evt"):
+            kw["cancel_evt"] = cancel_evt
+        return self._play_mp3_sync(mp3_path, **kw)  # type: ignore[arg-type]
+
+    def _speak_neural_sync(
+        self,
+        text: str,
+        *,
+        timeout_s: float,
+        lang: str = "auto",
+        cancel_evt: threading.Event | None = None,
+    ) -> bool:
         """Synthesize Hindi/Hinglish/English via Edge Neural TTS and play via Win32 MCI with instant cancel."""
-        mp3_path = self._synth_neural_mp3(text, timeout_s=timeout_s, lang=lang)
+        mp3_path = self._call_synth_neural(text, timeout_s=timeout_s, lang=lang, cancel_evt=cancel_evt)
         if not mp3_path:
             return False
-        return self._play_mp3_sync(mp3_path, timeout_s=timeout_s)
+        return self._call_play_mp3(mp3_path, timeout_s=timeout_s, cancel_evt=cancel_evt)
 
     def _worker(self) -> None:
         pythoncom = None
@@ -337,20 +417,19 @@ class Speaker:
                     continue
                 if item is None:
                     break
-                text, timeout_s, done_evt, lang = item
+                text, timeout_s, done_evt, lang, gen, cancel_evt = item
                 try:
-                    self._cancel_evt.clear()
-                    if text and self.enabled and not self._stop_evt.is_set():
-                        if self._speak_neural_sync(text, timeout_s=timeout_s, lang=lang):
+                    if text and self.enabled and not self._is_cancelled(gen=gen, evt=cancel_evt):
+                        if self._speak_neural_sync(text, timeout_s=timeout_s, lang=lang, cancel_evt=cancel_evt):
                             continue
-                        if voice is None or _DEVANAGARI_RE.search(text):
-                            # Local SAPI unavailable or lacks a hi-IN voice; avoid stalling.
+                        if voice is None or _DEVANAGARI_RE.search(text) or self._is_cancelled(gen=gen, evt=cancel_evt):
+                            # Local SAPI unavailable, lacks a hi-IN voice, or cancelled; avoid stalling.
                             continue
                         voice.Speak(text, _SVS_ASYNC | _SVS_PURGE)
                         self._speaking = True
                         deadline = time.monotonic() + max(0.5, float(timeout_s))
                         timed_out = False
-                        while not self._stop_evt.is_set() and not self._cancel_evt.is_set():
+                        while not self._is_cancelled(gen=gen, evt=cancel_evt):
                             if time.monotonic() >= deadline:
                                 timed_out = True
                                 break
@@ -365,7 +444,7 @@ class Speaker:
                             except Exception:
                                 break
                         self._speaking = False
-                        if timed_out or self._cancel_evt.is_set() or self._stop_evt.is_set():
+                        if timed_out or self._is_cancelled(gen=gen, evt=cancel_evt):
                             try:
                                 voice.Speak("", _SVS_PURGE)
                             except Exception:
@@ -398,10 +477,10 @@ class Speaker:
         if not self._available:
             return False
         done_evt = threading.Event()
-        self._cancel_evt.clear()
-        self._q.put((spoken, timeout_s, done_evt, lang))
+        gen, cancel_evt = self._begin_utterance()
+        self._q.put((spoken, timeout_s, done_evt, lang, gen, cancel_evt))
         done_evt.wait(timeout=max(1.0, float(timeout_s) + 1.0))
-        return not self._cancel_evt.is_set()
+        return not self._is_cancelled(gen=gen, evt=cancel_evt)
 
     def _call_say_sync(self, text: str, *, timeout_s: float, lang: str = "auto") -> bool:
         kw: dict[str, object] = {"timeout_s": timeout_s, "clean": False}
@@ -441,25 +520,27 @@ class Speaker:
         # Fast path for single short sentence (zero prefetch thread overhead).
         if len(chunks) == 1:
             if self._use_neural and time.monotonic() >= self._neural_cooldown_until:
-                self._cancel_evt.clear()
-                mp3 = self._synth_neural_mp3(chunks[0], timeout_s=min(8.0, float(timeout_s)), lang=lang)
+                gen, cancel_evt = self._begin_utterance()
+                mp3 = self._call_synth_neural(chunks[0], timeout_s=min(8.0, float(timeout_s)), lang=lang, cancel_evt=cancel_evt)
                 if mp3:
-                    return self._play_mp3_sync(mp3, timeout_s=timeout_s, on_start=_fire_first)
+                    return self._call_play_mp3(mp3, timeout_s=timeout_s, on_start=_fire_first, cancel_evt=cancel_evt)
+                if self._is_cancelled(gen=gen, evt=cancel_evt):
+                    return False
             _fire_first()
             return self._call_say_sync(chunks[0], timeout_s=timeout_s, lang=lang)
 
         # Pipelined multi-sentence Edge Neural synthesis (bounded to 1 prefetched MP3 chunk).
         if self._use_neural and time.monotonic() >= self._neural_cooldown_until:
-            self._cancel_evt.clear()
+            gen, cancel_evt = self._begin_utterance()
             pref_q: queue.Queue[tuple[str, str | None] | None] = queue.Queue(maxsize=1)
 
             def _prefetch() -> None:
                 try:
                     for ch in chunks:
-                        if self._stop_evt.is_set() or self._cancel_evt.is_set():
+                        if self._is_cancelled(gen=gen, evt=cancel_evt):
                             break
-                        mp3_p = self._synth_neural_mp3(ch, timeout_s=min(8.0, float(timeout_s)), lang=lang)
-                        while not self._stop_evt.is_set() and not self._cancel_evt.is_set():
+                        mp3_p = self._call_synth_neural(ch, timeout_s=min(8.0, float(timeout_s)), lang=lang, cancel_evt=cancel_evt)
+                        while not self._is_cancelled(gen=gen, evt=cancel_evt):
                             try:
                                 pref_q.put((ch, mp3_p), timeout=0.05)
                                 break
@@ -478,14 +559,14 @@ class Speaker:
                             pref_q.put(None, timeout=0.05)
                             break
                         except queue.Full:
-                            if self._stop_evt.is_set() or self._cancel_evt.is_set():
+                            if self._is_cancelled(gen=gen, evt=cancel_evt):
                                 break
 
             th = threading.Thread(target=_prefetch, name="aero-tts-prefetch", daemon=True)
             th.start()
             all_ok = True
             try:
-                while not self._stop_evt.is_set() and not self._cancel_evt.is_set():
+                while not self._is_cancelled(gen=gen, evt=cancel_evt):
                     try:
                         item = pref_q.get(timeout=min(8.0, max(1.0, float(timeout_s))))
                     except queue.Empty:
@@ -495,7 +576,7 @@ class Speaker:
                         break
                     ch_txt, mp3_p = item
                     if mp3_p:
-                        played = self._play_mp3_sync(mp3_p, timeout_s=timeout_s, on_start=_fire_first)
+                        played = self._call_play_mp3(mp3_p, timeout_s=timeout_s, on_start=_fire_first, cancel_evt=cancel_evt)
                         if not played:
                             all_ok = False
                             break
@@ -518,11 +599,12 @@ class Speaker:
                                 pass
                     if _attempt == 0:
                         th.join(timeout=0.5)
-            return all_ok and not self._cancel_evt.is_set()
+            return all_ok and not self._is_cancelled(gen=gen, evt=cancel_evt)
 
         # Offline SAPI fallback: stream chunk-by-chunk with instant cancel between/during sentences.
+        gen, cancel_evt = self._begin_utterance()
         for ch in chunks:
-            if self._stop_evt.is_set() or self._cancel_evt.is_set():
+            if self._is_cancelled(gen=gen, evt=cancel_evt):
                 return False
             _fire_first()
             if not self._call_say_sync(ch, timeout_s=timeout_s, lang=lang):
@@ -531,13 +613,16 @@ class Speaker:
 
     def cancel(self) -> None:
         """Interrupt active speech and clear any queued utterances."""
-        self._cancel_evt.set()
+        with self._gen_lock:
+            self._utterance_gen += 1
+            self._cancel_evt.set()
         while True:
             try:
                 item = self._q.get_nowait()
             except queue.Empty:
                 break
             if item is not None:
+                item[5].set()
                 item[2].set()
 
     def stop(self) -> None:

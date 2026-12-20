@@ -168,11 +168,9 @@ def stt_vocab_prompt(path: Path | None = None) -> str:
     if name:
         parts.append(name)
     parts.append(
-        "Close Chrome, Open VS Code, Open WhatsApp, Close WhatsApp, Brave, Edge, Spotify, Telegram, "
-        "Notepad, VLC, YouTube, LinkedIn, Naukri, Indeed, AutoCAD, data analyst, Gemini, ChatGPT, "
-        "Claude, Perplexity, Camera, recording, brightness 50%, volume 60%, go to sleep, stop listening, "
-        "open karo, band karo, awaz kam karo, niche scroll karo, message bhejo, Chrome kholo, "
-        "Hindi mein jawab do, screen padho."
+        "Antigravity IDE, Chrome, VS Code, WhatsApp, Brave, Edge, Spotify, Telegram, "
+        "Notepad, VLC, YouTube, LinkedIn, Naukri, Indeed, AutoCAD, Excel, Power BI, Python, SQL, "
+        "AutoApply, Gemini, ChatGPT, open karo, band karo, scroll karo, message bhejo."
     )
     return ". ".join(parts)
 

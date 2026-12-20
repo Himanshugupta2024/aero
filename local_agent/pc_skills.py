@@ -669,13 +669,13 @@ def skill_desktop_type_text(params: dict[str, Any], ctx: dict[str, Any]) -> dict
         return {"ok": True, "dry_run": True, "summary": f"Dry-run: would type {len(text)} char(s)."}
     if sys.platform == "win32":
         try:
-            from .screen_context import get_screen_context
+            from .screen_find import get_screen_context
 
             fg, _ = get_screen_context(max_labels=1)
             if is_sensitive_window(fg):
                 return {"ok": False, "error": "Refused typing into sensitive auth/password/banking window."}
-        except Exception:
-            pass
+        except Exception as exc:
+            return {"ok": False, "error": f"Blocked typing: could not verify foreground window sensitivity ({type(exc).__name__})."}
     ex = _get_executor(ctx)
     res = ex.run_one(Intent("type_text", target=text, raw_text=f"type {text[:40]}"))
     return {"ok": bool(res.ok), "message": res.message, "summary": res.message, "error": "" if res.ok else res.message}

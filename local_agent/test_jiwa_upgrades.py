@@ -84,7 +84,9 @@ class TestJiwaUpgrades(unittest.TestCase):
                 mock.patch.object(ex, "_pulse_here"),
             ):
                 res = ex.run_one(Intent("goal_task", target="play video"))
-            self.assertTrue(res.ok)
+            # No visible change after clicks -> done fails closed as unverified.
+            self.assertFalse(res.ok)
+            self.assertEqual(res.action_taken, "goal_done_unverified")
             self.assertIn("no visible change; do not repeat blindly", seen_prompts[1].lower())
             self.assertIn("recovery hint: no visible change near the click", seen_prompts[2].lower())
             self.assertIn("Do not repeat this click", seen_prompts[2])

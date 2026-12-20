@@ -278,8 +278,9 @@ def _build_whisper_prompt(
 ) -> str:
     """Build Whisper Hinglish prompt combining base app vocabulary and saved contact names/aliases."""
     from .app_index import ContactStore
+    from .user_config import stt_vocab_prompt
 
-    prompt = (base_prompt or os.environ.get("WHISPER_PROMPT") or _DEFAULT_WHISPER_PROMPT).strip()
+    prompt = (base_prompt or os.environ.get("WHISPER_PROMPT") or stt_vocab_prompt() or _DEFAULT_WHISPER_PROMPT).strip()
     extra: list[str] = []
     seen = {tok.lower() for tok in re.findall(r"[A-Za-z0-9]+", prompt)}
     try:
@@ -348,12 +349,24 @@ def ensure_local_servers(
         else:
             w_mod = models_dir / "ggml-base.bin"
         if w_exe.is_file() and w_mod.is_file():
-            from .resources import preflight_local_server
+            from .resources import get_resource_snapshot, preflight_local_server
 
-            ok_pf, pf_why, _pf_meta = preflight_local_server("whisper", model_path=w_mod)
+            # Prefer lighter ggml-base.bin when RAM/commit headroom is tight.
+            base_mod = models_dir / "ggml-base.bin"
+            snap_w = get_resource_snapshot(cache_ttl_s=2.0)
+            if (
+                base_mod.is_file()
+                and w_mod != base_mod
+                and snap_w.ram_total_mb > 0
+                and (snap_w.ram_avail_mb < 3500 or (0 < snap_w.commit_avail_mb < 1500))
+            ):
+                w_mod = base_mod
+            ok_pf, pf_why, _pf_meta = preflight_local_server("whisper", model_path=w_mod, snap=snap_w)
             if not ok_pf:
                 print(f"[Preflight] Skipped whisper-server: {pf_why}", flush=True)
             else:
+                # Measured on i5-11320H: base.bin is fastest at -t 6 (1536ms vs 1943ms), small-q5_1 at -t 4 (9477ms vs 10590ms).
+                w_threads = "6" if w_mod.name == "ggml-base.bin" else "4"
                 with (
                     open(home / "whisper.log", "w", encoding="utf-8", errors="ignore") as out_f,
                     open(home / "whisper.err.log", "w", encoding="utf-8", errors="ignore") as err_f,
@@ -364,7 +377,7 @@ def ensure_local_servers(
                             "--host", "127.0.0.1",
                             "--port", "8178",
                             "--inference-path", "/v1/audio/transcriptions",
-                            "-t", "4",
+                            "-t", w_threads,
                             "-l", stt_lang or "auto",
                             "-sns",
                             "--prompt", prompt,
@@ -391,7 +404,14 @@ def ensure_local_servers(
         if o_exe.is_file():
             from .resources import preflight_local_server
 
-            ok_po, po_why, _po_meta = preflight_local_server("ollama", ollama_url="http://127.0.0.1:11434/api/chat")
+            try:
+                _b_cfg = AeroBrain().load_config()
+                _o_model = str(_b_cfg.get("ollama_model") or "qwen3.5:2b")
+                _o_url = str(_b_cfg.get("ollama_url") or "http://127.0.0.1:11434/api/chat")
+            except Exception:
+                _o_model = "qwen3.5:2b"
+                _o_url = "http://127.0.0.1:11434/api/chat"
+            ok_po, po_why, _po_meta = preflight_local_server("ollama", model_name=_o_model, ollama_url=_o_url)
             if not ok_po:
                 print(f"[Preflight] Skipped ollama serve: {po_why}", flush=True)
             else:
@@ -955,16 +975,57 @@ def format_stt_error_tag(err: str) -> str:
     low = (err or "").lower()
     if "quota" in low:
         return "quota"
-    m = re.search(r"\b(?:http\s*)?(401|403|404|408|413|429|500|502|503|504)\b", low)
+    m = re.search(r"\b(?:http\s*)?([45]\d{2})\b", low)
     if m:
         return f"http_{m.group(1)}"
-    if "timeout" in low or "timed out" in low:
+    if any(tok in low for tok in ("readtimeout", "connecttimeout", "timeoutexception", "pooltimeout", "timeout", "timed out")):
         return "timeout"
+    if any(tok in low for tok in ("connecterror", "getaddrinfo", "dns", "sslerror", "ssl", "connection", "network")):
+        return "network"
+    if any(tok in low for tok in ("jsondecodeerror", "invalid json", "json decode")):
+        return "invalid_json"
+    if "empty" in low or "no text returned" in low:
+        return "empty_output"
     if "unavailable" in low or "no api key" in low:
         return "unavailable"
-    if "connection" in low or "network" in low or "dns" in low or "ssl" in low:
-        return "network"
     return "error"
+
+
+_STT_SAFE_EXC_CLASS_RE = re.compile(
+    r"\b(ReadTimeout|ConnectTimeout|WriteTimeout|PoolTimeout|TimeoutException|"
+    r"ConnectError|RemoteProtocolError|NetworkError|SSLError|JSONDecodeError|"
+    r"HTTPStatusError|RequestError|OSError|URLError|TimeoutError|ValueError)\b"
+)
+
+
+def _format_stt_error_detail(err: str, tag: str) -> str:
+    """Return a sanitized exception class or HTTP status code (never raw body or secrets)."""
+    raw = err or ""
+    m_cls = _STT_SAFE_EXC_CLASS_RE.search(raw)
+    if m_cls:
+        return m_cls.group(1)
+    m_http = re.search(r"(?i)\bhttp\s*([45]\d{2})\b", raw)
+    if m_http and tag != f"http_{m_http.group(1)}":
+        return f"HTTP {m_http.group(1)}"
+    return ""
+
+
+def _stt_cooldown_seconds(tag: str, err: str = "") -> float:
+    """Return STT-only cooldown duration for a sanitized error tag (honoring Retry-After text on 429)."""
+    if tag == "http_429":
+        parsed = AeroBrain._parse_retry_after_s(err)
+        if parsed is not None:
+            return parsed
+        return 60.0
+    if tag == "quota":
+        return 300.0
+    if tag == "http_404":
+        return 180.0
+    if tag in {"http_401", "http_403"}:
+        return 60.0
+    if tag in {"invalid_json", "empty_output", "timeout", "network", "http_400"} or tag.startswith("http_5"):
+        return 30.0
+    return 0.0
 
 
 class HybridSTT:
@@ -983,13 +1044,16 @@ class HybridSTT:
 
     def _note_stt_fallback(self, provider: str, err: str) -> str:
         tag = format_stt_error_tag(err)
+        detail = _format_stt_error_detail(err, tag)
         self.last_error_by_provider[provider] = tag
         self.last_fallback_reason = f"{provider}:{tag}"
         now = time.monotonic()
         prev = self._last_err_log_ts.get(provider)
-        if prev is None or prev[0] != tag or (now - prev[1]) >= 15.0:
-            self._last_err_log_ts[provider] = (tag, now)
-            print(f"[STT fallback] {provider} -> {tag}; trying next backend.", flush=True)
+        log_key = f"{tag}:{detail}" if detail else tag
+        if prev is None or prev[0] != log_key or (now - prev[1]) >= 15.0:
+            self._last_err_log_ts[provider] = (log_key, now)
+            suffix = f" ({detail})" if detail else ""
+            print(f"[STT fallback] {provider} -> {tag}{suffix}; trying next backend.", flush=True)
         return tag
 
     @staticmethod
@@ -1021,12 +1085,17 @@ class HybridSTT:
             self.last_provider = "local"
             return await self.fallback.transcribe(pcm, rate)
         cfg = self.brain.load_config()
+        try:
+            default_lang = (load_config().stt_language or "").strip()
+        except Exception:
+            default_lang = ""
         now = time.monotonic()
         if cfg["mode"] != "ollama":
             if now >= self._groq_cooldown_until and self.brain.get_key("groq"):
-                rep = await self._call_groq_once(pcm, rate)
+                rep = await self._call_groq_once(pcm, rate, language=default_lang)
                 if rep.ok:
                     self.last_provider = "groq"
+                    self.last_error_by_provider.pop("groq", None)
                     txt = rep.text
                     if self._needs_hi_retry(txt, pcm, rate) and "language" in inspect.signature(self.brain.transcribe_audio_groq).parameters:
                         self.last_retry_used = True
@@ -1035,18 +1104,21 @@ class HybridSTT:
                             return rep2.text
                     return txt
                 tag = self._note_stt_fallback("groq", rep.error)
-                if tag in {"http_429", "quota", "http_401", "http_403"}:
-                    self._groq_cooldown_until = now + (300.0 if tag == "quota" else 60.0)
+                cd_s = _stt_cooldown_seconds(tag, rep.error)
+                if cd_s > 0.0:
+                    self._groq_cooldown_until = now + cd_s
             elif now < self._groq_cooldown_until and self.brain.get_key("groq"):
                 self.last_fallback_reason = "groq:cooldown"
             if now >= self._gemini_cooldown_until and self.brain.get_key("gemini"):
                 rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
                 if rep.ok:
                     self.last_provider = "gemini"
+                    self.last_error_by_provider.pop("gemini", None)
                     return rep.text
                 tag = self._note_stt_fallback("gemini", rep.error)
-                if tag in {"http_429", "quota", "http_401", "http_403"}:
-                    self._gemini_cooldown_until = now + (300.0 if tag == "quota" else 60.0)
+                cd_s = _stt_cooldown_seconds(tag, rep.error)
+                if cd_s > 0.0:
+                    self._gemini_cooldown_until = now + cd_s
             elif now < self._gemini_cooldown_until and self.brain.get_key("gemini"):
                 self.last_fallback_reason = self.last_fallback_reason or "gemini:cooldown"
         self.last_provider = "local"
@@ -1235,8 +1307,10 @@ async def _run_voice(
             pass
 
     def _on_kill() -> None:
+        if active_cancel_evt is not None:
+            active_cancel_evt.set()
         speaker_obj.cancel()
-        overlay.show_status("Stopped (Esc x2)", "#ef4444")
+        _set_ov_state("blocked", "Stopped (Esc x2)", fallback_color="#ef4444")
         _wake_loop()
 
     def _start_active_monitor() -> None:
@@ -1256,6 +1330,7 @@ async def _run_voice(
         ks._last_esc = None
 
     pending_send: dict[str, Any] | None = None
+    pending_ide_send: dict[str, Any] | None = None
     pending_confirm: dict[str, Any] | None = None
     pending_followup: dict[str, Any] | None = None
     pending_clarify: dict[str, Any] | None = None
@@ -1263,12 +1338,36 @@ async def _run_voice(
     last_clarify_slot: str = ""
     pending_tab_choice: dict[str, Any] | None = None
     turn_seq = 0
+    turn_gen = 0
+    active_cancel_evt: threading.Event | None = None
     consumed_turn_ids: set[str] = set()
     recent_barge_fp: tuple[str, float] = ("", 0.0)
     last_standby_log_ts = 0.0
     standby_suppressed = 0
     follow_up_enabled = os.environ.get("AERO_FOLLOWUP", "1").strip().lower() not in {"0", "off", "false", "no"}
     last_active_ts = time.monotonic()
+
+    def _set_ov_state(state: str, detail: str = "", *, fallback_text: str = "", fallback_color: str = "#38bdf8") -> None:
+        fn = getattr(overlay, "set_state", None)
+        if callable(fn):
+            try:
+                fn(state, detail)
+                return
+            except Exception:
+                pass
+        if fallback_text or detail:
+            overlay.show_status(fallback_text or detail, fallback_color)
+
+    def _bump_turn_gen() -> tuple[int, threading.Event]:
+        nonlocal turn_gen, active_cancel_evt
+        if active_cancel_evt is not None:
+            active_cancel_evt.set()
+        turn_gen += 1
+        active_cancel_evt = threading.Event()
+        return turn_gen, active_cancel_evt
+
+    def _is_turn_stale(my_gen: int, my_cancel: threading.Event | None) -> bool:
+        return bool(my_gen != turn_gen or ks.stopped or (my_cancel is not None and my_cancel.is_set()))
 
     def _new_turn_id() -> str:
         nonlocal turn_seq
@@ -1280,6 +1379,8 @@ async def _run_voice(
             return f"Standby: {_wake_phrase_hint()}", "#64748b"
         if pending_send is not None and time.monotonic() <= float(pending_send.get("expires", 0.0)):
             return "Confirm send? Say Yes/No", "#f59e0b"
+        if pending_ide_send is not None and time.monotonic() <= float(pending_ide_send.get("expires", 0.0)):
+            return "Confirm IDE send? Say Yes/No", "#f59e0b"
         if pending_confirm is not None and time.monotonic() <= float(pending_confirm.get("expires", 0.0)):
             return "Confirm? Say Yes/No", "#f59e0b"
         if pending_clarify is not None and time.monotonic() <= float(pending_clarify.get("expires", 0.0)):
@@ -1454,7 +1555,7 @@ async def _run_voice(
             chunk_q.put_nowait(it)
 
     async def _watch_mid_tts_barge_in(stop_evt: asyncio.Event) -> tuple[bool, str]:
-        """Watch mic stream during TTS playback using +6 dB VAD and strictly local Whisper."""
+        """Watch mic stream during TTS playback using +6 dB VAD and immediate cancel on sustained speech."""
         if not barge_in_enabled:
             await stop_evt.wait()
             return False, ""
@@ -1465,6 +1566,7 @@ async def _run_voice(
         b_vad.min_db = float(getattr(vad, "min_db", -54.0)) + 4.0
         b_vad.margin_db = float(getattr(vad, "margin_db", 8.0)) + 6.0
         has_local_arg = "local_only" in inspect.signature(stt.transcribe).parameters
+        cancelled_early = False
         while not stop_evt.is_set() and not ks.stopped:
             try:
                 q_kind, q_pay = await asyncio.wait_for(chunk_q.get(), timeout=0.06)
@@ -1477,6 +1579,11 @@ async def _run_voice(
                 continue
             pcm_c, rate_c = q_pay
             for ev_b in b_vad.feed(pcm_c, emit_speech=False):
+                if ev_b.kind == "start" and not cancelled_early:
+                    # Immediately hush active TTS on sustained headset speech (don't wait for 7.4s local Whisper).
+                    speaker_obj.cancel()
+                    cancelled_early = True
+                    continue
                 if ev_b.kind != "end":
                     continue
                 if (len(ev_b.pcm) / 2 / max(1, rate_c)) < 0.25 or not heard_speech(ev_b.pcm, rate_c):
@@ -1484,19 +1591,23 @@ async def _run_voice(
                 try:
                     raw_b = await (stt.transcribe(ev_b.pcm, rate_c, local_only=True) if has_local_arg else stt.transcribe(ev_b.pcm, rate_c))
                 except Exception:
+                    if cancelled_early:
+                        return True, ""
                     continue
                 t_b = clean_transcript(raw_b).strip(" .!?।")
                 if not t_b or is_noise_hallucination(t_b) or is_unclear_transcript(t_b):
+                    if cancelled_early:
+                        return True, ""
                     continue
                 if _MID_TTS_STOP_RE.match(t_b) or is_barge_in_stop(t_b):
                     speaker_obj.cancel()
                     print(f"\n[Barge-in] Interrupted speech ('{t_b}').", flush=True)
                     return True, ""
-                if len(t_b.split()) >= 2:
+                if len(t_b.split()) >= 1:
                     speaker_obj.cancel()
                     print(f"\n[Barge-in] Switching to '{t_b}'.", flush=True)
                     return True, t_b
-        return False, ""
+        return cancelled_early, ""
 
     async def _say_reply(msg: str, *, lang: str = "auto", allow_barge_in: bool = True) -> None:
         nonlocal discard_audio
@@ -1571,10 +1682,11 @@ async def _run_voice(
             await chunk_q.put(("eof", None))
 
     def _enter_standby_state() -> None:
-        nonlocal active, pending_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot
+        nonlocal active, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot
         _stop_active_monitor()
         active = False
         pending_send = None
+        pending_ide_send = None
         pending_confirm = None
         pending_followup = None
         pending_clarify = None
@@ -1604,14 +1716,20 @@ async def _run_voice(
             chunk_q.put_nowait(it)
 
     async def _handle_utterance(audio: bytes, rate: int, *, injected_text: str = "") -> str:
-        nonlocal discard_audio, active, pending_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot, last_active_ts
+        nonlocal discard_audio, active, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot, last_active_ts
         nonlocal recent_barge_fp, last_standby_log_ts, standby_suppressed
         turn_id = _new_turn_id()
+        my_gen, my_cancel = _bump_turn_gen()
         t_turn0 = time.monotonic()
         stt_ms = 0
         stt_prov = ""
+        stt_fallback = ""
         route_ms = 0
+        llm_ms = 0
         exec_ms = 0
+        verify_ms = 0
+        turn_llm_calls = 0
+        turn_model_used = ""
         raw = ""
         if injected_text:
             fp_b = hashlib.sha1(" ".join(injected_text.lower().split()).encode("utf-8", "ignore")).hexdigest()[:12]
@@ -1638,7 +1756,7 @@ async def _run_voice(
                 stt_prov = "barge_in"
             else:
                 if active:
-                    overlay.show_status("Transcribing...", "#a855f7")
+                    _set_ov_state("thinking", "Transcribing...", fallback_color="#a855f7")
                 t_stt0 = time.monotonic()
                 try:
                     # Keep standby pre-wake ambient speech strictly local (zero cloud STT upload before wake phrase).
@@ -1648,16 +1766,50 @@ async def _run_voice(
                         raw = await stt.transcribe(audio, rate)
                 except Exception as exc:
                     print(f"[STT error] {exc}", flush=True)
-                    overlay.show_status("Whisper server offline?", "#ef4444")
+                    _set_ov_state("failed", "Whisper server offline?", fallback_color="#ef4444")
                     if standby and not active:
                         await asyncio.sleep(0.5)
                         rearm_listening = True
                     return "error"
                 stt_ms = int((time.monotonic() - t_stt0) * 1000)
                 stt_prov = str(getattr(stt, "last_provider", "") or "")
+                stt_fallback = str(getattr(stt, "last_fallback_reason", "") or "")
+                if _is_turn_stale(my_gen, my_cancel):
+                    rearm_listening = True
+                    return "cancelled"
 
             text = clean_transcript(raw)
+            reply_lang = detect_reply_language(text)
             voice_src = "standby" if standby else "voice"
+
+            def _build_metrics(
+                *,
+                barge_in: bool = False,
+                sentences: int = 0,
+                verified_val: bool | None = None,
+            ) -> dict[str, Any]:
+                first_ts = float(last_tts_metrics.get("first_audio_ts") or 0.0)
+                total_ms = int(((first_ts if first_ts > t_turn0 else time.monotonic()) - t_turn0) * 1000)
+                fb_r = stt_fallback or str(getattr(stt, "last_fallback_reason", "") or "")
+                return VoiceTurnMetrics(
+                    stt_ms=stt_ms,
+                    stt_provider=stt_prov,
+                    route_ms=route_ms,
+                    llm_ms=llm_ms,
+                    exec_ms=exec_ms,
+                    verify_ms=verify_ms,
+                    tts_first_audio_ms=int(last_tts_metrics.get("first_audio_ms") or 0),
+                    total_to_audio_ms=total_ms,
+                    intent_to_action_ms=exec_ms,
+                    llm_calls=turn_llm_calls,
+                    audio_duration_s=round(len(audio) / max(1.0, float(rate) * 2.0), 2),
+                    stt_confidence=None,  # Never invent confidence when provider omits it.
+                    barge_in=barge_in,
+                    sentences=sentences,
+                    model_used=turn_model_used,
+                    verified=verified_val,
+                    fallback_reason=fb_r,
+                ).to_dict()
 
             def _log_v(
                 status: str,
@@ -1668,9 +1820,11 @@ async def _run_voice(
                 lang: str = "",
                 app_title: str = "",
                 metrics: dict[str, Any] | None = None,
+                verified_val: bool | None = None,
             ) -> None:
                 from .router import normalize_spoken as _norm_sp
 
+                eff_metrics = metrics if metrics is not None else _build_metrics(verified_val=verified_val)
                 log_utterance(
                     text,
                     source=voice_src,
@@ -1682,11 +1836,14 @@ async def _run_voice(
                     app=app_title,
                     path=utterance_log,
                     brain=router.brain,
-                    metrics=metrics,
+                    metrics=eff_metrics,
                     turn_id=turn_id,
                     raw_text=raw,
                     normalized_text=_norm_sp(text),
                     stt_provider=stt_prov,
+                    model_used=turn_model_used,
+                    fallback_reason=stt_fallback or str(getattr(stt, "last_fallback_reason", "") or ""),
+                    verified=verified_val,
                 )
 
             if turn_id in consumed_turn_ids:
@@ -1698,6 +1855,7 @@ async def _run_voice(
             if is_barge_in_stop(text):
                 speaker_obj.cancel()
                 pending_send = None
+                pending_ide_send = None
                 pending_confirm = None
                 pending_followup = None
                 pending_clarify = None
@@ -1712,6 +1870,8 @@ async def _run_voice(
 
             if pending_send is not None and time.monotonic() > float(pending_send.get("expires", 0.0)):
                 pending_send = None
+            if pending_ide_send is not None and time.monotonic() > float(pending_ide_send.get("expires", 0.0)):
+                pending_ide_send = None
             if pending_confirm is not None and time.monotonic() > float(pending_confirm.get("expires", 0.0)):
                 pending_confirm = None
             if pending_followup is not None and time.monotonic() > float(pending_followup.get("expires", 0.0)):
@@ -1723,7 +1883,7 @@ async def _run_voice(
             if pending_tab_choice is not None and time.monotonic() > float(pending_tab_choice.get("expires", 0.0)):
                 pending_tab_choice = None
 
-            if pending_tab_choice is not None and active and pending_send is None and pending_confirm is None:
+            if pending_tab_choice is not None and active and pending_send is None and pending_ide_send is None and pending_confirm is None:
                 choice = match_tab_choice(text)
                 if choice is not None:
                     cur_tc = pending_tab_choice
@@ -1750,7 +1910,7 @@ async def _run_voice(
                     return "ok"
                 pending_tab_choice = None
 
-            if pending_followup is not None and active and pending_send is None and pending_confirm is None:
+            if pending_followup is not None and active and pending_send is None and pending_ide_send is None and pending_confirm is None:
                 if is_followup_decline(text):
                     f_lang = str(pending_followup.get("lang") or "en")
                     pending_followup = None
@@ -1871,6 +2031,61 @@ async def _run_voice(
                 # Any unrelated command clears pending send and continues normal routing.
                 pending_send = None
 
+            if pending_ide_send is not None and active:
+                decision_ide = match_send_confirmation(text)
+                if decision_ide == "yes":
+                    cur_ide = pending_ide_send
+                    pending_ide_send = None
+                    print(f"\n[Heard] {text} -> Confirmed Antigravity IDE send ('{cur_ide.get('conversation_title', '')}')", flush=True)
+                    confirm_ide_fn = getattr(executor, "confirm_ide_send", None)
+                    if callable(confirm_ide_fn):
+                        c_res = await asyncio.to_thread(confirm_ide_fn, cur_ide, reply_lang=cur_ide["lang"])
+                        c_ok = bool(c_res.ok)
+                        c_msg = str(c_res.message)
+                    else:
+                        c_ok = False
+                        c_msg = "IDE send confirmation handler unavailable; draft left unsent in Antigravity."
+                    print(f"  -> {c_msg}", flush=True)
+                    fg_now = get_foreground_title()
+                    router.remember(text, c_msg, app=fg_now)
+                    _log_v(
+                        "confirmed_ide_send" if c_ok else "confirm_ide_send_failed",
+                        intents=[Intent("confirm_ide_send", target=str(cur_ide.get("conversation_title") or ""), raw_text=text)],
+                        ok=c_ok,
+                        msg=c_msg,
+                        lang=cur_ide["lang"],
+                        app_title=fg_now,
+                    )
+                    await _say_reply(c_msg, lang=cur_ide["lang"])
+                    rearm_listening = True
+                    return "ok"
+                if decision_ide == "no":
+                    cur_ide = pending_ide_send
+                    pending_ide_send = None
+                    print(f"\n[Heard] {text} -> Cancelled Antigravity IDE send (draft kept)", flush=True)
+                    if cur_ide["lang"] == "hi":
+                        c_msg = "ठीक है, Antigravity में मैसेज नहीं भेजा। ड्राफ्ट रद्द कर दिया (चैट में टाइप नहीं किया)।"
+                    elif cur_ide["lang"] == "hinglish":
+                        c_msg = "Theek hai, cancel kar diya. Draft discard kar diya (Antigravity chat me type nahi kiya)."
+                    else:
+                        c_msg = "Cancelled. Draft discarded (not typed into Antigravity chat)."
+                    print(f"  -> {c_msg}", flush=True)
+                    fg_now = get_foreground_title()
+                    router.remember(text, c_msg, app=fg_now)
+                    _log_v(
+                        "cancelled_ide_send",
+                        intents=[Intent("cancel_ide_send", target=str(cur_ide.get("conversation_title") or ""), raw_text=text)],
+                        ok=True,
+                        msg=c_msg,
+                        lang=cur_ide["lang"],
+                        app_title=fg_now,
+                    )
+                    await _say_reply(c_msg, lang=cur_ide["lang"])
+                    rearm_listening = True
+                    return "ok"
+                # Any unrelated command clears pending IDE send and continues normal routing.
+                pending_ide_send = None
+
             if is_noise_hallucination(text) and not (pending_clarify is not None and text.strip(" .!?।").isdigit()):
                 if active and raw and not raw.strip().startswith("["):
                     print(f"[Mic] (ignored noise/silence: {raw.strip()!r})", flush=True)
@@ -1885,11 +2100,11 @@ async def _run_voice(
                     pending_clarify = restored
                     q_res = str(restored.get("question") or f"Resuming '{restored.get('original_text')}'")
                     print(f"[Clarify] Resumed paused task: {q_res}", flush=True)
-                    await _say_reply(q_res, lang=str(restored.get("lang") or reply_lang))
+                    await _say_reply(q_res, lang=str(restored.get("lang") or reply_lang or "en"))
                     rearm_listening = True
                     return "clarify_prompted"
 
-            if pending_clarify is not None and active and pending_send is None and pending_confirm is None:
+            if pending_clarify is not None and active and pending_send is None and pending_ide_send is None and pending_confirm is None:
                 cur_cl = pending_clarify
                 pending_clarify = None
                 cl_lang = str(cur_cl.get("lang") or "en")
@@ -2029,6 +2244,7 @@ async def _run_voice(
                 return "sleep"
 
             if is_stop(text):
+                pending_ide_send = None
                 print("[Stop] Cancelled.", flush=True)
                 _log_v("stop", intents=[], ok=True, lang=reply_lang)
                 rearm_listening = True
@@ -2082,13 +2298,28 @@ async def _run_voice(
 
             t_route0 = time.monotonic()
             if use_llm:
+                _set_ov_state("thinking", "Thinking...", fallback_color="#38bdf8")
                 from .executor import fast_open_app_intent
 
                 fast_it = fast_open_app_intent(text, getattr(router, "app_index", None), raw_text=text)
-                intents = [fast_it] if fast_it is not None else await asyncio.to_thread(router.route_with_llm, text)
+                if fast_it is not None:
+                    intents = [fast_it]
+                else:
+                    if hasattr(router, "brain") and router.brain is not None:
+                        router.brain.last_call_count = 0
+                    intents = await asyncio.to_thread(router.route_with_llm, text)
+                    turn_llm_calls += int(getattr(getattr(router, "brain", None), "last_call_count", 0) or 0)
+                    turn_model_used = str(getattr(router, "last_model_used", "") or getattr(getattr(router, "brain", None), "last_model_used", "") or "")
+                    if turn_llm_calls > 0:
+                        llm_ms = int((time.monotonic() - t_route0) * 1000)
             else:
                 intents = router.route(text)
             route_ms = int((time.monotonic() - t_route0) * 1000)
+            if _is_turn_stale(my_gen, my_cancel):
+                print("[Cancel] Dropped stale routed response (interrupted/Esc x2).", flush=True)
+                _log_v("cancelled_stale", intents=intents, ok=False, msg="Dropped stale routed response.", lang=reply_lang)
+                rearm_listening = True
+                return "cancelled"
             from .router import split_executable_and_clarify
 
             exec_intents, trailing_ask, rejected_kinds = split_executable_and_clarify(intents)
@@ -2132,13 +2363,13 @@ async def _run_voice(
                 if getattr(router, "last_llm_unavailable", False):
                     err_msg = str(getattr(router, "last_llm_error", "") or "All AI providers are currently unavailable.")
                     print(f"[AI unavailable] {err_msg}", flush=True)
-                    overlay.show_status("AI providers unavailable", "#ef4444")
+                    _set_ov_state("failed", "AI providers unavailable", fallback_color="#ef4444")
                     _log_v("ai_unavailable", intents=[], ok=False, msg=err_msg, lang=reply_lang, app_title=get_foreground_title())
                     await _say_reply(err_msg, lang=reply_lang)
                     rearm_listening = True
                     return "ai_unavailable"
                 print(_not_understood_hint(text), flush=True)
-                overlay.show_status("Not understood — try open/play/ask", "#f59e0b")
+                _set_ov_state("waiting", "Not understood — try open/play/ask", fallback_color="#f59e0b")
                 _log_v("not_understood", intents=[], ok=False, lang=reply_lang, app_title=get_foreground_title())
                 if len(text.split()) >= 2:
                     nu_msg = (
@@ -2160,7 +2391,7 @@ async def _run_voice(
                         "lang": reply_lang,
                     }
                     print(f"[Confirm] '{text}' — say yes to confirm or no to cancel.", flush=True)
-                    overlay.show_status("Confirm? Say Yes/No", "#f59e0b")
+                    _set_ov_state("confirmation_required", "Confirm? Say Yes/No", fallback_color="#f59e0b")
                     _log_v("confirm_prompted", intents=intents, ok=True, lang=reply_lang, app_title=get_foreground_title())
                     if reply_lang == "hi":
                         conf_msg = f"क्या '{text[:40]}' चला दूँ? हाँ या नहीं बोलें।"
@@ -2172,7 +2403,7 @@ async def _run_voice(
                     rearm_listening = True
                     return "confirm_prompted"
                 print(f"[Confirm required] Run '{text}' from Aero> prompt to confirm [y/N].", flush=True)
-                overlay.show_status("Confirm needed at Aero> prompt", "#f59e0b")
+                _set_ov_state("confirmation_required", "Confirm needed at Aero> prompt", fallback_color="#f59e0b")
                 _log_v("confirm_blocked", intents=intents, ok=False, lang=reply_lang, app_title=get_foreground_title())
                 conf_msg = (
                     "कृपया टर्मिनल में कन्फर्म करें।"
@@ -2183,7 +2414,12 @@ async def _run_voice(
                 rearm_listening = True
                 return "confirm_blocked"
 
-            overlay.show_status(f"Heard: {text[:30]}", "#38bdf8")
+            if _is_turn_stale(my_gen, my_cancel):
+                print("[Cancel] Aborted before execution (interrupted/Esc x2).", flush=True)
+                _log_v("cancelled_stale", intents=intents, ok=False, msg="Aborted before execution.", lang=reply_lang)
+                rearm_listening = True
+                return "cancelled"
+            _set_ov_state("acting", f"Heard: {text[:30]}", fallback_color="#38bdf8")
             # Mark MCP calls and open_url as voice-sourced so confirmations never block on terminal input().
             exec_intents = [
                 dataclasses.replace(i, args={**i.args, "caller_mode": "voice"})
@@ -2198,6 +2434,7 @@ async def _run_voice(
             t_exec0 = time.monotonic()
             results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw)
             exec_ms = int((time.monotonic() - t_exec0) * 1000)
+            turn_llm_calls += int(getattr(getattr(router, "brain", None), "last_call_count", 0) or 0)
             last_active_ts = time.monotonic()
             for res in results:
                 print(f"  -> {res.message}", flush=True)
@@ -2269,6 +2506,20 @@ async def _run_voice(
                         "expires": time.monotonic() + 25.0,
                         "lang": reply_lang,
                     }
+                if chosen.action_taken == "await_ide_send_confirm":
+                    ide_data = dict(chosen.data) if isinstance(getattr(chosen, "data", None), dict) else {}
+                    pending_ide_send = {
+                        "origin_turn_id": turn_id,
+                        "pinned_hwnd": ide_data.get("pinned_hwnd"),
+                        "conversation_title": str(ide_data.get("conversation_title") or ""),
+                        "expected_win_title": str(ide_data.get("expected_win_title") or ""),
+                        "conversation_fingerprint": str(ide_data.get("conversation_fingerprint") or ""),
+                        "draft_text": str(ide_data.get("draft_text") or ""),
+                        "draft_hash": str(ide_data.get("draft_hash") or ""),
+                        "origin_text": str(ide_data.get("origin_text") or text),
+                        "expires": time.monotonic() + 45.0,
+                        "lang": reply_lang,
+                    }
                 fg_now = get_foreground_title()
                 all_ok = all(r.ok for r in results) if results else False
                 if hasattr(router, "remember_context"):
@@ -2292,20 +2543,18 @@ async def _run_voice(
                             print(f"[Ask] {q_tail}", flush=True)
                             speak_msg = f"{chosen.message} {q_tail}"
                     await _say_reply(speak_msg, lang=reply_lang)
-                first_ts = float(last_tts_metrics.get("first_audio_ts") or 0.0)
-                total_ms = int(((first_ts if first_ts > t_turn0 else time.monotonic()) - t_turn0) * 1000)
-                turn_metrics = VoiceTurnMetrics(
-                    stt_ms=stt_ms,
-                    stt_provider=stt_prov,
-                    route_ms=route_ms,
-                    exec_ms=exec_ms,
-                    tts_first_audio_ms=int(last_tts_metrics.get("first_audio_ms") or 0),
-                    total_to_audio_ms=total_ms,
+                turn_metrics = _build_metrics(
                     barge_in=bool(last_tts_metrics.get("barge_in")),
                     sentences=1 if chosen.action_taken == "tts_off" else max(1, len(chosen.message.split(". "))),
+                    verified_val=bool(getattr(chosen, "verified", all_ok)),
                 )
                 if show_latency:
                     print(format_metrics_line(turn_metrics), flush=True)
+                _set_ov_state(
+                    "completed" if all_ok else "failed",
+                    chosen.message[:48],
+                    fallback_color="#22c55e" if all_ok else "#ef4444",
+                )
                 _log_v(
                     "ok" if all_ok else "exec_failed",
                     intents=intents,
@@ -2313,9 +2562,10 @@ async def _run_voice(
                     msg=chosen.message,
                     lang=reply_lang,
                     app_title=fg_now,
-                    metrics=turn_metrics.to_dict(),
+                    metrics=turn_metrics,
+                    verified_val=bool(getattr(chosen, "verified", all_ok)),
                 )
-                if follow_up_enabled and not last_tts_metrics.get("barge_in") and chosen.action_taken not in {"await_send_confirm", "await_tab_choice", "await_target_choice"}:
+                if follow_up_enabled and not last_tts_metrics.get("barge_in") and chosen.action_taken not in {"await_send_confirm", "await_ide_send_confirm", "await_tab_choice", "await_target_choice"}:
                     fq = build_followup_prompt(chosen.action_taken, reply_lang, ok=all_ok)
                     if fq and not ks.stopped:
                         pending_followup = {"lang": reply_lang, "expires": time.monotonic() + 20.0}
@@ -2434,6 +2684,7 @@ async def _run_voice(
                 and idle_sleep_s > 0
                 and not vad._active
                 and pending_send is None
+                and pending_ide_send is None
                 and pending_confirm is None
                 and pending_followup is None
                 and pending_clarify is None
@@ -2468,9 +2719,17 @@ async def _run_voice(
                         stream_eof = False
                         reset_vad(vad, baseline_noise_db=vad.noise_db)
                         new_idx, new_lbl = resolve_input_device(load_preferred_mic())
-                        stream = mic_chunks_for_device(device=new_idx, rate=16000)
+                        mic_label = new_lbl
+                        barge_in_enabled = should_enable_tts_barge_in(
+                            str(v_settings.get("barge_in_during_tts", "auto")),
+                            mic_label,
+                        )
+                        stream = mic_chunks_for_device(device=new_idx, rate=16000, on_fallback=_on_mic_fallback)
                         pump_task = asyncio.create_task(_pump_audio(), name="aero-mic-pump")
-                        print(f"[Mic] Switched live input -> {new_lbl}", flush=True)
+                        print(
+                            f"[Mic] Switched live input -> {new_lbl} (barge-in={'on' if barge_in_enabled else 'off'})",
+                            flush=True,
+                        )
                         overlay.show_status(f"Mic: {new_lbl[:28]}", "#22c55e")
                         break
                     if stream_err is not None:

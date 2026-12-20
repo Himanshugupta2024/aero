@@ -108,6 +108,7 @@ class TestVoiceLogFixes(unittest.TestCase):
         it = Intent("open_app", target="Antigravity", args={"launch_target": r"C:\Users\me\Antigravity.lnk", "source": "start_menu"})
         with (
             mock.patch("local_agent.window_reuse.find_existing_app_window", return_value=None),
+            mock.patch("local_agent.window_reuse.verify_launched_app", return_value=(True, "antigravity.exe")),
             mock.patch("local_agent.executor.subprocess.Popen") as popen_m,
             mock.patch.object(ex, "_wait_foreground_change", return_value=(True, "Antigravity")),
         ):

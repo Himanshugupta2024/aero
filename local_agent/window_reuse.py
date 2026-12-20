@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import time
 from ctypes import wintypes
 from typing import Any
 from urllib.parse import urlparse
@@ -56,6 +57,8 @@ _APP_PROC_MAP: dict[str, frozenset[str]] = {
     "potplayer": frozenset({"potplayermini64.exe", "potplayermini.exe", "potplayer64.exe"}),
     "vscode": frozenset({"code.exe"}),
     "vs code": frozenset({"code.exe"}),
+    "antigravity ide": frozenset({"antigravity ide.exe"}),
+    "antigravity": frozenset({"antigravity ide.exe", "antigravity.exe"}),
     "google chrome": frozenset({"chrome.exe"}),
     "chrome": frozenset({"chrome.exe"}),
     "edge": frozenset({"msedge.exe"}),
@@ -247,15 +250,21 @@ def find_media_browser_window(
 
 
 def focus_and_restore(hwnd: int) -> bool:
-    """Restore a minimized window and bring it to foreground safely."""
+    """Restore a minimized window and return True ONLY when it is actually foreground."""
     if os.name != "nt" or not hwnd:
         return False
+    target = int(hwnd)
     try:
         u32 = ctypes.windll.user32
-        if u32.IsIconic(hwnd):
-            u32.ShowWindow(hwnd, _SW_RESTORE)
-        u32.SetForegroundWindow(hwnd)
-        return True
+        if u32.IsIconic(target):
+            u32.ShowWindow(target, _SW_RESTORE)
+        ret = bool(u32.SetForegroundWindow(target))
+        if int(u32.GetForegroundWindow() or 0) == target:
+            return True
+        if ret:
+            time.sleep(0.05)
+            return int(u32.GetForegroundWindow() or 0) == target
+        return False
     except Exception:
         return False
 
@@ -287,6 +296,8 @@ _EXPECTED_LAUNCH_PROCS: dict[str, frozenset[str]] = {
     "excel": frozenset({"excel.exe"}),
     "vscode": frozenset({"code.exe"}),
     "vs code": frozenset({"code.exe"}),
+    "antigravity ide": frozenset({"antigravity ide.exe"}),
+    "antigravity": frozenset({"antigravity ide.exe", "antigravity.exe"}),
     "slack": frozenset({"slack.exe"}),
     "spotify": frozenset({"spotify.exe"}),
     "whatsapp": frozenset({"whatsapp.exe", "whatsapp.root.exe", "applicationframehost.exe"}),

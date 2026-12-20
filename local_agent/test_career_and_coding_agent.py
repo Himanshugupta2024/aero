@@ -330,8 +330,9 @@ class TestCareerAndCodingAgent(unittest.TestCase):
         out = eng.run_mission(m["task_id"])
         self.assertEqual(out["status"], "COMPLETED")
 
-        # Dashboard snapshot includes additive career/coding keys
-        snap = dashboard.collect_dashboard_status(memory=self.mem)
+        # Dashboard snapshot includes additive career/coding keys (mock Ollama probe for offline determinism)
+        with mock.patch("local_agent.dashboard.resources.probe_ollama_models_info", return_value={"ok": False, "installed": [], "loaded": []}):
+            snap = dashboard.collect_dashboard_status(memory=self.mem)
         self.assertIn("job_tracker_summary", snap)
         self.assertIn("active_coding_project", snap)
 

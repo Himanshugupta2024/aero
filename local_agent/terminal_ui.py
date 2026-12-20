@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from .brain import AeroBrain, remove_env_key, save_env_key
+from .brain import AeroBrain, DEFAULT_CONFIG, remove_env_key, save_env_key
 
 AERO_CLI_VERSION = "3.0"
 
@@ -313,7 +313,7 @@ def _active_model_label(brain: AeroBrain) -> str:
         if prov == "gemini":
             names.append(f"Gemini {cfg.get('gemini_model', 'gemini-2.5-flash-lite')}")
         elif prov == "groq":
-            names.append(f"Groq {cfg.get('groq_model', 'openai/gpt-oss-20b')}")
+            names.append(f"Groq {cfg.get('groq_model', DEFAULT_CONFIG['groq_model'])}")
         elif prov == "openrouter":
             names.append(f"OpenRouter {cfg.get('openrouter_model', '')}".strip())
         elif prov == "ollama":
@@ -508,7 +508,7 @@ def collect_home_pulse(
     chain = brain.provider_chain()
     active_ai = chain[0] if chain else "none"
     if active_ai == "groq":
-        active_ai_lbl = f"Groq {cfg.get('groq_model', 'openai/gpt-oss-20b')}"
+        active_ai_lbl = f"Groq {cfg.get('groq_model', DEFAULT_CONFIG['groq_model'])}"
     elif active_ai == "gemini":
         active_ai_lbl = f"Gemini {cfg.get('gemini_model', 'gemini-2.5-flash-lite')}"
     elif active_ai == "openrouter":

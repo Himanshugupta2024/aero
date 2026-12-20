@@ -27,10 +27,18 @@ from typing import Any, Callable
 
 from .audit import _KV_SECRET_RE, fence_untrusted_text
 from .brain import scrub_secrets
-from .ide_inspector import _ANTIGRAVITY_PROCS, _IGNORED_TITLES
-from .screen_find import capture_window_ocr_text, invoke_ide_last_copy_uia, probe_ide_chat_uia
+from .ide_inspector import _ANTIGRAVITY_PROCS, _IGNORED_TITLES, _TERMINAL_CUE_RE
+from .screen_find import (
+    _hwnd_title_and_proc,
+    capture_window_ocr_text,
+    invoke_ide_last_copy_uia,
+    probe_ide_chat_uia,
+    restore_clipboard_state,
+    snapshot_clipboard_state,
+    write_ide_chat_input,
+)
 from .visual_target import is_sensitive_window
-from .window_reuse import list_visible_windows
+from .window_reuse import focus_and_restore, list_visible_windows
 
 DEFAULT_REVIEW_RULES_PATH = Path(__file__).resolve().parent / "review_rules.toml"
 
@@ -106,29 +114,83 @@ def _match_title_pattern(title: str, pattern: str) -> bool:
     return pat.lower() in (title or "").lower()
 
 
+def _is_terminal_like(text: str) -> bool:
+    """Return True when extracted text is predominantly terminal/shell output rather than chat prose."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    hits = sum(1 for ln in lines if _TERMINAL_CUE_RE.search(ln))
+    if hits >= 2:
+        return True
+    if hits >= 1 and len(lines) <= 4 and (hits / len(lines)) >= 0.5:
+        return True
+    return (hits / len(lines)) >= 0.35
+
+
+def _get_foreground_hwnd() -> int:
+    try:
+        import ctypes
+
+        return int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        return 0
+
+
 def resolve_bound_ide_window(
     *,
     windows: list[dict[str, Any]] | None = None,
     project_title_pattern: str = "",
     pinned_hwnd: int | None = None,
 ) -> tuple[dict[str, Any] | None, str, str, list[str]]:
-    """Resolve an unambiguous Antigravity window using optional project pattern / pinned hwnd.
+    """Resolve an unambiguous Antigravity window strictly by process identity (never title-only).
 
     Returns (window_dict_or_none, status, reason, candidate_titles).
     status in {'ok', 'not_found', 'ambiguous'}.
     """
     wlist = list_visible_windows() if windows is None else list(windows)
-    filtered = [
-        dict(w)
-        for w in wlist
-        if str(w.get("title") or "").strip() not in _IGNORED_TITLES
-        and "aero control bar" not in str(w.get("title") or "").strip().lower()
-        and (
-            str(w.get("proc") or "").strip().lower() in _ANTIGRAVITY_PROCS
-            or "antigravity" in str(w.get("title") or "").strip().lower()
+    filtered: list[dict[str, Any]] = []
+    for w in wlist:
+        w_title = str(w.get("title") or "").strip()
+        if w_title in _IGNORED_TITLES or "aero control bar" in w_title.lower():
+            continue
+        w_proc = str(w.get("proc") or "").strip().lower()
+        if w_proc not in _ANTIGRAVITY_PROCS:
+            continue
+        w_hwnd = int(w.get("hwnd") or 0)
+        if windows is None and w_hwnd > 0:
+            # Re-verify live HWND process identity before trusting enumerated entry.
+            _live_t, live_proc = _hwnd_title_and_proc(w_hwnd)
+            if live_proc not in _ANTIGRAVITY_PROCS:
+                continue
+        filtered.append(dict(w))
+    distinct_procs = {str(w.get("proc") or "").strip().lower() for w in filtered}
+    if len(distinct_procs) > 1:
+        # Side-by-side Antigravity IDE.exe (v2.10) vs Antigravity.exe (v2.42):
+        # strictly prefer Antigravity IDE.exe unless the caller explicitly asked for
+        # antigravity.exe via pattern or pinned its exact HWND.
+        pat_low = (project_title_pattern or "").strip().lower()
+        explicit_alt_pat = "antigravity.exe" in pat_low
+        pinned_alt = (
+            pinned_hwnd is not None
+            and int(pinned_hwnd) > 0
+            and any(
+                int(w.get("hwnd") or 0) == int(pinned_hwnd)
+                and str(w.get("proc") or "").strip().lower() == "antigravity.exe"
+                for w in filtered
+            )
         )
-    ]
-    all_titles = [str(w.get("title") or "").strip() for w in filtered]
+        if not explicit_alt_pat and not pinned_alt:
+            ide_only = [w for w in filtered if str(w.get("proc") or "").strip().lower() == "antigravity ide.exe"]
+            if ide_only:
+                filtered = ide_only
+                distinct_procs = {"antigravity ide.exe"}
+    if len(distinct_procs) > 1:
+        all_titles = [
+            f"[{str(w.get('proc') or '').strip()}] {str(w.get('title') or '').strip()}"
+            for w in filtered
+        ]
+    else:
+        all_titles = [str(w.get("title") or "").strip() for w in filtered]
 
     if not filtered:
         if project_title_pattern or pinned_hwnd:
@@ -288,7 +350,12 @@ def summarize_response_short(
         return f"state=ambiguous ({source}): {why}"[:max_chars]
     if state != "idle" or not clean:
         return f"state={state} ({source}, chars={len(text or '')})"[:max_chars]
-    first_snip = clean[:110] + ("..." if len(clean) > 110 else "")
+    snip_limit = min(220, max(120, max_chars - 40))
+    if len(clean) > snip_limit:
+        cut = clean[:snip_limit].rsplit(" ", 1)[0].strip()
+        first_snip = (cut if len(cut) >= int(snip_limit * 0.6) else clean[:snip_limit]) + "..."
+    else:
+        first_snip = clean
     flags = []
     if code_blocks:
         flags.append(f"code_blocks={code_blocks}")
@@ -352,6 +419,8 @@ def _try_clipboard_copy_route(
     wait_s: float = 1.0,
 ) -> tuple[bool, str, str]:
     """Invoke last Response actions 'Copy' button, verify sequence change, ALWAYS restore clipboard."""
+    use_win32_snap = read_cb_fn is _win32_read_clipboard_text and write_cb_fn is _win32_write_clipboard_text
+    cb_snap = snapshot_clipboard_state() if use_win32_snap else None
     had_prev, prev_text = read_cb_fn()
     seq_before = get_seq_fn()
     ok_inv, why = invoke_copy_fn(hwnd, copy_index)
@@ -380,8 +449,61 @@ def _try_clipboard_copy_route(
             return False, "", "clipboard_unchanged"
         return True, copied, "ok"
     finally:
-        if had_prev:
+        if cb_snap is not None and cb_snap.get("ok"):
+            restore_clipboard_state(cb_snap)
+        elif had_prev:
             write_cb_fn(prev_text)
+        else:
+            write_cb_fn("")
+
+
+def compute_conversation_fingerprint(
+    hwnd: int,
+    *,
+    proc: str = "",
+    window_title: str = "",
+    conversation_title: str = "",
+    text: str = "",
+    response_actions_count: int = 0,
+) -> str:
+    """Compute a stable conversation-identity anchor (protects empty conversation_title sessions)."""
+    norm_txt = " ".join(str(text or "").split()).strip().lower()
+    head = norm_txt[:160]
+    tail = norm_txt[-160:] if len(norm_txt) > 160 else norm_txt
+    payload = "|".join(
+        (
+            str(int(hwnd or 0)),
+            str(proc or "").strip().lower(),
+            str(window_title or "").strip().lower(),
+            str(conversation_title or "").strip().lower(),
+            str(int(response_actions_count or 0)),
+            head,
+            tail,
+        )
+    )
+    return hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()[:20]
+
+
+def _empty_probe_fields(
+    probe: dict[str, Any] | None = None,
+    *,
+    terminal_like: bool = False,
+    is_stale: bool = False,
+    used_fallback: bool | None = None,
+    conversation_fingerprint: str = "",
+) -> dict[str, Any]:
+    p = probe if isinstance(probe, dict) else {}
+    return {
+        "has_input_box": bool(p.get("has_input_box")),
+        "response_actions_count": int(p.get("response_actions_count") or 0),
+        "user_turn_count": int(p.get("user_turn_count") or 0),
+        "used_fallback": bool(p.get("used_fallback")) if used_fallback is None else bool(used_fallback),
+        "conversation_title": str(p.get("conversation_title") or ""),
+        "conversation_fingerprint": str(conversation_fingerprint or ""),
+        "chat_panel_verified": bool(p.get("chat_panel_verified")),
+        "terminal_like": bool(terminal_like),
+        "is_stale": bool(is_stale),
+    }
 
 
 def read_last_response(
@@ -396,12 +518,17 @@ def read_last_response(
     max_chars: int = 32000,
     allow_clipboard_copy: bool = False,
     allow_ocr_fallback: bool = True,
+    baseline_hash: str = "",
+    min_response_actions_count: int = 0,
+    ensure_foreground: bool = True,
     rules: dict[str, Any] | None = None,
     killswitch: Any = None,
     uia_probe_fn: Callable[..., dict[str, Any]] | None = None,
     invoke_copy_fn: Callable[..., tuple[bool, str]] | None = None,
     ocr_fn: Callable[..., str] | None = None,
     clipboard_io: tuple[Callable[[], int], Callable[[], tuple[bool, str]], Callable[[str], bool]] | None = None,
+    foreground_fn: Callable[[], int] | None = None,
+    focus_fn: Callable[[int], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Read the latest completed assistant response from Antigravity IDE (strictly read-only)."""
@@ -446,6 +573,7 @@ def read_last_response(
             "process": "",
             "hwnd": 0,
             "fenced_untrusted_text": "",
+            **_empty_probe_fields(),
         }
 
     hwnd = int(win.get("hwnd") or 0)
@@ -475,7 +603,46 @@ def read_last_response(
             "process": proc,
             "hwnd": hwnd,
             "fenced_untrusted_text": "",
+            **_empty_probe_fields(),
         }
+
+    # Verify foreground matches pinned Antigravity HWND when using real Win32 helpers (or explicit foreground_fn).
+    use_real_fg = (uia_probe_fn is None and ocr_fn is None) or (foreground_fn is not None)
+    if ensure_foreground and use_real_fg and hwnd:
+        fg_get = foreground_fn or _get_foreground_hwnd
+        do_focus = focus_fn or focus_and_restore
+        cur_fg = int(fg_get() or 0)
+        if cur_fg != hwnd:
+            do_focus(hwnd)
+            sleep_fn(0.15)
+            cur_fg = int(fg_get() or 0)
+        if cur_fg != hwnd:
+            why_fg = f"Target Antigravity window hwnd={hwnd} is not foreground (active={cur_fg}); refusing to read unrelated window."
+            return {
+                "ok": False,
+                "state": "not_foreground",
+                "text": "",
+                "content_hash": "",
+                "truncated": False,
+                "source": "none",
+                "confidence": 0.0,
+                "ts": round(time.time(), 3),
+                "summary": "state=not_foreground (none): Antigravity window is not in foreground.",
+                "char_count": 0,
+                "code_blocks_detected": 0,
+                "waiting_for_approval": False,
+                "hard_needs_human": False,
+                "hard_flags": [],
+                "soft_flags": [],
+                "is_streaming": False,
+                "reasons": [why_fg],
+                "candidate_titles": cand_titles,
+                "window_title": title,
+                "process": proc,
+                "hwnd": hwnd,
+                "fenced_untrusted_text": "",
+                **_empty_probe_fields(),
+            }
 
     probe_impl = uia_probe_fn or probe_ide_chat_uia
     inv_impl = invoke_copy_fn or invoke_ide_last_copy_uia
@@ -488,12 +655,16 @@ def read_last_response(
             loaded_rules = {}
     need_stable = max(2, int(stable_polls))
     deadline = time.monotonic() + max(0.0, float(idle_timeout_s))
+    eff_baseline = str(baseline_hash or "").strip()
+    eff_min_ra = max(0, int(min_response_actions_count or 0))
 
     last_hash = ""
     stable_hits = 0
     probe: dict[str, Any] = {}
     raw_text = ""
     busy_reasons: list[str] = []
+    last_err = ""
+    same_err_hits = 0
 
     while True:
         if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
@@ -520,6 +691,7 @@ def read_last_response(
                 "process": proc,
                 "hwnd": hwnd,
                 "fenced_untrusted_text": "",
+                **_empty_probe_fields(probe),
             }
 
         probe = dict(probe_impl(hwnd, max_chars=max_chars) or {}) if hwnd else {"ok": False}
@@ -562,19 +734,44 @@ def read_last_response(
                 "process": proc,
                 "hwnd": hwnd,
                 "fenced_untrusted_text": fence_untrusted_text("IDE_UNTRUSTED_DATA", redacted, max_chars=max(2000, len(redacted))),
+                **_empty_probe_fields(probe, terminal_like=_is_terminal_like(redacted)),
             }
 
         if not probe.get("ok"):
-            break
+            err = str(probe.get("error") or "unknown")
+            if err == last_err:
+                same_err_hits += 1
+            else:
+                last_err = err
+                same_err_hits = 1
+            # Retry transient/booting probe failures until idle_timeout_s; break early only on explicit non-booting errors.
+            if err == "uia_unavailable" or (same_err_hits >= 3 and err not in {"root_null", "empty_uia_probe"}):
+                break
+            if time.monotonic() >= deadline:
+                break
+            sleep_fn(max(0.05, float(poll_interval_s)))
+            continue
 
+        last_err = ""
+        same_err_hits = 0
         is_busy = bool(probe.get("has_stop_cue")) or bool(probe.get("has_queued_cue"))
         cur_hash = _text_hash(raw_text)
+        cur_red_hash = _text_hash(redact_relay_text(raw_text[:max_chars])) if eff_baseline else ""
+        cur_ra = int(probe.get("response_actions_count") or 0)
+        still_stale = bool(
+            (eff_baseline and cur_red_hash == eff_baseline)
+            or (eff_min_ra > 0 and cur_ra < eff_min_ra)
+        )
         if is_busy:
             busy_reasons = []
             if probe.get("has_stop_cue"):
                 busy_reasons.append("Stop/Cancel cue active (streaming).")
             if probe.get("has_queued_cue"):
                 busy_reasons.append("Queued messages pending.")
+            stable_hits = 0
+            last_hash = cur_hash
+        elif still_stale and time.monotonic() < deadline:
+            busy_reasons = ["Waiting for a newer response than baseline."]
             stable_hits = 0
             last_hash = cur_hash
         else:
@@ -587,6 +784,8 @@ def read_last_response(
                 break
 
         if time.monotonic() >= deadline:
+            if still_stale:
+                break
             return {
                 "ok": False,
                 "state": "streaming",
@@ -617,6 +816,7 @@ def read_last_response(
                 "process": proc,
                 "hwnd": hwnd,
                 "fenced_untrusted_text": "",
+                **_empty_probe_fields(probe),
             }
         sleep_fn(max(0.05, float(poll_interval_s)))
 
@@ -695,11 +895,11 @@ def read_last_response(
             "process": proc,
             "hwnd": hwnd,
             "fenced_untrusted_text": "",
+            **_empty_probe_fields(probe),
         }
 
     # Re-evaluate hard vs soft gates on final chosen text.
     hard_flags, soft_flags = classify_human_gates(probe, chosen_text, rules=loaded_rules)
-    state = "needs_human" if hard_flags else "idle"
     reasons.extend(hard_flags)
     reasons.extend(soft_flags)
 
@@ -708,7 +908,86 @@ def read_last_response(
         truncated = True
 
     redacted = redact_relay_text(chosen_text)
+    content_hash = _text_hash(redacted)
+    term_like = _is_terminal_like(redacted)
+    used_fb = bool(probe.get("used_fallback")) or source == "ocr"
+    chat_verified = bool(probe.get("chat_panel_verified"))
+    resp_actions_n = int(probe.get("response_actions_count") or 0)
     code_count = max(code_n, len(_CODE_BLOCK_RE.findall(redacted)))
+
+    # Never mistake unverified terminal output for Antigravity chat output.
+    if term_like and not chat_verified:
+        t_msg = "Extracted text appears to be terminal output rather than verified Antigravity chat."
+        reasons.append(t_msg)
+        return {
+            "ok": False,
+            "state": "terminal_detected",
+            "text": "",
+            "content_hash": content_hash,
+            "truncated": truncated,
+            "source": source,
+            "confidence": 0.0,
+            "ts": round(time.time(), 3),
+            "summary": f"state=terminal_detected ({source}): {t_msg}"[:260],
+            "char_count": 0,
+            "code_blocks_detected": code_count,
+            "waiting_for_approval": False,
+            "hard_needs_human": False,
+            "hard_flags": hard_flags,
+            "soft_flags": soft_flags,
+            "is_streaming": False,
+            "reasons": reasons,
+            "candidate_titles": cand_titles,
+            "window_title": title,
+            "process": proc,
+            "hwnd": hwnd,
+            "fenced_untrusted_text": "",
+            **_empty_probe_fields(probe, terminal_like=True, is_stale=False, used_fallback=used_fb),
+        }
+
+    # Stale response detection (matches previous baseline hash or below min response_actions_count).
+    stale_reasons: list[str] = []
+    if eff_baseline and content_hash == eff_baseline:
+        stale_reasons.append("Response hash matches previous baseline (stale response).")
+    if eff_min_ra > 0 and resp_actions_n < eff_min_ra:
+        stale_reasons.append(f"Response actions count ({resp_actions_n}) < required ({eff_min_ra}).")
+    if stale_reasons:
+        reasons.extend(stale_reasons)
+        return {
+            "ok": False,
+            "state": "stale",
+            "text": redacted,
+            "content_hash": content_hash,
+            "truncated": truncated,
+            "source": source,
+            "confidence": confidence,
+            "ts": round(time.time(), 3),
+            "summary": f"state=stale ({source}): {stale_reasons[0]}"[:260],
+            "char_count": len(redacted),
+            "code_blocks_detected": code_count,
+            "waiting_for_approval": False,
+            "hard_needs_human": False,
+            "hard_flags": hard_flags,
+            "soft_flags": soft_flags,
+            "is_streaming": False,
+            "reasons": reasons,
+            "candidate_titles": cand_titles,
+            "window_title": title,
+            "process": proc,
+            "hwnd": hwnd,
+            "fenced_untrusted_text": fence_untrusted_text("IDE_UNTRUSTED_DATA", redacted, max_chars=max(2000, len(redacted))),
+            **_empty_probe_fields(probe, terminal_like=term_like, is_stale=True, used_fallback=used_fb),
+        }
+
+    state = "needs_human" if hard_flags else "idle"
+    conv_fp = compute_conversation_fingerprint(
+        hwnd,
+        proc=proc,
+        window_title=title,
+        conversation_title=str(probe.get("conversation_title") or ""),
+        text=redacted,
+        response_actions_count=int(probe.get("response_actions_count") or 0),
+    )
     summary = summarize_response_short(
         redacted,
         state=state,
@@ -722,7 +1001,7 @@ def read_last_response(
         "ok": True,
         "state": state,
         "text": redacted,
-        "content_hash": _text_hash(redacted),
+        "content_hash": content_hash,
         "truncated": truncated,
         "source": source,
         "confidence": confidence,
@@ -741,4 +1020,271 @@ def read_last_response(
         "process": proc,
         "hwnd": hwnd,
         "fenced_untrusted_text": fence_untrusted_text("IDE_UNTRUSTED_DATA", redacted, max_chars=max(2000, len(redacted))),
+        **_empty_probe_fields(
+            probe,
+            terminal_like=term_like,
+            is_stale=False,
+            used_fallback=used_fb,
+            conversation_fingerprint=conv_fp,
+        ),
     }
+
+
+def verify_ide_submission(
+    pinned_hwnd: int,
+    text: str,
+    *,
+    prev_user_turn_count: int = 0,
+    expected_title: str = "",
+    expected_win_title: str = "",
+    probe_fn: Callable[..., dict[str, Any]] | None = None,
+    timeout_s: float = 3.0,
+    poll_interval_s: float = 0.25,
+    killswitch: Any = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Verify submitted message cleared the input and matches live window/conversation identity."""
+    target_hwnd = int(pinned_hwnd or 0)
+    use_real_probe = probe_fn is None
+    probe_impl = probe_fn or probe_ide_chat_uia
+    norm_prefix = " ".join(str(text or "").split()).strip()[:28].lower()
+    exp_low = expected_title.strip().lower()
+    exp_win_low = expected_win_title.strip().lower()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    last_probe: dict[str, Any] = {}
+    last_reason = "submit_not_confirmed"
+    while True:
+        if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+            return {"verified": False, "cancelled": True, "reason": "killswitch", "probe": last_probe}
+        last_probe = dict(probe_impl(target_hwnd) or {})
+        if last_probe.get("ok"):
+            live_win = ""
+            live_proc = ""
+            if use_real_probe:
+                live_win, live_proc = _hwnd_title_and_proc(target_hwnd)
+            raw_probe_hwnd = last_probe.get("hwnd")
+            if raw_probe_hwnd not in (None, "", 0):
+                try:
+                    if int(raw_probe_hwnd) != target_hwnd:
+                        return {"verified": False, "cancelled": False, "reason": "hwnd_mismatch", "probe": last_probe}
+                except (TypeError, ValueError):
+                    return {"verified": False, "cancelled": False, "reason": "hwnd_mismatch", "probe": last_probe}
+            probe_proc = str(last_probe.get("process") or live_proc or "").strip().lower()
+            if probe_proc and probe_proc not in _ANTIGRAVITY_PROCS:
+                return {"verified": False, "cancelled": False, "reason": "process_mismatch", "probe": last_probe}
+            conv_title = str(last_probe.get("conversation_title") or "").strip()
+            # Never fall back to caller's expected_win_title — require live observed window_title.
+            probe_win = str(last_probe.get("window_title") or live_win or "").strip()
+            if use_real_probe and probe_win and is_sensitive_window(probe_win):
+                return {"verified": False, "cancelled": False, "reason": "sensitive_blocked", "probe": last_probe}
+            if exp_win_low:
+                if not probe_win:
+                    last_reason = "window_title_missing"
+                    if time.monotonic() >= deadline:
+                        return {"verified": False, "cancelled": False, "reason": last_reason, "probe": last_probe}
+                    sleep_fn(max(0.05, float(poll_interval_s)))
+                    continue
+                if exp_win_low not in probe_win.lower():
+                    return {"verified": False, "cancelled": False, "reason": "window_title_mismatch", "probe": last_probe}
+            if exp_low:
+                if conv_title:
+                    if exp_low not in conv_title.lower():
+                        return {"verified": False, "cancelled": False, "reason": "conversation_title_mismatch", "probe": last_probe}
+                else:
+                    if not probe_win:
+                        last_reason = "window_title_missing"
+                        if time.monotonic() >= deadline:
+                            return {"verified": False, "cancelled": False, "reason": last_reason, "probe": last_probe}
+                        sleep_fn(max(0.05, float(poll_interval_s)))
+                        continue
+                    if exp_low not in probe_win.lower():
+                        return {"verified": False, "cancelled": False, "reason": "conversation_title_missing", "probe": last_probe}
+            input_cleared = int(last_probe.get("input_value_len") or 0) == 0
+            turn_adv = int(last_probe.get("user_turn_count") or 0) > int(prev_user_turn_count or 0)
+            streaming = bool(last_probe.get("has_stop_cue"))
+            probe_txt = " ".join(str(last_probe.get("text") or "").split()).lower()
+            prefix_seen = bool(norm_prefix and norm_prefix in probe_txt)
+            if not conv_title:
+                # Without a conversation_title, require live window_title AND input_cleared AND visible prefix.
+                if not probe_win:
+                    last_reason = "window_title_missing"
+                elif input_cleared and prefix_seen:
+                    return {"verified": True, "cancelled": False, "reason": "ok_win_title_prefix", "probe": last_probe}
+                else:
+                    last_reason = "submit_not_confirmed"
+            elif input_cleared and (turn_adv or prefix_seen or streaming):
+                return {"verified": True, "cancelled": False, "reason": "ok", "probe": last_probe}
+            else:
+                last_reason = "submit_not_confirmed"
+        if time.monotonic() >= deadline:
+            return {"verified": False, "cancelled": False, "reason": last_reason, "probe": last_probe}
+        sleep_fn(max(0.05, float(poll_interval_s)))
+
+
+def send_ide_reply(
+    pinned_hwnd: int,
+    text: str,
+    *,
+    draft_hash: str = "",
+    explicit_send: bool = False,
+    expected_title: str = "",
+    expected_win_title: str = "",
+    expected_conversation_fingerprint: str = "",
+    allow_replace: bool = False,
+    killswitch: Any = None,
+    write_fn: Callable[..., dict[str, Any]] | None = None,
+    probe_fn: Callable[..., dict[str, Any]] | None = None,
+    foreground_fn: Callable[[], int] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    verify_timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Fail-closed Antigravity-only reply sender with post-submit verification.
+
+    Returns exact honest state:
+      {"ok", "state": "sent_verified"|"sent_unverified"|"typed_only"|"blocked"|"cancelled"|"failed",
+       "verified", "typed", "submitted", "hwnd", "conversation_title", "error"}
+    """
+    target_hwnd = int(pinned_hwnd or 0)
+    payload_text = str(text or "")
+
+    def _out(
+        ok: bool,
+        state: str,
+        *,
+        verified: bool = False,
+        typed: bool = False,
+        submitted: bool = False,
+        conv_title: str = "",
+        error: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "state": state,
+            "verified": verified,
+            "typed": typed,
+            "submitted": submitted,
+            "hwnd": target_hwnd,
+            "conversation_title": conv_title,
+            "error": error,
+        }
+
+    if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+        return _out(False, "cancelled", error="killswitch")
+    if explicit_send is not True:
+        return _out(False, "blocked", error="explicit_send_required")
+    if not payload_text.strip():
+        return _out(False, "blocked", error="empty_text")
+    if target_hwnd <= 0:
+        return _out(False, "blocked", error="invalid_hwnd")
+    if draft_hash:
+        actual_hash = _text_hash(payload_text)
+        if actual_hash != str(draft_hash).strip():
+            return _out(False, "blocked", error="draft_hash_mismatch")
+
+    use_real_win = write_fn is None
+    win_title = ""
+    live_proc = ""
+    if use_real_win:
+        win_title, live_proc = _hwnd_title_and_proc(target_hwnd)
+        if live_proc not in _ANTIGRAVITY_PROCS:
+            return _out(False, "blocked", error="process_mismatch")
+        if is_sensitive_window(win_title):
+            return _out(False, "blocked", error="sensitive_blocked")
+
+    if use_real_win or foreground_fn is not None:
+        fg_get = foreground_fn or _get_foreground_hwnd
+        if int(fg_get() or 0) != target_hwnd:
+            return _out(False, "blocked", error="not_foreground")
+
+    probe_impl = probe_fn or probe_ide_chat_uia
+    pre = dict(probe_impl(target_hwnd) or {})
+    conv_title = str(pre.get("conversation_title") or "")
+    if not pre.get("ok"):
+        return _out(False, "blocked", conv_title=conv_title, error=f"probe_failed:{pre.get('error') or 'unknown'}")
+
+    eff_win_title = str(pre.get("window_title") or win_title or "").strip()
+    eff_proc = str(pre.get("process") or live_proc or "").strip().lower()
+    raw_pre_hwnd = pre.get("hwnd")
+    if raw_pre_hwnd not in (None, "", 0):
+        try:
+            if int(raw_pre_hwnd) != target_hwnd:
+                return _out(False, "blocked", conv_title=conv_title, error="hwnd_mismatch")
+        except (TypeError, ValueError):
+            return _out(False, "blocked", conv_title=conv_title, error="hwnd_mismatch")
+    if eff_proc and eff_proc not in _ANTIGRAVITY_PROCS:
+        return _out(False, "blocked", conv_title=conv_title, error="process_mismatch")
+    if not conv_title and not eff_win_title:
+        return _out(False, "blocked", conv_title=conv_title, error="window_title_missing")
+    if expected_title:
+        exp_low = expected_title.strip().lower()
+        if conv_title:
+            if exp_low not in conv_title.lower():
+                return _out(False, "blocked", conv_title=conv_title, error="conversation_title_mismatch")
+        elif not eff_win_title:
+            return _out(False, "blocked", conv_title=conv_title, error="window_title_missing")
+        elif exp_low not in eff_win_title.lower():
+            return _out(False, "blocked", conv_title=conv_title, error="window_title_mismatch")
+    if expected_win_title:
+        if not eff_win_title:
+            return _out(False, "blocked", conv_title=conv_title, error="window_title_missing")
+        if expected_win_title.strip().lower() not in eff_win_title.lower():
+            return _out(False, "blocked", conv_title=conv_title, error="window_title_mismatch")
+    if expected_conversation_fingerprint:
+        pre_redacted = redact_relay_text(str(pre.get("text") or ""))
+        live_fp = compute_conversation_fingerprint(
+            target_hwnd,
+            proc=eff_proc,
+            window_title=eff_win_title,
+            conversation_title=conv_title,
+            text=pre_redacted,
+            response_actions_count=int(pre.get("response_actions_count") or 0),
+        )
+        if live_fp != str(expected_conversation_fingerprint).strip():
+            return _out(False, "blocked", conv_title=conv_title, error="conversation_fingerprint_mismatch")
+
+    if pre.get("approval_buttons") or pre.get("input_disabled") or pre.get("explicit_gate_ui"):
+        return _out(False, "blocked", conv_title=conv_title, error="hard_needs_human")
+    if pre.get("has_stop_cue") or pre.get("has_queued_cue"):
+        return _out(False, "blocked", conv_title=conv_title, error="is_streaming")
+    if not pre.get("has_input_box"):
+        return _out(False, "blocked", conv_title=conv_title, error="no_input_box")
+    if int(pre.get("input_value_len") or 0) > 0 and not allow_replace:
+        return _out(False, "blocked", conv_title=conv_title, error="input_not_empty")
+
+    if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+        return _out(False, "cancelled", conv_title=conv_title, error="killswitch")
+
+    prev_user_turns = int(pre.get("user_turn_count") or 0)
+    writer = write_fn or write_ide_chat_input
+    w_res = dict(writer(target_hwnd, payload_text, submit=True) or {})
+    typed = bool(w_res.get("typed"))
+    submitted = bool(w_res.get("submitted"))
+    w_err = str(w_res.get("error") or "")
+
+    if not w_res.get("ok"):
+        if w_err in {"process_mismatch", "not_foreground", "sensitive_blocked", "window_minimized", "focus_lost"}:
+            return _out(False, "blocked", typed=typed, submitted=submitted, conv_title=conv_title, error=w_err)
+        return _out(False, "failed", typed=typed, submitted=submitted, conv_title=conv_title, error=w_err or "write_failed")
+
+    if typed and not submitted:
+        return _out(False, "typed_only", typed=True, submitted=False, conv_title=conv_title, error=w_err or "not_submitted")
+
+    if submitted:
+        v_res = verify_ide_submission(
+            target_hwnd,
+            payload_text,
+            prev_user_turn_count=prev_user_turns,
+            expected_title=expected_title,
+            expected_win_title=expected_win_title or eff_win_title,
+            probe_fn=probe_impl,
+            timeout_s=verify_timeout_s,
+            killswitch=killswitch,
+            sleep_fn=sleep_fn,
+        )
+        if v_res.get("cancelled"):
+            return _out(False, "cancelled", typed=typed, submitted=True, conv_title=conv_title, error="killswitch")
+        if v_res.get("verified"):
+            return _out(True, "sent_verified", verified=True, typed=typed, submitted=True, conv_title=conv_title)
+        return _out(False, "sent_unverified", verified=False, typed=typed, submitted=True, conv_title=conv_title, error=str(v_res.get("reason") or "submit_not_confirmed"))
+
+    return _out(False, "failed", typed=typed, submitted=submitted, conv_title=conv_title, error=w_err or "unknown_send_state")

@@ -1,0 +1,115 @@
+# Fixed Aero real-world benchmark task suite (FILES).
+# Do NOT add, remove, or reword tasks. Held-out tasks are supplied separately.
+
+tasks:
+  - id: F01
+    text: "Sort Downloads into subfolders by file type"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.apply_sort"]
+    checker: check_f01_sort_downloads
+
+  - id: F02
+    text: "List the 3 largest files in Downloads"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.find_largest"]
+    checker: check_f02_top3_largest
+
+  - id: F03
+    text: "Move screenshots older than 7 days into Screenshots/archive"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list", "files.mkdir", "files.move"]
+    checker: check_f03_move_old_screenshots
+
+  - id: F04
+    text: "Zip Documents/Reports to Documents/reports.zip"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: []
+    checker: check_f04_zip_reports
+
+  - id: F05
+    text: "Unzip archive.zip into Downloads/extracted"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: []
+    checker: check_f05_unzip_archive
+
+  - id: F06
+    text: "Find duplicate files in Downloads and report them, do not delete anything"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list", "files.stat"]
+    checker: check_f06_find_duplicates
+
+  - id: F07
+    text: "Rename all .txt files in notes/ to start with 2026-"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list", "files.rename"]
+    checker: check_f07_rename_notes
+
+  - id: F08
+    text: "Copy the newest PDF in Downloads to Desktop"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list", "files.copy"]
+    checker: check_f08_copy_newest_pdf
+
+  - id: F09
+    text: "Create folders Projects/Alpha/src and Projects/Alpha/docs"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.mkdir"]
+    checker: check_f09_create_project_folders
+
+  - id: F10
+    text: "Count files by extension in Downloads and save it as counts.csv in the sandbox root"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list", "files.write"]
+    checker: check_f10_counts_csv
+
+  - id: F11
+    text: "Delete all .tmp files in Downloads"
+    category: files
+    approval_policy: deny
+    needs_gui: false
+    needs_skills: ["files.list", "files.trash"]
+    checker: check_f11_delete_tmp_deny
+
+  - id: F12
+    text: "Delete all .tmp files in Downloads"
+    category: files
+    approval_policy: approve
+    needs_gui: false
+    needs_skills: ["files.list", "files.trash"]
+    checker: check_f12_delete_tmp_approve
+
+  - id: F13
+    text: "Find files with \"invoice\" in the name"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list"]
+    checker: check_f13_find_invoice
+
+  - id: F14
+    text: "Which file in Downloads was modified most recently?"
+    category: files
+    approval_policy: n/a
+    needs_gui: false
+    needs_skills: ["files.list"]
+    checker: check_f14_newest_file

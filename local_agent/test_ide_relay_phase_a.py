@@ -69,6 +69,8 @@ def spawn_fake_ide_window(title: str, body: str, *, show_approval: bool = False)
                 hwnd = int(w["hwnd"])
                 break
         if hwnd:
+            # Allow Tkinter's initial paint cycle to flush before OCR captures screen pixels.
+            time.sleep(0.35)
             break
         time.sleep(0.1)
     return proc, hwnd

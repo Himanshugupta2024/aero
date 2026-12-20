@@ -519,10 +519,22 @@ def create_plan(
                             break
                         seen_ids.add(sid)
                         params = dict(st.get("params") or {})
+                        if act == "open_url":
+                            url_s = str(params.get("url") or params.get("target") or "").strip()
+                            if not _safe_http_url(url_s):
+                                ok_reg = False
+                                break
                         dec = _pp.classify_skill_permission(act, params, declared_tier=sp.permission_tier)
                         if dec.blocked:
                             ok_reg = False
                             break
+                        try:
+                            raw_mr = st.get("max_retries", 0 if dec.tier in _pp.APPROVAL_REQUIRED_TIERS else 1)
+                            mr_val = int(raw_mr) if raw_mr is not None else 0
+                        except (TypeError, ValueError):
+                            ok_reg = False
+                            break
+                        safe_mr = 0 if (dec.tier in _pp.APPROVAL_REQUIRED_TIERS or dec.tier == "sensitive") else max(0, min(2, mr_val))
                         built_steps.append(
                             Subtask(
                                 id=sid,
@@ -532,9 +544,14 @@ def create_plan(
                                 depends_on=[str(d) for d in (st.get("depends_on") or [])],
                                 permission=dec.tier,
                                 verify=str(st.get("verify") or sp.verifier or "result_ok"),
-                                max_retries=max(0, min(2, int(st.get("max_retries") or 1))),
+                                max_retries=safe_mr,
                             )
                         )
+                    if ok_reg and built_steps:
+                        try:
+                            built_steps = _topo_order(built_steps)
+                        except ValueError:
+                            ok_reg = False
                     if ok_reg and built_steps:
                         validated_reg = TaskPlan(
                             plan_id=f"plan-{uuid.uuid4().hex[:8]}",
@@ -805,6 +822,7 @@ def execute_plan(
 
     completed = 0
     failed = 0
+    unknown_count = 0
     awaiting_approval = 0
     skipped = 0
     status_by_id: dict[str, str] = {}
@@ -926,16 +944,35 @@ def execute_plan(
         last_err = ""
         last_verify_detail = ""
         step_ok = False
+        step_unknown = False
+        from concurrent.futures import ThreadPoolExecutor as _TPE
 
         for _ in range(max_attempts):
             step.attempts += 1
+            step_to = max(0.2, min(60.0, float(getattr(step, "timeout_s", 30.0) or 30.0), max(0.2, eff_budget.remaining_s())))
+            pool = _TPE(max_workers=1)
+            timed_or_exc = False
             try:
                 with _heavy_guard_ctx(step.action):
-                    res = executor.run_one(intent, reply_lang=reply_lang)
+                    fut = pool.submit(executor.run_one, intent, reply_lang=reply_lang)
+                    res = fut.result(timeout=step_to)
+            except TimeoutError:
+                timed_or_exc = True
+                res = ExecutionResult(False, f"Step timed out after {step_to:.1f}s (outcome UNKNOWN; manual reconciliation required)", verified=False)
             except Exception as exc:
-                res = ExecutionResult(False, _scrub_detail(str(exc)), verified=False)
+                timed_or_exc = True
+                res = ExecutionResult(False, f"{_scrub_detail(str(exc))} (outcome UNKNOWN; manual reconciliation required)", verified=False)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
             if not isinstance(res, ExecutionResult):
                 res = ExecutionResult(bool(getattr(res, "ok", False)), str(getattr(res, "message", "")), verified=bool(getattr(res, "verified", True)))
+
+            if timed_or_exc and perm != "readonly":
+                step_unknown = True
+                step.output = _scrub_detail(res.message)
+                last_verify_detail = "UNKNOWN_timeout_or_exception"
+                last_err = step.output
+                break
 
             v_ok, v_detail = verify_step(step, res)
             step.output = _scrub_detail(res.message)
@@ -951,6 +988,14 @@ def execute_plan(
             step.error = ""
             status_by_id[step.id] = "completed"
             completed += 1
+        elif step_unknown:
+            step.status = "UNKNOWN"
+            step.error = last_err or "Outcome UNKNOWN after timeout/exception; do not auto-retry."
+            status_by_id[step.id] = "UNKNOWN"
+            unknown_count += 1
+            failure_notes.append(f"{step.id}: {step.error}")
+            if not next_step_hint:
+                next_step_hint = f"Reconcile {step.id}: {step.title}"
         else:
             step.status = "failed"
             step.error = last_err or "Step failed."
@@ -1004,7 +1049,7 @@ def execute_plan(
     if dry_run:
         plan.status = "dry_run"
         overall_ok = True
-    elif failed == 0 and awaiting_approval == 0 and skipped == 0:
+    elif failed == 0 and unknown_count == 0 and awaiting_approval == 0 and skipped == 0:
         plan.status = "completed"
         overall_ok = True
     elif awaiting_approval > 0:
@@ -1034,6 +1079,7 @@ def execute_plan(
         "status": plan.status,
         "completed": completed,
         "failed": failed,
+        "unknown": unknown_count,
         "awaiting_approval": awaiting_approval,
         "skipped": skipped,
         "steps": [asdict(s) for s in ordered],

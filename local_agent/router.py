@@ -266,7 +266,7 @@ _PLACEHOLDER_CONTACTS = frozenset(
 )
 
 _STEP_VERBS = (
-    r"open|launch|start|close|quit|switch|focus|type|write|likho|search|youtube|google|"
+    r"open|reopen|restart|relaunch|launch|start|close|quit|switch|focus|type|write|likho|search|youtube|google|"
     r"find|prepare|draft|create|read|summarize|summarise|explain|inspect|fix|generate|show|list|"
     r"press|play|go\s+to|scroll|volume|brightness|mute|unmute|click|(?:double|right)[\s-]+click|"
     r"check|set|adjust|fill|enter|remind|schedule|wait|pause|resume|next|prev|previous|"
@@ -284,7 +284,7 @@ _HINGLISH_KARKE_SPLIT_RE = re.compile(
 )
 _CHAIN_SPLIT_RE = re.compile(
     rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir|uske\s+baad)\s+|"
-    rf"\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS})\b)|"
+    rf"\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS}|(?:linkedin|naukri|indeed)\s+(?:par|pe|mein|me))\b)|"
     rf"\s*,\s+(?=(?:{_STEP_VERBS})\b))",
     re.I,
 )
@@ -412,10 +412,12 @@ _VAGUE_CLARIFY_RE = re.compile(
 
 
 def redact_spoken_secrets(text: str) -> str:
-    """Redact natural-speech credentials such as 'password is 123455' before logging or cloud routing."""
+    """Redact natural-speech credentials and inline API tokens before logging or cloud routing."""
+    from .brain import scrub_secrets
+
     out = _SPOKEN_SECRET_RE.sub(lambda m: f"{m.group(1)} is ***", text or "")
     out = re.sub(r"(?i)\b((?:enter|type|fill|put|input)\s+(?:a\s+|my\s+|the\s+)?(?:password|passwd|passcode|pin|otp|cvv))\s+\S+", r"\1 ***", out)
-    return out
+    return scrub_secrets(out)
 
 
 _STANDALONE_HINGLISH_END_RE = re.compile(
@@ -771,7 +773,7 @@ _BAD_ANSWER_PLACEHOLDERS = frozenset({
 _FAST_PATH_KINDS = frozenset({
     "open_app", "close_app", "focus_app", "open_folder", "open_url",
     "volume", "brightness", "media_key", "local_media_control", "scroll", "hotkey", "system_info",
-    "control", "answer", "type_text", "site_search", "job_search", "screen_qa", "resume_media", "ide_inspect",
+    "control", "answer", "type_text", "site_search", "job_search", "screen_qa", "resume_media", "ide_inspect", "ide_relay",
 })
 
 # Authoritative executable intent kinds derived from intent_schema.INTENT_SPECS.
@@ -895,6 +897,11 @@ def _coerce_plan_step(item: object) -> dict[str, str] | None:
             arg, extra = _p("question", "prompt", "text", "target"), _p("slot", "missing", "extra")
         elif action == "lock":
             arg, extra = "", ""
+        elif action == "ide_inspect":
+            arg, extra = _p("mode", "target") or "activity", ""
+        elif action == "ide_relay":
+            arg = _p("mode", "target") or "draft"
+            extra = _p("project_hint", "project", "extra")
         else:
             arg, extra = _p("target", "arg"), _p("extra")
     else:
@@ -1462,7 +1469,7 @@ def _match_job_search(text: str) -> Intent | None:
         # Allow natural Hinglish end-verb forms ("mere liye Data Analyst jobs find karo", "Mohali ke aas-paas AutoCAD Designer jobs search karo").
         if not (
             re.match(r"^(?:find|search|look\s+for|show)\b", low)
-            or re.search(r"\b(?:find|search|dhundho|dhoondho|nikalo)\s+(?:karo|kar\s+do)?$", low)
+            or re.search(r"\b(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|nikalo)\s*(?:karo|kar\s+do)?$", low)
             or re.search(r"\bmere\s+liye\b", low)
         ):
             return None
@@ -1470,44 +1477,99 @@ def _match_job_search(text: str) -> Intent | None:
 
     # Strip common Whisper STT lead-in glitches (e.g. "Openas now find AutoCAD job in LinkedIn").
     s_job = re.sub(r"^(?:(?:open\s*as|openas|openers|now|please|plz|kindly|zara|hey\s+aero|aero)\s+)+", "", s, flags=re.I).strip()
-    m_hinglish_loc = re.match(
-        r"^(?:mere\s+liye\s+)?([a-z][a-z ]{1,24}?)\s+ke\s+(?:aas[\s-]*paas|pass|paas|around|near)\s+(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:find|search|dhundho|dhoondho|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
-        s_job,
-        re.I,
-    )
-    m_hinglish_role = re.match(
-        r"^(?:mere\s+liye\s+)(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundho|dhoondho|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
-        s_job,
-        re.I,
-    )
-    m_rel = (
-        re.match(
-            r"^(?:find|search(?:\s+for)?|look\s+for|show)\s+(?:a\s+|some\s+)?(?:jobs?|openings?|roles?|internships?)[,:]?\s+(?:related\s+to\s+|for\s+|in\s+)?(.+?)(?:\s+related)?(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?$",
+    apply_requested = bool(
+        re.search(
+            r"\b(?:and\s+)?(?:also\s+)?(?:auto[\s-]?)?apply(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto))?\b",
             s_job,
             re.I,
         )
-        if re.search(r"\brelated\b", s_job, re.I)
-        else None
+    )
+    s_clean = re.sub(
+        r",?\s*(?:and\s+)?(?:also\s+)?(?:auto[\s-]?)?apply(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto))?"
+        r"(?:\s+(?:jobs?|openings?|roles?|internships?)\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?\s*$",
+        "",
+        s_job,
+        flags=re.I,
+    ).strip(" ,.")
+    if re.search(r"\b(?:jobs?|openings?|roles?|internships?)\s+(?:for|of)\b", s_clean, re.I):
+        s_clean = re.sub(r"\s+(?:jobs?|openings?|roles?|internships?)\s+(?:on|in)\s+(?:linkedin|naukri|indeed)\s*$", "", s_clean, flags=re.I).strip(" ,.")
+    m_plat_for = re.match(
+        r"^(?:.*?\b)?(?:(?:find|search)\s+)?(?:on|in)\s+(?:linkedin|naukri|indeed)\s+"
+        r"(?:(?:a|some)\s+)?(?:jobs?|openings?|roles?|internships?)\s+(?:for|of)\s+(.+?)"
+        r"(?:\s+(?:in|at)\s+([a-z][a-z ]{1,24}))?$",
+        s_clean,
+        re.I,
+    )
+    _KNOWN_JOB_CITIES_RE = re.compile(
+        r"\b(mohali|chandigarh|panchkula|zirakpur|noida|gurgaon|gurugram|new\s+delhi|delhi|"
+        r"mumbai|pune|bangalore|bengaluru|hyderabad|chennai|kolkata|jaipur|indore|ahmedabad|kochi|remote)\b",
+        re.I,
+    )
+    m_hinglish_loc = re.match(
+        r"^(?:mere\s+liye\s+)?([a-z][a-z ]{1,24}?)\s+ke\s+(?:aas[\s-]*paas|pass|paas|around|near)\s+(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
+        s_clean,
+        re.I,
+    )
+    m_hinglish_mein = re.match(
+        r"^(?:mere\s+liye\s+)?([a-z][a-z ]{1,24}?)\s+(?:mein|me|may|par|pe)\s+(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
+        s_clean,
+        re.I,
+    )
+    if m_hinglish_mein and m_hinglish_mein.group(1).strip().lower() in {"linkedin", "naukri", "indeed"}:
+        m_hinglish_mein = None
+    m_hinglish_role = re.match(
+        r"^(?:mere\s+liye\s+)?(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?$",
+        s_clean,
+        re.I,
+    ) or re.match(
+        r"^(?:mere\s+liye\s+)(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
+        s_clean,
+        re.I,
     )
     m_hi = re.match(
         r"^(?:linkedin|naukri|indeed)(?:\s+(?:par|pe|mein|me))?\s+(.+?)\s+(?:jobs?|openings?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundho|dhoondho|batao|dikhao|nikalo|apply))?(?:\s+karo|\s+kar\s+do)?$",
-        s_job,
+        s_clean,
         re.I,
     )
+    if m_hi:
+        m_hinglish_role = None
+    m_rel = (
+        re.match(
+            r"^(?:find|search(?:\s+for)?|look\s+for|show)\s+(?:a\s+|some\s+)?(?:jobs?|openings?|roles?|internships?)[,:]?\s+(?:related\s+to\s+|for\s+|in\s+)?(.+?)(?:\s+related)?(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?$",
+            s_clean,
+            re.I,
+        )
+        if re.search(r"\brelated\b", s_clean, re.I)
+        else None
+    )
     m_en = re.match(
-        r"^(?:find|search(?:\s+for)?|look\s+for|show)\s+(.+?)\s+(?:jobs?|openings?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:on|in)\s+(?:linkedin|naukri|indeed(?:\s*(?:,|and)\s*(?:linkedin|naukri|indeed))*))?$",
-        s_job,
+        r"^(?:find|search(?:\s+for)?|look\s+for|show)\s+(.+?)\s+(?:jobs?|openings?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:on|in)\s+(?:(?:linkedin|naukri|indeed)(?:\s*(?:,|and)\s*(?:linkedin|naukri|indeed))*))?$",
+        s_clean,
         re.I,
     )
     m_simple = re.match(
         r"^(.+?)\s+(?:jobs?|openings?|internships?)\s+(?:on|in)\s+(?:linkedin|naukri|indeed)$",
-        s_job,
+        s_clean,
         re.I,
     )
-    m = m_hi or m_en or m_simple or m_rel
-    if m_hinglish_loc:
+    m = m_plat_for or m_hi or m_en or m_simple or m_rel
+    if m_plat_for:
+        role = m_plat_for.group(1).strip(" ,.")
+        explicit_loc = (m_plat_for.group(2) or "").strip()
+        if not explicit_loc:
+            prefix_part = s_clean[: s_clean.lower().find("linkedin" if "linkedin" in s_clean.lower() else ("naukri" if "naukri" in s_clean.lower() else "indeed"))]
+            m_city = _KNOWN_JOB_CITIES_RE.search(prefix_part)
+            if m_city:
+                explicit_loc = m_city.group(1).strip().title()
+        m_pre_extracted = True
+    elif m_hinglish_loc:
         explicit_loc = m_hinglish_loc.group(1).strip()
         role = m_hinglish_loc.group(2).strip(" ,.")
+        m = None
+        m_pre_extracted = True
+    elif m_hinglish_mein:
+        explicit_loc = m_hinglish_mein.group(1).strip()
+        role = m_hinglish_mein.group(2).strip(" ,.")
         m = None
         m_pre_extracted = True
     elif m_hinglish_role:
@@ -1560,7 +1622,13 @@ def _match_job_search(text: str) -> Intent | None:
     return Intent(
         "job_search",
         target=role,
-        args={"location": loc, "platforms": plats, "suggested_location": suggested_loc, "location_missing": not bool(loc)},
+        args={
+            "location": loc,
+            "platforms": plats,
+            "suggested_location": suggested_loc,
+            "location_missing": not bool(loc),
+            "apply_requested": apply_requested,
+        },
         raw_text=s,
     )
 
@@ -1638,6 +1706,18 @@ def _match_job_workflow(text: str, reply_lang: str = "en") -> list[Intent] | Non
 
     if re.match(r"^(?:cancel|stop|abort)\s+(?:the\s+|current\s+)?(?:job\s+)?(?:application|applying|job\s+search)$", low):
         return [Intent("job_workflow", target="cancel", raw_text=s)]
+    if re.match(
+        r"^(?:(?:show|check|get|open|view)\s+)?(?:auto[\s-]?apply|job\s+auto[\s-]?apply)\s+(?:status|report|stats|summary)(?:\s+(?:dikhao|batao))?$"
+        r"|^auto[\s-]?apply\s+(?:ka\s+)?(?:status|report)\s*(?:dikhao|batao)?$",
+        low,
+    ):
+        return [Intent("job_workflow", target="autoapply_status", raw_text=s)]
+    if re.match(
+        r"^(?:run|start|execute|trigger)\s+(?:my\s+|the\s+)?(?:authorized\s+)?(?:job\s+)?auto[\s-]?apply(?:\s+cycle|\s+pipeline|\s+now)?$"
+        r"|^(?:job\s+)?auto[\s-]?apply\s+(?:run\s+karo|chalao|shuru\s+karo|start\s+karo)$",
+        low,
+    ):
+        return [Intent("job_workflow", target="autoapply_run", raw_text=s)]
     return None
 
 
@@ -1796,6 +1876,137 @@ def _match_site_search(text: str) -> Intent | None:
     return Intent("site_search", target=site.lower(), args={"site": site.lower(), "query": query}, raw_text=s)
 
 
+_IDE_RELAY_EXTERNAL_EXCLUDE_RE = re.compile(
+    r"\b(?:whatsapp|email|gmail|mail|linkedin|twitter|x\.com|instagram|insta|"
+    r"direct\s+message|dm|social|slack|telegram|teams|discord|sms)\b",
+    re.I,
+)
+_IDE_RELAY_AG_RE = re.compile(
+    r"(?:\banti\s*gravity\b|\bantigravity\b|\bide\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)",
+    re.I,
+)
+_IDE_RELAY_READ_RE = re.compile(
+    r"\b(?:latest|last|recent|pichl[ae]|upper|upar|output|result|response|message|msg|"
+    r"padho|padh|read|check|dekho|dekh|aaya|aya)\b|"
+    r"पढ़ो|पढ़|आउटपुट|रिजल्ट|रिज़ल्ट|रिस्पॉंस|रिप्लाई|मैसेज",
+    re.I,
+)
+_IDE_RELAY_ACTION_RE = re.compile(
+    r"\b(?:response\s+(?:likh|draft|type|write|bhej|send)|"
+    r"reply\s+(?:likh|draft|type|write|bhej|send|karo|kar\s+do|de|do)|"
+    r"jawab\s+(?:likh|draft|type|write|bhej|send|de|do)|"
+    r"draft(?:\s+(?:a|the|its|uska|iska)?\s*(?:reply|response|answer|message|prompt))?|"
+    r"likh(?:o|na|kar|ke|\s+do|\s+kar)|"
+    r"write\s+(?:a|the|its|back|reply|response|answer)|"
+    r"type\s+(?:it|a|the|reply|response|back|in|into|mein)|"
+    r"send\s+(?:it|kar\s*do|karo|kar\s+de|reply|response|back|now|directly|in|into|mein)|"
+    r"bhej(?:o|\s+do|\s+de|\s+dena)|"
+    r"submit(?:\s+(?:it|reply|response|kar\s*do|karo|now))?)\b|"
+    r"लिखो|लिख\s+दो|जवाब|ड्राफ्ट|भेज\s+दो|भेजो|सेंड\s+कर\s+दो|सेंड\s+करो",
+    re.I,
+)
+_IDE_RELAY_OPEN_RE = re.compile(
+    r"\b(?:kholo|khol\s+do|khol\s+kar|open(?:\s+karo|\s+kar\s+do)?|launch|start|switch\s+to|focus)\b|खोलो|खोल\s+दो",
+    re.I,
+)
+_IDE_RELAY_SEND_CUE_RE = re.compile(
+    r"\b(?:send\s+kar\s*do|send\s+karo|send\s+kar\s+de|send\s+it|send\s+now|send\s+back|send\s+directly|"
+    r"bhej\s+do|bhej\s+de|bhej\s+dena|bhejo|submit(?:\s+it|\s+kar\s*do|\s+karo|\s+now)?)\b|"
+    r"भेज\s+दो|भेजो|सेंड\s+कर\s+दो|सेंड\s+करो",
+    re.I,
+)
+_IDE_RELAY_SEND_NEG_RE = re.compile(
+    r"\b(?:mat\s+bhej\w*|nahi\s+bhej\w*|na\s+bhej\w*|don'?t\s+send|do\s+not\s+send|never\s+send|"
+    r"without\s+sending|no\s+send|only\s+draft|draft\s+only|sirf\s+draft|sirf\s+likh\w*|"
+    r"just\s+draft|bina\s+bhej\w*|(?:what|should|can|kya)\s+(?:i\s+|to\s+)?(?:send|bhej\w*)|"
+    r"draft\s+dikhak\w*|dikha\s*kar|pehle\s+dikha\w*|show\s+(?:the\s+|my\s+)?draft\s+first|"
+    r"confirm\s+kar\s*ke|puchh?\s*kar|poochh?\s*kar|ask\s+(?:me\s+)?before\s+sending)\b|"
+    r"मत\s+भेजो|नहीं\s+भेजो|सिर्फ\s+ड्राफ्ट|केवल\s+ड्राफ्ट|पहले\s+दिखाओ|दिखा\s*कर|कन्फर्म\s+करके|पूछ\s*कर",
+    re.I,
+)
+
+
+def _match_ide_relay(text: str, *, allow_implicit_antigravity: bool = False) -> Intent | None:
+    """Match compound Antigravity IDE read -> contextual draft -> optional explicit send requests.
+
+    Hard-excludes all external messaging/social platforms (email, WhatsApp, Gmail, LinkedIn, etc.).
+    """
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not raw:
+        return None
+    norm = normalize_spoken(raw) or raw
+    low = norm.lower()
+    combined = f"{raw} {low}"
+
+    if _IDE_RELAY_EXTERNAL_EXCLUDE_RE.search(low):
+        return None
+    # Do not hijack pure code-editing requests unless user also asks to read/check latest output/response.
+    if re.search(r"\b(?:code\s+likho|write\s+code|coding\s+karo|edit\s+code|fix\s+the\s+bug)\b", low) and not re.search(
+        r"\b(?:latest|last|output|result|response|padho|read)\b", low
+    ):
+        return None
+
+    has_ag = bool(_IDE_RELAY_AG_RE.search(raw) or _IDE_RELAY_AG_RE.search(low))
+    if not has_ag and allow_implicit_antigravity:
+        # Handle short contextual follow-ups ("uska reply likho", "reply send karo") strictly without external targets.
+        if re.match(r"^(?:uska\s+)?(?:reply|response|jawab)\s+(?:likho|likh\s+do|draft\s+karo|banao)$", low):
+            return Intent(
+                "ide_relay",
+                target="draft",
+                args={
+                    "app": "antigravity",
+                    "open_if_needed": False,
+                    "explicit_send": False,
+                    "project_hint": "",
+                    "reply_instruction": redact_spoken_secrets(raw),
+                },
+                raw_text=raw,
+            )
+        if re.match(r"^(?:uska\s+)?(?:reply|response|jawab)\s+(?:send\s+karo|send\s+kar\s+do|bhej\s+do|bhejo)$", low):
+            return Intent(
+                "ide_relay",
+                target="send",
+                args={
+                    "app": "antigravity",
+                    "open_if_needed": False,
+                    "explicit_send": True,
+                    "project_hint": "",
+                    "reply_instruction": redact_spoken_secrets(raw),
+                },
+                raw_text=raw,
+            )
+    if not has_ag and not allow_implicit_antigravity:
+        return None
+    if not _IDE_RELAY_READ_RE.search(combined):
+        return None
+    if not _IDE_RELAY_ACTION_RE.search(combined):
+        return None
+
+    open_if_needed = bool(_IDE_RELAY_OPEN_RE.search(combined))
+    explicit_send = bool(_IDE_RELAY_SEND_CUE_RE.search(combined) and not _IDE_RELAY_SEND_NEG_RE.search(combined))
+    project_hint = ""
+    m_proj = re.search(r"\b(?:project|repo|workspace)\s+([a-z0-9._-]{2,40})\b", raw, re.I)
+    if not m_proj:
+        m_proj = re.search(r"\b([a-z0-9._-]{2,40})\s+(?:project|repo|workspace)\b", raw, re.I)
+    if m_proj:
+        cand = m_proj.group(1).strip()
+        if cand.lower() not in {"the", "this", "my", "active", "current", "open", "antigravity", "ide"}:
+            project_hint = cand
+
+    return Intent(
+        "ide_relay",
+        target="send" if explicit_send else "draft",
+        args={
+            "app": "antigravity",
+            "open_if_needed": open_if_needed,
+            "explicit_send": explicit_send,
+            "project_hint": project_hint,
+            "reply_instruction": redact_spoken_secrets(raw),
+        },
+        raw_text=raw,
+    )
+
+
 def _match_ide_inspect(text: str) -> Intent | None:
     """Route Antigravity IDE activity, latest agent message, and terminal output to ide.activity_inspect.
 
@@ -1804,6 +2015,8 @@ def _match_ide_inspect(text: str) -> Intent | None:
     """
     raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
     if not raw:
+        return None
+    if _match_ide_relay(raw) is not None:
         return None
     norm = normalize_spoken(raw) or raw
     low = norm.lower()
@@ -1818,14 +2031,18 @@ def _match_ide_inspect(text: str) -> Intent | None:
         return None
     if re.match(r"^(?:open|launch|start|close|exit|quit|focus|switch\s+to)\s+anti\s*gravity\b", low):
         return None
+    if re.search(r"\banti\s*gravity\s+khol\w*\b", low):
+        return None
 
-    has_ag = bool(re.search(r"(?:\banti\s*gravity\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)", raw, re.I) or re.search(r"\banti\s*gravity\b", low))
+    # Ignore 'antigravity' when it appears solely inside a filesystem path (e.g. .gemini\antigravity\...).
+    low_no_paths = re.sub(r"(?:[a-z]:)?[\\/][^\s,;]+", " ", low)
+    has_ag = bool(re.search(r"(?:\banti\s*gravity\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)", raw, re.I) and re.search(r"\banti\s*gravity\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी", re.sub(r"(?:[a-zA-Z]:)?[\\/][^\s,;]+", " ", raw), re.I) or re.search(r"\banti\s*gravity\b", low_no_paths))
     has_terminal = bool(re.search(r"\b(?:terminal|console|shell)\b", low) and re.search(r"\b(?:output|error|log|result|aaya|aya|kya|show|read|check|batao|bata|dikhao)\b", low))
     has_last_msg = bool(
         re.search(
-            r"\b(?:last|latest|recent|pichl[ae]|upper|upar)\s+(?:agent\s+|ai\s+)?(?:message|msg|response|reply|output)\b|"
+            r"\b(?:last|latest|recent|pichl[ae]|upper|upar)\s+(?:agent\s+|ai\s+)?(?:message|msg|response|reply|output|result)\b|"
             r"\b(?:last|latest)\s+message\s+(?:ka|ki|ke)\s+(?:output|response|summary|result)\b|"
-            r"\b(?:latest|last)\s+(?:response|reply|output)\s+(?:read|padho|samjhao|batao|bata|show|check)\b",
+            r"\b(?:latest|last)\s+(?:response|reply|output|result)\s+(?:read|padho|samjhao|batao|bata|show|check)\b",
             low,
         )
     )
@@ -1899,18 +2116,18 @@ def _match_office_ops(text: str) -> Intent | None:
         r"^(?:create|make|write|generate)\s+(?:a\s+)?(?:word\s+doc(?:ument)?|docx?|document)(?:\s+(?:on|about|for|titled|called)\s+(.+))?$",
         s,
         re.I,
-    )
+    ) or re.match(r"^(?:(.+?)\s+(?:ka|ki|par|pe)\s+)?(?:word\s+(?:doc(?:ument)?|report|file)|docx?)\s+(?:banao|bana\s+do)$", s, re.I)
     if m_docx:
         topic = (m_docx.group(1) or "Document").strip(" '\"`")
         return Intent("office_ops", target="docx", args={"title": topic}, raw_text=s)
 
     m_xlsx = re.match(
-        r"^(?:create|make|build|generate)\s+(?:an?\s+)?(?:excel(?:\s+(?:sheet|file|workbook|tracker))?|xlsx|spreadsheet)(?:\s+(?:on|about|for|titled|called)\s+(.+))?$",
+        r"^(?:create|make|build|generate)\s+(?:an?\s+)?(?:excel(?:\s+(?:sheet|file|workbook|tracker|report))?|xlsx|spreadsheet)(?:\s+(?:on|about|for|titled|called)\s+(.+))?$",
         s,
         re.I,
-    )
+    ) or re.match(r"^(?:(.+?)\s+(?:ka|ki|par|pe)\s+)?(?:excel(?:\s+(?:sheet|file|workbook|tracker|report))?|xlsx|spreadsheet)\s+(?:banao|bana\s+do)$", s, re.I)
     if m_xlsx:
-        topic = (m_xlsx.group(1) or "Tracker").strip(" '\"`")
+        topic = (m_xlsx.group(1) or "Report").strip(" '\"`")
         return Intent("office_ops", target="xlsx", args={"title": topic}, raw_text=s)
 
     m_pr = re.match(r"^(?:read|summarize|extract)\s+(?:the\s+)?pdf\s+(.+)$", s, re.I)
@@ -2581,7 +2798,9 @@ def combine_clarification_reply(
     if slot == "job_role":
         m_plat = re.search(r"\bon\s+([a-z,]+)\b", orig, re.I)
         plat = (m_plat.group(1) if m_plat else "linkedin").split(",")[0]
-        if re.match(r"^(?:find|search)\b", low_rep) and re.search(r"\b(?:jobs?|openings?|internships?)\b", low_rep):
+        if re.search(r"\b(?:jobs?|openings?|roles?|internships?)\b", low_rep) and re.search(
+            r"\b(?:find|search|linkedin|naukri|indeed|for|apply)\b", low_rep
+        ):
             return rep
         m_loc = re.match(r"^(.+?)\s+(?:in|at)\s+([a-z ]{2,24})$", rep, re.I)
         if m_loc:
@@ -3003,6 +3222,11 @@ class IntentRouter:
         if mem_it is not None:
             return [mem_it]
 
+        ag_ctx = bool(self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+        ide_relay_raw = _match_ide_relay(text, allow_implicit_antigravity=ag_ctx)
+        if ide_relay_raw is not None:
+            return [ide_relay_raw]
+
         ide_raw = _match_ide_inspect(text)
         if ide_raw is not None:
             return [ide_raw]
@@ -3086,6 +3310,22 @@ class IntentRouter:
         jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
         if jw_it is not None:
             return jw_it
+        parts_jb = self._split_compound(cleaned)
+        starts_with_app_open = len(parts_jb) > 1 and bool(
+            re.search(
+                r"\b(?:kholo|kholu|kolo|khol\s+do|open\s+karo|launch\s+karo|start\s+karo)\s*$",
+                parts_jb[0].strip(),
+                re.I,
+            )
+        )
+        if (
+            not starts_with_app_open
+            and re.search(r"\b(?:linkedin|naukri|indeed)\b", cleaned, re.I)
+            and not re.match(r"^(?:open|close|launch|start|quit)\b", cleaned, re.I)
+        ):
+            jb_direct = _match_job_search(text)
+            if jb_direct is not None and jb_direct.kind == "job_search":
+                return [jb_direct]
 
         # Deterministic honesty guard (must precede 'auto ...' goal_task prefix!).
         if re.search(
@@ -3451,6 +3691,10 @@ class IntentRouter:
         sb_it = self._match_open_site_in_browser(cleaned)
         if sb_it is not None:
             return [sb_it]
+        ag_ctx = bool(self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+        ide_relay_fast = _match_ide_relay(text, allow_implicit_antigravity=ag_ctx)
+        if ide_relay_fast is not None:
+            return [ide_relay_fast]
         sq_it = _match_screen_qa(cleaned)
         if sq_it is not None and sq_it.target in {"read", "read_message", "draft_reply", "explain", "summarize"}:
             return [sq_it]
@@ -3565,7 +3809,7 @@ class IntentRouter:
         except Exception:
             pass
         if self._history and re.match(r"^(?:no[, ]+\s*i\s+meant|galat\s+tha[, ]+\s*(?:mera\s+matlab)?)\s+.+$", cleaned, re.I):
-            return self.route(cleaned)
+            return self.route(text)
 
         # Priority 1-2: Deterministic domain matchers preserving raw Devanagari text.
         sp_it = _match_spotify_song(text, reply_lang=self.last_reply_lang, app_index=self.app_index)
@@ -3574,6 +3818,10 @@ class IntentRouter:
         mem_it = _match_memory_intent(text, self.memory)
         if mem_it is not None:
             return [mem_it]
+        ag_ctx = bool(self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+        ide_relay_it = _match_ide_relay(text, allow_implicit_antigravity=ag_ctx)
+        if ide_relay_it is not None:
+            return [ide_relay_it]
         ide_it = _match_ide_inspect(text)
         if ide_it is not None:
             return [ide_it]
@@ -3595,7 +3843,17 @@ class IntentRouter:
         jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
         if jw_it is not None:
             return jw_it
-        jb_it = _match_job_search(text) if len(self._split_compound(cleaned)) == 1 else None
+        jb_it = (
+            _match_job_search(text)
+            if (
+                len(self._split_compound(cleaned)) == 1
+                or (
+                    re.search(r"\b(?:linkedin|naukri|indeed)\b", cleaned, re.I)
+                    and not re.match(r"^(?:open|close|launch|start|quit)\b", cleaned, re.I)
+                )
+            )
+            else None
+        )
         if jb_it is not None:
             return [jb_it]
         jbp_it = _match_job_prefill(text)
@@ -3642,6 +3900,7 @@ class IntentRouter:
             prompt,
             system=system_msg,
             max_tokens=700,
+            timeout_s=6.0,
             ollama_fn=lambda: self._ollama_classify(prompt, llm_url=llm_url, model=model, reply_lang=reply_lang),
         )
         ok_schema, plan_steps = validate_llm_plan(picked)
@@ -3705,6 +3964,12 @@ class IntentRouter:
             elif k == "site_search":
                 reason = f"priority_1_explicit_site_search:{it.args.get('site') or it.target}"
                 conf = 0.92
+            elif k == "ide_relay":
+                reason = f"priority_1_ide_relay:{it.target}"
+                conf = 0.96
+            elif k == "ide_inspect":
+                reason = f"priority_1_ide_inspect:{it.target}"
+                conf = 0.95
             elif k == "screen_qa":
                 reason = f"priority_2_screen_context:{it.target}"
                 conf = 0.92
@@ -3780,8 +4045,10 @@ class IntentRouter:
             "Return a structured JSON plan: {\"steps\":[{\"action\":\"<action>\",\"params\":{...}}]} (1-10 steps). "
             "Allowed actions ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, screen_qa, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
+            "type_text, send_message, screen_qa, ide_inspect, ide_relay, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
             "Use ask_user (params={\"question\":\"<1 short clarifying question>\",\"slot\":\"message|timer|search|folder|file|detail\"}) whenever a request is missing a required target/detail or is ambiguous — NEVER guess blindly. "
+            "Use ide_inspect for read-only inspection of Antigravity IDE activity, latest agent response/result, or terminal output (params={\"mode\":\"activity|last_message|terminal|changes\"}). "
+            "Use ide_relay when the user asks to open/read Antigravity IDE's latest output/result, write/draft a contextual reply, and optionally send it back into Antigravity ONLY (never email/WhatsApp/social; params={\"mode\":\"draft|send\",\"project_hint\":\"\"}). "
             "Use screen_qa when user asks about text/errors/content visible on screen (params={\"mode\":\"summarize|explain|read|question\",\"question\":\"...\"}). "
             "Use clipboard_ai when user asks to summarize/translate/fix grammar/draft reply for copied text (params={\"task\":\"summarize|grammar|translate|reply\",\"lang\":\"hindi\",\"paste\":false}). "
             "Use find_file to open latest downloads, screenshots, PDFs or named files (params={\"query\":\"latest download\",\"ext\":\"pdf\"}). "
@@ -3823,7 +4090,7 @@ class IntentRouter:
         ).encode("utf-8")
         req = urllib.request.Request(llm_url, data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             raw = data.get("message", {}).get("content", "")
             obj = json.loads(raw) if isinstance(raw, str) else raw
@@ -4024,6 +4291,28 @@ class IntentRouter:
         if tool == "ide_inspect":
             m = arg.lower() if arg.lower() in {"activity", "last_message", "terminal", "changes"} else "activity"
             return [Intent("ide_inspect", target=m, args={"app": "antigravity", "mode": m, "allow_cloud": False}, raw_text=raw_text)]
+        if tool == "ide_relay":
+            ag_ctx = bool(self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+            det = _match_ide_relay(raw_text, allow_implicit_antigravity=ag_ctx)
+            if det is not None:
+                return [det]
+            # Never allow LLM alone to escalate into explicit_send=True or external comms.
+            if _IDE_RELAY_EXTERNAL_EXCLUDE_RE.search((raw_text or "").lower()):
+                return []
+            return [
+                Intent(
+                    "ide_relay",
+                    target="draft",
+                    args={
+                        "app": "antigravity",
+                        "open_if_needed": bool(_IDE_RELAY_OPEN_RE.search(raw_text or "")),
+                        "explicit_send": False,
+                        "project_hint": extra,
+                        "reply_instruction": redact_spoken_secrets(raw_text),
+                    },
+                    raw_text=raw_text,
+                )
+            ]
         if tool == "ask_user" and arg:
             return [Intent("ask_user", target=arg[:240], args={"slot": extra or "detail", "original_text": raw_text}, raw_text=raw_text)]
         if tool == "lock":
@@ -4060,6 +4349,11 @@ class IntentRouter:
         gj_single = _match_greeting_or_job_portal(text, reply_lang=self.last_reply_lang)
         if gj_single is not None:
             return gj_single
+
+        ag_ctx = bool(self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+        ide_relay_s = _match_ide_relay(text, allow_implicit_antigravity=ag_ctx)
+        if ide_relay_s is not None:
+            return [ide_relay_s]
 
         for matcher in (_match_brain_config, _match_mic_config, _match_ide_inspect, _match_screen_qa, _match_clipboard_ai, _match_email_draft, _match_job_search, _match_job_prefill, _match_local_media_control, _match_resume_video, _match_site_search, _match_dev_copilot, _match_office_ops, _match_ui_numbers, _match_news, _match_file_ops, _match_find_file):
             hit = matcher(text)
@@ -4337,7 +4631,7 @@ class IntentRouter:
 
         # Volume controls
         m_vset = re.match(
-            r"^(?:set|adjust|change|make|put|keep)?\s*(?:the\s+|system\s+)?(?:volume|sound|audio|awaz)(?:\s+level)?\s*(?:to|at|on|par|=)?\s*(\d{1,3})\s*(?:%|percent|per\s+cent)?(?:\s*(?:kar\s+do|karo|rakh\s+do))?$",
+            r"^(?:set|adjust|change|make|put|keep)?\s*(?:the\s+|system\s+)?(?:volume|sound|audio|awaz)(?:\s+level)?\s*(?:to|at|on|par|=)?\s*(\d{1,3})\s*(?:%|percent|per\s+cent)?(?:\s*(?:kar\s+do|karo|set\s+karo|rakh\s+do|rakh\s+lo|rakho))?$",
             low,
         )
         if m_vset:
@@ -4351,14 +4645,14 @@ class IntentRouter:
         if re.match(
             r"^(?:volume\s+up|increase\s+(?:the\s+)?volume|raise\s+(?:the\s+)?volume|"
             r"turn\s+up\s+(?:the\s+)?volume|sound\s+up|louder|"
-            r"(?:awaz|volume|sound)\s+(?:badhao|badha\s+do|up\s+karo|zyada\s+karo))$",
+            r"(?:awaz|volume|sound)\s+(?:(?:thodi|thoda|zara|jara|slightly|a\s+bit|little)\s+)?(?:badhao|badha\s+do|up\s+karo|zyada\s+karo))$",
             low,
         ):
             return [Intent("volume", target="up", args={"steps": 4}, raw_text=text)]
         if re.match(
             r"^(?:volume\s+down|decrease\s+(?:the\s+)?volume|lower\s+(?:the\s+)?volume|"
             r"reduce\s+(?:the\s+)?volume|turn\s+down\s+(?:the\s+)?volume|sound\s+down|quieter|"
-            r"(?:awaz|volume|sound)\s+(?:kam\s+karo|kam\s+kar\s+do|down\s+karo))$",
+            r"(?:awaz|volume|sound)\s+(?:(?:thodi|thoda|zara|jara|slightly|a\s+bit|little)\s+)?(?:kam\s+karo|kam\s+kar\s+do|down\s+karo))$",
             low,
         ):
             return [Intent("volume", target="down", args={"steps": 4}, raw_text=text)]
@@ -4381,6 +4675,20 @@ class IntentRouter:
             return [Intent("scroll", args={"dy": -10}, raw_text=text)]
         if low in {"page up", "scroll up a page"}:
             return [Intent("scroll", args={"dy": 10}, raw_text=text)]
+        # Embedded conversational scroll phrases (e.g. "ye same screen par isko scroll up karo")
+        if not re.search(r"\b(?:what|how|why|mean|explain|define|matlab|kya\s+hai)\b", low) and not re.search(
+            r"\b(?:and|aur)\s+(?:open|click|close|type|search|play|send)\b", low
+        ):
+            m_emb = re.search(
+                r"\bscroll\s+(up|down|niche|neeche|upar|oopar)\s*(?:karo|kar\s+do|kar\s+de|thoda|a\s+bit|please)?\b"
+                r"|\b(niche|neeche|upar|oopar|up|down)\s+scroll\s*(?:karo|kar\s+do|kar\s+de)?\b"
+                r"|स्क्रॉल\s*(अप|ऊपर|डाउन|नीचे)|(ऊपर|नीचे)\s*स्क्रॉल",
+                low,
+            )
+            if m_emb:
+                dir_tok = next((g for g in m_emb.groups() if g), "")
+                is_up = dir_tok in {"up", "upar", "oopar", "अप", "ऊपर"}
+                return [Intent("scroll", args={"dy": 4 if is_up else -4}, raw_text=text)]
 
         # Common Hinglish browser/navigation shortcuts (must run before generic band karo / kholo)
         if low in {"new tab kholo", "naya tab kholo", "new tab open karo"}:
@@ -4529,6 +4837,9 @@ class IntentRouter:
         m_hi_type = re.match(r"^(.+?)\s+(?:likho|likh\s+do|type\s+karo|type\s+kar\s+do)$", text, re.I)
         if m_hi_type:
             payload = m_hi_type.group(1).strip()
+            # Never literally dictate meta-requests like "Uska reply likho" or "Iska jawab likho".
+            if re.search(r"\b(?:uska|iska|reply|jawab|response|email|mail|message|post)\b", payload, re.I):
+                return [Intent("ask_user", target="Which app/conversation should I draft the reply for (e.g., 'Antigravity ka reply likho')?", args={"slot": "detail", "original_text": text}, raw_text=text)]
             if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {"'", '"'}:
                 payload = payload[1:-1]
             if payload:
@@ -4550,14 +4861,14 @@ class IntentRouter:
                         if prof_it is not None:
                             return [prof_it]
 
-        # Hinglish open/launch suffixes first so "youtube chala do" / "google kholo" / "crome open" work cleanly.
+        # Hinglish open/launch suffixes first so "youtube chala do" / "google kholo" / "Chrome, Kholu" work cleanly.
         m_hi = re.match(
-            r"^(.+?)\s+(?:kholo|khol(?:\s+(?:do|karo?|le))?|chala(?:o)?(?:\s+do)?|chalo|open(?:\s+(?:karo?|do))?|start(?:\s+karo?)?|launch(?:\s+karo?)?)$",
+            r"^(.+?)[,\s]+(?:kholo|kholu|kolo|khol(?:\s+(?:do|karo?|le))?|chala(?:o)?(?:\s+do)?|chalo|open(?:\s+(?:karo?|do))?|start(?:\s+karo?)?|launch(?:\s+karo?)?)$",
             text,
             re.I,
         )
         if m_hi:
-            hi_target = m_hi.group(1).strip()
+            hi_target = m_hi.group(1).strip(" ,")
             explicit_folder = bool(re.search(r"\bfolders?$", hi_target, re.I))
             hi_folder_q = re.sub(r"\s+folders?$", "", hi_target, flags=re.I).strip()
             folder = self.app_index.resolve_folder(
@@ -4697,9 +5008,31 @@ class IntentRouter:
             if folder:
                 return [Intent("open_folder", target=folder, raw_text=text)]
 
+        # Restart / relaunch an app deterministically: close + open (zero LLM calls).
+        m_restart = re.match(r"^(?:restart|relaunch)\s+(?:the\s+)?(.+?)(?:\s+app)?$", text, re.I)
+        if not m_restart:
+            m_restart = re.match(r"^(.+?)\s+restart(?:\s+(?:karo?|kar\s+do))?$", text, re.I)
+        if m_restart:
+            r_target = m_restart.group(1).strip()
+            app = self.app_index.resolve_app(r_target)
+            if app:
+                procs = self.app_index.resolve_process_names(app)
+                out_restart: list[Intent] = []
+                if procs:
+                    out_restart.append(Intent("close_app", target=app.name, args={"process_names": procs}, raw_text=text))
+                out_restart.append(
+                    Intent(
+                        "open_app",
+                        target=app.name,
+                        args={"launch_target": app.launch_target, "source": app.source},
+                        raw_text=text,
+                    )
+                )
+                return out_restart
+
         # Open Folder / URL / App (English & Hinglish prefix variations)
         target_name = None
-        m = re.match(r"^(?:open(?:\s+up)?|launch|start(?:\s+up)?|run|bring\s+up|pull\s+up|kholo|chalao)\s+(.+)$", text, re.I)
+        m = re.match(r"^(?:reopen|open(?:\s+up)?|launch|start(?:\s+up)?|run|bring\s+up|pull\s+up|kholo|chalao)\s+(.+)$", text, re.I)
         if m:
             target_name = m.group(1).strip()
 

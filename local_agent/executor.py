@@ -521,6 +521,20 @@ class WindowsExecutor:
         if self.overlay is not None:
             self.overlay.show_status(msg, color)
 
+    def _overlay_state(self, state: str, detail: str = "", *, app: str = "") -> None:
+        """Best-effort canonical 9-state overlay update (safe with minimal mocks)."""
+        fn = getattr(self.overlay, "set_state", None)
+        if callable(fn):
+            try:
+                fn(state, detail, app=app)
+            except TypeError:
+                try:
+                    fn(state, detail)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
     def _pointer(self, x: float, y: float, pulse: bool = False, label: str = "") -> None:
         if self.overlay is not None:
             self.overlay.show_pointer(x, y, pulse=pulse, label=label)
@@ -624,6 +638,12 @@ class WindowsExecutor:
                 if intent.kind == "open_app" and idx < len(intents) - 1:
                     self._wait_foreground_for(intent.target, timeout_s=4.0)
         finally:
+            try:
+                from .overlay import ensure_cursor_visible
+
+                ensure_cursor_visible()
+            except Exception:
+                pass
             if prev_ub is None:
                 self._utterance_budget = None
         macro_key = next((str(i.args.get("macro_key") or "").strip() for i in intents if i.args.get("macro_key")), "")
@@ -905,6 +925,9 @@ class WindowsExecutor:
         if k == "ide_inspect":
             return self._ide_inspect(intent, reply_lang=reply_lang)
 
+        if k == "ide_relay":
+            return self._ide_relay(intent, reply_lang=reply_lang)
+
         if k == "ask_user":
             return ExecutionResult(False, intent.target.strip() or "Clarification required before continuing.", verified=True, action_taken="clarify_blocked")
 
@@ -1024,9 +1047,10 @@ class WindowsExecutor:
 
             ver_ok, actual_proc = verify_launched_app(intent.target, fg_now, shown)
             if ver_ok is False:
+                self._overlay_state("failed", f"Wrong app: {actual_proc[:20]}")
                 self._status(f"Opened other app: {actual_proc[:20]}", "#f59e0b")
                 return ExecutionResult(
-                    True,
+                    False,
                     f"Launched {label}, but '{actual_proc}' is currently in front ({shown}).",
                     verified=False,
                     action_taken="open_app",
@@ -1081,6 +1105,25 @@ class WindowsExecutor:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(hwnd)
+        matched_set = set(matched)
+        fg_ok = False
+        deadline = time.monotonic() + 0.5
+        while True:
+            fg_hwnd, _ = _foreground_info()
+            if fg_hwnd and (fg_hwnd == hwnd or fg_hwnd in matched_set):
+                fg_ok = True
+                break
+            if time.monotonic() >= deadline or self.killswitch.stopped:
+                break
+            time.sleep(0.05)
+        if not fg_ok:
+            self._status(f"Could not focus {label}", "#f59e0b")
+            return ExecutionResult(
+                False,
+                f"Tried to focus {label}, but another window stayed in the foreground.",
+                verified=False,
+                action_taken="focus_app",
+            )
         ax, ay = _foreground_anchor()
         self._glide_overlay(ax, ay, label=f"Focused {label[:18]}")
         self._status(f"Switched to {label}", "#22c55e")
@@ -1349,8 +1392,14 @@ class WindowsExecutor:
             dy = amt if intent.target == "up" else -amt
         cx, cy = _cursor_pos()
         dir_lbl = "Scrolling up" if dy > 0 else "Scrolling down"
-        self._pointer(cx, cy, pulse=True, label=dir_lbl)
         self._status(dir_lbl, "#38bdf8")
+        # Animate AeroPointer visibly along the scroll direction without moving the physical cursor.
+        step_dir = -1 if dy > 0 else 1
+        if self.overlay is not None:
+            for off in (0, 14, 28, 40):
+                self._pointer(cx, cy + step_dir * off, pulse=(off == 40), label=dir_lbl)
+                if off < 40:
+                    time.sleep(0.022)
         err = self._post_safe(OSEvent("scroll", cx, cy, dx=0, dy=dy))
         if err:
             return ExecutionResult(False, err, verified=True)
@@ -1456,9 +1505,15 @@ class WindowsExecutor:
             self._status(f"Clicked {label[:24]}", "#22c55e")
             return click_res
 
-        # If capture wasn't available (e.g., headless test), don't invent a false failure.
+        # Never invent verified=True when screen-change capture is unavailable,
+        # but avoid falsely failing headless/mocked runs where capture returns None.
         if reason == "unmeasurable":
-            return click_res
+            return ExecutionResult(
+                click_res.ok,
+                f"{click_res.message} (unverified: screen delta unavailable)",
+                verified=False,
+                action_taken=click_res.action_taken,
+            )
 
         # One safe recovery: when native UIA Invoke had zero visual effect (common in Electron/Chrome), try coordinate click.
         if did_uia_invoke and not self.killswitch.stopped:
@@ -1712,8 +1767,21 @@ class WindowsExecutor:
                 return ExecutionResult(True, f"Set '{detail}' to {len(val)} chars via UIA", verified=True, action_taken="fill_field")
         else:
             if _PASSWORD_FIELD_RE.search(intent.target or ""):
+                self._overlay_state("blocked", "Password field blocked")
                 self._status("Password field blocked", "#ef4444")
                 return ExecutionResult(False, f"Refused password/secret field '{intent.target}' via OCR fallback.", verified=True)
+            from .visual_target import is_sensitive_window as _is_sens_fill
+
+            _fg_h, _fg_t = _foreground_info()
+            if _is_sens_fill(_fg_t):
+                self._overlay_state("blocked", "Sensitive window")
+                self._status("Sensitive window blocked", "#f59e0b")
+                return ExecutionResult(
+                    False,
+                    f"Refused OCR field lookup on sensitive window '{_fg_t[:40]}'.",
+                    verified=True,
+                    action_taken="fill_field_blocked_sensitive",
+                )
             hit = find_target_xy(intent.target)
             if hit is None:
                 return ExecutionResult(False, f"Could not locate field '{intent.target}' on screen", verified=True)
@@ -2169,9 +2237,20 @@ class WindowsExecutor:
         return False
 
     def confirm_whatsapp_send(self, recipient: str = "", *, reply_lang: str = "en") -> ExecutionResult:
-        """Press Enter ONLY after confirming WhatsApp Desktop is the active foreground window."""
-        _, fg_title = _foreground_info()
-        if "whatsapp" not in fg_title.lower():
+        """Press Enter ONLY after confirming real WhatsApp Desktop process is foreground (never title-only)."""
+        from .screen_find import _hwnd_title_and_proc
+
+        _WA_PROCS = frozenset({"whatsapp.exe", "whatsapp.root.exe"})
+
+        def _is_real_wa_fg() -> tuple[bool, str]:
+            fg_h, fg_t = _foreground_info()
+            if not fg_h or "whatsapp" not in fg_t.lower():
+                return False, fg_t
+            _lt, live_proc = _hwnd_title_and_proc(int(fg_h))
+            return live_proc.strip().lower() in _WA_PROCS, fg_t
+
+        is_wa, fg_title = _is_real_wa_fg()
+        if not is_wa:
             focus_it = Intent(
                 "focus_app",
                 target="WhatsApp",
@@ -2180,8 +2259,9 @@ class WindowsExecutor:
             )
             self._focus_app(focus_it)
             time.sleep(0.25)
-            _, fg_title = _foreground_info()
-        if "whatsapp" not in fg_title.lower():
+            is_wa, fg_title = _is_real_wa_fg()
+        if not is_wa:
+            self._overlay_state("blocked", "WhatsApp not verified", app="WhatsApp")
             self._status("WhatsApp not focused — kept draft", "#f59e0b")
             if reply_lang == "hi":
                 msg = "व्हाट्सएप सामने नहीं है, इसलिए मैसेज नहीं भेजा।"
@@ -2195,6 +2275,7 @@ class WindowsExecutor:
         if not res.ok:
             return res
         who = recipient or "contact"
+        self._overlay_state("completed", f"Sent -> {who[:18]}", app="WhatsApp")
         self._status(f"Sent -> {who[:20]}", "#22c55e")
         self._pulse_here(f"Sent -> {who[:14]}", pulse=True)
         if reply_lang == "hi":
@@ -2440,14 +2521,30 @@ class WindowsExecutor:
         return ExecutionResult(ok, msg, verified=ok, action_taken=action_tag)
 
     def _clipboard_ai(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        from . import screen_context as _sc
+        from .brain import scrub_secrets as _scrub_clip
+        from .visual_target import is_sensitive_window as _is_sens_clip
+
+        _fg_h, fg_title = _foreground_info()
+        if _is_sens_clip(fg_title) and not _sc._allow_local_only_brain(self.brain):
+            self._overlay_state("blocked", "Sensitive window")
+            self._status("Sensitive window protected", "#f59e0b")
+            return ExecutionResult(
+                False,
+                f"Blocked clipboard AI on sensitive window '{fg_title[:40]}' (cloud AI disabled for sensitive context).",
+                verified=True,
+                action_taken="clipboard_ai_blocked_sensitive",
+            )
         clip = (_read_clipboard_text() or "").strip()
         if not clip:
             self._status("Clipboard is empty", "#f59e0b")
             return ExecutionResult(False, "Clipboard is empty. Copy some text first.", verified=True)
+        safe_clip = _scrub_clip(clip[:3500])
 
         task = intent.target.lower()
         lang = str(intent.args.get("lang") or "hindi")
         paste_it = bool(intent.args.get("paste"))
+        self._overlay_state("thinking", f"Clipboard AI ({task})")
         self._status(f"Clipboard AI ({task})...", "#a855f7")
         self._pulse_here(f"AI {task}", pulse=False)
 
@@ -2465,7 +2562,7 @@ class WindowsExecutor:
             )
             sys_msg = f"Summarize the copied text clearly in 1-2 short plain sentences{sum_lang} suitable for speech."
 
-        rep = self.brain.ask_text(clip[:3500], system=sys_msg, max_tokens=320)
+        rep = self.brain.ask_text(safe_clip, system=sys_msg, max_tokens=320)
         if not rep.ok:
             self._status("Clipboard AI failed", "#ef4444")
             return ExecutionResult(False, f"Clipboard AI failed: {rep.error}", verified=False)
@@ -2971,6 +3068,8 @@ class WindowsExecutor:
         repeat_count = 0
         stuck_count = 0
         actions_taken = 0
+        last_step_ok = False
+        last_step_verified = False
 
         for turn in range(1, max_turns + 1):
             ok_b, b_why = budget.check(killswitch=self.killswitch)
@@ -3108,6 +3207,14 @@ class WindowsExecutor:
                 )
             if not isinstance(parsed, dict) or not parsed.get("action"):
                 self._status("Goal planner unavailable", "#ef4444")
+                if getattr(self.brain, "last_all_failed", False) and hasattr(self.brain, "format_unavailable_reason"):
+                    reason = str(self.brain.format_unavailable_reason(reply_lang))
+                    return ExecutionResult(
+                        False,
+                        f"Goal planner failed: {reason}",
+                        verified=True,
+                        action_taken="goal_ai_unavailable",
+                    )
                 return ExecutionResult(
                     False,
                     f"Goal planner failed ({provider_used}). Make sure Groq, OpenRouter, Gemini, or Ollama is running.",
@@ -3139,8 +3246,28 @@ class WindowsExecutor:
             status_kind, step_res = self._goal_exec_step(parsed, intent, reply_lang=reply_lang, cdp_active=cdp_active)
             if status_kind == "done":
                 self._pulse_here("Goal done", pulse=True)
-                self._status(step_res.message[:36], "#22c55e")
-                return step_res
+                has_evidence = (
+                    (actions_taken > 0 and last_step_verified)
+                    or bool(parsed.get("evidence"))
+                    or (actions_taken > 0 and last_step_ok and mad_before is None)
+                )
+                if has_evidence:
+                    self._overlay_state("completed", step_res.message[:36])
+                    self._status(step_res.message[:36], "#22c55e")
+                    return step_res
+                self._overlay_state("waiting", "Goal unverified")
+                self._status("Goal done (unverified)", "#f59e0b")
+                note = (
+                    f"{step_res.message} (unverified — no independent post-action evidence confirmed)"
+                    if actions_taken > 0
+                    else f"{step_res.message} (unverified — 0 actions executed; inspect screen before assuming done)"
+                )
+                return ExecutionResult(
+                    False,
+                    note,
+                    verified=False,
+                    action_taken="goal_done_unverified",
+                )
             if status_kind == "ask_user":
                 self._status("Needs confirmation", "#f59e0b")
                 return step_res
@@ -3169,6 +3296,8 @@ class WindowsExecutor:
                 stuck_count += 1
             elif screen_changed:
                 stuck_count = max(0, stuck_count - 1)
+            last_step_ok = bool(step_res.ok)
+            last_step_verified = bool(step_res.ok and step_res.verified and screen_changed)
 
             outcome_tag = "ok" if step_res.ok else "fail"
             no_change_note = ""
@@ -3238,6 +3367,22 @@ class WindowsExecutor:
         msg = str(res.get("message") or res.get("error") or "")
         if ok and suggested:
             msg = f"(Using verified profile location: {loc}) {msg}"
+        if ok and intent.args.get("apply_requested"):
+            from .auto_apply_policy import load_auto_apply_policy
+
+            pol = load_auto_apply_policy()
+            plat_str = ", ".join(p.title() for p in plats)
+            if not (pol.get("enabled") and pol.get("standing_auth_enabled")):
+                msg += (
+                    f" Auto-apply requested: search + shortlist completed autonomously. "
+                    f"Final submit on {plat_str} stays manual (AutoApply standing authorization disabled; "
+                    f"official partner API required for {plat_str})."
+                )
+            elif any(p in {"linkedin", "naukri", "indeed"} and not (pol.get("official_api_authorized") or {}).get(f"{p}_official_api" if p != "naukri" else "naukri_neo_official") for p in plats):
+                msg += (
+                    f" Auto-apply requested: search + shortlist completed autonomously. "
+                    f"Final submit on {plat_str} stays manual (official partner API authorization required; ToS/account safety)."
+                )
         self._status("Job shortlist ready" if ok else "Job search failed", "#22c55e" if ok else "#ef4444")
         return ExecutionResult(ok, msg, verified=True, action_taken="job_search")
 
@@ -3276,6 +3421,33 @@ class WindowsExecutor:
                 except Exception:
                     pass
             return ExecutionResult(bool(res.get("ok")), str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_workflow")
+        if act == "autoapply_status":
+            from .auto_apply_engine import build_auto_apply_reports
+
+            rep = build_auto_apply_reports(self.memory)
+            pol = rep.get("policy") or {}
+            m = rep.get("metrics") or {}
+            msg = (
+                f"AutoApply enabled={bool(pol.get('enabled'))}, standing_auth={bool(pol.get('standing_auth_enabled'))}, "
+                f"paused={bool(pol.get('paused'))} | discovered={m.get('jobs_discovered', 0)}, "
+                f"prepared={m.get('applications_prepared', 0)}, submitted={m.get('applications_submitted', 0)}, "
+                f"manual_required={m.get('manual_required', 0)}."
+            )
+            return ExecutionResult(bool(rep.get("ok", True)), msg, verified=True, action_taken="autoapply_status", data=rep)
+        if act == "autoapply_run":
+            from .auto_apply_engine import run_auto_apply_cycle
+
+            jobs = self.memory.list_discovered_jobs(limit=50) if hasattr(self.memory, "list_discovered_jobs") else []
+            dry = bool(intent.args.get("dry_run", False))
+            res = run_auto_apply_cycle(jobs, memory=self.memory, dry_run=dry)
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or res.get("error") or "")
+            if not msg:
+                msg = (
+                    f"AutoApply cycle finished: prepared={res.get('prepared', 0)}, "
+                    f"submitted={res.get('submitted', 0)}, blocked={res.get('blocked', 0)}."
+                )
+            return ExecutionResult(ok, msg, verified=True, action_taken="autoapply_run", data=res)
         return ExecutionResult(False, f"Unsupported job workflow action: '{act}'.", verified=True)
 
     def _learn_op(self, intent: Intent) -> ExecutionResult:
@@ -3553,6 +3725,380 @@ class WindowsExecutor:
             action_taken="ide_inspect",
             data=rep,
         )
+
+    @staticmethod
+    def _window_title_for_hwnd(hwnd: int) -> str:
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            ctypes.windll.user32.GetWindowTextW(int(hwnd), buf, 256)
+            return buf.value.strip()
+        except Exception:
+            return ""
+
+    def _format_ide_send_result(
+        self,
+        send_res: dict[str, Any],
+        *,
+        conv_title: str = "",
+        reply_lang: str = "en",
+    ) -> ExecutionResult:
+        state = str(send_res.get("state") or ("sent_verified" if send_res.get("verified") else "failed")).strip().lower()
+        err = str(send_res.get("error") or "").strip()
+        target_lbl = str(send_res.get("conversation_title") or conv_title or "Antigravity").strip()[:60]
+        if state == "sent_verified":
+            msg = (
+                f"Antigravity ({target_lbl}) में जवाब भेज दिया और वेरिफाई हो गया।"
+                if reply_lang == "hi"
+                else (
+                    f"Antigravity ({target_lbl}) mein reply bhej diya aur verify ho gaya."
+                    if reply_lang == "hinglish"
+                    else f"Sent and verified reply in Antigravity ({target_lbl})."
+                )
+            )
+            self._overlay_state("completed", "IDE reply verified", app="Antigravity IDE")
+            self._status("IDE reply sent & verified", "#22c55e")
+            return ExecutionResult(True, msg, verified=True, action_taken="ide_relay_sent_verified", data=send_res)
+        if state == "sent_unverified":
+            msg = (
+                f"Reply Antigravity ({target_lbl}) mein submit kiya gaya, lekin confirm nahi ho saka — chat check kar lo."
+                if reply_lang == "hinglish"
+                else f"Submitted reply in Antigravity ({target_lbl}), but could not verify it appeared — please check the chat."
+            )
+            self._overlay_state("failed", "IDE reply unverified", app="Antigravity IDE")
+            self._status("IDE reply sent (unverified)", "#f59e0b")
+            return ExecutionResult(False, msg, verified=False, action_taken="ide_relay_sent_unverified", data=send_res)
+        if state == "typed_only":
+            msg = f"Typed draft into Antigravity ({target_lbl}) but did not submit{f': {err}' if err else '.'}"
+            self._status("IDE draft typed only", "#f59e0b")
+            return ExecutionResult(False, msg, verified=False, action_taken="ide_relay_typed_only", data=send_res)
+        if state == "cancelled":
+            self._status("IDE send cancelled", "#f59e0b")
+            return ExecutionResult(False, err or "IDE reply cancelled before sending.", verified=True, action_taken="ide_relay_cancelled", data=send_res)
+        if state == "blocked":
+            self._status("IDE send blocked", "#ef4444")
+            return ExecutionResult(False, f"Blocked sending to Antigravity: {err or 'safety check failed'}", verified=True, action_taken="ide_relay_blocked", data=send_res)
+        self._status("IDE send failed", "#ef4444")
+        return ExecutionResult(False, f"Failed to send reply to Antigravity ({state}){f': {err}' if err else '.'}", verified=True, action_taken=f"ide_relay_{state}", data=send_res)
+
+    def _ide_relay(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Antigravity IDE-only relay: open/focus -> verify foreground -> pin -> read -> guard -> draft -> gated send/verify."""
+        from . import ide_relay, ide_relay_review
+        from .screen_context import is_sensitive_window
+        from .screen_find import probe_ide_chat_uia
+        from .window_reuse import focus_and_restore
+
+        if self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
+
+        from .ide_inspector import _ANTIGRAVITY_PROCS
+
+        ide_procs = set(_ANTIGRAVITY_PROCS)
+        open_if_needed = bool(intent.args.get("open_if_needed", False))
+        explicit_send = bool(intent.args.get("explicit_send", False))
+        project_hint = str(intent.args.get("project_hint") or "").strip()
+        reply_instruction = str(intent.args.get("reply_instruction") or intent.raw_text or "").strip()
+
+        # 1) Open/focus Antigravity if requested, then wait (bounded, killswitch-checked) for window + chat UIA readiness.
+        hwnds = self._find_app_hwnds(ide_procs)
+        if not hwnds and open_if_needed:
+            self._status("Opening Antigravity...", "#38bdf8")
+            idx = self._app_index if self._app_index is not None else AppIndex()
+            self._app_index = idx
+            entry = idx.resolve_app("antigravity ide") or idx.resolve_app("antigravity")
+            if entry is None:
+                return ExecutionResult(
+                    False,
+                    "Antigravity IDE is not open and could not be resolved for launch.",
+                    verified=True,
+                    action_taken="ide_relay_not_found",
+                )
+            open_res = self._open_app(
+                Intent(
+                    "open_app",
+                    target=entry.name,
+                    args={"launch_target": entry.launch_target, "source": entry.source},
+                    raw_text=intent.raw_text,
+                )
+            )
+            if not open_res.ok:
+                return ExecutionResult(False, open_res.message, verified=True, action_taken="ide_relay_open_failed")
+            ready_timeout_s = max(1.0, min(30.0, float(intent.args.get("ready_timeout_s", 15.0))))
+            deadline = time.monotonic() + ready_timeout_s
+            while time.monotonic() < deadline:
+                if self.killswitch.stopped:
+                    return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
+                ide_only_hwnds = self._find_app_hwnds({"antigravity ide.exe"})
+                hwnds = ide_only_hwnds or self._find_app_hwnds(ide_procs)
+                if hwnds:
+                    boot_title = self._window_title_for_hwnd(int(hwnds[0]))
+                    if is_sensitive_window(boot_title):
+                        self._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
+                        self._status("Sensitive window blocked", "#f59e0b")
+                        return ExecutionResult(
+                            False,
+                            "Blocked Antigravity relay because the active window looks sensitive.",
+                            verified=True,
+                            action_taken="ide_relay_sensitive_blocked",
+                        )
+                    try:
+                        pr = probe_ide_chat_uia(hwnds[0])
+                    except Exception:
+                        pr = {}
+                    if pr.get("ok") and pr.get("has_input_box"):
+                        break
+                time.sleep(0.35)
+
+        if not hwnds:
+            return ExecutionResult(
+                False,
+                "Antigravity IDE is not open (say 'Antigravity kholo' or open it first).",
+                verified=True,
+                action_taken="ide_relay_not_found",
+            )
+
+        # 2-3) Pin project/chat session; strictly prefer Antigravity IDE.exe when both exes run side-by-side.
+        ide_only = self._find_app_hwnds({"antigravity ide.exe"})
+        if ide_only and len(hwnds) > len(ide_only) and "antigravity.exe" not in project_hint.lower():
+            hwnds = ide_only
+        ambiguous_target = False
+        ambiguity_reason = ""
+        fg_hwnd, _ = _foreground_info()
+        hwnd_titles = {int(h): self._window_title_for_hwnd(int(h)) for h in hwnds}
+        chosen_hwnd = int(fg_hwnd) if int(fg_hwnd) in hwnd_titles else int(hwnds[0])
+        if len(hwnds) > 1:
+            if project_hint:
+                ph_low = project_hint.lower()
+                matches = [int(h) for h in hwnds if ph_low in hwnd_titles.get(int(h), "").lower()]
+                if len(matches) == 1:
+                    chosen_hwnd = matches[0]
+                else:
+                    ambiguous_target = True
+                    ambiguity_reason = f"Multiple Antigravity windows are open ({len(hwnds)}); project '{project_hint}' matched {len(matches)}."
+            else:
+                ambiguous_target = True
+                ambiguity_reason = f"Multiple Antigravity windows are open ({len(hwnds)}); please confirm target before sending."
+        elif project_hint and project_hint.lower() not in hwnd_titles.get(chosen_hwnd, "").lower():
+            ambiguous_target = True
+            ambiguity_reason = f"Active Antigravity window does not match project '{project_hint}'."
+
+        if ambiguous_target:
+            self._overlay_state("blocked", "Ambiguous IDE window", app="Antigravity IDE")
+            self._status("Ambiguous Antigravity window", "#f59e0b")
+            return ExecutionResult(
+                False,
+                f"Stopped Antigravity relay (ambiguous): {ambiguity_reason}",
+                verified=True,
+                action_taken="ide_relay_ambiguous",
+            )
+
+        win_title = hwnd_titles.get(chosen_hwnd, "")
+        if is_sensitive_window(win_title):
+            self._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
+            self._status("Sensitive window blocked", "#f59e0b")
+            return ExecutionResult(
+                False,
+                "Blocked Antigravity relay because the active window looks sensitive.",
+                verified=True,
+                action_taken="ide_relay_sensitive_blocked",
+            )
+
+        # Ensure pinned Antigravity hwnd is foreground (never read/type into terminal/browser/other app or another IDE window).
+        self._overlay_state("acting", "Focusing Antigravity IDE", app="Antigravity IDE")
+        if int(_foreground_info()[0]) != chosen_hwnd:
+            focus_and_restore(chosen_hwnd)
+            deadline_fg = time.monotonic() + 1.0
+            while time.monotonic() < deadline_fg:
+                if int(_foreground_info()[0]) == chosen_hwnd:
+                    break
+                if self.killswitch.stopped:
+                    return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
+                time.sleep(0.08)
+        fg_now, fg_title = _foreground_info()
+        if int(fg_now) != chosen_hwnd:
+            self._overlay_state("blocked", "IDE focus failed", app="Antigravity IDE")
+            return ExecutionResult(
+                False,
+                f"Could not bring pinned Antigravity IDE window (hwnd={chosen_hwnd}) to the foreground (active: '{fg_title[:50]}'). Refusing to read another window.",
+                verified=True,
+                action_taken="ide_relay_focus_failed",
+            )
+        win_title = hwnd_titles.get(chosen_hwnd, fg_title)
+        if is_sensitive_window(win_title):
+            self._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
+            return ExecutionResult(
+                False,
+                "Blocked Antigravity relay because the active window looks sensitive.",
+                verified=True,
+                action_taken="ide_relay_sensitive_blocked",
+            )
+
+        # 4) Read latest response from pinned Antigravity hwnd.
+        self._status("Reading Antigravity output...", "#38bdf8")
+        read_res = ide_relay.read_last_response(
+            pinned_hwnd=chosen_hwnd,
+            idle_timeout_s=float(intent.args.get("idle_timeout_s", 8.0)),
+            ensure_foreground=True,
+            killswitch=self.killswitch,
+        )
+        r_state = str(read_res.get("state") or ("idle" if read_res.get("ok") else "error")).strip().lower()
+        r_proc = str(read_res.get("process") or "").strip().lower()
+        if r_proc and r_proc not in ide_procs:
+            self._overlay_state("blocked", "Wrong process", app="Antigravity IDE")
+            return ExecutionResult(
+                False,
+                f"Refusing to relay output from non-Antigravity process '{r_proc}'.",
+                verified=True,
+                action_taken="ide_relay_wrong_process",
+                data=read_res,
+            )
+
+        # 5) Fail closed on terminal/stale/empty/sensitive/cancelled/ambiguous/hard_needs_human states.
+        fail_states = {"terminal_detected", "stale", "empty", "sensitive_blocked", "cancelled", "busy", "timeout", "not_found", "ambiguous", "error"}
+        resp_text = str(read_res.get("text") or "").strip()
+        if (
+            not read_res.get("ok")
+            or r_state in fail_states
+            or bool(read_res.get("hard_needs_human"))
+            or bool(read_res.get("is_stale"))
+            or (bool(read_res.get("terminal_like")) and not bool(read_res.get("chat_panel_verified")))
+            or not resp_text
+        ):
+            why = str(read_res.get("summary") or "").strip()
+            if not why:
+                flags = list(read_res.get("hard_flags") or [])
+                why = f"hard flags: {', '.join(str(f) for f in flags)}" if flags else f"state={r_state}"
+            self._overlay_state("blocked", f"IDE read: {r_state}", app="Antigravity IDE")
+            self._status(f"Antigravity read: {r_state}", "#f59e0b")
+            return ExecutionResult(
+                False,
+                f"Stopped Antigravity relay ({r_state}): {why}. No reply drafted or sent.",
+                verified=True,
+                action_taken=f"ide_relay_{r_state}",
+                data=read_res,
+            )
+
+        raw_conv_title = str(read_res.get("conversation_title") or "").strip()
+        conv_fp = str(read_res.get("conversation_fingerprint") or "").strip()
+        conv_title = raw_conv_title or (
+            f"{win_title} (fingerprint-locked)" if (win_title and conv_fp) else win_title
+        )
+
+        # 6) Draft contextual reply addressing actual latest output.
+        self._overlay_state("thinking", "Drafting IDE reply", app="Antigravity IDE")
+        self._status("Drafting contextual reply...", "#a855f7")
+        draft_res = ide_relay_review.draft_next_prompt(
+            read_res,
+            project_name=project_hint or win_title,
+            user_instruction=reply_instruction,
+            memory=self.memory,
+            brain=self.brain,
+            use_llm=True,
+            reply_mode="contextual",
+        )
+        draft_text = str(draft_res.get("draft_prompt") or "").strip()
+        draft_hash = str(draft_res.get("draft_hash") or "").strip()
+        if not draft_res.get("ok") or not draft_text:
+            llm_err = str(draft_res.get("llm_error") or draft_res.get("error") or "").strip()
+            if not llm_err and getattr(self.brain, "last_all_failed", False) and hasattr(self.brain, "format_unavailable_reason"):
+                llm_err = str(self.brain.format_unavailable_reason(reply_lang))
+            self._overlay_state("failed", "IDE draft failed", app="Antigravity IDE")
+            self._status("IDE reply draft failed", "#ef4444")
+            return ExecutionResult(
+                False,
+                f"Could not draft contextual reply for Antigravity: {llm_err or 'no draft produced'}",
+                verified=True,
+                action_taken="ide_relay_draft_failed",
+                data=draft_res,
+            )
+
+        # 7) Mandatory 10-step confirm-before-send: NEVER auto-submit from initial utterance.
+        pending_reasons: list[str] = ["confirmation required before sending"]
+        if not explicit_send:
+            pending_reasons.append("explicit send not requested")
+        if draft_res.get("needs_human"):
+            r_list = [str(x) for x in (draft_res.get("reasons") or []) if str(x).strip()]
+            pending_reasons.append("; ".join(r_list) if r_list else "review requires human confirmation")
+        soft_flags = [str(x) for x in (draft_res.get("soft_flags") or []) if str(x).strip()]
+        if soft_flags:
+            pending_reasons.append(f"soft flags: {', '.join(soft_flags)}")
+        if read_res.get("terminal_like") and not read_res.get("chat_panel_verified"):
+            pending_reasons.append("output contains terminal-like cues")
+        if read_res.get("used_fallback"):
+            pending_reasons.append("used fallback read (chat panel not strictly verified)")
+        if not draft_hash:
+            pending_reasons.append("missing draft_hash")
+
+        resp_summary = str(draft_res.get("done_summary") or read_res.get("summary") or "").strip()[:240]
+        # 8) Always show summary + draft and await explicit confirmation before typing/submitting.
+        reason_note = "; ".join(pending_reasons)
+        preview = draft_text if len(draft_text) <= 260 else f"{draft_text[:260]}..."
+        sum_part = f"Summary: {resp_summary} | " if resp_summary else ""
+        msg = (
+            f"Antigravity ({conv_title or 'chat'}) — {sum_part}Draft ready ({reason_note}): \"{preview}\" — send karun?"
+            if reply_lang == "hinglish"
+            else (
+                f"Antigravity ({conv_title or 'chat'}) — {sum_part}ड्राफ्ट तैयार है ({reason_note}): \"{preview}\" — भेज दूँ?"
+                if reply_lang == "hi"
+                else f"Antigravity ({conv_title or 'chat'}) — {sum_part}Draft ready ({reason_note}): \"{preview}\" — send it?"
+            )
+        )
+        self._overlay_state("confirmation_required", "Confirm IDE reply", app="Antigravity IDE")
+        self._status("Awaiting IDE send confirm", "#f59e0b")
+        return ExecutionResult(
+            True,
+            msg,
+            verified=True,
+            action_taken="await_ide_send_confirm",
+            data={
+                "pinned_hwnd": int(chosen_hwnd),
+                "conversation_title": raw_conv_title,
+                "expected_win_title": win_title,
+                "conversation_fingerprint": conv_fp,
+                "response_summary": resp_summary,
+                "draft_text": draft_text,
+                "draft_hash": draft_hash,
+                "origin_text": str(intent.raw_text or ""),
+                "reasons": pending_reasons,
+                "source": str(read_res.get("source") or ""),
+                "explicit_send_requested": explicit_send,
+            },
+        )
+
+    def confirm_ide_send(self, pending: dict[str, Any], *, reply_lang: str = "en") -> ExecutionResult:
+        """Send a previously drafted Antigravity IDE reply after re-verifying exact hwnd, title, and draft_hash."""
+        from . import ide_relay
+
+        if self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
+        if not isinstance(pending, dict):
+            return ExecutionResult(False, "No pending Antigravity draft to send.", verified=True, action_taken="ide_relay_blocked")
+        try:
+            hwnd = int(pending.get("pinned_hwnd") or 0)
+        except (TypeError, ValueError):
+            hwnd = 0
+        draft_text = str(pending.get("draft_text") or "").strip()
+        draft_hash = str(pending.get("draft_hash") or "").strip()
+        expected_title = str(pending.get("conversation_title") or "").strip()
+        expected_win_title = str(pending.get("expected_win_title") or "").strip()
+        expected_fp = str(pending.get("conversation_fingerprint") or "").strip()
+        if hwnd <= 0 or not draft_text or not draft_hash:
+            return ExecutionResult(
+                False,
+                "Pending Antigravity draft is missing pinned_hwnd, draft_text, or draft_hash.",
+                verified=True,
+                action_taken="ide_relay_blocked",
+            )
+        send_res = ide_relay.send_ide_reply(
+            hwnd,
+            draft_text,
+            draft_hash=draft_hash,
+            explicit_send=True,
+            expected_title=expected_title,
+            expected_win_title=expected_win_title,
+            expected_conversation_fingerprint=expected_fp,
+            killswitch=self.killswitch,
+        )
+        return self._format_ide_send_result(send_res, conv_title=expected_title or expected_win_title, reply_lang=reply_lang)
 
     def _dev_open_error(self, intent: Intent) -> ExecutionResult:
         """Jump VS Code to the file:line from clipboard/provided error text."""

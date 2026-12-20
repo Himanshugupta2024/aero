@@ -31,23 +31,39 @@ def default_bar_state_path() -> Path:
 
 
 def get_virtual_screen_bounds(fallback_w: int = 1280, fallback_h: int = 720) -> tuple[int, int, int, int]:
-    """Return (vx, vy, vw, vh) covering all connected monitors on Windows."""
+    """Return (vx, vy, vw, vh) covering all connected monitors on Windows (reusing overlay helper)."""
     fw = max(320, int(fallback_w or 1280))
     fh = max(240, int(fallback_h or 720))
     if os.name == "nt":
         try:
-            import ctypes
+            from .overlay import get_virtual_screen_bounds as _ov_bounds
 
-            u32 = ctypes.windll.user32
-            vx = int(u32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
-            vy = int(u32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
-            vw = int(u32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
-            vh = int(u32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            vx, vy, vw, vh = _ov_bounds()
             if vw >= 320 and vh >= 240:
                 return vx, vy, vw, vh
         except Exception:
             pass
     return 0, 0, fw, fh
+
+
+def _apply_exclude_from_capture(root) -> bool:
+    """Exclude Aero Control Bar HWND from screenshots/OCR unless AERO_HUD_VISIBLE_IN_CAPTURE=1."""
+    if os.name != "nt" or os.environ.get("AERO_HUD_VISIBLE_IN_CAPTURE") == "1":
+        return False
+    try:
+        import ctypes
+        import sys
+
+        root.update_idletasks()
+        u32 = ctypes.windll.user32
+        wid = int(root.winfo_id())
+        hwnd = int(u32.GetParent(wid) or wid)
+        ok = bool(u32.SetWindowDisplayAffinity(hwnd, 0x00000011))  # WDA_EXCLUDEFROMCAPTURE
+        if not ok:
+            print(f"[quick_bar] SetWindowDisplayAffinity failed hwnd={hwnd}", file=sys.stderr, flush=True)
+        return ok
+    except Exception:
+        return False
 
 
 def clamp_position(
@@ -317,6 +333,7 @@ def run_quick_bar(
     else:
         cx, cy = def_x, def_y
     root.geometry(_format_geometry(cw, ch, cx, cy))
+    _apply_exclude_from_capture(root)
 
     ks = KillSwitch()
     mem = MemoryStore()

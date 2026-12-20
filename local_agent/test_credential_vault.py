@@ -382,7 +382,10 @@ class TestCredentialVaultAndFlow(unittest.TestCase):
         th.start()
         base = url.split("/?t=")[0]
         try:
-            with mock.patch("local_agent.credential_vault.DEFAULT_VAULT_CONFIG_PATH", self.cfg_path):
+            with (
+                mock.patch("local_agent.credential_vault.DEFAULT_VAULT_CONFIG_PATH", self.cfg_path),
+                mock.patch("local_agent.dashboard.resources.probe_ollama_models_info", return_value={"ok": False, "installed": [], "loaded": []}),
+            ):
                 req = urllib.request.Request(f"{base}/api/status", headers={"X-Aero-Token": tok})
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))

@@ -83,7 +83,7 @@ def _spawn_edge_fake_ide(title: str, *, show_approval: bool = False, disable_inp
     edge_exe = _find_edge_exe()
     if not edge_exe:
         return None, 0, None
-    td = tempfile.TemporaryDirectory()
+    td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     prof = Path(td.name) / "edge-prof"
     html_path = Path(td.name) / "fake_ide.html"
     approval_html = (
@@ -104,10 +104,15 @@ def _spawn_edge_fake_ide(title: str, *, show_approval: bool = False, disable_inp
             edge_exe,
             f"--app={url}",
             "--force-renderer-accessibility",
+            "--disable-gpu",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             f"--user-data-dir={prof}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            "--disable-sync",
+            "--disable-features=msImplicitSignin,msEdgeFre,msEdgeSyncConsent,CalculateNativeWinOcclusion",
             "--window-size=860,640",
         ],
         stdout=subprocess.DEVNULL,
@@ -123,10 +128,43 @@ def _spawn_edge_fake_ide(title: str, *, show_approval: bool = False, disable_inp
         if hwnd:
             break
         time.sleep(0.15)
-    # Give renderer accessibility tree a brief moment to settle.
+    # Bounded readiness check: wait for the fake IDE HTML accessibility tree (not Edge modal chrome).
     if hwnd:
-        time.sleep(0.8)
+        from .screen_find import probe_ide_chat_uia
+
+        ready_deadline = time.monotonic() + 8.0
+        while time.monotonic() < ready_deadline:
+            pr = probe_ide_chat_uia(hwnd, max_chars=2000)
+            if pr.get("ok") and pr.get("has_input_box") and int(pr.get("response_actions_count") or 0) >= 2:
+                break
+            time.sleep(0.35)
     return proc, hwnd, td
+
+
+def _kill_edge_tree(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
 
 
 class _MockBrain:
@@ -328,16 +366,44 @@ class TestIdeRelayPhaseB(unittest.TestCase):
         if not _find_edge_exe():
             self.skipTest("Microsoft Edge not installed")
 
-        # Case A: Idle response with Response actions + Copy + Message input + prose `run command`.
+        # Case 0: Hardened resolve_bound_ide_window MUST reject title-only msedge.exe windows.
         title_idle = "Antigravity Edge Fake Idle"
         proc1, hwnd1, td1 = _spawn_edge_fake_ide(title_idle, show_approval=False)
         try:
             self.assertNotEqual(hwnd1, 0, "Edge fake IDE window failed to open")
-            win1 = [{"hwnd": hwnd1, "title": title_idle, "proc": "msedge.exe", "minimized": False}]
+            win1_edge = [{"hwnd": hwnd1, "title": title_idle, "proc": "msedge.exe", "minimized": False}]
+            w_rej, st_rej, _, _ = ide_relay.resolve_bound_ide_window(
+                windows=win1_edge,
+                project_title_pattern=title_idle,
+            )
+            self.assertIsNone(w_rej, "msedge.exe title-only window must be rejected")
+            self.assertEqual(st_rej, "ambiguous")
+            w_rej_np, st_rej_np, _, _ = ide_relay.resolve_bound_ide_window(windows=win1_edge)
+            self.assertIsNone(w_rej_np, "msedge.exe without binding must be rejected")
+            self.assertEqual(st_rej_np, "not_found")
+            r_rej = ide_relay.read_last_response(
+                windows=win1_edge,
+                project_title_pattern=title_idle,
+                idle_timeout_s=1.0,
+                allow_clipboard_copy=False,
+                allow_ocr_fallback=False,
+            )
+            self.assertFalse(r_rej["ok"], msg=r_rej)
+            self.assertEqual(r_rej["state"], "ambiguous", msg=r_rej)
+            self.assertEqual(r_rej["source"], "none", msg=r_rej)
+
+            # Case A: Idle response with Response actions + Copy + Message input + prose `run command`
+            # using a mocked antigravity.exe window entry pointing at the live Edge UIA tree.
+            # Note: ensure_foreground=False avoids Windows SetForegroundWindow flakiness when
+            # spawning Edge in headless/background test runs; foreground gating is verified in
+            # test_ide_workflow_e2e.test_03.
+            win1 = [{"hwnd": hwnd1, "title": title_idle, "proc": "antigravity.exe", "minimized": False}]
             r1 = ide_relay.read_last_response(
                 windows=win1,
                 project_title_pattern=title_idle,
-                idle_timeout_s=3.0,
+                idle_timeout_s=10.0,
+                min_response_actions_count=2,
+                ensure_foreground=False,
                 allow_clipboard_copy=False,
                 allow_ocr_fallback=False,
             )
@@ -349,12 +415,7 @@ class TestIdeRelayPhaseB(unittest.TestCase):
             self.assertIn("Phase B fake Edge IDE response complete", r1["text"])
             self.assertNotIn("Older assistant turn", r1["text"])
         finally:
-            if proc1 is not None:
-                proc1.terminate()
-                try:
-                    proc1.wait(timeout=4.0)
-                except Exception:
-                    proc1.kill()
+            _kill_edge_tree(proc1)
             if td1 is not None:
                 td1.cleanup()
 
@@ -363,11 +424,13 @@ class TestIdeRelayPhaseB(unittest.TestCase):
         proc2, hwnd2, td2 = _spawn_edge_fake_ide(title_app, show_approval=True)
         try:
             self.assertNotEqual(hwnd2, 0, "Edge approval fake IDE window failed to open")
-            win2 = [{"hwnd": hwnd2, "title": title_app, "proc": "msedge.exe", "minimized": False}]
+            win2 = [{"hwnd": hwnd2, "title": title_app, "proc": "antigravity.exe", "minimized": False}]
             r2 = ide_relay.read_last_response(
                 windows=win2,
                 project_title_pattern=title_app,
-                idle_timeout_s=3.0,
+                idle_timeout_s=10.0,
+                min_response_actions_count=2,
+                ensure_foreground=False,
                 allow_clipboard_copy=False,
                 allow_ocr_fallback=False,
             )
@@ -377,12 +440,7 @@ class TestIdeRelayPhaseB(unittest.TestCase):
             self.assertTrue(r2["hard_needs_human"], msg=r2)
             self.assertTrue(any("Approve" in h for h in r2["hard_flags"]), msg=r2["hard_flags"])
         finally:
-            if proc2 is not None:
-                proc2.terminate()
-                try:
-                    proc2.wait(timeout=4.0)
-                except Exception:
-                    proc2.kill()
+            _kill_edge_tree(proc2)
             if td2 is not None:
                 td2.cleanup()
 

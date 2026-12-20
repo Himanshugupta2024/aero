@@ -1673,6 +1673,16 @@ class TestLocalAgentRouter(unittest.TestCase):
 
         with (
             mock.patch("local_agent.executor._foreground_info", return_value=(20, "WhatsApp")),
+            mock.patch("local_agent.screen_find._hwnd_title_and_proc", return_value=("WhatsApp", "chrome.exe")),
+            mock.patch.object(ex, "_press_combo") as spoof_press,
+        ):
+            spoofed = ex.confirm_whatsapp_send("Rahul", reply_lang="en")
+        self.assertFalse(spoofed.ok)
+        spoof_press.assert_not_called()
+
+        with (
+            mock.patch("local_agent.executor._foreground_info", return_value=(20, "WhatsApp")),
+            mock.patch("local_agent.screen_find._hwnd_title_and_proc", return_value=("WhatsApp", "whatsapp.exe")),
             mock.patch.object(ex, "_press_combo", return_value=ExecutionResult(True, "Pressed return")) as press_ok,
         ):
             sent = ex.confirm_whatsapp_send("Rahul", reply_lang="en")
@@ -2056,7 +2066,9 @@ class TestLocalAgentRouter(unittest.TestCase):
                 mock.patch.object(ex_rec, "_pulse_here"),
             ):
                 rec_res = ex_rec.run_one(Intent("goal_task", target="open LinkedIn jobs", args={"max_turns": 4}))
-            self.assertTrue(rec_res.ok)
+            # Bare LLM "done" with 0 actions executed must NOT be reported as verified success.
+            self.assertFalse(rec_res.ok)
+            self.assertEqual(rec_res.action_taken, "goal_done_unverified")
             self.assertEqual(seen_imgs, [False])
             png_m.assert_not_called()
 
@@ -2259,10 +2271,16 @@ class TestLocalAgentRouter(unittest.TestCase):
             w_exe.write_bytes(b"")
             w_mod_multi.write_bytes(b"")
             cfg_stub = mock.Mock(stt_language="")
+            from local_agent.resources import ResourceSnapshot
+
             popen_calls: list[list[str]] = []
             with (
                 mock.patch("local_agent.runner.load_config", return_value=cfg_stub),
                 mock.patch("local_agent.runner._probe_http", side_effect=[False, True, True]),
+                mock.patch(
+                    "local_agent.resources.get_resource_snapshot",
+                    return_value=ResourceSnapshot(16000, 6000, 62.5, 4000, 4096, 3000, 1.0),
+                ),
                 mock.patch("local_agent.resources.preflight_local_server", return_value=(True, "ok", {})),
                 mock.patch("local_agent.runner.subprocess.Popen", side_effect=lambda cmd, **kw: popen_calls.append(cmd)),
             ):
@@ -2951,7 +2969,8 @@ class TestLocalAgentRouter(unittest.TestCase):
                 ok1 = sp._speak_neural_sync("Hello", timeout_s=2.0)
                 self.assertFalse(ok1)
                 self.assertEqual(_BoomEdgeTTS.calls, 1)
-                self.assertGreater(sp._neural_cooldown_until, time.monotonic() + 90.0)
+                self.assertGreater(sp._neural_cooldown_until, time.monotonic() + 15.0)
+                self.assertLess(sp._neural_cooldown_until, time.monotonic() + 40.0)
                 ok2 = sp._speak_neural_sync("Hello again", timeout_s=2.0)
                 self.assertFalse(ok2)
                 self.assertEqual(_BoomEdgeTTS.calls, 1)
@@ -3056,7 +3075,9 @@ class TestLocalAgentRouter(unittest.TestCase):
             mock.patch.object(ex, "_pulse_here"),
         ):
             gr = ex.run_one(Intent("goal_task", target="check screen", args={"max_turns": 3}))
-        self.assertTrue(gr.ok)
+        # Bare LLM "done" with 0 actions executed fails closed as unverified.
+        self.assertFalse(gr.ok)
+        self.assertEqual(gr.action_taken, "goal_done_unverified")
         cap_m.assert_called_once()
         ocr_m.assert_called_once()
 
