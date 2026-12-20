@@ -20,6 +20,7 @@ from typing import Any
 from .atomic_config import atomic_write_text
 from .audit import fence_untrusted_text
 from .brain import scrub_secrets
+from .env_context import is_posix_style_path, posix_path_error, resolve_known_folder
 from .file_ops import (
     _record_undo,
     _unique_dest,
@@ -46,8 +47,16 @@ def _check_path(raw: str | Path, *, check_secret_name: bool = True) -> tuple[boo
     s = str(raw or "").strip()
     if not s or "\x00" in s:
         return False, None, "Empty or invalid path."
-    try:
+    if is_posix_style_path(s):
+        return False, None, posix_path_error(s)
+    # Deterministically resolve known-folder aliases ('Downloads', '~/Downloads[/sub]', etc.)
+    # BEFORE calling is_protected_path() (never loosens is_protected_path).
+    known = resolve_known_folder(s)
+    if known is not None:
+        cand = known
+    else:
         cand = Path(s).expanduser()
+    try:
         resolved = cand.resolve(strict=False)
     except Exception as exc:
         return False, None, f"Unresolvable path: {exc}"
@@ -71,7 +80,12 @@ def _resolve_folder_or_path(raw: str) -> tuple[bool, Path | None, str]:
     s = str(raw or "").strip()
     if not s:
         return False, None, "Empty folder path."
-    # Check named user folder aliases ('downloads', 'documents', 'desktop', etc.) first only for bare names.
+    if is_posix_style_path(s):
+        return False, None, posix_path_error(s)
+    known = resolve_known_folder(s)
+    if known is not None:
+        return _check_path(known, check_secret_name=False)
+    # Check legacy user folder aliases ('downloads', 'documents', 'desktop', etc.) for bare names.
     if "/" not in s and "\\" not in s and ":" not in s and not s.startswith("."):
         named = resolve_user_folder(s)
         if named is not None:
@@ -106,6 +120,11 @@ def _is_cancelled(ctx: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 def skill_files_list(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    if "limit" in params and "max_results" not in params:
+        return {
+            "ok": False,
+            "error": "Ambiguous parameter 'limit' for files.list: use 'max_results' (1-500, default 100).",
+        }
     raw_dir = str(params.get("path") or params.get("folder") or "downloads")
     ok, folder, err = _resolve_folder_or_path(raw_dir)
     if not ok or folder is None:
@@ -114,7 +133,7 @@ def skill_files_list(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, 
         return {"ok": False, "error": f"Directory not found: {folder}"}
     pattern = str(params.get("pattern") or "*").strip() or "*"
     recursive = bool(params.get("recursive", False))
-    limit = max(1, min(500, int(params.get("limit") or 100)))
+    max_results = max(1, min(500, int(params.get("max_results") if params.get("max_results") is not None else 100)))
     items: list[dict[str, Any]] = []
     it = folder.rglob(pattern) if recursive else folder.glob(pattern)
     for entry in it:
@@ -134,7 +153,7 @@ def skill_files_list(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, 
             })
         except OSError:
             continue
-        if len(items) >= limit:
+        if len(items) >= max_results:
             break
     items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
     return {"ok": True, "path": str(folder), "items": items, "count": len(items), "summary": f"Listed {len(items)} item(s) in {folder}."}
@@ -162,33 +181,46 @@ def skill_files_stat(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, 
 
 
 def skill_files_find_largest(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    raw_root = str(params.get("path") or params.get("root") or "")
+    bad_args = [k for k in ("max_files", "limit", "root") if k in params]
+    if bad_args:
+        return {
+            "ok": False,
+            "error": (
+                f"Ambiguous/deprecated parameter(s) {', '.join(repr(k) for k in bad_args)} for files.find_largest. "
+                "Use 'path' (folder alias or Windows path), 'top_n' (how many largest files to return, e.g. 5), "
+                "and 'scan_limit' (max total files to scan before stopping, default 50000)."
+            ),
+        }
+    raw_root = str(params.get("path") or "")
     ok, root, err = _resolve_folder_or_path(raw_root)
     if not ok or root is None:
         return {"ok": False, "error": err}
     if not root.is_dir():
         return {"ok": False, "error": f"Directory not found: {root}"}
-    limit = max(1, min(50, int(params.get("limit") or 5)))
-    max_files = max(100, min(100000, int(params.get("max_files") or 50000)))
-    deadline = time.monotonic() + max(1.0, min(30.0, float(params.get("max_seconds") or 15.0)))
+    top_n = max(1, min(50, int(params.get("top_n") if params.get("top_n") is not None else 5)))
+    raw_scan = int(params.get("scan_limit") if params.get("scan_limit") is not None else 50000)
+    floor_scan = max(top_n, 100)
+    scan_limit = max(floor_scan, min(100000, raw_scan))
+    scan_limit_clamped = scan_limit != raw_scan
+    deadline = time.monotonic() + max(0.05, min(30.0, float(params.get("max_seconds") if params.get("max_seconds") is not None else 15.0)))
 
     import heapq
 
     heap: list[tuple[int, str]] = []
-    scanned = 0
+    scanned_count = 0
     truncated = False
     stack = [root]
     while stack:
         if _is_cancelled(ctx):
             return {"ok": False, "error": "Scan cancelled."}
-        if time.monotonic() >= deadline or scanned >= max_files:
+        if time.monotonic() >= deadline or scanned_count >= scan_limit:
             truncated = True
             break
         cur = stack.pop()
         try:
             with os.scandir(cur) as entries:
                 for ent in entries:
-                    if scanned >= max_files or time.monotonic() >= deadline:
+                    if scanned_count >= scan_limit or time.monotonic() >= deadline:
                         truncated = True
                         break
                     name_low = ent.name.lower()
@@ -205,8 +237,8 @@ def skill_files_find_largest(params: dict[str, Any], ctx: dict[str, Any]) -> dic
                             stack.append(p)
                         elif ent.is_file(follow_symlinks=False):
                             sz = int(ent.stat(follow_symlinks=False).st_size)
-                            scanned += 1
-                            if len(heap) < limit:
+                            scanned_count += 1
+                            if len(heap) < top_n:
                                 heapq.heappush(heap, (sz, str(p)))
                             elif sz > heap[0][0]:
                                 heapq.heapreplace(heap, (sz, str(p)))
@@ -217,9 +249,25 @@ def skill_files_find_largest(params: dict[str, Any], ctx: dict[str, Any]) -> dic
 
     top = sorted(heap, key=lambda x: x[0], reverse=True)
     items = [{"path": p, "size_bytes": sz, "size_mb": round(sz / (1024.0 * 1024.0), 2)} for sz, p in top]
-    note = " (scan cap reached)" if truncated else ""
-    summary = f"Found {len(items)} largest file(s) across {scanned} scanned file(s) under {root}{note}."
-    return {"ok": True, "root": str(root), "items": items, "count": len(items), "scanned": scanned, "truncated": truncated, "summary": summary}
+    if truncated:
+        summary = (
+            f"PARTIAL (TRUNCATED — scan cap reached after {scanned_count} file(s)): "
+            f"top {len(items)} among scanned files under {root}; results are incomplete."
+        )
+    else:
+        summary = f"Found {len(items)} largest file(s) across {scanned_count} scanned file(s) under {root}."
+    return {
+        "ok": True,
+        "root": str(root),
+        "items": items,
+        "count": len(items),
+        "top_n": top_n,
+        "scan_limit": scan_limit,
+        "scan_limit_clamped": scan_limit_clamped,
+        "scanned_count": scanned_count,
+        "truncated": truncated,
+        "summary": summary,
+    }
 
 
 def skill_files_read(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:

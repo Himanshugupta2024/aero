@@ -64,8 +64,12 @@ def decode_tool_name(tool_name: str, *, allowed_names: set[str] | None = None) -
 
 def skill_to_json_schema(spec: dict[str, Any]) -> dict[str, Any]:
     props: dict[str, Any] = {}
+    p_desc = spec.get("param_descriptions") or {}
     for k, tname in (spec.get("input_schema") or {}).items():
         base = dict(_SCHEMA_TYPE_MAP.get(str(tname).lower(), {"type": "string"}))
+        desc = str(p_desc.get(str(k)) or "").strip()
+        if desc:
+            base["description"] = desc[:220]
         props[str(k)] = base
     req = [str(r) for r in (spec.get("required_inputs") or []) if str(r) in props]
     schema: dict[str, Any] = {"type": "object", "properties": props}

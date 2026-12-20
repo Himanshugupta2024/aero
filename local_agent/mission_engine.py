@@ -1218,9 +1218,18 @@ class MissionEngine:
             except Exception:
                 tpl_block = ""
 
+        env_block = ""
+        try:
+            from .env_context import format_env_context_block
+
+            env_block = format_env_context_block()
+        except Exception:
+            env_block = ""
+
         header = (
             f"Goal: {scrub_audit_detail(goal, max_chars=300)}\n"
-            f"{observation}\n"
+            + (f"{env_block}\n" if env_block else "")
+            + f"{observation}\n"
             + (f"{mem_block}\n" if mem_block else "")
             + (f"{pitfall_block}\n" if pitfall_block else "")
             + rel_block
