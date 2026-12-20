@@ -937,18 +937,62 @@ def _adapt_ide_read_last_response(params: dict[str, Any], ctx: dict[str, Any]) -
             "dry_run": True,
             "state": "idle",
             "text": "",
+            "content_hash": "",
             "truncated": False,
             "source": "none",
             "confidence": 0.0,
             "ts": 0.0,
+            "hard_needs_human": False,
+            "hard_flags": [],
+            "soft_flags": [],
             "summary": "Replay: IDE read_last_response skipped (zero side effects).",
             "message": "Replay: IDE read_last_response skipped.",
         }
+    pinned = params.get("pinned_hwnd")
     return read_last_response(
+        project_title_pattern=str(params.get("project_title_pattern") or ""),
+        pinned_hwnd=int(pinned) if pinned not in (None, "", 0) else None,
         idle_timeout_s=float(params.get("idle_timeout_s", 8.0)),
         allow_clipboard_copy=bool(params.get("allow_clipboard_copy", False)),
         max_chars=int(params.get("max_chars", 32000)),
         killswitch=ctx.get("killswitch"),
+    )
+
+
+def _adapt_ide_draft_next_prompt(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .ide_relay_review import draft_next_prompt
+
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "draft_only": True,
+            "verdict": "proceed",
+            "issues": [],
+            "draft_prompt": "",
+            "needs_human": False,
+            "reasons": [],
+            "soft_flags": [],
+            "summary": "Replay: IDE draft_next_prompt skipped (zero side effects).",
+            "message": "Replay: IDE draft_next_prompt skipped.",
+        }
+    last_resp = params.get("last_response")
+    if isinstance(last_resp, str):
+        resp_in: Any = last_resp
+    elif isinstance(last_resp, dict):
+        resp_in = last_resp
+    else:
+        resp_in = str(params.get("response_text") or "")
+    pstate = params.get("project_state") if isinstance(params.get("project_state"), dict) else None
+    return draft_next_prompt(
+        resp_in,
+        project_name=str(params.get("project_name") or ""),
+        project_state=pstate,
+        last_prompt=str(params.get("last_prompt") or ""),
+        user_instruction=str(params.get("user_instruction") or ""),
+        memory=ctx.get("memory"),
+        brain=ctx.get("brain"),
+        use_llm=bool(params.get("use_llm", True)),
     )
 
 
@@ -1104,7 +1148,8 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("desktop.media_play", "desktop", "Play local movie/video file or open YouTube search", {"query": "str", "source": "str"}, {"mode": "str", "summary": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_find_play, ("query",)),
         SkillSpec("screen.read_message", "desktop", "Read visible message block locally via WinRT OCR", {}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 8.0, True, "result_ok", _adapt_screen_read_message),
         SkillSpec("ide.activity_inspect", "coding", "Read-only Antigravity IDE activity, latest message, and terminal inspector", {"mode": "str", "reply_lang": "str"}, {"summary": "str", "full_text": "str", "execution_status": "str"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_ide_activity_inspect),
-        SkillSpec("ide.read_last_response", "coding", "Read-only IDE Prompt Relay reader returning latest idle assistant response (waits for idle, detects approval gates, redacts secrets)", {"idle_timeout_s": "float", "allow_clipboard_copy": "bool", "max_chars": "int"}, {"state": "str", "text": "str", "truncated": "bool", "source": "str", "confidence": "float", "ts": "float", "summary": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_ide_read_last_response),
+        SkillSpec("ide.read_last_response", "coding", "Read-only IDE Prompt Relay reader returning latest idle assistant response (waits for idle, splits hard/soft gates, enforces window binding, redacts secrets)", {"project_title_pattern": "str", "pinned_hwnd": "int", "idle_timeout_s": "float", "allow_clipboard_copy": "bool", "max_chars": "int"}, {"state": "str", "text": "str", "truncated": "bool", "source": "str", "confidence": "float", "ts": "float", "summary": "str", "soft_flags": "list", "hard_flags": "list"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_ide_read_last_response),
+        SkillSpec("ide.draft_next_prompt", "coding", "Draft-only IDE Prompt Relay reviewer using review_rules.toml + project state + fenced memory (never sends or types)", {"last_response": "dict", "response_text": "str", "project_name": "str", "project_state": "dict", "last_prompt": "str", "user_instruction": "str", "use_llm": "bool"}, {"verdict": "str", "issues": "list", "draft_prompt": "str", "needs_human": "bool", "reasons": "list", "soft_flags": "list"}, "readonly", False, "light", 20.0, True, "result_ok", _adapt_ide_draft_next_prompt, adapter_mode="draft_only"),
         SkillSpec("screen.explain_message", "desktop", "Explain visible screen response (sensitive-window guarded)", {"question": "str", "reply_lang": "str"}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_explain_message),
         SkillSpec("screen.draft_reply", "desktop", "Draft contextual reply to visible message (never sends)", {"request": "str", "reply_lang": "str"}, {"draft_text": "str", "message": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_draft_reply, adapter_mode="draft_only"),
         SkillSpec("screen.prepare_paste", "desktop", "Prepare paste preview requiring explicit confirmation", {"draft_text": "str", "active_window": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_screen_prepare_paste, ("draft_text",), adapter_mode="gated_manual_handoff"),

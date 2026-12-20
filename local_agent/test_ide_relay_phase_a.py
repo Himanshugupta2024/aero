@@ -190,8 +190,11 @@ class TestIdeRelayPhaseA(unittest.TestCase):
             "text": "Delete file old_backup.db? Waiting for your approval.",
         }
         r2 = ide_relay.read_last_response(windows=_fake_win(), uia_probe_fn=lambda *_a, **_kw: txt_probe, sleep_fn=lambda _s: None)
-        self.assertEqual(r2["state"], "needs_human")
-        self.assertTrue(r2["waiting_for_approval"])
+        # Under Phase B hard/soft split, text cues alone produce soft_flags (do not block drafting).
+        self.assertEqual(r2["state"], "idle")
+        self.assertFalse(r2["hard_needs_human"])
+        self.assertFalse(r2["waiting_for_approval"])
+        self.assertTrue(r2["soft_flags"])
 
     def test_04_clipboard_copy_route_saves_and_restores_clipboard_and_respects_opt_in(self) -> None:
         clip_state = {"seq": 10, "text": "USER_PRIOR_CLIPBOARD"}
@@ -304,9 +307,10 @@ class TestIdeRelayPhaseA(unittest.TestCase):
             win = [{"hwnd": hwnd, "title": title, "proc": "antigravity.exe", "minimized": False}]
             res = ide_relay.read_last_response(windows=win, idle_timeout_s=2.0, allow_clipboard_copy=False)
             self.assertTrue(res["ok"], msg=res)
-            self.assertEqual(res["state"], "needs_human", msg=res)
-            self.assertTrue(res["waiting_for_approval"])
-            self.assertIn(res["source"], ("uia", "ocr"))
+            self.assertEqual(res["source"], "ocr", msg=res)
+            self.assertTrue(res["truncated"], msg=res)
+            self.assertTrue(res["soft_flags"], msg=res)
+            self.assertFalse(res["hard_needs_human"], msg=res)
         finally:
             proc.terminate()
             try:
