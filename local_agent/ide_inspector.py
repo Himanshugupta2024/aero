@@ -24,7 +24,7 @@ from .visual_target import is_sensitive_window
 from .window_reuse import list_visible_windows
 
 _IGNORED_TITLES = frozenset({"Aero Control Bar", "AeroOverlay", "AeroPointer", "AeroNumbers", "Program Manager"})
-_ANTIGRAVITY_PROCS = frozenset({"antigravity.exe"})
+_ANTIGRAVITY_PROCS = frozenset({"antigravity ide.exe", "antigravity.exe"})
 
 _NOISE_UI_RE = re.compile(
     r"^(?:file|edit|selection|view|go|run|terminal|help|minimize|maximize|close|restore|"
@@ -81,12 +81,10 @@ def find_antigravity_window(
         if str(w.get("title") or "").strip() not in _IGNORED_TITLES
         and "aero control bar" not in str(w.get("title") or "").strip().lower()
     ]
-    for w in filtered:
-        if str(w.get("proc") or "").strip().lower() in _ANTIGRAVITY_PROCS:
-            return dict(w)
-    for w in filtered:
-        if "antigravity" in str(w.get("title") or "").strip().lower():
-            return dict(w)
+    for preferred_proc in ("antigravity ide.exe", "antigravity.exe"):
+        for w in filtered:
+            if str(w.get("proc") or "").strip().lower() == preferred_proc:
+                return dict(w)
     return None
 
 

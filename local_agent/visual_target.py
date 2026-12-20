@@ -18,10 +18,17 @@ from dataclasses import dataclass
 from typing import Any
 
 _SENSITIVE_WINDOW_RE = re.compile(
-    r"(?:\bpassword\b|\bpasscode\b|\b1password\b|\bbitwarden\b|\bkeepass\b|\blastpass\b|"
-    r"\bsign\s+in\b|\blog\s+in\b|\blogin\b|\botp\b|\b2fa\b|\btwo[- ]factor\b|\bauthenticator\b|"
-    r"\bupi\b|\bnet\s*banking\b|\bcheckout\b|\bpayment\b|\bcredit\s+card\b|\bdebit\s+card\b|\bcvv\b|"
-    r"\.env\b|\bsecret\b|\bprivate\s+key\b|\bincognito\b|\binprivate\b|\bmetamask\b)",
+    r"(?:\bpassword\b|\bpasswd\b|\bpasscode\b|\bpassphrase\b|\b1password\b|\bbitwarden\b|\bkeepass\b|\blastpass\b|"
+    r"\bsign\s+in\b|\blog\s+in\b|\blogin\b|\botp\b|\b2fa\b|\bmfa\b|\btwo[- ]factor\b|\bauthenticator\b|"
+    r"\bupi\b|\bnet\s*banking\b|\bbanking\b|\bbank\s+account\b|\bhdfc\b|\bicici\b|\bsbi\b|"
+    r"\bpaytm\b|\bphonepe\b|\bgpay\b|\baadhaar\b|\bcheckout\b|\bpayment\b|\bcredit\s+card\b|\bdebit\s+card\b|\bcvv\b|"
+    r"\.env\b|\bsecret\b|\bapi[\s_-]*key\b|\baccess[\s_-]*token\b|\bprivate\s+key\b|"
+    r"\bwallet\b|\bseed\s+phrase\b|\brecovery\s+phrase\b|\bincognito\b|\binprivate\b|\bmetamask\b)",
+    re.I,
+)
+
+_SENSITIVE_PROCESS_RE = re.compile(
+    r"(?:keepass|1password|bitwarden|lastpass|dashlane|enpass|authy)",
     re.I,
 )
 
@@ -206,8 +213,10 @@ def decide_target(
     return TargetDecision("hit", usable[0], usable, reason=usable[0].source)
 
 
-def is_sensitive_window(title: str) -> bool:
-    """Block cloud-vision screenshots for auth, password manager, OTP, banking, or secret windows."""
+def is_sensitive_window(title: str, process_name: str = "") -> bool:
+    """Block capture/cloud-vision for auth, password manager, OTP, banking, UPI, or secret windows."""
+    if process_name and _SENSITIVE_PROCESS_RE.search(process_name):
+        return True
     return bool(_SENSITIVE_WINDOW_RE.search(title or ""))
 
 

@@ -162,7 +162,7 @@ def _get_vram_cached(vram_ttl_s: float = 15.0) -> tuple[int | None, int | None]:
     return val
 
 
-def get_resource_snapshot(cache_ttl_s: float = 10.0, vram_ttl_s: float = 15.0) -> ResourceSnapshot:
+def get_resource_snapshot(cache_ttl_s: float = 2.0, vram_ttl_s: float = 15.0) -> ResourceSnapshot:
     """Return a cached snapshot of host RAM, commit headroom, and GPU VRAM."""
     global _SNAP_CACHE, _SNAP_CACHE_MONO
     now_mono = time.monotonic()
@@ -500,21 +500,48 @@ def can_run_local_llm(
     ollama_url: str = "",
     target_model: str = "",
 ) -> tuple[bool, str]:
-    """Check host RAM, commit headroom, and VRAM (waiving VRAM floor ONLY when target_model is already loaded)."""
+    """Check host RAM, commit headroom, and VRAM using model-size estimates (waiving VRAM floor ONLY when target_model is already loaded)."""
     snap = get_resource_snapshot()
+    # Hard RAM floor is never waived even when a model is already resident.
+    if snap.ram_total_mb > 0 and snap.ram_avail_mb < min_ram_mb:
+        return False, f"Low RAM: {snap.ram_avail_mb} MB free < {min_ram_mb} MB required"
+
+    already_loaded = False
+    loaded_why = ""
+    if ollama_url and target_model and snap.vram_free_mb is not None and snap.vram_free_mb < min_vram_mb:
+        already_loaded, loaded_why = probe_ollama_loaded_model(ollama_url, target_model)
+
+    eff_min_ram = min_ram_mb
+    eff_min_vram = min_vram_mb
+    commit_floor = min(min_ram_mb, 800)
+    if target_model:
+        # Check loaded/installed size only when not already known loaded.
+        info: dict[str, Any] | None = None
+        if ollama_url and not already_loaded:
+            if not loaded_why:
+                already_loaded, loaded_why = probe_ollama_loaded_model(ollama_url, target_model)
+            if not already_loaded and "unreachable" not in loaded_why and "non-loopback" not in loaded_why:
+                info = probe_ollama_models_info(ollama_url)
+        est = estimate_local_model_mb(target_model, ollama_info=info)
+        if not already_loaded:
+            eff_min_ram = max(min_ram_mb, int(est["ram_mb"]))
+            eff_min_vram = max(min_vram_mb, int(est["vram_mb"]))
+            # Guard against Windows 0xc0000409 crashes when cold-loading multi-GB models under tight commit.
+            commit_floor = max(1200, min(eff_min_ram, 2000))
+        else:
+            commit_floor = max(800, min(min_ram_mb, 1000))
+
     if snap.ram_total_mb > 0:
-        if snap.ram_avail_mb < min_ram_mb:
-            return False, f"Low RAM: {snap.ram_avail_mb} MB free < {min_ram_mb} MB required"
-        commit_floor = min(min_ram_mb, 800)
+        if snap.ram_avail_mb < eff_min_ram:
+            return False, f"Low RAM: {snap.ram_avail_mb} MB free < {eff_min_ram} MB required"
         if 0 < snap.commit_avail_mb < commit_floor:
             return False, f"Low commit headroom: {snap.commit_avail_mb} MB free < {commit_floor} MB required"
-    if snap.vram_free_mb is not None and snap.vram_free_mb < min_vram_mb:
+    if snap.vram_free_mb is not None and snap.vram_free_mb < eff_min_vram:
+        if already_loaded:
+            return True, f"ok (reusing {loaded_why}; VRAM {snap.vram_free_mb} MB free)"
         if ollama_url and target_model:
-            reusable, why = probe_ollama_loaded_model(ollama_url, target_model)
-            if reusable:
-                return True, f"ok (reusing {why}; VRAM {snap.vram_free_mb} MB free)"
-            return False, f"Low VRAM: {snap.vram_free_mb} MB free < {min_vram_mb} MB required ({why})"
-        return False, f"Low VRAM: {snap.vram_free_mb} MB free < {min_vram_mb} MB required"
+            return False, f"Low VRAM: {snap.vram_free_mb} MB free < {eff_min_vram} MB required ({loaded_why or 'not loaded'})"
+        return False, f"Low VRAM: {snap.vram_free_mb} MB free < {eff_min_vram} MB required"
     if snap.ram_total_mb == 0 and snap.vram_free_mb is None:
         return True, "ok (resource probes unavailable)"
     vram_txt = f"{snap.vram_free_mb} MB" if snap.vram_free_mb is not None else "n/a"
@@ -593,3 +620,199 @@ def format_resource_summary(snap: ResourceSnapshot | None = None) -> str:
     else:
         vram_part = "VRAM: n/a"
     return f"{ram_part} | {commit_part} | {vram_part}"
+
+
+_CPU_PREV_TIMES: tuple[int, int, int] | None = None
+_CPU_LOCK = threading.Lock()
+_MODEL_PROC_NAMES = frozenset({"whisper-server.exe", "ollama.exe", "ollama_llama_server.exe", "llama-server.exe"})
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+
+def _ft_to_int(ft: _FILETIME) -> int:
+    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+
+def probe_cpu_percent(sample_s: float = 0.05) -> float | None:
+    """Read host CPU utilization % via Win32 GetSystemTimes (cached delta, zero subprocesses)."""
+    global _CPU_PREV_TIMES
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+
+    def _read_times() -> tuple[int, int, int] | None:
+        idle, kernel, user = _FILETIME(), _FILETIME(), _FILETIME()
+        if not windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        return _ft_to_int(idle), _ft_to_int(kernel), _ft_to_int(user)
+
+    try:
+        with _CPU_LOCK:
+            t1 = _CPU_PREV_TIMES
+            if t1 is None:
+                t1 = _read_times()
+                if t1 is None:
+                    return None
+                if sample_s > 0:
+                    time.sleep(min(0.25, float(sample_s)))
+                t2 = _read_times()
+            else:
+                t2 = _read_times()
+            if t2 is None:
+                return None
+            _CPU_PREV_TIMES = t2
+        d_idle = t2[0] - t1[0]
+        d_tot = (t2[1] - t1[1]) + (t2[2] - t1[2])
+        if d_tot <= 0:
+            return None
+        busy = max(0.0, min(100.0, (1.0 - (d_idle / d_tot)) * 100.0))
+        return round(busy, 1)
+    except Exception:
+        return None
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong),
+        ("cntUsage", ctypes.c_ulong),
+        ("th32ProcessID", ctypes.c_ulong),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", ctypes.c_ulong),
+        ("cntThreads", ctypes.c_ulong),
+        ("th32ParentProcessID", ctypes.c_ulong),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_ulong),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def list_active_model_processes() -> list[dict[str, Any]]:
+    """Read-only inventory of running local model server processes (never terminates anything)."""
+    if sys.platform != "win32":
+        return []
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return []
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    k32 = windll.kernel32
+    psapi = getattr(windll, "psapi", None)
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return []
+        while True:
+            name = str(pe.szExeFile or "")
+            if name.lower() in _MODEL_PROC_NAMES:
+                pid = int(pe.th32ProcessID)
+                rss_mb: float | None = None
+                if psapi is not None:
+                    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+                    if h:
+                        try:
+                            pmc = _PROCESS_MEMORY_COUNTERS()
+                            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+                            if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                                rss_mb = round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
+                        finally:
+                            k32.CloseHandle(h)
+                out.append({"pid": pid, "name": name, "rss_mb": rss_mb})
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    except Exception:
+        return []
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def assess_resource_pressure(
+    snap: ResourceSnapshot | None = None,
+    *,
+    previous_level: str = "normal",
+    cpu_pct: float | None = None,
+    active_model_procs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Classify host pressure ('normal'|'constrained'|'critical') with recovery hysteresis.
+
+    Read-only admission check: never kills user or model processes.
+    """
+    cur = get_resource_snapshot() if snap is None else snap
+    eff_cpu = probe_cpu_percent() if cpu_pct is None else cpu_pct
+    procs = list_active_model_processes() if active_model_procs is None else list(active_model_procs)
+    prev = str(previous_level or "normal").strip().lower()
+    reasons: list[str] = []
+
+    crit = False
+    const = False
+    if cur.ram_total_mb > 0:
+        if cur.ram_avail_mb < 1200:
+            crit = True
+            reasons.append(f"critical_ram:{cur.ram_avail_mb}MB")
+        elif cur.ram_avail_mb < (3200 if prev in {"constrained", "critical"} else 2800):
+            const = True
+            reasons.append(f"low_ram:{cur.ram_avail_mb}MB")
+        if 0 < cur.commit_avail_mb < 800:
+            crit = True
+            reasons.append(f"critical_commit:{cur.commit_avail_mb}MB")
+        elif 0 < cur.commit_avail_mb < (1800 if prev in {"constrained", "critical"} else 1500):
+            const = True
+            reasons.append(f"low_commit:{cur.commit_avail_mb}MB")
+    if cur.vram_free_mb is not None:
+        if cur.vram_free_mb < 600:
+            crit = True
+            reasons.append(f"critical_vram:{cur.vram_free_mb}MB")
+        elif cur.vram_free_mb < (1400 if prev in {"constrained", "critical"} else 1200):
+            const = True
+            reasons.append(f"low_vram:{cur.vram_free_mb}MB")
+    if eff_cpu is not None and eff_cpu >= (75.0 if prev in {"constrained", "critical"} else 85.0):
+        const = True
+        reasons.append(f"high_cpu:{eff_cpu:.1f}%")
+    if len(procs) >= 2:
+        const = True
+        reasons.append(f"multiple_model_procs:{len(procs)}")
+
+    # Recovery hysteresis prevents flapping right at the critical threshold.
+    if not crit and prev == "critical" and cur.ram_total_mb > 0:
+        if cur.ram_avail_mb < 1600 or (0 < cur.commit_avail_mb < 1100):
+            crit = True
+            reasons.append("hysteresis_hold_critical")
+
+    level = "critical" if crit else ("constrained" if const else "normal")
+    return {
+        "level": level,
+        "allow_heavy_local": level == "normal",
+        "low_resource_mode": level != "normal",
+        "cpu_pct": eff_cpu,
+        "ram_avail_mb": cur.ram_avail_mb,
+        "commit_avail_mb": cur.commit_avail_mb,
+        "vram_free_mb": cur.vram_free_mb,
+        "active_model_procs": procs,
+        "reasons": reasons,
+    }

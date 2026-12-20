@@ -534,6 +534,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash = subs.add_parser("dashboard", help="Open loopback-only token-gated Aero Control Dashboard", parents=[common])
     p_dash.add_argument("--port", type=int, default=8787, help="Loopback port (default: 8787)")
     p_dash.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")
+
+    p_gaps = subs.add_parser("gaps", help="Inspect and update capability-gap log", parents=[common])
+    p_gaps.add_argument("action", nargs="?", default="list", choices=("list", "report", "set"))
+    p_gaps.add_argument("gap_id", nargs="?", default="", help="Gap ID for 'set'")
+    p_gaps.add_argument("gap_status", nargs="?", default="", help="New status for 'set' (open|planned|built|dismissed)")
+    p_gaps.add_argument("--status", dest="filter_status", default="open", choices=("open", "planned", "built", "dismissed", "all"))
+    p_gaps.add_argument("--limit", type=int, default=50)
+    p_gaps.add_argument("--days", type=int, default=7)
+
+    p_undo = subs.add_parser("undo", help="List or restore pre-mutation restore points", parents=[common])
+    p_undo.add_argument("target", nargs="?", default="list", help="'list', 'last', or restore point ID")
+
+    p_trig = subs.add_parser("triggers", help="Inspect trigger watcher, standing_policy.json, and tray autostart", parents=[common])
+    p_trig.add_argument("action", nargs="?", default="status", choices=("status", "policy", "tray"))
+
+    p_idx = subs.add_parser("index", help="Build, search, or inspect SQLite FTS5 local file search index", parents=[common])
+    p_idx.add_argument("action", nargs="?", default="status", choices=("status", "build", "search"))
+    p_idx.add_argument("items", nargs="*", help="Directories for 'build' or search query for 'search'")
+    p_idx.add_argument("--ext", default="", help="Optional extension filter for 'search' (e.g. .pdf)")
+    p_idx.add_argument("--folder", default="", help="Optional folder prefix filter for 'search'")
+    p_idx.add_argument("--limit", type=int, default=15)
+
+    p_mui = subs.add_parser("missions-ui", help="Open loopback-only CSRF-protected live Missions Dashboard", parents=[common])
+    p_mui.add_argument("--port", type=int, default=8788, help="Loopback port (default: 8788)")
+    p_mui.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
+
+    p_prop = subs.add_parser("proposals", help="List, inspect, or review draft-only skill proposals", parents=[common])
+    p_prop.add_argument("action", nargs="?", default="list", choices=("list", "show", "review"))
+    p_prop.add_argument("proposal_id", nargs="?", default="", help="Proposal ID for 'show' or 'review'")
+    p_prop.add_argument("decision", nargs="?", default="", help="Decision for 'review' (approved_for_merge|rejected)")
+    p_prop.add_argument("--note", default="", help="Optional review note")
+    p_prop.add_argument("--status", dest="filter_status", default="all", choices=("all", "pending_review", "approved_for_merge", "rejected"))
     return root
 
 
@@ -1467,6 +1499,52 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     warnings: list[str] = []
     if not ollama_ok and cfg["mode"] == "auto":
         warnings.append("Ollama :11434 offline (using cloud fallback)." if cloud_active else "Ollama :11434 offline and no cloud key set.")
+    from .doc_edit_skills import pdf_capabilities
+    from .social_studio import check_linkedin_api_capability
+    from .telegram_approval import telegram_status
+
+    _pdf_caps = pdf_capabilities()
+    _li_cap = check_linkedin_api_capability()
+    _tg_cap = telegram_status()
+    _canva_key_set = bool((os.environ.get("CANVA_API_KEY") or "").strip())
+    _smtp_ready = all(bool((os.environ.get(k) or "").strip()) for k in ("AERO_SMTP_HOST", "AERO_SMTP_USER", "AERO_SMTP_PASSWORD"))
+    _google_tok_present = (DEFAULT_HOME_DIR / "google_token.json").is_file()
+    _ocr_missing = [k for k in ("pytesseract", "tesseract_binary", "pymupdf", "pillow") if not _pdf_caps["capabilities"].get(k)]
+    feature_readiness: dict[str, Any] = {
+        "pdf_ocr": {
+            "ready": bool(_pdf_caps.get("ocr_ready")),
+            "adapter_mode": "live" if _pdf_caps.get("ocr_ready") else "requires_dep",
+            "missing": _ocr_missing,
+        },
+        "canva_create_asset": {
+            "ready": False,
+            "adapter_mode": "gated_manual_handoff",
+            "api_key_set": _canva_key_set,
+            "note": "Canva Connect OAuth export adapter not wired (manual handoff / Pillow fallback).",
+        },
+        "social_publish": {
+            "ready": False,
+            "adapter_mode": "gated_manual_handoff",
+            "linkedin_env_set": bool(_li_cap.get("api_ready")),
+            "missing": list(_li_cap.get("missing") or []),
+            "note": "No live HTTP publish call wired (manual handoff / queued confirmation only).",
+        },
+        "google_workspace": {
+            "ready": _google_tok_present,
+            "token_present": _google_tok_present,
+        },
+        "smtp_recruiter_email": {
+            "ready": _smtp_ready,
+            "missing": [k for k in ("AERO_SMTP_HOST", "AERO_SMTP_USER", "AERO_SMTP_PASSWORD") if not (os.environ.get(k) or "").strip()],
+        },
+        "telegram_approval": {
+            "ready": bool(_tg_cap.get("configured") or _tg_cap.get("ready")),
+            "missing": list(_tg_cap.get("missing") or []),
+        },
+    }
+    if not _pdf_caps.get("ocr_ready"):
+        warnings.append(f"pdf.ocr unavailable (missing: {', '.join(_ocr_missing)}).")
+
     data: dict[str, Any] = {
         "whisper_ok": whisper_ok,
         "ollama_ok": ollama_ok,
@@ -1478,6 +1556,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "mic": mic_lbl,
         "standby_running": mutex_active,
         "startup_shortcut": startup_lnk,
+        "feature_readiness": feature_readiness,
         "warnings": warnings,
     }
     lines = [
@@ -1488,6 +1567,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"Preferred mic     : {mic_lbl}",
         f"Standby listener  : {'running' if mutex_active else 'stopped'}",
         f"Startup shortcut  : {'installed' if startup_lnk else 'absent'}",
+        f"pdf.ocr           : {'OK' if _pdf_caps.get('ocr_ready') else 'MISSING (' + ', '.join(_ocr_missing) + ')'}",
+        f"canva.create_asset: manual_handoff (OAuth adapter not wired; key={'set' if _canva_key_set else 'unset'})",
+        f"Google OAuth      : {'token present' if _google_tok_present else 'not configured'}",
+        f"Recruiter SMTP    : {'configured' if _smtp_ready else 'not configured'}",
+        f"Telegram approval : {'configured' if feature_readiness['telegram_approval']['ready'] else 'not configured'}",
     ]
     if deep:
         from . import resources
@@ -1515,7 +1599,45 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 )
         except Exception:
             recent_failures = []
+        from . import overlay as _overlay_mod
+
+        _ptr_info = _overlay_mod.get_cursor_info()
+        pressure = resources.assess_resource_pressure(snap)
         data["deep"] = {
+            "measurement_mode": "live_runtime",
+            "voice": {
+                "active_mic": mic_info.get("resolved_label") or mic_lbl,
+                "host": mic_info.get("resolved_host") or "",
+                "native_rate_hz": mic_info.get("resolved_native_rate"),
+                "whisper_ok": whisper_ok,
+                "groq_key_set": bool(brain.get_key("groq")),
+                "gemini_key_set": bool(brain.get_key("gemini")),
+                "last_latency": latency,
+            },
+            "performance": {
+                "ram_avail_mb": snap.ram_avail_mb,
+                "ram_total_mb": snap.ram_total_mb,
+                "commit_avail_mb": snap.commit_avail_mb,
+                "vram_free_mb": snap.vram_free_mb,
+                "vram_total_mb": snap.vram_total_mb,
+                "cpu_pct": pressure.get("cpu_pct"),
+                "pressure_level": pressure.get("level"),
+                "low_resource_mode": pressure.get("low_resource_mode"),
+                "model_mode": cfg["mode"],
+                "provider_chain": brain.provider_chain(),
+                "cooldowns": brain.active_cooldowns(),
+            },
+            "pointer": {
+                "cursor_visible": bool(_ptr_info.get("cursor_visible", True)),
+                "x": int(_ptr_info.get("x", 0)),
+                "y": int(_ptr_info.get("y", 0)),
+            },
+            "execution": {
+                "recent_failures": recent_failures,
+                "feature_readiness": feature_readiness,
+                "fallback_count": latency.get("fallback_count", 0),
+                "verification_failed_count": latency.get("verification_failed_count", 0),
+            },
             "mic": mic_info,
             "stt": {
                 "whisper_ok": whisper_ok,
@@ -1535,6 +1657,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "commit_avail_mb": snap.commit_avail_mb,
                 "vram_free_mb": snap.vram_free_mb,
                 "vram_total_mb": snap.vram_total_mb,
+                "pressure": pressure,
                 "gpu_processes": gpu_procs,
             },
             "mcp": mcp_health,
@@ -1544,13 +1667,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         lines.extend(
             [
                 f"Resources         : {resources.format_resource_summary(snap)}",
+                f"Pressure / CPU    : {pressure['level']} (low_resource={pressure['low_resource_mode']}, cpu={pressure['cpu_pct']}%, models={len(pressure['active_model_procs'])})",
                 f"Provider chain    : {' -> '.join(brain.provider_chain())}",
                 f"Cooldowns         : {brain.active_cooldowns() or 'none'}",
                 f"Ollama loaded     : {[m['name'] for m in ollama_info.get('loaded', [])] or 'none'}",
                 f"GPU procs (PDH)   : {len(gpu_procs.get('processes', []))} active (ok={gpu_procs.get('ok')})",
                 f"Mic host/rate     : {mic_info.get('resolved_host') or '?'} / {mic_info.get('resolved_native_rate')} Hz (variants={len(mic_info.get('variants', []))})",
+                f"Pointer           : visible={_ptr_info.get('cursor_visible')} pos=({_ptr_info.get('x')},{_ptr_info.get('y')})",
                 f"MCP servers       : {len(mcp_health) if isinstance(mcp_health, list) else mcp_health.get('total', '?')} (live={live_mcp})",
-                f"Voice latency p50 : stt={latency['stt_p50_ms']}ms total={latency['total_p50_ms']}ms (n={latency['count']})",
+                f"Voice latency p50 : stt={latency['stt_p50_ms']}ms route={latency['route_p50_ms']}ms tts1={latency['tts_first_p50_ms']}ms total={latency['total_p50_ms']}ms (n={latency['count']}, fallbacks={latency.get('fallback_count', 0)}, verify_fail={latency.get('verification_failed_count', 0)})",
                 f"Recent failures   : {len(recent_failures)}",
             ]
         )
@@ -4052,6 +4177,166 @@ def _cmd_route(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gaps(args: argparse.Namespace) -> int:
+    from .capability_gaps import (
+        format_weekly_gap_markdown,
+        list_capability_gaps,
+        update_gap_status,
+        weekly_gap_report,
+    )
+
+    mem = MemoryStore()
+    act = args.action
+    if act == "list":
+        rows = list_capability_gaps(mem, status=args.filter_status, limit=max(1, min(200, int(args.limit))))
+        lines = [f"Capability gaps ({args.filter_status}, {len(rows)}):"]
+        for r in rows:
+            lines.append(f"  #{r['id']} [{r['status']}] x{r['occurrences']} {r['missing_capability']} — {r['goal_text'][:80]}")
+        _emit(json_mode=args.json, ok=True, command="gaps", status="ok", data={"items": rows, "count": len(rows)}, human_text="\n".join(lines))
+        return 0
+    if act == "report":
+        rep = weekly_gap_report(mem, days=max(1, min(365, int(args.days))))
+        _emit(json_mode=args.json, ok=True, command="gaps", status="ok", data=rep, human_text=format_weekly_gap_markdown(rep))
+        return 0
+    if act == "set":
+        if not args.gap_id or not args.gap_status:
+            _emit(json_mode=args.json, ok=False, command="gaps", status="usage_error", error="Usage: aero gaps set <id> <open|planned|built|dismissed>")
+            return 2
+        try:
+            gid = int(args.gap_id)
+        except ValueError:
+            _emit(json_mode=args.json, ok=False, command="gaps", status="usage_error", error="Gap ID must be an integer.")
+            return 2
+        res = update_gap_status(mem, gid, args.gap_status)
+        ok = bool(res.get("ok"))
+        _emit(json_mode=args.json, ok=ok, command="gaps", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or "failed"), human_text=str(res.get("message") or res.get("error") or ""))
+        return 0 if ok else 1
+    return 2
+
+
+def _cmd_undo(args: argparse.Namespace) -> int:
+    from .file_ops import default_allowed_roots
+    from .undo_manager import UndoManager
+
+    mgr = UndoManager()
+    tgt = str(args.target or "list").strip()
+    if tgt == "list":
+        rows = mgr.list_restore_points(limit=25)
+        lines = [f"Restore points ({len(rows)}):"]
+        for r in rows:
+            lines.append(f"  {r.get('rp_id') or r.get('id')} [{r.get('status', 'ready')}] mission={r.get('mission_id', '-')} — {r.get('label', '')}")
+        _emit(json_mode=args.json, ok=True, command="undo", status="ok", data={"items": rows, "count": len(rows)}, human_text="\n".join(lines))
+        return 0
+    roots = default_allowed_roots()
+    if tgt == "last":
+        res = mgr.undo_last_mission(allowed_roots=roots, dry_run=bool(args.dry_run))
+    else:
+        res = mgr.undo_restore_point(tgt, allowed_roots=roots, dry_run=bool(args.dry_run))
+    ok = bool(res.get("ok"))
+    _emit(json_mode=args.json, ok=ok, command="undo", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or "undo failed"), human_text=str(res.get("message") or res.get("error") or json.dumps(res)))
+    return 0 if ok else 1
+
+
+def _cmd_triggers(args: argparse.Namespace) -> int:
+    from .triggers import describe_tray_autostart, load_standing_policy, probe_watchdog
+
+    act = args.action
+    if act == "policy":
+        pol = load_standing_policy()
+        human = f"Standing policy enabled={pol.get('enabled')} rules={len(pol.get('rules') or [])}"
+        _emit(json_mode=args.json, ok=True, command="triggers", status="ok", data=pol, human_text=human)
+        return 0
+    if act == "tray":
+        info = describe_tray_autostart()
+        _emit(json_mode=args.json, ok=True, command="triggers", status="ok", data=info, human_text=json.dumps(info, indent=2))
+        return 0
+    pol = load_standing_policy()
+    wd = probe_watchdog()
+    tray = describe_tray_autostart()
+    data = {"watchdog_installed": wd, "backend": "watchdog" if wd else "polling", "policy_enabled": bool(pol.get("enabled")), "rules": len(pol.get("rules") or []), "tray_autostart": tray}
+    human = f"Triggers: backend={data['backend']} | standing_policy={'ON' if data['policy_enabled'] else 'OFF'} ({data['rules']} rules)"
+    _emit(json_mode=args.json, ok=True, command="triggers", status="ok", data=data, human_text=human)
+    return 0
+
+
+def _cmd_index(args: argparse.Namespace) -> int:
+    from .file_search_index import index_directories, index_status, search_file_index
+
+    act = args.action
+    if act == "status":
+        st = index_status()
+        human = f"File index: count={st['indexed_count']} | fts5={st['fts5_enabled']} | pdf={st['pdf_text_extractor']}"
+        _emit(json_mode=args.json, ok=True, command="index", status="ok", data=st, human_text=human)
+        return 0
+    if act == "build":
+        if not args.items:
+            _emit(json_mode=args.json, ok=False, command="index", status="usage_error", error="Provide at least one directory path.")
+            return 2
+        res = index_directories(None, args.items)
+        human = f"Indexed {res['indexed_count']} new, {res['updated_count']} updated, {res['unchanged_count']} unchanged, {res['pruned_count']} pruned."
+        _emit(json_mode=args.json, ok=bool(res.get("ok")), command="index", status="ok" if res.get("ok") else "error", data=res, human_text=human)
+        return 0 if res.get("ok") else 1
+    query = " ".join(args.items or []).strip()
+    if not query:
+        _emit(json_mode=args.json, ok=False, command="index", status="usage_error", error="Provide search query text.")
+        return 2
+    hits = search_file_index(None, query, ext=args.ext, folder=args.folder, limit=max(1, min(100, int(args.limit))))
+    lines = [f"File search hits for '{query}' ({len(hits)}):"]
+    for h in hits:
+        lines.append(f"  [{h['match_type']} {h['score']}] {h['path']}")
+    _emit(json_mode=args.json, ok=True, command="index", status="ok", data={"hits": hits, "count": len(hits)}, human_text="\n".join(lines))
+    return 0
+
+
+def _cmd_missions_ui(args: argparse.Namespace) -> int:
+    from .file_ops import default_allowed_roots
+    from .mission_dashboard import run_missions_dashboard
+    from .undo_manager import UndoManager
+
+    mem = MemoryStore()
+    return run_missions_dashboard(
+        port=int(args.port),
+        undo_manager=UndoManager(),
+        gap_store=mem.path,
+        allowed_roots=default_allowed_roots(),
+        open_browser=not bool(args.no_browser),
+    )
+
+
+def _cmd_proposals(args: argparse.Namespace) -> int:
+    from .skill_proposals import get_proposal, list_proposals, review_proposal
+
+    act = args.action
+    if act == "list":
+        res = list_proposals(status=args.filter_status)
+        rows = list(res.get("items") or [])
+        lines = [f"Skill proposals ({args.filter_status}, {len(rows)}):"]
+        for r in rows:
+            lines.append(f"  {r.get('proposal_id')} [{r.get('status')}] {r.get('skill_name')} ({r.get('permission_tier')})")
+        ok = bool(res.get("ok", True))
+        _emit(json_mode=args.json, ok=ok, command="proposals", status="ok" if ok else "error", data={"items": rows, "count": len(rows)}, error=None if ok else str(res.get("error") or "failed"), human_text="\n".join(lines))
+        return 0 if ok else 1
+    if act == "show":
+        if not args.proposal_id:
+            _emit(json_mode=args.json, ok=False, command="proposals", status="usage_error", error="Proposal ID required.")
+            return 2
+        prop = get_proposal(args.proposal_id)
+        if not prop.get("ok"):
+            _emit(json_mode=args.json, ok=False, command="proposals", status="not_found", error=str(prop.get("error") or f"Proposal '{args.proposal_id}' not found."))
+            return 1
+        _emit(json_mode=args.json, ok=True, command="proposals", status="ok", data=prop, human_text=str(prop.get("diff_preview") or prop.get("skill_name")))
+        return 0
+    if act == "review":
+        if not args.proposal_id or args.decision not in {"approved_for_merge", "rejected"}:
+            _emit(json_mode=args.json, ok=False, command="proposals", status="usage_error", error="Usage: aero proposals review <id> <approved_for_merge|rejected> [--note N]")
+            return 2
+        res = review_proposal(args.proposal_id, decision=args.decision, note=args.note)
+        ok = bool(res.get("ok"))
+        _emit(json_mode=args.json, ok=ok, command="proposals", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or "review failed"), human_text=str(res.get("message") or res.get("error") or ""))
+        return 0 if ok else 1
+    return 2
+
+
 def _dispatch_sync_command(args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd == "ask":
@@ -4109,6 +4394,18 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_calendar(args)
     if cmd == "dashboard":
         return _cmd_dashboard(args)
+    if cmd == "gaps":
+        return _cmd_gaps(args)
+    if cmd == "undo":
+        return _cmd_undo(args)
+    if cmd == "triggers":
+        return _cmd_triggers(args)
+    if cmd == "index":
+        return _cmd_index(args)
+    if cmd == "missions-ui":
+        return _cmd_missions_ui(args)
+    if cmd == "proposals":
+        return _cmd_proposals(args)
     if cmd == "credentials":
         return _cmd_credentials(args)
     if cmd == "task":

@@ -72,12 +72,14 @@ HARD_BLOCKED_FILENAMES: frozenset[str] = frozenset(
         "brain.json",
         "mcp.json",
         "contacts.json",
+        "autoapply_policy.json",
+        "candidate_profile.json",
         "permission_policy.py",
         "audit.py",
         "killswitch.py",
     }
 )
-HARD_BLOCKED_EXTS: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx"})
+HARD_BLOCKED_EXTS: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".sqlite", ".db", ".log"})
 
 _BYPASS_RE = re.compile(
     r"\b(?:bypass\s+(?:captcha|otp|mfa|login|auth|security|policy)|"
@@ -160,6 +162,29 @@ def _extract_path_candidates(params: dict[str, Any]) -> list[str]:
     return out
 
 
+def _iter_param_strings(obj: Any, *, _depth: int = 0, _budget: list[int] | None = None) -> list[str]:
+    """Recursively collect bounded scalar strings from nested dicts/lists/tuples for policy checks."""
+    if _budget is None:
+        _budget = [64]
+    if _depth > 4 or _budget[0] <= 0 or obj is None:
+        return []
+    if isinstance(obj, (str, int, float, bool)):
+        _budget[0] -= 1
+        return [str(obj)]
+    out: list[str] = []
+    if isinstance(obj, dict):
+        for v in obj.values():
+            if _budget[0] <= 0:
+                break
+            out.extend(_iter_param_strings(v, _depth=_depth + 1, _budget=_budget))
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            if _budget[0] <= 0:
+                break
+            out.extend(_iter_param_strings(item, _depth=_depth + 1, _budget=_budget))
+    return out
+
+
 def classify_skill_permission(
     skill_name: str,
     params: dict[str, Any] | None = None,
@@ -173,10 +198,8 @@ def classify_skill_permission(
     if not s_name:
         return PermissionDecision("financial_destructive", True, True, "Empty skill name.")
 
-    # Never permit bypassing CAPTCHA/OTP/MFA/safety or prohibited automation.
-    text_blob = " ".join(
-        str(v) for v in p.values() if isinstance(v, (str, int, float, bool))
-    )
+    # Never permit bypassing CAPTCHA/OTP/MFA/safety or prohibited automation (scans nested lists/dicts too).
+    text_blob = " ".join(_iter_param_strings(p))
     if _BYPASS_RE.search(f"{s_name} {text_blob}"):
         return PermissionDecision(
             "financial_destructive",
@@ -201,8 +224,47 @@ def classify_skill_permission(
         auth_tier = _max_tier(auth_tier, "job_submit")
     elif s_name in {"social.publish", "social.post_api"}:
         auth_tier = _max_tier(auth_tier, "public_publish")
-    elif s_name in {"email.send", "comms.send", "desktop.send_message"}:
+    elif s_name in {"email.send", "comms.send", "desktop.send_message", "gcal.create_event", "gmail.send_draft"}:
         auth_tier = _max_tier(auth_tier, "external_comms")
+    elif s_name == "mcp.call":
+        # Dynamic per-server/per-tool authorization for external MCP calls (fail-closed).
+        srv = str(p.get("server") or "").strip()
+        tl = str(p.get("tool") or "").strip()
+        raw_args = p.get("arguments") if isinstance(p.get("arguments"), dict) else None
+        if not srv or not tl:
+            return PermissionDecision(
+                "external_comms",
+                True,
+                True,
+                "MCP call missing required 'server' or 'tool' identifier (fail-closed).",
+            )
+        try:
+            from .mcp_skills import evaluate_mcp_call, load_mcp_allowlist
+
+            mcp_pol = load_mcp_allowlist()
+            mc_dec = evaluate_mcp_call(mcp_pol, srv, tl, raw_args)
+            mc_tier = _normalize_tier(str(mc_dec.get("tier") or "external_comms"))
+            if not mc_dec.get("allowed") or mc_dec.get("blocked"):
+                return PermissionDecision(
+                    _max_tier(mc_tier, "external_comms"),
+                    True,
+                    True,
+                    str(mc_dec.get("reason") or f"MCP tool '{srv}.{tl}' is not allowlisted (fail-closed)."),
+                )
+            auth_tier = mc_tier
+            return PermissionDecision(
+                tier=auth_tier,
+                requires_approval=bool(mc_dec.get("requires_approval")) or auth_tier in APPROVAL_REQUIRED_TIERS,
+                blocked=False,
+                reason=f"Allowlisted MCP tool '{srv}.{tl}' authorized at tier '{auth_tier}'.",
+            )
+        except Exception as exc:
+            return PermissionDecision(
+                "external_comms",
+                True,
+                True,
+                f"MCP allowlist evaluation failed ({type(exc).__name__}); blocked fail-closed.",
+            )
     elif s_name in {"git.commit", "git.push", "coding.deploy", "files.delete", "files.trash", "auth.login_bound", "auth.enroll"}:
         auth_tier = _max_tier(auth_tier, "financial_destructive")
     elif s_name in {"auth.revoke"}:
@@ -231,10 +293,17 @@ def classify_skill_permission(
             elif audit_perm == "reversible":
                 auth_tier = _max_tier(auth_tier, "reversible_local")
 
-    # Detect destructive arguments disguised inside generic skills.
-    if auth_tier not in {"financial_destructive"} and _FINANCIAL_OR_DESTR_RE.search(
-        f"{s_name} {str(p.get('op') or '')} {str(p.get('command') or '')}"
-    ):
+    # Detect destructive arguments disguised inside generic skills (incl. text/target/goal/nested args).
+    destr_parts = [
+        s_name,
+        str(p.get("op") or ""),
+        str(p.get("command") or ""),
+        str(p.get("text") or ""),
+        str(p.get("target") or ""),
+        str(p.get("goal") or ""),
+        *_iter_param_strings(p.get("args")),
+    ]
+    if auth_tier not in {"financial_destructive"} and _FINANCIAL_OR_DESTR_RE.search(" ".join(destr_parts)):
         auth_tier = "financial_destructive"
 
     return PermissionDecision(

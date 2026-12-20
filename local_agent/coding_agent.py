@@ -28,6 +28,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _ALLOWED_PRESETS = ("unittest", "pytest", "ruff", "flake8", "py_compile", "node_check", "tsc", "eslint", "npm_test", "sql_check")
 
 _IDE_PROCESSES: dict[str, str] = {
+    "antigravity ide.exe": "Antigravity IDE",
     "antigravity.exe": "Antigravity",
     "code.exe": "VS Code",
     "cursor.exe": "Cursor",
@@ -548,15 +549,21 @@ def detect_active_ide_and_project(
         if proc in _IDE_PROCESSES:
             ide_hit = {"ide": _IDE_PROCESSES[proc], "proc": proc, "title": title, "hwnd": w.get("hwnd")}
             break
+    _NON_IDE_PROCS = frozenset({
+        "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
+        "powershell.exe", "pwsh.exe", "cmd.exe", "windowsterminal.exe", "wt.exe",
+        "explorer.exe", "notepad.exe",
+    })
     if ide_hit is None:
         for w in wlist:
             title = str(w.get("title") or "").strip()
             low_t = title.lower()
-            if "aero control bar" in low_t:
+            proc_low = str(w.get("proc") or "").strip().lower()
+            if "aero control bar" in low_t or proc_low in _NON_IDE_PROCS:
                 continue
             for key, label in (("antigravity", "Antigravity"), ("visual studio code", "VS Code"), ("cursor", "Cursor")):
-                if key in low_t:
-                    ide_hit = {"ide": label, "proc": str(w.get("proc") or ""), "title": title, "hwnd": w.get("hwnd")}
+                if key in low_t and proc_low:
+                    ide_hit = {"ide": label, "proc": proc_low, "title": title, "hwnd": w.get("hwnd")}
                     break
             if ide_hit is not None:
                 break

@@ -57,12 +57,22 @@ def _standby_mutex_alive() -> bool:
 
 
 def classify_status_state(label: str) -> str:
-    """Map an OverlayUI status string to a compact P3 badge key."""
+    """Map an OverlayUI status string to a compact P3/9-state badge key."""
     low = " ".join((label or "").lower().split()).strip()
     if not low:
         return "idle"
+    if "blocked" in low:
+        return "blocked"
+    if "confirmation required" in low:
+        return "confirmation_required"
     if "stopped" in low or "cancel" in low:
         return "stopped"
+    if "thinking" in low:
+        return "thinking"
+    if "completed" in low:
+        return "completed"
+    if "waiting for user" in low or low in {"waiting", "waiting..."}:
+        return "waiting"
     if any(tok in low for tok in ("unavailable", "offline", "failed", "error")):
         return "error"
     if any(tok in low for tok in ("confirm?", "confirm needed", "waiting for your reply", "which ")):

@@ -53,7 +53,7 @@ class SkillSpec:
     verifier: str
     handler: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]
     required_inputs: tuple[str, ...] = ()
-    adapter_mode: str = "live"  # live | gated_manual_handoff | draft_only | proposal_only
+    adapter_mode: str = "live"  # live | gated_manual_handoff | draft_only | proposal_only | requires_dep
     param_descriptions: dict[str, str] = field(default_factory=dict)
 
 
@@ -993,7 +993,94 @@ def _adapt_ide_draft_next_prompt(params: dict[str, Any], ctx: dict[str, Any]) ->
         memory=ctx.get("memory"),
         brain=ctx.get("brain"),
         use_llm=bool(params.get("use_llm", True)),
+        reply_mode=str(params.get("reply_mode") or "relay"),
     )
+
+
+def _adapt_ide_type_and_send(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .ide_relay import send_ide_reply
+
+    pinned = params.get("pinned_hwnd")
+    try:
+        hwnd = int(pinned) if pinned not in (None, "", 0) else 0
+    except (TypeError, ValueError):
+        hwnd = 0
+    text = str(params.get("text") or "").strip()
+    draft_hash = str(params.get("draft_hash") or "").strip()
+    explicit_send = bool(params.get("explicit_send", False))
+    expected_title = str(params.get("expected_title") or "").strip()
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "state": "blocked" if not explicit_send else "dry_run",
+            "verified": False,
+            "typed": False,
+            "submitted": False,
+            "hwnd": hwnd,
+            "conversation_title": expected_title,
+            "error": "",
+            "summary": "Replay: IDE type_and_send skipped (zero side effects).",
+        }
+    if hwnd <= 0 or not text or not draft_hash:
+        return {
+            "ok": False,
+            "state": "blocked",
+            "verified": True,
+            "typed": False,
+            "submitted": False,
+            "hwnd": hwnd,
+            "conversation_title": expected_title,
+            "error": "pinned_hwnd, text, and draft_hash are all required for ide.type_and_send.",
+        }
+    if not explicit_send:
+        return {
+            "ok": False,
+            "state": "blocked",
+            "verified": True,
+            "typed": False,
+            "submitted": False,
+            "hwnd": hwnd,
+            "conversation_title": expected_title,
+            "error": "explicit_send=True is required before typing/sending into Antigravity IDE.",
+        }
+    return send_ide_reply(
+        hwnd,
+        text,
+        draft_hash=draft_hash,
+        explicit_send=True,
+        expected_title=expected_title,
+        killswitch=ctx.get("killswitch"),
+    )
+
+
+def _adapt_ide_verify_submitted(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .ide_relay import verify_ide_submission
+
+    pinned = params.get("pinned_hwnd")
+    try:
+        hwnd = int(pinned) if pinned not in (None, "", 0) else 0
+    except (TypeError, ValueError):
+        hwnd = 0
+    text = str(params.get("text") or "").strip()
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "verified": False,
+            "hwnd": hwnd,
+            "summary": "Replay: IDE verify_submitted skipped (zero side effects).",
+        }
+    if hwnd <= 0 or not text:
+        return {"ok": False, "verified": False, "hwnd": hwnd, "error": "pinned_hwnd and text are required."}
+    kwargs: dict[str, Any] = {}
+    if params.get("prev_user_turn_count") is not None:
+        kwargs["prev_user_turn_count"] = int(params["prev_user_turn_count"])
+    if params.get("expected_title"):
+        kwargs["expected_title"] = str(params["expected_title"])
+    if ctx.get("killswitch") is not None:
+        kwargs["killswitch"] = ctx["killswitch"]
+    return verify_ide_submission(hwnd, text, **kwargs)
 
 
 def _adapt_coding_detect_project(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1149,7 +1236,9 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("screen.read_message", "desktop", "Read visible message block locally via WinRT OCR", {}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 8.0, True, "result_ok", _adapt_screen_read_message),
         SkillSpec("ide.activity_inspect", "coding", "Read-only Antigravity IDE activity, latest message, and terminal inspector", {"mode": "str", "reply_lang": "str"}, {"summary": "str", "full_text": "str", "execution_status": "str"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_ide_activity_inspect),
         SkillSpec("ide.read_last_response", "coding", "Read-only IDE Prompt Relay reader returning latest idle assistant response (waits for idle, splits hard/soft gates, enforces window binding, redacts secrets)", {"project_title_pattern": "str", "pinned_hwnd": "int", "idle_timeout_s": "float", "allow_clipboard_copy": "bool", "max_chars": "int"}, {"state": "str", "text": "str", "truncated": "bool", "source": "str", "confidence": "float", "ts": "float", "summary": "str", "soft_flags": "list", "hard_flags": "list"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_ide_read_last_response),
-        SkillSpec("ide.draft_next_prompt", "coding", "Draft-only IDE Prompt Relay reviewer using review_rules.toml + project state + fenced memory (never sends or types)", {"last_response": "dict", "response_text": "str", "project_name": "str", "project_state": "dict", "last_prompt": "str", "user_instruction": "str", "use_llm": "bool"}, {"verdict": "str", "issues": "list", "draft_prompt": "str", "needs_human": "bool", "reasons": "list", "soft_flags": "list"}, "readonly", False, "light", 20.0, True, "result_ok", _adapt_ide_draft_next_prompt, adapter_mode="draft_only"),
+        SkillSpec("ide.draft_next_prompt", "coding", "Draft-only IDE Prompt Relay reviewer using review_rules.toml + project state + fenced memory (never sends or types)", {"last_response": "dict", "response_text": "str", "project_name": "str", "project_state": "dict", "last_prompt": "str", "user_instruction": "str", "use_llm": "bool", "reply_mode": "str"}, {"verdict": "str", "issues": "list", "draft_prompt": "str", "needs_human": "bool", "reasons": "list", "soft_flags": "list"}, "readonly", False, "light", 20.0, True, "result_ok", _adapt_ide_draft_next_prompt, adapter_mode="draft_only"),
+        SkillSpec("ide.type_and_send", "coding", "Gated Antigravity IDE-only chat typer/submitter requiring pinned_hwnd, draft_hash, and explicit_send=True (never touches email/WhatsApp/social)", {"pinned_hwnd": "int", "text": "str", "draft_hash": "str", "explicit_send": "bool", "expected_title": "str"}, {"state": "str", "verified": "bool", "typed": "bool", "submitted": "bool", "hwnd": "int", "conversation_title": "str", "error": "str"}, "reversible_local", False, "light", 20.0, False, "result_ok", _adapt_ide_type_and_send, ("pinned_hwnd", "text", "draft_hash", "explicit_send"), adapter_mode="gated_manual_handoff"),
+        SkillSpec("ide.verify_submitted", "coding", "Read-only verifier checking that a submitted message appeared in the pinned Antigravity IDE conversation", {"pinned_hwnd": "int", "text": "str", "prev_user_turn_count": "int", "expected_title": "str"}, {"verified": "bool", "hwnd": "int", "error": "str"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_ide_verify_submitted, ("pinned_hwnd", "text")),
         SkillSpec("screen.explain_message", "desktop", "Explain visible screen response (sensitive-window guarded)", {"question": "str", "reply_lang": "str"}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_explain_message),
         SkillSpec("screen.draft_reply", "desktop", "Draft contextual reply to visible message (never sends)", {"request": "str", "reply_lang": "str"}, {"draft_text": "str", "message": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_draft_reply, adapter_mode="draft_only"),
         SkillSpec("screen.prepare_paste", "desktop", "Prepare paste preview requiring explicit confirmation", {"draft_text": "str", "active_window": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_screen_prepare_paste, ("draft_text",), adapter_mode="gated_manual_handoff"),
@@ -1192,7 +1281,7 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("office.docx_from_artifact", "office", "Create structured DOCX report from saved artifact", {"title": "str", "source_path": "path", "source_text": "str", "sources": "list", "filename": "str", "out_dir": "path"}, {"path": "str"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_docx_from_artifact, ("title",)),
         SkillSpec("office.pdf_report", "office", "Create zero-dep multi-page PDF report", {"title": "str", "sections": "list", "source_text": "str", "sources": "list", "filename": "str", "out_dir": "path"}, {"path": "str", "pages": "int"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_pdf_report, ("title",)),
         SkillSpec("research.chatgpt_or_fallback", "research", "Capture ChatGPT CDP response or fallback cleanly to AI API / RSS", {"prompt": "str", "prefer_chatgpt_cdp": "bool"}, {"response_text": "str", "source_used": "str"}, "readonly", True, "light", 25.0, True, "result_ok", _adapt_chatgpt_or_fallback, ("prompt",)),
-        SkillSpec("canva.create_asset", "office", "Create Canva asset (manual_handoff + Pillow banner fallback when CANVA_API_KEY unset)", {"prompt": "str", "key_points": "list", "out_dir": "path"}, {"path": "str", "mode": "str"}, "reversible_local", False, "light", 15.0, False, "file_exists", _adapt_canva_asset, ("prompt",)),
+        SkillSpec("canva.create_asset", "office", "Create Canva asset (manual handoff — Connect OAuth adapter not wired; Pillow banner fallback when CANVA_API_KEY unset)", {"prompt": "str", "key_points": "list", "out_dir": "path"}, {"path": "str", "mode": "str"}, "reversible_local", False, "light", 15.0, False, "file_exists", _adapt_canva_asset, ("prompt",), adapter_mode="gated_manual_handoff"),
         SkillSpec("artifacts.resolve", "files", "Resolve verified artifact across missions ('earlier report')", {"query": "str", "kind": "str", "task_id": "str"}, {"artifact_id": "str", "path": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_artifact_resolve),
         SkillSpec("image.providers", "office", "Check image generation providers & RAM/VRAM gate (no secrets)", {}, {"providers": "dict", "local_diffusion_allowed": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_image_providers),
         SkillSpec("image.generate", "office", "Generate image via authorized cloud API or honest Pillow banner fallback", {"prompt": "str", "provider": "str", "output_dir": "path", "size": "str", "key_points": "list", "hashtags": "list"}, {"path": "str", "mode": "str", "size": "int"}, "reversible_local", True, "light", 45.0, False, "file_exists", _adapt_image_generate, ("prompt",)),
@@ -1442,6 +1531,35 @@ def build_default_registry() -> SkillRegistry:
     )
     for sp in specs + pc_specs:
         reg.register(sp)
+
+    # Roadmap Items 1-12 modular skill packs (additive, thin adapters).
+    from .browser_skills import build_browser_skill_specs
+    from .capability_gaps import build_gap_skill_specs
+    from .doc_edit_skills import build_doc_edit_skill_specs
+    from .file_search_index import build_file_search_skill_specs
+    from .google_workspace import build_google_skill_specs
+    from .mcp_skills import build_mcp_skill_specs
+    from .skill_proposals import build_proposal_skill_specs
+    from .telegram_approval import build_telegram_skill_specs
+    from .triggers import build_trigger_skill_specs
+    from .undo_manager import build_undo_skill_specs
+    from .vision_fallback import build_vision_skill_specs
+
+    for pack in (
+        build_gap_skill_specs(),
+        build_vision_skill_specs(),
+        build_browser_skill_specs(),
+        build_google_skill_specs(),
+        build_trigger_skill_specs(),
+        build_telegram_skill_specs(),
+        build_file_search_skill_specs(),
+        build_doc_edit_skill_specs(),
+        build_undo_skill_specs(),
+        build_mcp_skill_specs(),
+        build_proposal_skill_specs(),
+    ):
+        for sp in pack:
+            reg.register(sp)
     return reg
 
 
@@ -1492,10 +1610,77 @@ def probe_skill_adapters(
         configured = True
         reachable = True
         note = ""
-        if name in {"browser.read_url", "jobs.prefill_assist"}:
+        if name in {"browser.read_url", "browser.extract", "browser.fill", "browser.click", "jobs.prefill_assist"}:
             configured = cdp_ok
             reachable = cdp_ok
             note = "Chrome CDP :9222 connected" if cdp_ok else "Launch dedicated Chrome debug profile (:9222)"
+        elif name == "browser.profile_status":
+            configured = True
+            reachable = True
+            note = "Read-only dedicated Chrome profile inspector"
+        elif name.startswith(("gmail.", "gcal.")):
+            from .google_workspace import google_oauth_status
+
+            gst = google_oauth_status()
+            configured = bool(gst.get("configured") and gst.get("scopes_ok"))
+            reachable = False
+            note = str(gst.get("error") or ("Configured (unverified)" if gst.get("ok") else (gst.get("setup_hint") or "OAuth not configured")))[:120]
+        elif name.startswith("triggers."):
+            from .triggers import probe_watchdog
+
+            wd = probe_watchdog()
+            configured = True
+            reachable = True
+            note = "watchdog active" if wd else "watchdog not installed (polling fallback)"
+        elif name == "telegram.status":
+            from .telegram_approval import telegram_status
+
+            tst = telegram_status()
+            configured = bool(tst.get("configured"))
+            reachable = False
+            note = "Bot token & allowlist configured" if configured else str(tst.get("setup_hint") or "Unconfigured (fail-closed)")[:120]
+        elif name in {"office.capabilities", "office.pptx_edit", "pdf.merge", "pdf.split", "pdf.fill_form", "pdf.ocr"}:
+            from .doc_edit_skills import pdf_capabilities
+
+            pcap = pdf_capabilities()
+            if name == "office.capabilities":
+                configured = True
+                reachable = True
+                note = f"ocr_ready={bool(pcap.get('ocr_ready'))}"
+            elif name == "office.pptx_edit":
+                configured = bool(pcap.get("python_pptx"))
+                reachable = configured
+                note = "python-pptx available" if configured else "Missing python-pptx"
+            elif name == "pdf.ocr":
+                configured = bool(pcap.get("ocr_ready"))
+                reachable = configured
+                note = "Local Tesseract OCR ready" if configured else "Missing pytesseract/tesseract/pymupdf/PIL"
+            else:
+                configured = bool(pcap.get("pypdf"))
+                reachable = configured
+                note = "pypdf available" if configured else "Missing pypdf"
+        elif name == "mcp.allowlist_status":
+            from .mcp_skills import load_mcp_allowlist
+
+            pol = load_mcp_allowlist()
+            configured = bool(pol.get("enabled"))
+            reachable = True
+            note = f"allowlist enabled={configured}, servers={len(pol.get('servers') or {})}"
+        elif name == "mcp.call":
+            from .mcp_skills import load_mcp_allowlist
+
+            pol = load_mcp_allowlist()
+            configured = bool(pol.get("enabled") and pol.get("servers"))
+            reachable = False
+            note = "Fail-closed MCP allowlist active" if configured else "mcp_allowlist.json disabled/empty"
+        elif name in {"desktop.vision_locate", "desktop.vision_click"}:
+            configured = pil_ok
+            reachable = False
+            note = "UIA/OCR + guarded SoM vision (Pillow ready)" if pil_ok else "UIA/OCR only (Pillow unavailable)"
+        elif name in {"skills.propose", "skills.list_proposals"}:
+            configured = True
+            reachable = True
+            note = "Draft-only proposal store (never auto-applies or executes)"
         elif name in {"jobs.suitability", "jobs.prepare_docs", "jobs.select_resume", "jobs.preview_card", "jobs.verify_submission"}:
             configured = prof_ready if name != "jobs.verify_submission" else True
             reachable = True

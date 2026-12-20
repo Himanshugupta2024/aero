@@ -55,18 +55,40 @@ class VoiceTurnMetrics:
     total_to_audio_ms: int = 0
     barge_in: bool = False
     sentences: int = 0
+    intent_to_action_ms: int = 0
+    llm_calls: int = 0
+    audio_duration_s: float = 0.0
+    stt_confidence: float | None = None
+    llm_ms: int = 0
+    verify_ms: int = 0
+    model_used: str = ""
+    verified: bool | None = None
+    fallback_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "stt_ms": max(0, int(self.stt_ms)),
             "stt_provider": str(self.stt_provider or ""),
             "route_ms": max(0, int(self.route_ms)),
+            "llm_ms": max(0, int(self.llm_ms)),
             "exec_ms": max(0, int(self.exec_ms)),
+            "verify_ms": max(0, int(self.verify_ms)),
             "tts_first_audio_ms": max(0, int(self.tts_first_audio_ms)),
             "total_to_audio_ms": max(0, int(self.total_to_audio_ms)),
+            "intent_to_action_ms": max(0, int(self.intent_to_action_ms)),
+            "llm_calls": max(0, int(self.llm_calls)),
+            "audio_duration_s": round(max(0.0, float(self.audio_duration_s)), 2),
+            "stt_confidence": self.stt_confidence if self.stt_confidence is None else round(float(self.stt_confidence), 3),
             "barge_in": bool(self.barge_in),
             "sentences": max(0, int(self.sentences)),
         }
+        if self.model_used:
+            out["model_used"] = str(self.model_used)[:80]
+        if self.verified is not None:
+            out["verified"] = bool(self.verified)
+        if self.fallback_reason:
+            out["fallback_reason"] = str(self.fallback_reason)[:140]
+        return out
 
 
 def format_metrics_line(m: VoiceTurnMetrics | dict[str, Any]) -> str:
@@ -98,12 +120,25 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         "stt_p50_ms": 0,
         "stt_p95_ms": 0,
         "route_p50_ms": 0,
+        "route_p95_ms": 0,
+        "llm_p50_ms": 0,
+        "llm_p95_ms": 0,
         "exec_p50_ms": 0,
+        "exec_p95_ms": 0,
+        "verify_p50_ms": 0,
+        "verify_p95_ms": 0,
+        "intent_to_action_p50_ms": 0,
+        "intent_to_action_p95_ms": 0,
         "tts_first_p50_ms": 0,
+        "tts_first_p95_ms": 0,
         "total_p50_ms": 0,
         "total_p95_ms": 0,
         "barge_in_count": 0,
+        "fallback_count": 0,
+        "fallback_reasons": {},
+        "verification_failed_count": 0,
         "providers": {},
+        "stt_by_provider": {},
     }
     if not path or not path.is_file():
         return empty
@@ -129,38 +164,80 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
 
     stt_vals: list[int] = []
     route_vals: list[int] = []
+    llm_vals: list[int] = []
     exec_vals: list[int] = []
+    verify_vals: list[int] = []
+    ita_vals: list[int] = []
     tts_vals: list[int] = []
     total_vals: list[int] = []
     barge_in_count = 0
+    fallback_count = 0
+    fallback_reasons: Counter[str] = Counter()
+    verification_failed_count = 0
     providers: Counter[str] = Counter()
+    stt_by_provider: dict[str, list[int]] = {}
 
     for m in dq:
         try:
-            stt_vals.append(max(0, int(m.get("stt_ms") or 0)))
+            stt_v = max(0, int(m.get("stt_ms") or 0))
+            stt_vals.append(stt_v)
             route_vals.append(max(0, int(m.get("route_ms") or 0)))
+            llm_v = max(0, int(m.get("llm_ms") or 0))
+            if llm_v > 0:
+                llm_vals.append(llm_v)
             exec_vals.append(max(0, int(m.get("exec_ms") or 0)))
+            ver_v = max(0, int(m.get("verify_ms") or 0))
+            if ver_v > 0:
+                verify_vals.append(ver_v)
+            ita_v = max(0, int(m.get("intent_to_action_ms") or 0))
+            if ita_v > 0:
+                ita_vals.append(ita_v)
             tts_vals.append(max(0, int(m.get("tts_first_audio_ms") or 0)))
             total_vals.append(max(0, int(m.get("total_to_audio_ms") or 0)))
             if m.get("barge_in"):
                 barge_in_count += 1
+            fb = str(m.get("fallback_reason") or "").strip()
+            if fb:
+                fallback_count += 1
+                fallback_reasons[fb[:80]] += 1
+            if m.get("verified") is False:
+                verification_failed_count += 1
             pv = str(m.get("stt_provider") or "").strip().lower()
             if pv:
                 providers[pv] += 1
+                if stt_v > 0:
+                    stt_by_provider.setdefault(pv, []).append(stt_v)
         except (TypeError, ValueError):
             continue
 
     if not total_vals:
         return empty
+    stt_prov_stats = {
+        pv: {"count": len(xs), "p50_ms": _percentile(xs, 50), "p95_ms": _percentile(xs, 95)}
+        for pv, xs in sorted(stt_by_provider.items())
+    }
     return {
         "count": len(total_vals),
         "stt_p50_ms": _percentile(stt_vals, 50),
         "stt_p95_ms": _percentile(stt_vals, 95),
         "route_p50_ms": _percentile(route_vals, 50),
+        "route_p95_ms": _percentile(route_vals, 95),
+        "llm_p50_ms": _percentile(llm_vals, 50),
+        "llm_p95_ms": _percentile(llm_vals, 95),
         "exec_p50_ms": _percentile(exec_vals, 50),
+        "exec_p95_ms": _percentile(exec_vals, 95),
+        "verify_p50_ms": _percentile(verify_vals, 50),
+        "verify_p95_ms": _percentile(verify_vals, 95),
+        "intent_to_action_p50_ms": _percentile(ita_vals, 50),
+        "intent_to_action_p95_ms": _percentile(ita_vals, 95),
         "tts_first_p50_ms": _percentile(tts_vals, 50),
+        "tts_first_p95_ms": _percentile(tts_vals, 95),
         "total_p50_ms": _percentile(total_vals, 50),
         "total_p95_ms": _percentile(total_vals, 95),
         "barge_in_count": barge_in_count,
+        "fallback_count": fallback_count,
+        "fallback_reasons": dict(fallback_reasons),
+        "verification_failed_count": verification_failed_count,
         "providers": dict(providers),
+        "stt_by_provider": stt_prov_stats,
     }

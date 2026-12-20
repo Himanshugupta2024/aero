@@ -31,6 +31,8 @@ resumes/
 runs/
 screenshots/
 social_drafts/
+bench/results/
+graphify-out/
 
 # Python / virtualenv / IDE caches
 .venv/

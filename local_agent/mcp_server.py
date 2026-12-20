@@ -154,7 +154,10 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
         import mss
         from PIL import Image
 
-        ctypes.windll.user32.SetProcessDPIAware()
+        from . import enable_dpi_awareness
+        from .screen_find import _select_monitor_for_rect, get_window_rect
+
+        enable_dpi_awareness()
         hwnd, title = _foreground_info()
         if is_sensitive_window(title):
             return [
@@ -173,7 +176,7 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
 
         mss_cls = getattr(mss, "MSS", mss.mss)
         with mss_cls() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            mon = _select_monitor_for_rect(sct, get_window_rect(hwnd) if hwnd else None)
             raw = sct.grab(mon)
             im = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 

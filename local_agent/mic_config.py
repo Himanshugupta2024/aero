@@ -369,11 +369,26 @@ def run_mic_test(*, spec: str | None = None, duration_s: float = 0.6, rate: int 
         n = len(raw_bytes) // 2
         if n <= 0:
             rms_db = -96.0
+            peak_db = -96.0
+            clipped_pct = 0.0
+            speech_s = 0.0
         else:
             samples = struct.unpack(f"<{n}h", raw_bytes[: n * 2])
             mean_sq = sum(s * s for s in samples) / n
             rms = math.sqrt(mean_sq) / 32768.0
             rms_db = round(20.0 * math.log10(max(rms, 1e-5)), 1)
+            peak = max(abs(s) for s in samples) / 32768.0
+            peak_db = round(20.0 * math.log10(max(peak, 1e-5)), 1)
+            clipped_pct = round(100.0 * sum(1 for s in samples if abs(s) >= 32760) / n, 2)
+            # Estimate speech activity across 20 ms frames without storing any audio.
+            frame_n = max(160, rate // 50)
+            speech_frames = 0
+            for off in range(0, n - frame_n + 1, frame_n):
+                seg = samples[off : off + frame_n]
+                f_rms = math.sqrt(sum(v * v for v in seg) / frame_n) / 32768.0
+                if 20.0 * math.log10(max(f_rms, 1e-5)) >= -42.0:
+                    speech_frames += 1
+            speech_s = round(speech_frames * (frame_n / float(rate)), 2)
     except Exception as exc:
         return {
             "ok": False,
@@ -389,8 +404,12 @@ def run_mic_test(*, spec: str | None = None, duration_s: float = 0.6, rate: int 
         "device": used_label,
         "index": used_idx,
         "rate": rate,
+        "channels": 1,
         "duration_s": round(float(duration_s), 2),
         "rms_dbfs": rms_db,
+        "peak_dbfs": peak_db,
+        "clipped_pct": clipped_pct,
+        "speech_detected_s": speech_s,
         "fallback_used": fallback_used,
     }
 
@@ -408,10 +427,26 @@ async def mic_chunks_for_device(
         raise RuntimeError("live mic needs the voice extra: pip install sounddevice") from exc
 
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue[bytes] = asyncio.Queue()
+    # Bounded ~5s buffer at 20 ms chunks; drop oldest on stall to avoid unbounded memory growth.
+    q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=250)
+
+    def _enqueue(chunk: bytes) -> None:
+        if q.full():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(chunk)
+        except asyncio.QueueFull:
+            pass
 
     def cb(indata, frames, t, status):
-        loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
+        try:
+            loop.call_soon_threadsafe(_enqueue, bytes(indata))
+        except RuntimeError:
+            # Event loop already closed during teardown.
+            pass
 
     blocksize = rate * chunk_ms // 1000
     chosen = device

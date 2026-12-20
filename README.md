@@ -184,6 +184,14 @@ aero replay --json               # Replay sanitized historical failure traces of
 
 ---
 
+## Roadmap Modules, Benchmarks & Secret Scanning
+
+- **Roadmap Features (Items 1–12):** See [docs/ROADMAP_FEATURES.md](docs/ROADMAP_FEATURES.md) for the standalone, tested modules (`capability_gaps`, `vision_fallback`, `browser_skills`, `google_workspace`, `triggers`, `telegram_approval`, `file_search_index`, `doc_edit_skills`, `undo_manager`, `mcp_skills`, `mission_dashboard`, `skill_proposals`), setup placeholders, optional dependency matrix, and wiring notes.
+- **Task Benchmark Suite:** Run seeded sandbox evaluations with `python -m bench.run_bench --runs 2` (baseline `6/28 = 21.4%`, `0` safety violations; see `bench/results/20261220_172355/summary.json`).
+- **Pre-Commit Secret Scan:** Enable the local secret/PII hook with `git config core.hooksPath .githooks` (uses `.gitleaks.toml` and `scripts/pre_commit_secret_scan.py`).
+
+---
+
 ## Project Layout
 
 ```text

@@ -548,6 +548,10 @@ class MemoryStore:
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_cred_bindings_kind_host ON credential_bindings(target_kind, login_host, disabled)"
                     )
+                    # Additive capability-gap log schema (Item 1).
+                    from .capability_gaps import ensure_gap_schema
+
+                    ensure_gap_schema(conn)
             except Exception:
                 pass
 

@@ -15,6 +15,70 @@ permissions:
   contents: read
 
 jobs:
+  secret-scan:
+    name: Secret Scan & Diff Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository (with history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Scan commit/PR diff for secrets and whitespace errors
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          EMPTY_TREE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            BASE="$PR_BASE_SHA"
+            TARGET="${PR_HEAD_SHA:-$HEAD_SHA}"
+          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE="$PUSH_BEFORE_SHA"
+            TARGET="$HEAD_SHA"
+          elif git rev-parse --verify "${HEAD_SHA}~1" >/dev/null 2>&1; then
+            BASE="${HEAD_SHA}~1"
+            TARGET="$HEAD_SHA"
+          else
+            BASE="$EMPTY_TREE"
+            TARGET="$HEAD_SHA"
+          fi
+          echo "Checking diff ${BASE}..${TARGET}"
+          git diff --check "$BASE" "$TARGET"
+          DIFF_FILE="$(mktemp)"
+          trap 'rm -f "$DIFF_FILE"' EXIT
+          git diff --unified=0 --no-color "$BASE" "$TARGET" > "$DIFF_FILE"
+          python - "$DIFF_FILE" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import pre_commit_secret_scan as scanner
+
+          diff_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          if not diff_text.strip():
+              print("[secret-scan] empty diff — nothing to scan.")
+              raise SystemExit(0)
+          findings = scanner.scan_diff(diff_text)
+          if findings:
+              print("[secret-scan] BLOCKED — possible secret or PII in diff:", file=sys.stderr)
+              for path, rule, masked in findings:
+                  print(f"  - {path}: {rule} ({masked})", file=sys.stderr)
+              raise SystemExit(1)
+          print("[secret-scan] OK — 0 findings.")
+          PY
+
   test:
     name: Windows · Python 3.12
     runs-on: windows-latest
