@@ -928,6 +928,30 @@ def _adapt_ide_activity_inspect(params: dict[str, Any], ctx: dict[str, Any]) -> 
     )
 
 
+def _adapt_ide_read_last_response(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from .ide_relay import read_last_response
+
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "state": "idle",
+            "text": "",
+            "truncated": False,
+            "source": "none",
+            "confidence": 0.0,
+            "ts": 0.0,
+            "summary": "Replay: IDE read_last_response skipped (zero side effects).",
+            "message": "Replay: IDE read_last_response skipped.",
+        }
+    return read_last_response(
+        idle_timeout_s=float(params.get("idle_timeout_s", 8.0)),
+        allow_clipboard_copy=bool(params.get("allow_clipboard_copy", False)),
+        max_chars=int(params.get("max_chars", 32000)),
+        killswitch=ctx.get("killswitch"),
+    )
+
+
 def _adapt_coding_detect_project(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     from .coding_agent import detect_active_ide_and_project
 
@@ -1080,6 +1104,7 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("desktop.media_play", "desktop", "Play local movie/video file or open YouTube search", {"query": "str", "source": "str"}, {"mode": "str", "summary": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_find_play, ("query",)),
         SkillSpec("screen.read_message", "desktop", "Read visible message block locally via WinRT OCR", {}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 8.0, True, "result_ok", _adapt_screen_read_message),
         SkillSpec("ide.activity_inspect", "coding", "Read-only Antigravity IDE activity, latest message, and terminal inspector", {"mode": "str", "reply_lang": "str"}, {"summary": "str", "full_text": "str", "execution_status": "str"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_ide_activity_inspect),
+        SkillSpec("ide.read_last_response", "coding", "Read-only IDE Prompt Relay reader returning latest idle assistant response (waits for idle, detects approval gates, redacts secrets)", {"idle_timeout_s": "float", "allow_clipboard_copy": "bool", "max_chars": "int"}, {"state": "str", "text": "str", "truncated": "bool", "source": "str", "confidence": "float", "ts": "float", "summary": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_ide_read_last_response),
         SkillSpec("screen.explain_message", "desktop", "Explain visible screen response (sensitive-window guarded)", {"question": "str", "reply_lang": "str"}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_explain_message),
         SkillSpec("screen.draft_reply", "desktop", "Draft contextual reply to visible message (never sends)", {"request": "str", "reply_lang": "str"}, {"draft_text": "str", "message": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_draft_reply, adapter_mode="draft_only"),
         SkillSpec("screen.prepare_paste", "desktop", "Prepare paste preview requiring explicit confirmation", {"draft_text": "str", "active_window": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_screen_prepare_paste, ("draft_text",), adapter_mode="gated_manual_handoff"),

@@ -340,6 +340,198 @@ while ($true) {
                     Write-Output ("" + [int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height + "|$ct|$cleanName")
                 }
             }
+        } elseif ($req.op -eq "uia_ide_chat_probe") {
+            $cond = [System.Windows.Automation.Condition]::TrueCondition
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][Int64]$req.hwnd)
+            if ($null -eq $root) {
+                Write-Output '{"ok":false,"error":"root_null"}'
+            } else {
+                $maxNodes = if ($req.max_nodes) { [int]$req.max_nodes } else { 2500 }
+                $maxChars = if ($req.max_chars) { [int]$req.max_chars } else { 32000 }
+                $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                $lim = [Math]::Min($maxNodes, $els.Count)
+                $hasInput = $false
+                $hasStop = $false
+                $hasQueued = $false
+                $approvalBtns = New-Object System.Collections.Generic.List[string]
+                $respActionIndices = New-Object System.Collections.Generic.List[int]
+                $userTurnIndices = New-Object System.Collections.Generic.List[int]
+                $lastCopyIdx = -1
+                $copyCodeCount = 0
+                $allTextParts = New-Object System.Collections.Generic.List[object]
+                $fallbackDoc = ""
+                for ($i = 0; $i -lt $lim; $i++) {
+                    try {
+                        $el = $els.Item($i)
+                        $c = $el.Current
+                        if ($c.IsPassword) { continue }
+                        $ct = ($c.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                        $nm = [string]$c.Name
+                        $aid = [string]$c.AutomationId
+                        $low = $nm.Trim().ToLower()
+                        if ($aid -eq "antigravity.agentSidePanelInputBox" -or (($ct -eq "ComboBox" -or $ct -eq "Edit") -and $low -eq "message input")) {
+                            $hasInput = $true
+                        }
+                        if ($ct -eq "Document" -and $aid -eq "RootWebArea" -and -not $fallbackDoc) {
+                            try {
+                                $tp = $el.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+                                if ($null -ne $tp) {
+                                    $rawDoc = [string]$tp.DocumentRange.GetText($maxChars + 200)
+                                    if ($rawDoc) { $fallbackDoc = $rawDoc }
+                                }
+                            } catch {}
+                        }
+                        if ($ct -eq "Group" -and $low -eq "response actions") {
+                            $respActionIndices.Add($i)
+                        } elseif ($ct -eq "Group" -and $low -eq "expand message") {
+                            $userTurnIndices.Add($i)
+                        } elseif ($ct -eq "Button" -and $low -eq "undo to this point") {
+                            $userTurnIndices.Add($i)
+                        } elseif ($ct -eq "Group" -and $low -eq "queued messages") {
+                            $hasQueued = $true
+                        }
+                        if ($ct -eq "Button" -and $c.IsEnabled) {
+                            if ($low -match "^(stop|stop generating|cancel|abort)$") {
+                                $hasStop = $true
+                            } elseif ($low -eq "collapse queued messages") {
+                                $hasQueued = $true
+                            } elseif ($low -match "^(copy code|copy command)$") {
+                                $copyCodeCount++
+                            } elseif ($low -eq "copy" -and $respActionIndices.Count -gt 0) {
+                                # Track 'Copy' buttons strictly inside the latest Response actions group (within small tree offset).
+                                $lastRa = $respActionIndices[$respActionIndices.Count - 1]
+                                if ($i -gt $lastRa -and ($i - $lastRa) -le 12) {
+                                    $lastCopyIdx = $i
+                                }
+                            } elseif ($low -match "^(approve|allow|allow once|always allow|proceed|accept|accept all|run|run command|yes, run|confirm|reject|deny|delete file)$") {
+                                $approvalBtns.Add($nm.Trim())
+                            }
+                        }
+                        if ($ct -in @("Text", "ListItem") -and -not [string]::IsNullOrWhiteSpace($nm)) {
+                            $allTextParts.Add([pscustomobject]@{ idx = $i; text = $nm; ct = $ct })
+                        }
+                    } catch {}
+                }
+                # Determine bounded slice for the latest assistant turn.
+                $endIdx = $lim
+                $startIdx = 0
+                $bounded = $false
+                if ($respActionIndices.Count -gt 0) {
+                    $endIdx = $respActionIndices[$respActionIndices.Count - 1]
+                    $prevRa = if ($respActionIndices.Count -ge 2) { $respActionIndices[$respActionIndices.Count - 2] } else { -1 }
+                    $prevUser = -1
+                    foreach ($ui in $userTurnIndices) {
+                        if ($ui -lt $endIdx -and $ui -gt $prevUser) { $prevUser = $ui }
+                    }
+                    $startIdx = [Math]::Max($prevRa, $prevUser) + 1
+                    $bounded = $true
+                }
+                $sb = New-Object System.Text.StringBuilder
+                $turnCopyCode = 0
+                if ($bounded) {
+                    for ($k = $startIdx; $k -lt $endIdx -and $k -lt $lim; $k++) {
+                        try {
+                            $ek = $els.Item($k).Current
+                            if ($ek.IsPassword) { continue }
+                            $ctk = ($ek.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                            $nmk = [string]$ek.Name
+                            if ($ctk -eq "Button" -and $nmk.Trim().ToLower() -match "^(copy code|copy command)$") {
+                                $turnCopyCode++
+                            }
+                        } catch {}
+                    }
+                    foreach ($pt in $allTextParts) {
+                        if ($pt.idx -ge $startIdx -and $pt.idx -lt $endIdx) {
+                            # Skip redundant ListItem wrapper when child Text nodes exist by preferring Text nodes.
+                            if ($pt.ct -eq "Text") {
+                                if ($sb.Length -gt 0) { [void]$sb.Append("`n") }
+                                [void]$sb.Append($pt.text)
+                                if ($sb.Length -gt $maxChars) { break }
+                            }
+                        }
+                    }
+                }
+                $respText = $sb.ToString().Trim()
+                $truncated = $false
+                $usedFallback = $false
+                if (-not $respText -and $fallbackDoc) {
+                    $respText = $fallbackDoc.Trim()
+                    $usedFallback = $true
+                }
+                if (-not $respText -and $allTextParts.Count -gt 0) {
+                    $sb2 = New-Object System.Text.StringBuilder
+                    foreach ($pt in $allTextParts) {
+                        if ($pt.ct -eq "Text") {
+                            if ($sb2.Length -gt 0) { [void]$sb2.Append("`n") }
+                            [void]$sb2.Append($pt.text)
+                            if ($sb2.Length -gt $maxChars) { break }
+                        }
+                    }
+                    $respText = $sb2.ToString().Trim()
+                    $usedFallback = $true
+                }
+                if ($respText.Length -gt $maxChars) {
+                    $respText = $respText.Substring(0, $maxChars)
+                    $truncated = $true
+                }
+                $payload = [ordered]@{
+                    ok = $true
+                    node_count = $els.Count
+                    has_input_box = $hasInput
+                    has_stop_cue = $hasStop
+                    has_queued_cue = $hasQueued
+                    approval_buttons = @($approvalBtns)
+                    response_actions_count = $respActionIndices.Count
+                    user_turn_count = $userTurnIndices.Count
+                    last_copy_index = $lastCopyIdx
+                    copy_code_count = if ($bounded) { $turnCopyCode } else { $copyCodeCount }
+                    bounded_turn = $bounded
+                    used_fallback = $usedFallback
+                    truncated = $truncated
+                    text = $respText
+                }
+                Write-Output ($payload | ConvertTo-Json -Compress -Depth 4)
+            }
+        } elseif ($req.op -eq "uia_ide_invoke_copy") {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][Int64]$req.hwnd)
+            if ($null -eq $root) {
+                Write-Output "FAIL|root_null"
+            } else {
+                $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $targetIdx = [int]$req.copy_index
+                if ($targetIdx -lt 0 -or $targetIdx -ge $els.Count) {
+                    Write-Output "FAIL|stale_idx"
+                } else {
+                    $btn = $els.Item($targetIdx)
+                    $bc = $btn.Current
+                    $bct = ($bc.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                    if ($bct -ne "Button" -or $bc.Name.Trim().ToLower() -ne "copy" -or -not $bc.IsEnabled) {
+                        Write-Output "FAIL|not_copy_button"
+                    } else {
+                        # Re-verify a Response actions group immediately precedes this Copy button.
+                        $verified = $false
+                        for ($j = $targetIdx - 1; $j -ge [Math]::Max(0, $targetIdx - 12); $j--) {
+                            $jc = $els.Item($j).Current
+                            $jct = ($jc.ControlType.ProgrammaticName -replace "^ControlType\.", "")
+                            if ($jct -eq "Group" -and $jc.Name.Trim().ToLower() -eq "response actions") {
+                                $verified = $true
+                                break
+                            }
+                        }
+                        if (-not $verified) {
+                            Write-Output "FAIL|copy_outside_response_actions"
+                        } else {
+                            $inv = $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                            if ($null -ne $inv) {
+                                $inv.Invoke()
+                                Write-Output "OK|invoked"
+                            } else {
+                                Write-Output "FAIL|no_invoke_pattern"
+                            }
+                        }
+                    }
+                }
+            }
         } elseif ($req.op -eq "ocr") {
             if ($null -ne $script:FfOcrEngine -and (Test-Path $req.path)) {
                 $file = FfAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
@@ -964,6 +1156,56 @@ def uia_dump_hwnd(hwnd: int, *, timeout_s: float = 4.0) -> list[dict[str, Any]]:
             continue
         out.append({"x": x, "y": y, "w": w, "h": h, "control_type": parts[4].strip(), "text": name})
     return out
+
+
+def probe_ide_chat_uia(
+    hwnd: int,
+    *,
+    max_nodes: int = 2500,
+    max_chars: int = 32000,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Read-only Antigravity/Electron UIA chat probe (includes off-screen text, skips passwords)."""
+    if os.name != "nt" or not hwnd:
+        return {"ok": False, "error": "uia_unavailable"}
+    lines = _PS_BRIDGE.request(
+        {
+            "op": "uia_ide_chat_probe",
+            "hwnd": int(hwnd),
+            "max_nodes": max(200, min(5000, int(max_nodes))),
+            "max_chars": max(1000, min(64000, int(max_chars))),
+        },
+        timeout_s=timeout_s,
+    )
+    for ln in lines:
+        s = (ln or "").strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                data = json.loads(s)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        if s.startswith("ERR|"):
+            return {"ok": False, "error": s[4:].strip() or "uia_error"}
+    return {"ok": False, "error": "empty_uia_probe"}
+
+
+def invoke_ide_last_copy_uia(hwnd: int, copy_index: int, *, timeout_s: float = 4.0) -> tuple[bool, str]:
+    """Invoke the verified 'Copy' button inside the last 'Response actions' group ONLY."""
+    if os.name != "nt" or not hwnd or int(copy_index) < 0:
+        return False, "invalid_target"
+    lines = _PS_BRIDGE.request(
+        {"op": "uia_ide_invoke_copy", "hwnd": int(hwnd), "copy_index": int(copy_index)},
+        timeout_s=timeout_s,
+    )
+    for ln in lines:
+        s = (ln or "").strip()
+        if s.startswith("OK|"):
+            return True, s[3:] or "invoked"
+        if s.startswith("FAIL|") or s.startswith("ERR|"):
+            return False, s.split("|", 1)[1].strip()
+    return False, "no_response"
 
 
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
