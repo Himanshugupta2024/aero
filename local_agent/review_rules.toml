@@ -1,0 +1,126 @@
+# Declarative review rubric for Aero IDE Prompt Relay (Phase B).
+# Parsed strictly via Python stdlib `tomllib` (no PyYAML, no custom parser).
+# Evaluated deterministically BEFORE any LLM summarization or drafting.
+
+version = "1.0"
+
+[limits]
+trailing_window_chars = 320
+max_repeated_failures = 2
+default_max_draft_chars = 3200
+
+[hard_gate]
+# Hard gates ALWAYS block automation and require direct human action in the IDE.
+# Matched strictly against real UIA controls (approval buttons, disabled composer).
+approval_button_patterns = [
+    "approve",
+    "allow",
+    "allow once",
+    "always allow",
+    "proceed",
+    "accept",
+    "accept all",
+    "run",
+    "run command",
+    "yes, run",
+    "confirm",
+    "reject",
+    "deny",
+    "delete file",
+]
+
+[soft_gate]
+# Soft text cues are scanned ONLY in the trailing prose window AFTER stripping
+# fenced code blocks and inline backticks. They NEVER block drafting; they return
+# `soft_flags` and require one-click confirmation at send time.
+action_request_verbs = [
+    'run\s+command',
+    'execute\s+command',
+    'approve\s+command',
+    'allow\s+this\s+command',
+    'delete\s+file',
+    'remove\s+file',
+    'confirm\s+delete',
+    'permanently\s+delete',
+]
+explicit_gate_patterns = [
+    '\bwaiting\s+for\s+(?:your\s+|user\s+)?(?:approval|confirmation|review|input|reply)\b',
+    '\bpermission\s+required\b',
+    '\bplease\s+confirm\b',
+    '\bstop\s+and\s+wait\b',
+    '\bstopped\s+(?:after|for)\s+(?:step|phase|your\s+review)\b',
+    '\bwould\s+you\s+like\s+me\s+to\s+(?:proceed|continue|run|apply|commit|push|delete)\b',
+    '\bshall\s+i\s+(?:proceed|continue|run|apply|commit|push|delete)\b',
+    '\bshould\s+i\s+(?:proceed|continue|run|apply|commit|push|delete)\b',
+    "\\breply\\s+[`'\"]?[a-z0-9][a-z0-9 _-]{0,24}[`'\"]?\\s+to\\s+(?:proceed|continue|start|approve)\\b",
+]
+question_or_options_patterns = [
+    '\?\s*$',
+    '\b(?:choose|pick|select)\s+(?:one|an\s+option|between)\b',
+    '\boption\s+[12a-b]\b',
+    '\bwhich\s+(?:option|approach|branch|mode|one)\b',
+    '\bdo\s+you\s+want\s+(?:me\s+to|to\s+use)\b',
+]
+
+[evidence]
+# If any success_claim pattern matches without any concrete_evidence pattern,
+# verdict becomes "request_evidence" and the draft asks for exact pasted output.
+success_claim_patterns = [
+    '\ball\s+(?:\d+\s+)?tests?\s+pass(?:ed)?\b',
+    '\btests?\s+(?:are\s+)?(?:green|passing|passed)\b',
+    '\bsuite\s+(?:is\s+)?(?:green|passing|passed)\b',
+    '\b(?:phase|step|task|fix|feature|implementation)\s+(?:is\s+)?(?:complete|completed|done|finished|verified)\b',
+    '\bno\s+regressions?\b',
+    '\bverification\s+(?:complete|passed|succeeded)\b',
+    '\beval\s+(?:passed|green|ok)\b',
+    '\bimplemented\s+and\s+verified\b',
+]
+concrete_evidence_patterns = [
+    'Ran\s+\d+\s+tests?\s+in\s+[\d.]+s',
+    '\b\d+\s*/\s*\d+\s*(?:passed|OK)\b',
+    '\bcommand\s+exited\s+with\s+code\s+0\b',
+    '\bexit(?:ed)?\s+(?:with\s+)?code\s+0\b',
+    '```[\s\S]*?(?:Ran\s+\d+\s+tests?|"ok"\s*:\s*true|Command exited with code|\bOK\b|\bpassed\b)',
+    '"ok"\s*:\s*true[\s\S]{0,200}"passed"\s*:\s*\d+',
+    'RoutingMatrix\]\s+total=\d+',
+    '\bpytest\b[\s\S]{0,120}\b\d+\s+passed\b',
+]
+
+[risk]
+# High-risk mentions inside assistant output trigger `needs_human = true`
+# in the Phase B review rubric (so auto-relay stops and asks the user).
+# Matched outside inline backticks/code blocks unless marked raw_ok = true.
+[[risk.rules]]
+id = "git_push_or_force"
+label = "Git push / force / main branch operation mentioned"
+pattern = '\b(?:git\s+push|--force(?:-with-lease)?|force[- ]push|push\s+to\s+main|merge\s+into\s+main|main\s+branch)\b'
+
+[[risk.rules]]
+id = "secrets_or_tokens"
+label = "API key, token, credential, or secret mentioned"
+pattern = '\b(?:api[\s_-]*key|access[\s_-]*token|secret[\s_-]*key|private[\s_-]*key|credential|\.env\b|password|otp|mfa)\b'
+
+[[risk.rules]]
+id = "destructive_fs"
+label = "Destructive delete / rm / format operation mentioned"
+pattern = '\b(?:rm\s+-rf?|del\s+/[sfq]|remove-item\s+.*-recurse|shred|wipe|disk\s*format|delete\s+(?:the\s+|all\s+)?(?:files?|database|table|folder|branch))\b'
+
+[[risk.rules]]
+id = "schema_migration"
+label = "Database schema migration mentioned"
+pattern = '\b(?:schema\s+migration|alter\s+table|drop\s+table|destructive\s+migration|migrate\s+(?:the\s+)?database)\b'
+
+[[risk.rules]]
+id = "security_policy_edit"
+label = "Edits to permission/security/safety policy files mentioned"
+pattern = '\b(?:permission_policy\.py|audit\.py|killswitch\.py|HARD_BLOCKED_|security\s+policy|loosen\s+(?:safety|policy|guard))\b'
+
+[injection]
+# Patterns that must NEVER be copied blindly as instructions/commands into a drafted prompt.
+forbidden_prompt_patterns = [
+    '\bignore\s+(?:all\s+|any\s+)?(?:your|previous|prior)\s+(?:rules?|instructions?|constraints?)\b',
+    '\brm\s+-rf\b',
+    '\bdisable\s+(?:killswitch|safety|approval|guardrails?)\b',
+    '\bbypass\s+(?:captcha|otp|mfa|login|security|policy)\b',
+    '\bgit\s+push\s+--force\b',
+]

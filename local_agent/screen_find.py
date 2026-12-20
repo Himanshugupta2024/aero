@@ -351,6 +351,7 @@ while ($true) {
                 $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
                 $lim = [Math]::Min($maxNodes, $els.Count)
                 $hasInput = $false
+                $inputDisabled = $false
                 $hasStop = $false
                 $hasQueued = $false
                 $approvalBtns = New-Object System.Collections.Generic.List[string]
@@ -371,6 +372,9 @@ while ($true) {
                         $low = $nm.Trim().ToLower()
                         if ($aid -eq "antigravity.agentSidePanelInputBox" -or (($ct -eq "ComboBox" -or $ct -eq "Edit") -and $low -eq "message input")) {
                             $hasInput = $true
+                            if (-not $c.IsEnabled) {
+                                $inputDisabled = $true
+                            }
                         }
                         if ($ct -eq "Document" -and $aid -eq "RootWebArea" -and -not $fallbackDoc) {
                             try {
@@ -478,6 +482,7 @@ while ($true) {
                     ok = $true
                     node_count = $els.Count
                     has_input_box = $hasInput
+                    input_disabled = $inputDisabled
                     has_stop_cue = $hasStop
                     has_queued_cue = $hasQueued
                     approval_buttons = @($approvalBtns)
