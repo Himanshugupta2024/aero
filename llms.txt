@@ -1,0 +1,49 @@
+# Aero
+
+> Open-source (MIT), local-first personal AI voice, desktop, MCP, and mission agent for Windows 10/11 supporting English, Hindi, and Hinglish. Routes across free API tiers and offline Ollama (`Groq -> Gemini -> OpenRouter -> Ollama`), includes click-through HUD exclusion (`WDA_EXCLUDEFROMCAPTURE`), physical takeover hooks (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`), `Esc x2` kill switch, and offline trace replay (`aero replay --json`).
+
+## Links
+
+- [GitHub Repository](https://github.com/Himanshugupta2024/aero)
+- [Homepage (GitHub Pages)](https://himanshugupta2024.github.io/aero/)
+- [Latest Release (`v1.0.0`)](https://github.com/Himanshugupta2024/aero/releases/tag/v1.0.0)
+- [README](https://github.com/Himanshugupta2024/aero#readme)
+- [CHANGELOG](https://github.com/Himanshugupta2024/aero/blob/main/CHANGELOG.md)
+- [SECURITY](https://github.com/Himanshugupta2024/aero/blob/main/SECURITY.md)
+- [CONTRIBUTING](https://github.com/Himanshugupta2024/aero/blob/main/CONTRIBUTING.md)
+- [NOTICE](https://github.com/Himanshugupta2024/aero/blob/main/NOTICE)
+
+## Quick Start (Windows 10/11, Zero Admin)
+
+```powershell
+git clone https://github.com/Himanshugupta2024/aero.git
+cd aero
+.\install.ps1
+aero doctor --deep
+```
+
+Optional Office/PDF extras: `.\install.ps1 -WithOffice`
+
+## Key Capabilities
+
+- **Multilingual Voice:** Local Whisper pre-wake (optional `whisper.cpp`), Push-to-Talk (`Ctrl+Alt+Space`), English / Hindi / Hinglish (including Devanagari transliteration).
+- **Free-Tier & Offline Multi-Brain Router:** `Groq -> Gemini -> OpenRouter -> Ollama` plus custom OpenAI-compatible endpoints via `/keys`; RAM/commit/PDH VRAM checks tuned for 16 GB RAM / 4 GB VRAM laptops.
+- **Desktop Control & HUD Safety:** Win32 UIA + OCR, click-through overlay excluded from capture frames (`WDA_EXCLUDEFROMCAPTURE`), and `is_sensitive_window()` check before cloud OCR.
+- **Mission Engine (`aero task`):** Plan, validate, execute, verify, checkpoint, pause/resume, idempotency ledger, and `ExecutionBudget`.
+- **MCP Integration:** `aero-local` stdio MCP server + client support for external MCP servers.
+- **Safety Guarantees:** No auto-send (WhatsApp/Gmail drafts only), no auto-submit / file-upload on job applications, untrusted screen-text fencing, loopback-only dashboard (`127.0.0.1:8787` with `Host` + `X-Aero-Token`), physical input takeover, and `Esc x2` kill switch.
+- **Diagnostics & Offline Replay:** `aero doctor --deep` and `aero replay --json` (`side_effects_attempted = 0`).
+
+## Verified Local Benchmarks (`v1.0.0`, Windows 11)
+
+- Offline Trace Replay (`aero replay --json`): 8 / 8 (`side_effects_attempted = 0`)
+- Routing Evaluation (`eval_suite --json`): 73 / 73 (100%) — EN / HI / Hinglish
+- Visual Target Evaluation: 10 / 10 (100%)
+- Safety Checks: 6 / 6 (100%)
+- Unit & Regression Suite (Windows 11): 382 / 382 (100%)
+
+## Limitations
+
+- Windows 10/11 first (Win32, UIA, WDM-KS mic filter, PDH VRAM probes).
+- Requires Python 3.11/3.12 and Git; optional `.NET 8` runtime for `native/AeroCaptureBridge` WGC capture, optional `whisper.cpp` for local pre-wake, and optional Ollama or free API keys for LLM reasoning.
+- No IMAP inbox sync or bundled local image generation weights.

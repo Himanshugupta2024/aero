@@ -278,7 +278,11 @@ class Phase3AgenticTests(unittest.TestCase):
             # 2) "Open Antigravity, Open Karo" -> <= 1 LLM call (0 via fast path!)
             fake_idx = mock.MagicMock()
             fake_idx.resolve_app.return_value = AppEntry(name="Antigravity", launch_target="C:\\Fake\\Antigravity.exe", source="start_menu")
-            with mock.patch("local_agent.app_index.AppIndex", return_value=fake_idx):
+            with (
+                mock.patch("local_agent.app_index.AppIndex", return_value=fake_idx),
+                mock.patch("local_agent.router.AppIndex", return_value=fake_idx),
+                mock.patch("local_agent.executor.AppIndex", return_value=fake_idx),
+            ):
                 r_open = eng.run_agentic("Open Antigravity, Open Karo", dry_run=True)
             self.assertTrue(r_open["ok"])
             self.assertEqual(brain.calls, 0)

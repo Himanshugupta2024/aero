@@ -22,6 +22,18 @@ class TestVlcRoutingAndControl(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.mem = MemoryStore(Path(self._tmp.name) / "m.sqlite")
         self.router = IntentRouter(memory=self.mem)
+        # Ensure VLC resolves deterministically on clean CI runners without VLC installed.
+        _vlc_hit = self.router.app_index.resolve_app("vlc")
+        if _vlc_hit is None or "vlc" not in _vlc_hit.name.lower():
+            from local_agent.models import AppEntry
+
+            fake_vlc = Path(self._tmp.name) / "vlc.exe"
+            fake_vlc.write_bytes(b"")
+            self.router.app_index.entries["vlc media player"] = AppEntry(
+                name="VLC media player",
+                launch_target=str(fake_vlc),
+                source="start_menu",
+            )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
