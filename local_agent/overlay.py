@@ -337,6 +337,10 @@ _ACTIVITY_STATES: dict[str, tuple[str, str]] = {
     "blocked": ("Blocked", "#ef4444"),
     "failed": ("Failed", "#ef4444"),
     "completed": ("Completed", "#22c55e"),
+    "capturing": ("LIVE LOCAL", "#06b6d4"),
+    "capture_paused": ("CAPTURE PAUSED", "#f59e0b"),
+    "capture_blocked": ("CAPTURE BLOCKED", "#ef4444"),
+    "cloud_sharing": ("SHARING SCREEN", "#e11d48"),
 }
 
 

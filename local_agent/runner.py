@@ -318,6 +318,7 @@ def ensure_local_servers(
     aero_home: Path | None = None,
     whisper_prompt: str | None = None,
     wait_s: float = 10.0,
+    include_ollama: bool = True,
 ) -> tuple[bool, bool]:
     """Start detached local Whisper STT and Ollama servers if offline; wait briefly for Whisper."""
     home = aero_home or Path(os.environ.get("AERO_HOME") or DEFAULT_HOME_DIR)
@@ -397,6 +398,8 @@ def ensure_local_servers(
                         break
                     time.sleep(0.25)
 
+    if not include_ollama:
+        return w_ok, False
     o_ok = _probe_http("http://127.0.0.1:11434/api/tags", timeout=0.8)
     if not o_ok:
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -1197,6 +1200,27 @@ def match_tab_choice(text: str) -> str | None:
     return None
 
 
+_WHISPER_OFFLINE_MSG = "Local Whisper (:8178) offline — press Ctrl+Alt+Space or run /doctor."
+
+
+def _is_local_whisper_offline_error(exc: Exception) -> bool:
+    """True when local Whisper loopback server is unreachable (connection refused/timeout)."""
+    msg = str(exc or "").lower()
+    if "no local whisper server" in msg or "local whisper (:8178) offline" in msg:
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(exc, ConnectionError) or isinstance(cause, ConnectionError):
+        return True
+    return any(tok in type(cause or exc).__name__.lower() for tok in ("connecterror", "connecttimeout"))
+
+
+def _format_stt_error_for_cli(exc: Exception) -> str:
+    """Map Mac-specific core STT messages to actionable Windows/Aero CLI text."""
+    if _is_local_whisper_offline_error(exc):
+        return _WHISPER_OFFLINE_MSG
+    return str(exc)
+
+
 async def _run_voice(
     *,
     use_overlay: bool,
@@ -1216,6 +1240,7 @@ async def _run_voice(
     idle_sleep_s: float = _DEFAULT_IDLE_SLEEP_S,
     ptt_enabled: bool | None = None,
     double_space: bool | None = None,
+    whisper_ready: bool | None = None,
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
@@ -1344,6 +1369,13 @@ async def _run_voice(
     recent_barge_fp: tuple[str, float] = ("", 0.0)
     last_standby_log_ts = 0.0
     standby_suppressed = 0
+    local_whisper_ready = True if whisper_ready is None else bool(whisper_ready)
+    local_whisper_retry_backoff_s = 30.0 if (standby and not local_whisper_ready) else 5.0
+    local_whisper_retry_at = (time.monotonic() + 30.0) if (standby and not local_whisper_ready) else 0.0
+    stt_err_last_msg = ""
+    stt_err_last_ts = 0.0
+    stt_err_suppressed = 0
+    stt_err_backoff_s = 0.5
     follow_up_enabled = os.environ.get("AERO_FOLLOWUP", "1").strip().lower() not in {"0", "off", "false", "no"}
     last_active_ts = time.monotonic()
 
@@ -1376,6 +1408,8 @@ async def _run_voice(
 
     def _idle_status() -> tuple[str, str]:
         if standby and not active:
+            if not local_whisper_ready:
+                return "Whisper off · PTT: Ctrl+Alt+Space", "#f59e0b"
             return f"Standby: {_wake_phrase_hint()}", "#64748b"
         if pending_send is not None and time.monotonic() <= float(pending_send.get("expires", 0.0)):
             return "Confirm send? Say Yes/No", "#f59e0b"
@@ -1473,11 +1507,18 @@ async def _run_voice(
         if ds_watcher is not None:
             extras.append("Double-Space: tap Space twice quickly to toggle Standby/Active")
         extras.append("Sleep/Quit: 'go to sleep' / 'stop listening' / Esc x2 | 'exit aero' or Ctrl+C")
-        tip = (
-            "Aero Standby Ready (Local Whisper pre-wake -> Hybrid STT)",
-            f"Say '{_wake_phrase_hint()}' or press Ctrl+Alt+Space to wake.",
-            "Run 'aero' then /keys to add/remove API keys or custom multimodal models.",
-        )
+        if standby and not local_whisper_ready:
+            tip = (
+                "Aero Standby Degraded (Local Whisper :8178 offline)",
+                "Wake phrase paused until Whisper recovers (auto-retries when headroom allows).",
+                "Press Ctrl+Alt+Space (Push-to-Talk) for cloud STT, or run /doctor.",
+            )
+        else:
+            tip = (
+                "Aero Standby Ready (Local Whisper pre-wake -> Hybrid STT)",
+                f"Say '{_wake_phrase_hint()}' or press Ctrl+Alt+Space to wake.",
+                "Run 'aero' then /keys to add/remove API keys or custom multimodal models.",
+            )
         print(
             render_startup_banner(
                 router.brain,
@@ -1694,7 +1735,8 @@ async def _run_voice(
         last_clarify_slot = ""
         pending_tab_choice = None
         _reset_killswitch()
-        overlay.show_status(f"Standby: {_wake_phrase_hint()}", "#64748b")
+        idle_txt, idle_col = _idle_status()
+        overlay.show_status(idle_txt, idle_col)
 
     def _drain_into_flags() -> None:
         nonlocal stream_eof, stream_err
@@ -1718,6 +1760,8 @@ async def _run_voice(
     async def _handle_utterance(audio: bytes, rate: int, *, injected_text: str = "") -> str:
         nonlocal discard_audio, active, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot, last_active_ts
         nonlocal recent_barge_fp, last_standby_log_ts, standby_suppressed
+        nonlocal local_whisper_ready, local_whisper_retry_at, local_whisper_retry_backoff_s
+        nonlocal stt_err_last_msg, stt_err_last_ts, stt_err_suppressed, stt_err_backoff_s
         turn_id = _new_turn_id()
         my_gen, my_cancel = _bump_turn_gen()
         t_turn0 = time.monotonic()
@@ -1755,6 +1799,36 @@ async def _run_voice(
                 raw = injected_text
                 stt_prov = "barge_in"
             else:
+                if standby and not active and not local_whisper_ready:
+                    now_retry = time.monotonic()
+                    if now_retry < local_whisper_retry_at:
+                        reset_vad(vad, baseline_noise_db=baseline_noise_db)
+                        idle_txt, idle_col = _idle_status()
+                        overlay.show_status(idle_txt, idle_col)
+                        return "whisper_offline"
+                    if audio_source is None:
+                        w_retry_ok, _o_retry_ok = await asyncio.to_thread(
+                            ensure_local_servers,
+                            wait_s=4.0,
+                            include_ollama=False,
+                        )
+                        if w_retry_ok:
+                            local_whisper_ready = True
+                            local_whisper_retry_at = 0.0
+                            local_whisper_retry_backoff_s = 5.0
+                            stt_err_backoff_s = 0.5
+                            stt_err_last_msg = ""
+                            stt_err_suppressed = 0
+                            print("[Whisper] Local Whisper (:8178) recovered — wake phrase active.", flush=True)
+                            idle_txt, idle_col = _idle_status()
+                            overlay.show_status(idle_txt, idle_col)
+                        else:
+                            local_whisper_retry_at = now_retry + local_whisper_retry_backoff_s
+                            local_whisper_retry_backoff_s = min(60.0, local_whisper_retry_backoff_s * 2.0)
+                            reset_vad(vad, baseline_noise_db=baseline_noise_db)
+                            idle_txt, idle_col = _idle_status()
+                            overlay.show_status(idle_txt, idle_col)
+                            return "whisper_offline"
                 if active:
                     _set_ov_state("thinking", "Transcribing...", fallback_color="#a855f7")
                 t_stt0 = time.monotonic()
@@ -1765,12 +1839,39 @@ async def _run_voice(
                     else:
                         raw = await stt.transcribe(audio, rate)
                 except Exception as exc:
-                    print(f"[STT error] {exc}", flush=True)
-                    _set_ov_state("failed", "Whisper server offline?", fallback_color="#ef4444")
+                    err_msg = _format_stt_error_for_cli(exc)
+                    offline_whisper = _is_local_whisper_offline_error(exc)
+                    now_err = time.monotonic()
+                    dedup_window_s = 30.0 if offline_whisper else 15.0
+                    if err_msg == stt_err_last_msg and (now_err - stt_err_last_ts) < dedup_window_s:
+                        stt_err_suppressed += 1
+                    else:
+                        sup_note = f" (suppressed {stt_err_suppressed} similar)" if stt_err_suppressed else ""
+                        print(f"[STT error] {err_msg}{sup_note}", flush=True)
+                        stt_err_last_msg = err_msg
+                        stt_err_last_ts = now_err
+                        stt_err_suppressed = 0
+                    if offline_whisper and standby and not active:
+                        local_whisper_ready = False
+                        local_whisper_retry_at = now_err + local_whisper_retry_backoff_s
+                        local_whisper_retry_backoff_s = min(60.0, local_whisper_retry_backoff_s * 2.0)
+                        _set_ov_state("failed", "Whisper off · PTT ready", fallback_color="#f59e0b")
+                        rearm_listening = True
+                        return "error"
+                    _set_ov_state("failed", "Whisper server offline?" if offline_whisper else "STT error", fallback_color="#ef4444")
                     if standby and not active:
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(stt_err_backoff_s)
+                        stt_err_backoff_s = min(15.0, max(2.0, stt_err_backoff_s * 2.5))
                         rearm_listening = True
                     return "error"
+                if standby and not active and not local_whisper_ready:
+                    local_whisper_ready = True
+                    local_whisper_retry_at = 0.0
+                    local_whisper_retry_backoff_s = 5.0
+                    print("[Whisper] Local Whisper (:8178) recovered — wake phrase active.", flush=True)
+                stt_err_backoff_s = 0.5
+                stt_err_last_msg = ""
+                stt_err_suppressed = 0
                 stt_ms = int((time.monotonic() - t_stt0) * 1000)
                 stt_prov = str(getattr(stt, "last_provider", "") or "")
                 stt_fallback = str(getattr(stt, "last_fallback_reason", "") or "")
@@ -2992,9 +3093,10 @@ def main(argv: list[str] | None = None) -> int:
                         print("[Aero] Another Aero voice/standby listener is already active.")
                         return 1
                     try:
+                        w_ok = None
                         if args.ensure_servers:
-                            ensure_local_servers()
-                        return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False))
+                            w_ok, _o_ok = ensure_local_servers()
+                        return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False, whisper_ready=w_ok))
                     finally:
                         release_voice_mutex(mutex_h)
                 # choice == "standby" falls through into normal Standby launch below.
@@ -3010,20 +3112,22 @@ def main(argv: list[str] | None = None) -> int:
                 print("[Aero] Opening interactive Aero> text prompt in this window...")
                 return asyncio.run(_run_repl(use_overlay=False, use_tts=False))
             try:
+                w_ok = None
                 if args.ensure_servers:
-                    ensure_local_servers()
-                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=True))
+                    w_ok, _o_ok = ensure_local_servers()
+                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=True, whisper_ready=w_ok))
             finally:
                 release_voice_mutex(mutex_h)
+        w_ok = None
         if args.ensure_servers:
-            ensure_local_servers()
+            w_ok, _o_ok = ensure_local_servers()
         if args.voice:
             mutex_h = acquire_voice_mutex()
             if mutex_h is None:
                 print("[Aero] Another Aero voice/standby listener is already active.")
                 return 1
             try:
-                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False))
+                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False, whisper_ready=w_ok))
             finally:
                 release_voice_mutex(mutex_h)
         if args.repl:

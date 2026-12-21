@@ -506,6 +506,7 @@ def create_dashboard_server(
 
         def _sec_headers(self) -> None:
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header(
@@ -570,7 +571,19 @@ def create_dashboard_server(
         def do_POST(self) -> None:
             if not self._check_host_and_token(require_token=True):
                 return
+            srv_port = int(self.server.server_address[1])
+            for hdr_name in ("Origin", "Referer"):
+                raw_orig = (self.headers.get(hdr_name) or "").strip()
+                if raw_orig:
+                    orig_p = urllib.parse.urlparse(raw_orig)
+                    if orig_p.scheme not in {"http", "https"} or not is_valid_host_header(orig_p.netloc, srv_port):
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": f"Invalid {hdr_name} header."})
+                        return
             length = int(self.headers.get("Content-Length") or "0")
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if (length > 0 or ctype) and ctype != "application/json":
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Content-Type must be application/json."})
+                return
             if length > _MAX_POST_BYTES:
                 self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "Body too large."})
                 return

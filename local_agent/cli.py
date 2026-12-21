@@ -566,6 +566,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop.add_argument("decision", nargs="?", default="", help="Decision for 'review' (approved_for_merge|rejected)")
     p_prop.add_argument("--note", default="", help="Optional review note")
     p_prop.add_argument("--status", dest="filter_status", default="all", choices=("all", "pending_review", "approved_for_merge", "rejected"))
+
+    p_vis = subs.add_parser("vision", help="Local-only continuous desktop perception controls (zero disk/cloud egress)", parents=[common])
+    p_vis.add_argument("action", nargs="?", default="status", choices=("targets", "status", "start", "pause", "resume", "stop", "recall"))
+    p_vis.add_argument("--window", type=int, default=0, help="Target HWND for window capture (preferred)")
+    p_vis.add_argument("--monitor", type=int, default=0, help="Monitor index (1-based) for explicit full-monitor capture")
+    p_vis.add_argument("--title", default="", help="Optional expected title substring guard for --window")
+    p_vis.add_argument("--fps", type=float, default=12.0, help="Target local capture FPS (0.5-30, default 12)")
+    p_vis.add_argument("--seconds", type=float, default=5.0, help="Bounded capture duration in seconds (0.2-60, default 5)")
+    p_vis.add_argument("--backend", default="auto", choices=("auto", "mss", "wgc"), help="Capture backend (auto prefers WGC bridge when built)")
+    p_vis.add_argument("--perceive", action="store_true", help="Enable UIA-first + local WinRT OCR fallback on ROI change")
+    p_vis.add_argument("--remember", action="store_true", help="Opt-in: save scrubbed, non-sensitive UIA/OCR summaries to local SQLite memory (requires --perceive)")
+    p_vis.add_argument("--query", default="", help="Optional search query for 'aero vision recall'")
+    p_vis.add_argument("--limit", type=int, default=5, help="Max observations returned by 'aero vision recall' (1-20)")
     return root
 
 
@@ -860,7 +873,7 @@ def _cmd_voice(args: argparse.Namespace, *, standby: bool) -> int:
         print("[Aero] Another Aero voice/standby listener is already active.", file=sys.stderr, flush=True)
         return 1
     try:
-        ensure_local_servers()
+        w_ok, _o_ok = ensure_local_servers()
         router = IntentRouter(brain=_make_brain(args))
         return asyncio.run(
             _run_voice(
@@ -871,6 +884,7 @@ def _cmd_voice(args: argparse.Namespace, *, standby: bool) -> int:
                 use_llm=not args.no_llm,
                 ptt_enabled=False if getattr(args, "no_ptt", False) else None,
                 double_space=True if getattr(args, "double_space", False) else None,
+                whisper_ready=w_ok,
             )
         )
     finally:
@@ -4303,6 +4317,169 @@ def _cmd_missions_ui(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_vision(args: argparse.Namespace) -> int:
+    from . import desktop_state, live_capture, live_vision, live_vision_provider, resources
+
+    act = str(getattr(args, "action", "status") or "status").strip().lower()
+    if act == "targets":
+        tgts = live_capture.list_capture_targets()
+        lines = [f"[{t['hwnd']}] {t['proc']} — {t['title']}" + (" (minimized)" if t["minimized"] else "") for t in tgts] or ["No non-sensitive visible windows."]
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data={"targets": tgts, "count": len(tgts), "cloud_sharing": False}, human_text="\n".join(lines))
+        return 0
+    if act == "status":
+        st = desktop_state.read_desktop_state()
+        pr = resources.assess_resource_pressure()
+        prov = live_vision_provider.LocalOnlyVisionProvider().status()
+        data = {"desktop_state": st, "pressure": pr, "provider": prov, "cloud_sharing": False}
+        txt = f"Capture: {st.get('capture_state', 'off')} | FPS: {st.get('capture_fps', 0)} | Dropped: {st.get('dropped_frames', 0)} | Pressure: {pr['level']} | Cloud: OFF"
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data=data, human_text=txt)
+        return 0
+    if act == "pause":
+        desktop_state.publish_desktop_state("CAPTURE PAUSED", "#f59e0b", state="capture_paused", capture={"state": "paused", "fps": 0.0, "dropped_frames": 0, "cloud_sharing": False})
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data={"capture_state": "paused", "cloud_sharing": False}, human_text="Live capture marked paused.")
+        return 0
+    if act == "resume":
+        desktop_state.publish_desktop_state("LIVE LOCAL", "#06b6d4", state="capturing", capture={"state": "running", "fps": 0.0, "dropped_frames": 0, "cloud_sharing": False})
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data={"capture_state": "running", "cloud_sharing": False}, human_text="Live capture marked resumed.")
+        return 0
+    if act == "stop":
+        desktop_state.request_remote_stop(reason="aero vision stop")
+        desktop_state.publish_desktop_state("Aero Ready", "#38bdf8", state="idle", capture={"state": "off", "fps": 0.0, "dropped_frames": 0, "cloud_sharing": False})
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data={"capture_state": "off", "cloud_sharing": False}, human_text="Live capture stop requested.")
+        return 0
+    if act == "recall":
+        from .memory import MemoryStore
+
+        q = str(getattr(args, "query", "") or "").strip()
+        lim = max(1, min(20, int(getattr(args, "limit", 5) or 5)))
+        items = live_vision.recall_vision_observations(MemoryStore(), query=q, limit=lim)
+        lines = [f"- {it['title']}: {it['body']}" for it in items] or ["No saved screen observations found."]
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data={"items": items, "count": len(items), "query": q, "cloud_sharing": False}, human_text="\n".join(lines))
+        return 0
+    # act == "start" (strictly local-only bounded session; requires explicit --window or --monitor).
+    use_perceive = bool(getattr(args, "perceive", False))
+    use_remember = bool(getattr(args, "remember", False))
+    if use_remember and not use_perceive:
+        _emit(json_mode=args.json, ok=False, command="vision", status="usage_error", error="--remember requires --perceive (raw frames are never stored).")
+        return 2
+    hwnd = int(getattr(args, "window", 0) or 0)
+    mon = int(getattr(args, "monitor", 0) or 0)
+    if hwnd <= 0 and mon <= 0:
+        _emit(json_mode=args.json, ok=False, command="vision", status="usage_error", error="Specify --window <hwnd> (recommended) or --monitor <index>.")
+        return 2
+    title_hint = str(getattr(args, "title", "") or "").strip()
+    if hwnd > 0:
+        exists, win_title, win_proc, _box, _min = live_capture._inspect_hwnd_meta(hwnd)
+        if not exists:
+            _emit(json_mode=args.json, ok=False, command="vision", status="not_found", error=f"Window hwnd={hwnd} does not exist.")
+            return 1
+        target = live_capture.CaptureTarget(
+            kind="window",
+            hwnd=hwnd,
+            expected_proc=win_proc,
+            expected_title_substr=title_hint or win_title,
+        )
+    else:
+        target = live_capture.CaptureTarget(kind="monitor", monitor_index=mon)
+    fps = max(0.5, min(30.0, float(getattr(args, "fps", 12.0) or 12.0)))
+    dur_s = max(0.2, min(60.0, float(getattr(args, "seconds", 5.0) or 5.0)))
+    req_backend = str(getattr(args, "backend", "auto") or "auto").strip().lower()
+    buf = live_capture.LatestFrameBuffer(max_frames=2)
+    wgc_exe = live_capture.default_wgc_bridge_exe()
+    if req_backend == "wgc" or (req_backend == "auto" and wgc_exe):
+        backend: Any = live_capture.WgcBridgeBackend(bridge_exe=wgc_exe, buffer=buf)
+    else:
+        backend = live_capture.MssCaptureBackend(buffer=buf)
+    sess = live_capture.LiveCaptureSession(backend=backend)
+    uia_fn = None
+    ocr_fn = None
+    if use_perceive:
+        if hwnd > 0 and "antigravity" in (target.expected_proc or "").lower():
+            from .screen_find import probe_ide_chat_uia
+
+            uia_fn = lambda h: probe_ide_chat_uia(h, max_chars=2000)
+        from .screen_context import extract_screen_text
+
+        ocr_fn = lambda: extract_screen_text(max_chars=1200, timeout_s=2.5, allow_sensitive=False)
+    pipe = live_vision.LiveVisionPipeline(
+        sess.buffer,
+        target,
+        uia_probe_fn=uia_fn,
+        ocr_fn=ocr_fn,
+        measurement_mode="live_desktop",
+    )
+    start_res = sess.start(target, fps=fps)
+    if not start_res.get("ok"):
+        _emit(json_mode=args.json, ok=False, command="vision", status=str(start_res.get("state") or "blocked"), data=start_res, error=str(start_res.get("error") or "Capture refused."))
+        return 1
+    events_seen = 0
+    sensitive_blocks = 0
+    remembered_count = 0
+    remember_blocked_count = 0
+    remote_paused = False
+    mem_store = None
+    obs_state: dict[str, Any] = {}
+    if use_remember:
+        from .memory import MemoryStore
+
+        mem_store = MemoryStore()
+    try:
+        desktop_state.publish_desktop_state("LIVE LOCAL", "#06b6d4", state="capturing", capture={"state": "running", "fps": fps, "dropped_frames": 0, "cloud_sharing": False})
+        deadline = time.monotonic() + dur_s
+        last_poll_mono = 0.0
+        while time.monotonic() < deadline and sess.backend.is_alive():
+            if desktop_state.consume_remote_stop():
+                break
+            now_m = time.monotonic()
+            if (now_m - last_poll_mono) >= 0.25:
+                last_poll_mono = now_m
+                ds = desktop_state.read_desktop_state(standby_alive=True, stale_after_s=120.0)
+                want_pause = ds.get("capture_state") == "paused"
+                if want_pause and not remote_paused:
+                    remote_paused = True
+                    sess.pause()
+                elif not want_pause and remote_paused:
+                    remote_paused = False
+                    sess.resume()
+            if remote_paused:
+                time.sleep(0.08)
+                continue
+            ev = pipe.step()
+            if ev is not None:
+                events_seen += 1
+                if ev.source == "blocked_sensitive":
+                    sensitive_blocks += 1
+                elif mem_store is not None:
+                    stored, reason, _rid = live_vision.record_vision_observation(mem_store, ev, state=obs_state)
+                    if stored:
+                        remembered_count += 1
+                    elif reason == "blocked_sensitive":
+                        remember_blocked_count += 1
+                pr_lvl = str(ev.pressure_level or "normal")
+                new_fps = live_vision.choose_adaptive_rates({"level": pr_lvl}, tuning=pipe.tuning)["capture_fps"]
+                if abs(new_fps - float(sess.backend.stats().get("fps_target") or fps)) >= 1.0:
+                    sess.backend.set_fps(new_fps)
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        end_stats = sess.stop()
+        desktop_state.publish_desktop_state("Aero Ready", "#38bdf8", state="idle", capture={"state": "off", "fps": 0.0, "dropped_frames": int(end_stats.get("dropped_count") or 0), "cloud_sharing": False})
+    metrics = {
+        **end_stats,
+        **pipe.snapshot_metrics(),
+        "events_seen": events_seen,
+        "sensitive_blocks": sensitive_blocks,
+        "remember_enabled": use_remember,
+        "remembered_count": remembered_count,
+        "remember_blocked_count": remember_blocked_count,
+        "cloud_sharing": False,
+    }
+    txt = f"Captured {metrics.get('captured_count', 0)} frames (dropped={metrics.get('dropped_count', 0)}, stale={metrics.get('stale_dropped_count', 0)}, events={events_seen}, remembered={remembered_count}, sensitive_blocks={sensitive_blocks}, cloud=OFF)"
+    _emit(json_mode=args.json, ok=True, command="vision", status="ok", data=metrics, human_text=txt)
+    return 0
+
+
 def _cmd_proposals(args: argparse.Namespace) -> int:
     from .skill_proposals import get_proposal, list_proposals, review_proposal
 
@@ -4406,6 +4583,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_missions_ui(args)
     if cmd == "proposals":
         return _cmd_proposals(args)
+    if cmd == "vision":
+        return _cmd_vision(args)
     if cmd == "credentials":
         return _cmd_credentials(args)
     if cmd == "task":

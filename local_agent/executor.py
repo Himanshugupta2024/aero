@@ -165,7 +165,7 @@ _SECRET_FILE_RE = re.compile(
     re.I,
 )
 _PASSWORD_FIELD_RE = re.compile(
-    r"\b(?:password|passwd|passcode|passphrase|pin|otp|cvv|secret|api[\s_-]*key|token)\b",
+    r"\b(?:password|passwd|passcode|passphrase|master\s*key|pwd|credential|card\s*number|aadhaar|recovery|seed|pin|otp|cvv|secret|api[\s_-]*key|token)\b",
     re.I,
 )
 
@@ -1373,14 +1373,20 @@ class WindowsExecutor:
             return ExecutionResult(False, f"Unknown key combo: {combo}", verified=True)
         self._status(f"Key: {combo}", "#38bdf8")
         self._pulse_here(f"Key {combo[:18]}", pulse=True)
+        pressed: list[str] = []
         try:
             for k in keys:
                 self.backend.post(OSEvent("key_down", key=k))
-            for k in reversed(keys):
-                self.backend.post(OSEvent("key_up", key=k))
+                pressed.append(k)
         except Exception as exc:
             self._status("Input blocked (Admin window?)", "#ef4444")
             return ExecutionResult(False, f"Key injection failed: {exc}", verified=True)
+        finally:
+            for k in reversed(pressed):
+                try:
+                    self.backend.post(OSEvent("key_up", key=k))
+                except Exception:
+                    pass
         self._status(f"Pressed {combo}", "#22c55e")
         return ExecutionResult(True, f"Pressed {combo}", verified=True, action_taken="hotkey")
 
@@ -1412,10 +1418,14 @@ class WindowsExecutor:
         self._pointer(cx, cy, pulse=True, label=tag)
         self._status(tag, "#f97316")
         for _ in range(count):
-            for ev in (OSEvent("mouse_down", cx, cy, button=button), OSEvent("mouse_up", cx, cy, button=button)):
-                err = self._post_safe(ev)
-                if err:
-                    return ExecutionResult(False, err, verified=True)
+            err = self._post_safe(OSEvent("mouse_down", cx, cy, button=button))
+            if err:
+                return ExecutionResult(False, err, verified=True)
+            up_err = self._post_safe(OSEvent("mouse_up", cx, cy, button=button))
+            if up_err:
+                # Best-effort second release so a mouse button is not left stuck down.
+                self._post_safe(OSEvent("mouse_up", cx, cy, button=button))
+                return ExecutionResult(False, up_err, verified=True)
         msg = f"Clicked {detail} ({button} x{count}) at ({cx},{cy})" if detail else f"Clicked ({button} x{count}) at ({cx},{cy})"
         return ExecutionResult(True, msg, verified=True, action_taken="click")
 
@@ -1428,12 +1438,13 @@ class WindowsExecutor:
         prev_text = _read_clipboard_text()
         if not _write_clipboard_text(text):
             return self._post_safe(OSEvent("unicode", text=text))
-
-        res = self._press_combo("control+v")
-        time.sleep(0.15)
-        if prev_text is not None:
-            _write_clipboard_text(prev_text)
-        return None if res.ok else res.message
+        try:
+            res = self._press_combo("control+v")
+            time.sleep(0.15)
+            return None if res.ok else res.message
+        finally:
+            if prev_text is not None:
+                _write_clipboard_text(prev_text)
 
     def _type_text(self, text: str) -> ExecutionResult:
         self._status(f"Typing: {text[:28]}", "#22c55e")
@@ -1754,6 +1765,22 @@ class WindowsExecutor:
 
     def _fill_field(self, intent: Intent) -> ExecutionResult:
         val = str(intent.args.get("text") or "")
+        from .visual_target import is_sensitive_window as _is_sens_fill
+
+        _fg_h, _fg_t = _foreground_info()
+        if _is_sens_fill(_fg_t):
+            self._overlay_state("blocked", "Sensitive window")
+            self._status("Sensitive window blocked", "#f59e0b")
+            return ExecutionResult(
+                False,
+                f"Refused field fill on sensitive window '{_fg_t[:40]}'.",
+                verified=True,
+                action_taken="fill_field_blocked_sensitive",
+            )
+        if _PASSWORD_FIELD_RE.search(intent.target or ""):
+            self._overlay_state("blocked", "Password field blocked")
+            self._status("Password field blocked", "#ef4444")
+            return ExecutionResult(False, f"Refused password/secret field '{intent.target}'.", verified=True)
         self._status(f"Filling {intent.target[:20]}...", "#38bdf8")
         u_res = uia_act(intent.target, action="value", value=val)
         if u_res is not None:
@@ -1766,22 +1793,6 @@ class WindowsExecutor:
                 self._status(f"Filled {intent.target[:22]}", "#22c55e")
                 return ExecutionResult(True, f"Set '{detail}' to {len(val)} chars via UIA", verified=True, action_taken="fill_field")
         else:
-            if _PASSWORD_FIELD_RE.search(intent.target or ""):
-                self._overlay_state("blocked", "Password field blocked")
-                self._status("Password field blocked", "#ef4444")
-                return ExecutionResult(False, f"Refused password/secret field '{intent.target}' via OCR fallback.", verified=True)
-            from .visual_target import is_sensitive_window as _is_sens_fill
-
-            _fg_h, _fg_t = _foreground_info()
-            if _is_sens_fill(_fg_t):
-                self._overlay_state("blocked", "Sensitive window")
-                self._status("Sensitive window blocked", "#f59e0b")
-                return ExecutionResult(
-                    False,
-                    f"Refused OCR field lookup on sensitive window '{_fg_t[:40]}'.",
-                    verified=True,
-                    action_taken="fill_field_blocked_sensitive",
-                )
             hit = find_target_xy(intent.target)
             if hit is None:
                 return ExecutionResult(False, f"Could not locate field '{intent.target}' on screen", verified=True)

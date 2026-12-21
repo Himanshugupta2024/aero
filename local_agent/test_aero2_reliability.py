@@ -287,6 +287,135 @@ class TestAero2Reliability(unittest.TestCase):
         self.assertTrue(rep_obj["ok"])
         self.assertEqual(rep_obj["data"]["side_effects_attempted"], 0)
 
+    def test_standby_whisper_offline_degraded_and_dedup(self):
+        import array
+        import asyncio
+        import math
+        from aero_core.audio.stt import LocalSpeechError
+        from local_agent.router import IntentRouter
+
+        # 1) Error classification and Windows CLI message mapping
+        exc_off = LocalSpeechError("No local Whisper server. See Settings.", "detail")
+        self.assertTrue(runner._is_local_whisper_offline_error(exc_off))
+        self.assertEqual(runner._format_stt_error_for_cli(exc_off), runner._WHISPER_OFFLINE_MSG)
+        self.assertFalse(runner._is_local_whisper_offline_error(RuntimeError("boom")))
+        self.assertEqual(runner._format_stt_error_for_cli(RuntimeError("boom")), "boom")
+
+        # 2) include_ollama=False skips Ollama probe/spawn
+        with (
+            mock.patch.object(runner, "_probe_http", return_value=False) as probe_m,
+            mock.patch.object(resources, "preflight_local_server", return_value=(False, "Low commit", {})),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            w_ok, o_ok = runner.ensure_local_servers(aero_home=self.tmp_dir, include_ollama=False)
+        self.assertFalse(w_ok)
+        self.assertFalse(o_ok)
+        self.assertTrue(all("11434" not in str(c) for c in probe_m.call_args_list))
+
+        def _speech_blob(rate: int = 16000) -> bytes:
+            n = int(rate * 0.6)
+            tone = array.array("h", [int(8000 * math.sin(2.0 * math.pi * 300.0 * i / rate)) for i in range(n)])
+            return tone.tobytes() + (b"\x00\x00" * int(rate * 0.7))
+
+        async def _two_utts():
+            rate = 16000
+            chunk_b = int(rate * 0.02) * 2
+            for _ in range(2):
+                blob = _speech_blob(rate)
+                for i in range(0, len(blob), chunk_b):
+                    yield blob[i : i + chunk_b], rate
+
+        class _Ov:
+            enabled = False
+            def __init__(self):
+                self.statuses = []
+            def start(self):
+                return self
+            def stop(self):
+                pass
+            def show_status(self, txt, _col=""):
+                self.statuses.append(txt)
+
+        class _Spk:
+            enabled = False
+            def start(self):
+                pass
+            def stop(self):
+                pass
+            def cancel(self):
+                pass
+
+        class _FailSTT:
+            def __init__(self):
+                self.calls = 0
+                self.last_provider = "local"
+                self.last_fallback_reason = ""
+            async def transcribe(self, _pcm, _rate, *, local_only=False):
+                self.calls += 1
+                raise LocalSpeechError("No local Whisper server. See Settings.", "detail")
+
+        router = IntentRouter(memory=self.mem, brain=self.brain)
+        # 3) Startup preflight refused -> degraded banner, zero STT hits during cooldown
+        stt_skip = _FailSTT()
+        ov_skip = _Ov()
+        ex_skip = WindowsExecutor(overlay=ov_skip, killswitch=KillSwitch(), memory=self.mem, brain=self.brain)
+        buf_skip = io.StringIO()
+        with (
+            mock.patch.object(runner, "_active_input_device_label", return_value="IN[1] Mock Mic"),
+            mock.patch.object(runner, "is_likely_primary_speech", return_value=(True, "ok")),
+            contextlib.redirect_stdout(buf_skip),
+        ):
+            asyncio.run(
+                runner._run_voice(
+                    use_overlay=False,
+                    use_tts=False,
+                    standby=True,
+                    audio_source=_two_utts(),
+                    stt=stt_skip,
+                    router=router,
+                    executor=ex_skip,
+                    speaker=_Spk(),
+                    overlay=ov_skip,
+                    utterance_log=self.tmp_dir / "utt1.jsonl",
+                    whisper_ready=False,
+                )
+            )
+        out_skip = buf_skip.getvalue()
+        self.assertIn("Aero Standby Degraded", out_skip)
+        self.assertNotIn("Aero Standby Ready", out_skip)
+        self.assertEqual(stt_skip.calls, 0)
+        self.assertIn("Whisper off · PTT: Ctrl+Alt+Space", ov_skip.statuses)
+
+        # 4) Mid-session drop -> mapped error logged once, second utterance skipped during cooldown
+        stt_drop = _FailSTT()
+        ov_drop = _Ov()
+        ex_drop = WindowsExecutor(overlay=ov_drop, killswitch=KillSwitch(), memory=self.mem, brain=self.brain)
+        buf_drop = io.StringIO()
+        with (
+            mock.patch.object(runner, "_active_input_device_label", return_value="IN[1] Mock Mic"),
+            mock.patch.object(runner, "is_likely_primary_speech", return_value=(True, "ok")),
+            contextlib.redirect_stdout(buf_drop),
+        ):
+            asyncio.run(
+                runner._run_voice(
+                    use_overlay=False,
+                    use_tts=False,
+                    standby=True,
+                    audio_source=_two_utts(),
+                    stt=stt_drop,
+                    router=router,
+                    executor=ex_drop,
+                    speaker=_Spk(),
+                    overlay=ov_drop,
+                    utterance_log=self.tmp_dir / "utt2.jsonl",
+                    whisper_ready=True,
+                )
+            )
+        out_drop = buf_drop.getvalue()
+        self.assertEqual(stt_drop.calls, 1)
+        self.assertEqual(out_drop.count(runner._WHISPER_OFFLINE_MSG), 1)
+        self.assertNotIn("See Settings.", out_drop)
+
 
 if __name__ == "__main__":
     unittest.main()

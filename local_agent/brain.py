@@ -202,7 +202,30 @@ def save_env_key(
 
 
 _CUSTOM_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,24}$")
-_CUSTOM_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_CUSTOM_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,55}(?:_API_KEY|_KEY|_TOKEN)$")
+_CUSTOM_ENV_DENY_PREFIXES = (
+    "AWS_",
+    "AZURE_",
+    "GITHUB_",
+    "GH_",
+    "TELEGRAM_",
+    "STRIPE_",
+    "DATABASE_",
+    "POSTGRES_",
+    "DB_",
+)
+_CUSTOM_ENV_DENY_EXACT = frozenset({"SECRET_KEY", "PRIVATE_KEY", "SESSION_TOKEN", "AUTH_TOKEN"})
+
+
+def _is_allowed_custom_env_var(env_var: str) -> bool:
+    name = (env_var or "").strip()
+    if not _CUSTOM_ENV_RE.match(name):
+        return False
+    if name in _CUSTOM_ENV_DENY_EXACT:
+        return False
+    if name.startswith(_CUSTOM_ENV_DENY_PREFIXES):
+        return False
+    return True
 _BUILTIN_PROVIDERS = frozenset({"auto", "ollama", "gemini", "groq", "openrouter", "openai"})
 
 
@@ -613,7 +636,7 @@ class AeroBrain:
                 continue
             model = str(item.get("model") or "").strip()
             env_var = str(item.get("api_key_env") or "").strip()
-            if not model or not _CUSTOM_ENV_RE.match(env_var):
+            if not model or not _is_allowed_custom_env_var(env_var):
                 continue
             out[cname] = {
                 "name": cname,

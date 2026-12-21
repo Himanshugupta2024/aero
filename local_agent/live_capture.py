@@ -1,0 +1,842 @@
+"""Continuous local-only screen capture layer for Aero 3.0 Phase 8 (zero disk persistence).
+
+Supports a pluggable CaptureBackend protocol:
+- MssCaptureBackend: Milestone 1 zero-install local capture backend (window/monitor).
+- WgcBridgeBackend: Milestone 2 stub/IPC adapter for the .NET 8 Windows.Graphics.Capture bridge.
+"""
+
+from __future__ import annotations
+
+import atexit
+from collections import deque
+from dataclasses import dataclass, field
+import os
+import threading
+import time
+from typing import Any, Protocol
+
+from .visual_target import is_sensitive_window
+from .window_reuse import get_process_exe_path, list_visible_windows
+
+
+@dataclass(slots=True, frozen=True)
+class CaptureTarget:
+    kind: str = "window"  # "window" | "monitor"
+    hwnd: int = 0
+    monitor_index: int = 1
+    expected_proc: str = ""
+    expected_title_substr: str = ""
+
+
+@dataclass(slots=True)
+class CapturedFrame:
+    seq: int
+    ts_mono: float
+    ts_wall: float
+    width: int
+    height: int
+    hwnd: int
+    proc: str
+    title: str
+    image: Any = None  # PIL.Image (RGB) held strictly in memory; cleared on release()
+    size_bytes: int = 0
+    arrival_latency_ms: float = 0.0
+
+    def release(self) -> None:
+        img = self.image
+        self.image = None
+        if img is not None and hasattr(img, "close"):
+            try:
+                img.close()
+            except Exception:
+                pass
+
+
+class LatestFrameBuffer:
+    """Thread-safe bounded ring (default max_frames=2) dropping evicted frames immediately."""
+
+    def __init__(self, max_frames: int = 2) -> None:
+        self._max_frames = max(1, min(4, int(max_frames)))
+        self._lock = threading.Lock()
+        self._buf: deque[CapturedFrame] = deque()
+        self.captured_count = 0
+        self.dropped_count = 0
+        self.stale_dropped_count = 0
+        self.last_seq = 0
+        self._latencies_ms: deque[float] = deque(maxlen=120)
+
+    def set_max_frames(self, max_frames: int) -> None:
+        cap = max(1, min(4, int(max_frames)))
+        with self._lock:
+            self._max_frames = cap
+            while len(self._buf) > cap:
+                evicted = self._buf.popleft()
+                evicted.release()
+                self.dropped_count += 1
+
+    def push(self, frame: CapturedFrame) -> None:
+        with self._lock:
+            self.captured_count += 1
+            self.last_seq = frame.seq
+            if frame.arrival_latency_ms > 0:
+                self._latencies_ms.append(float(frame.arrival_latency_ms))
+            while len(self._buf) >= self._max_frames:
+                evicted = self._buf.popleft()
+                evicted.release()
+                self.dropped_count += 1
+            self._buf.append(frame)
+
+    def pop_latest(self, *, max_age_ms: float = 750.0, now_mono: float | None = None) -> CapturedFrame | None:
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if not self._buf:
+                return None
+            # Keep newest frame; release older superseded frames.
+            while len(self._buf) > 1:
+                old = self._buf.popleft()
+                old.release()
+                self.dropped_count += 1
+            cand = self._buf.popleft()
+            age_ms = (now - cand.ts_mono) * 1000.0
+            if max_age_ms > 0 and age_ms > max_age_ms:
+                cand.release()
+                self.stale_dropped_count += 1
+                return None
+            return cand
+
+    def clear(self) -> None:
+        with self._lock:
+            while self._buf:
+                self._buf.popleft().release()
+
+    def reset_stats(self) -> None:
+        """Reset cumulative frame counters & latency ring for a fresh capture session."""
+        with self._lock:
+            self.captured_count = 0
+            self.dropped_count = 0
+            self.stale_dropped_count = 0
+            self.last_seq = 0
+            self._latencies_ms.clear()
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            lats = sorted(self._latencies_ms)
+            p50 = round(lats[len(lats) // 2], 2) if lats else 0.0
+            p95 = round(lats[min(len(lats) - 1, int(len(lats) * 0.95))], 2) if lats else 0.0
+            return {
+                "buffered": len(self._buf),
+                "max_frames": self._max_frames,
+                "captured_count": self.captured_count,
+                "dropped_count": self.dropped_count,
+                "stale_dropped_count": self.stale_dropped_count,
+                "last_seq": self.last_seq,
+                "frame_arrival_p50_ms": p50,
+                "frame_arrival_p95_ms": p95,
+            }
+
+
+def _inspect_hwnd_meta(hwnd: int) -> tuple[bool, str, str, tuple[int, int, int, int] | None, bool]:
+    """Return (exists, title, proc_name, (left, top, width, height) | None, minimized)."""
+    if os.name != "nt" or not hwnd:
+        return False, "", "", None, False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        target = int(hwnd)
+        if not u32.IsWindow(target):
+            return False, "", "", None, False
+        minimized = bool(u32.IsIconic(target))
+        buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(target, buf, 512)
+        title = buf.value or ""
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(target, ctypes.byref(pid))
+        full = get_process_exe_path(int(pid.value))
+        proc = os.path.basename(full).lower() if full else ""
+        if minimized:
+            return True, title, proc, None, True
+        rc = wintypes.RECT()
+        if not u32.GetWindowRect(target, ctypes.byref(rc)):
+            return True, title, proc, None, False
+        w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
+        if w <= 0 or h <= 0:
+            return True, title, proc, None, False
+        return True, title, proc, (int(rc.left), int(rc.top), w, h), False
+    except Exception:
+        return False, "", "", None, False
+
+
+def list_capture_targets() -> list[dict[str, Any]]:
+    """List user-selectable non-sensitive visible windows for live capture."""
+    out: list[dict[str, Any]] = []
+    for w in list_visible_windows():
+        title = str(w.get("title") or "")
+        if not title or is_sensitive_window(title):
+            continue
+        out.append(
+            {
+                "kind": "window",
+                "hwnd": int(w.get("hwnd") or 0),
+                "proc": str(w.get("proc") or ""),
+                "title": title[:120],
+                "minimized": bool(w.get("minimized")),
+            }
+        )
+    return out
+
+
+class CaptureBackend(Protocol):
+    def start(self, target: CaptureTarget, fps: float = 12.0) -> bool: ...
+    def pause(self) -> None: ...
+    def resume(self) -> None: ...
+    def stop(self) -> None: ...
+    def set_fps(self, fps: float) -> None: ...
+    def is_alive(self) -> bool: ...
+    def stats(self) -> dict[str, Any]: ...
+
+
+class MssCaptureBackend:
+    """Zero-install Milestone 1 capture backend using mss + strict sensitive-window gating."""
+
+    def __init__(self, buffer: LatestFrameBuffer | None = None) -> None:
+        self.buffer = buffer if buffer is not None else LatestFrameBuffer(max_frames=2)
+        self._target = CaptureTarget()
+        self._fps = 12.0
+        self._stop_evt = threading.Event()
+        self._pause_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._seq = 0
+        self._state = "stopped"
+        self._last_error = ""
+        self._sensitive_blocks = 0
+        self._resize_count = 0
+        self._last_dims: tuple[int, int] = (0, 0)
+        self._window_closed = False
+
+    def start(self, target: CaptureTarget, fps: float = 12.0) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            self.stop()
+        self.buffer.reset_stats()
+        self._target = target
+        self._fps = max(0.5, min(30.0, float(fps)))
+        self._stop_evt.clear()
+        self._pause_evt.clear()
+        self._window_closed = False
+        self._last_error = ""
+        self._state = "running"
+        self._thread = threading.Thread(target=self._loop, name="aero-live-capture", daemon=True)
+        self._thread.start()
+        return True
+
+    def pause(self) -> None:
+        self._pause_evt.set()
+        if self._state == "running":
+            self._state = "paused"
+        self.buffer.clear()
+
+    def resume(self) -> None:
+        self._pause_evt.clear()
+        if self._thread is not None and self._thread.is_alive():
+            self._state = "running"
+
+    def set_fps(self, fps: float) -> None:
+        self._fps = max(0.5, min(30.0, float(fps)))
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        self._pause_evt.clear()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.0)
+        self._thread = None
+        self._state = "stopped"
+        self.buffer.clear()
+
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _loop(self) -> None:
+        try:
+            import mss
+            from PIL import Image
+        except Exception as exc:
+            self._last_error = f"capture_dep_missing:{type(exc).__name__}"
+            self._state = "error"
+            return
+
+        sct = None
+        try:
+            sct = (getattr(mss, "MSS", None) or mss.mss)()
+            while not self._stop_evt.is_set():
+                if self._pause_evt.is_set():
+                    time.sleep(0.05)
+                    continue
+                t0 = time.monotonic()
+                tgt = self._target
+                hwnd = int(tgt.hwnd or 0)
+                title = ""
+                proc = ""
+                rect: dict[str, int] | None = None
+                if tgt.kind == "window":
+                    exists, title, proc, box, minimized = _inspect_hwnd_meta(hwnd)
+                    if not exists:
+                        self._window_closed = True
+                        self._state = "target_closed"
+                        self._last_error = "target_window_closed"
+                        break
+                    if is_sensitive_window(title):
+                        self._sensitive_blocks += 1
+                        self._state = "blocked_sensitive"
+                        self.buffer.clear()
+                        time.sleep(0.15)
+                        continue
+                    if tgt.expected_proc and proc and proc != tgt.expected_proc.lower():
+                        self._state = "blocked_mismatch"
+                        self._last_error = "process_mismatch"
+                        self.buffer.clear()
+                        time.sleep(0.15)
+                        continue
+                    if tgt.expected_title_substr and tgt.expected_title_substr.lower() not in title.lower():
+                        self._state = "blocked_mismatch"
+                        self._last_error = "title_mismatch"
+                        self.buffer.clear()
+                        time.sleep(0.15)
+                        continue
+                    if minimized or box is None:
+                        self._state = "paused_minimized"
+                        time.sleep(0.15)
+                        continue
+                    left, top, w, h = box
+                    if self._last_dims != (0, 0) and self._last_dims != (w, h):
+                        self._resize_count += 1
+                    self._last_dims = (w, h)
+                    rect = {"left": left, "top": top, "width": w, "height": h}
+                    self._state = "running"
+                else:
+                    mons = getattr(sct, "monitors", [])
+                    mi = int(tgt.monitor_index or 1)
+                    if mi < 0 or mi >= len(mons):
+                        self._last_error = "invalid_monitor"
+                        self._state = "error"
+                        break
+                    sens_hit, sens_why = has_sensitive_window_on_monitor(mi)
+                    if sens_hit:
+                        self._sensitive_blocks += 1
+                        self._state = "blocked_sensitive"
+                        self._last_error = sens_why
+                        self.buffer.clear()
+                        time.sleep(0.15)
+                        continue
+                    rect = dict(mons[mi])
+                    self._state = "running"
+
+                raw = sct.grab(rect)
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                self._seq += 1
+                t1 = time.monotonic()
+                frame = CapturedFrame(
+                    seq=self._seq,
+                    ts_mono=t1,
+                    ts_wall=time.time(),
+                    width=int(img.width),
+                    height=int(img.height),
+                    hwnd=hwnd,
+                    proc=proc,
+                    title=title,
+                    image=img,
+                    size_bytes=int(img.width * img.height * 3),
+                    arrival_latency_ms=round((t1 - t0) * 1000.0, 2),
+                )
+                self.buffer.push(frame)
+                budget = 1.0 / max(0.5, self._fps)
+                sleep_s = budget - (time.monotonic() - t0)
+                if sleep_s > 0:
+                    self._stop_evt.wait(sleep_s)
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}:{exc}"[:120]
+            self._state = "error"
+        finally:
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
+            self.buffer.clear()
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "backend": "mss",
+            "state": self._state,
+            "fps_target": round(self._fps, 2),
+            "sensitive_blocks": self._sensitive_blocks,
+            "resize_count": self._resize_count,
+            "window_closed": self._window_closed,
+            "last_error": self._last_error,
+            **self.buffer.stats(),
+        }
+
+
+_AWGC_MAGIC = b"AWGC"
+_MAX_WGC_HEADER_BYTES = 16 * 1024
+_MAX_WGC_PAYLOAD_BYTES = 16 * 1024 * 1024
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def default_wgc_bridge_exe() -> str:
+    """Return built native AeroCaptureBridge.exe path if present, else ''."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    cand = (
+        root
+        / "native"
+        / "AeroCaptureBridge"
+        / "bin"
+        / "Release"
+        / "net8.0-windows10.0.19041.0"
+        / "win-x64"
+        / "publish"
+        / "AeroCaptureBridge.exe"
+    )
+    return str(cand) if cand.is_file() else ""
+
+
+def has_sensitive_window_on_monitor(_monitor_index: int = 1) -> tuple[bool, str]:
+    """Fail-closed check: True if foreground or any visible non-minimized window is sensitive."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            fg = int(u32.GetForegroundWindow() or 0)
+            if fg:
+                buf = ctypes.create_unicode_buffer(512)
+                u32.GetWindowTextW(fg, buf, 512)
+                if buf.value and is_sensitive_window(buf.value):
+                    return True, "sensitive_foreground_window"
+        for w in list_visible_windows():
+            if w.get("minimized"):
+                continue
+            title = str(w.get("title") or "")
+            if title and is_sensitive_window(title):
+                return True, "sensitive_visible_window"
+    except Exception:
+        return True, "sensitive_probe_error"
+    return False, ""
+
+
+def _read_exact(stream: Any, n: int) -> bytes:
+    if n <= 0:
+        return b""
+    chunks: list[bytes] = []
+    rem = n
+    while rem > 0:
+        part = stream.read(rem)
+        if not part:
+            return b""
+        chunks.append(part)
+        rem -= len(part)
+    return b"".join(chunks)
+
+
+def read_wgc_packet(stream: Any) -> tuple[dict[str, Any], bytes] | None:
+    """Read one length-prefixed AWGC binary packet from an anonymous stdout pipe."""
+    import json
+    import struct
+
+    hdr_prefix = _read_exact(stream, 12)
+    if len(hdr_prefix) < 12:
+        return None
+    magic = hdr_prefix[:4]
+    if magic != _AWGC_MAGIC:
+        raise ValueError(f"Invalid AWGC magic: {magic!r}")
+    header_len, payload_len = struct.unpack("<II", hdr_prefix[4:12])
+    if header_len <= 0 or header_len > _MAX_WGC_HEADER_BYTES:
+        raise ValueError(f"Invalid AWGC header length: {header_len}")
+    if payload_len > _MAX_WGC_PAYLOAD_BYTES:
+        raise ValueError(f"AWGC payload exceeds cap: {payload_len}")
+    header_bytes = _read_exact(stream, header_len)
+    if len(header_bytes) < header_len:
+        return None
+    header = json.loads(header_bytes.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError("AWGC header must be a JSON object")
+    payload = _read_exact(stream, payload_len) if payload_len > 0 else b""
+    if len(payload) < payload_len:
+        return None
+    return header, payload
+
+
+def encode_wgc_packet(header: dict[str, Any], payload: bytes = b"") -> bytes:
+    """Encode one AWGC packet (primarily for unit tests and protocol symmetry)."""
+    import json
+    import struct
+
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return _AWGC_MAGIC + struct.pack("<II", len(hb), len(payload)) + hb + payload
+
+
+class WgcBridgeBackend:
+    """Milestone 2 native .NET 8 Windows.Graphics.Capture backend via anonymous stdin/stdout pipes."""
+
+    def __init__(
+        self,
+        bridge_exe: str = "",
+        buffer: LatestFrameBuffer | None = None,
+        *,
+        max_width: int = 1280,
+    ) -> None:
+        self.bridge_exe = bridge_exe
+        self.buffer = buffer if buffer is not None else LatestFrameBuffer(max_frames=2)
+        self.max_width = max(160, min(1920, int(max_width)))
+        self._proc: Any = None
+        self._write_lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+        self._guard_thread: threading.Thread | None = None
+        self._target = CaptureTarget()
+        self._fps = 12.0
+        self._state = "unavailable" if not bridge_exe else "stopped"
+        self._last_error = "wgc_bridge_not_built" if not bridge_exe else ""
+        self._wgc_supported: bool | None = None
+        self._dropped_native = 0
+        self._resize_count = 0
+        self._sensitive_blocks = 0
+        self._window_closed = False
+        self._paused = False
+        self._guard_paused = False
+
+    def _send_cmd(self, obj: dict[str, Any]) -> bool:
+        import json
+
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            return False
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with self._write_lock:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+            return True
+        except Exception:
+            return False
+
+    def start(self, target: CaptureTarget, fps: float = 12.0) -> bool:
+        import subprocess
+
+        if not self.bridge_exe or not os.path.isfile(self.bridge_exe):
+            self._state = "unavailable"
+            self._last_error = "wgc_bridge_not_built"
+            return False
+        if target.kind == "window" and target.hwnd > 0:
+            exists, title, proc_name, _box, _min = _inspect_hwnd_meta(target.hwnd)
+            if not exists:
+                self._state = "target_closed"
+                self._window_closed = True
+                self._last_error = "target_window_closed"
+                return False
+            if is_sensitive_window(title):
+                self._sensitive_blocks += 1
+                self._state = "blocked_sensitive"
+                self._last_error = "sensitive_window"
+                return False
+            if target.expected_proc and proc_name and proc_name != target.expected_proc.lower():
+                self._state = "blocked_mismatch"
+                self._last_error = "process_mismatch"
+                return False
+        elif target.kind == "monitor":
+            sens_hit, sens_why = has_sensitive_window_on_monitor(target.monitor_index)
+            if sens_hit:
+                self._sensitive_blocks += 1
+                self._state = "blocked_sensitive"
+                self._last_error = sens_why
+                return False
+
+        self.stop()
+        self.buffer.reset_stats()
+        self._target = target
+        self._fps = max(0.5, min(30.0, float(fps)))
+        self._stop_evt.clear()
+        self._window_closed = False
+        self._last_error = ""
+        self._dropped_native = 0
+        self._paused = False
+        self._guard_paused = False
+        try:
+            self._proc = subprocess.Popen(
+                [self.bridge_exe],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception as exc:
+            self._state = "error"
+            self._last_error = f"spawn_failed:{type(exc).__name__}"
+            return False
+        self._state = "running"
+        self._reader_thread = threading.Thread(target=self._reader_loop, name="aero-wgc-reader", daemon=True)
+        self._guard_thread = threading.Thread(target=self._guard_loop, name="aero-wgc-guard", daemon=True)
+        self._reader_thread.start()
+        self._guard_thread.start()
+        ok_cmd = self._send_cmd(
+            {
+                "cmd": "start",
+                "kind": target.kind,
+                "hwnd": int(target.hwnd or 0),
+                "monitor_index": int(target.monitor_index or 1),
+                "fps": round(self._fps, 2),
+                "max_width": self.max_width,
+            }
+        )
+        if not ok_cmd:
+            self.stop()
+            self._state = "error"
+            self._last_error = "start_cmd_failed"
+            return False
+        return True
+
+    def _guard_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            tgt = self._target
+            if tgt.kind == "window" and tgt.hwnd > 0:
+                exists, title, proc_name, _box, minimized = _inspect_hwnd_meta(tgt.hwnd)
+                if not exists:
+                    self._window_closed = True
+                    self._state = "target_closed"
+                    self._last_error = "target_window_closed"
+                    self._send_cmd({"cmd": "stop"})
+                    self._stop_evt.set()
+                    break
+                bad = is_sensitive_window(title) or (
+                    bool(tgt.expected_proc) and bool(proc_name) and proc_name != tgt.expected_proc.lower()
+                )
+                if bad:
+                    self._sensitive_blocks += 1
+                    self._state = "blocked_sensitive" if is_sensitive_window(title) else "blocked_mismatch"
+                    self.buffer.clear()
+                    if not self._guard_paused:
+                        self._guard_paused = True
+                        self._send_cmd({"cmd": "pause"})
+                elif minimized:
+                    self._state = "paused_minimized"
+                elif self._guard_paused and not self._paused:
+                    self._guard_paused = False
+                    self._state = "running"
+                    self._send_cmd({"cmd": "resume"})
+                elif self._state == "paused_minimized" and not self._paused:
+                    self._state = "running"
+            elif tgt.kind == "monitor":
+                sens_hit, sens_why = has_sensitive_window_on_monitor(tgt.monitor_index)
+                if sens_hit:
+                    self._sensitive_blocks += 1
+                    self._state = "blocked_sensitive"
+                    self._last_error = sens_why
+                    self.buffer.clear()
+                    if not self._guard_paused:
+                        self._guard_paused = True
+                        self._send_cmd({"cmd": "pause"})
+                elif self._guard_paused and not self._paused:
+                    self._guard_paused = False
+                    self._state = "running"
+                    self._send_cmd({"cmd": "resume"})
+            self._stop_evt.wait(0.15)
+
+    def _reader_loop(self) -> None:
+        try:
+            from PIL import Image
+        except Exception as exc:
+            self._last_error = f"pil_missing:{type(exc).__name__}"
+            self._state = "error"
+            return
+
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        prev_mono = time.monotonic()
+        try:
+            while not self._stop_evt.is_set():
+                pkt = read_wgc_packet(proc.stdout)
+                if pkt is None:
+                    break
+                header, payload = pkt
+                ptype = str(header.get("type") or "")
+                self._dropped_native = int(header.get("dropped_native") or self._dropped_native)
+                if ptype == "event":
+                    ev = str(header.get("ev") or "")
+                    detail = str(header.get("detail") or "")
+                    if ev == "ready":
+                        self._wgc_supported = "true" in detail.lower()
+                    elif ev == "resize":
+                        self._resize_count += 1
+                    elif ev == "target_closed":
+                        self._window_closed = True
+                        self._state = "target_closed"
+                        self._last_error = "target_window_closed"
+                        self._stop_evt.set()
+                        break
+                    elif ev == "error":
+                        self._last_error = detail[:120]
+                    continue
+                if ptype != "frame":
+                    continue
+                # Always return 1 credit so max 2 frames stay in flight.
+                self._send_cmd({"cmd": "credit", "count": 1})
+                if self._paused or self._guard_paused:
+                    continue
+                w = int(header.get("width") or 0)
+                h = int(header.get("height") or 0)
+                fmt = str(header.get("fmt") or "rgb24")
+                if w <= 0 or h <= 0 or not payload:
+                    continue
+                now_mono = time.monotonic()
+                arrival_ms = round((now_mono - prev_mono) * 1000.0, 2)
+                prev_mono = now_mono
+                if fmt == "rgb24" and len(payload) == w * h * 3:
+                    img = Image.frombytes("RGB", (w, h), payload)
+                else:
+                    continue
+                title = ""
+                proc_name = ""
+                hwnd = int(header.get("hwnd") or self._target.hwnd or 0)
+                if self._target.kind == "window" and hwnd > 0:
+                    _ex, title, proc_name, _bx, _mn = _inspect_hwnd_meta(hwnd)
+                    if is_sensitive_window(title, process_name=proc_name):
+                        img.close()
+                        self._sensitive_blocks += 1
+                        self._state = "blocked_sensitive"
+                        self.buffer.clear()
+                        continue
+                elif self._target.kind == "monitor":
+                    sens_hit, _sens_why = has_sensitive_window_on_monitor(self._target.monitor_index)
+                    if sens_hit:
+                        img.close()
+                        self._sensitive_blocks += 1
+                        self._state = "blocked_sensitive"
+                        self.buffer.clear()
+                        continue
+                frame = CapturedFrame(
+                    seq=int(header.get("seq") or 0),
+                    ts_mono=now_mono,
+                    ts_wall=time.time(),
+                    width=w,
+                    height=h,
+                    hwnd=hwnd,
+                    proc=proc_name,
+                    title=title,
+                    image=img,
+                    size_bytes=len(payload),
+                    arrival_latency_ms=arrival_ms,
+                )
+                self.buffer.push(frame)
+        except Exception as exc:
+            if not self._stop_evt.is_set():
+                self._last_error = f"{type(exc).__name__}:{exc}"[:120]
+                self._state = "error"
+        finally:
+            self.buffer.clear()
+
+    def pause(self) -> None:
+        self._paused = True
+        self._send_cmd({"cmd": "pause"})
+        if self._state == "running":
+            self._state = "paused"
+        self.buffer.clear()
+
+    def resume(self) -> None:
+        self._paused = False
+        if not self._guard_paused and self._proc is not None and self._proc.poll() is None:
+            self._send_cmd({"cmd": "resume"})
+            self._state = "running"
+
+    def set_fps(self, fps: float) -> None:
+        self._fps = max(0.5, min(30.0, float(fps)))
+        self._send_cmd({"cmd": "set_fps", "fps": round(self._fps, 2)})
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.write(b'{"cmd":"stop"}\n')
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+        cur_th = threading.current_thread()
+        for th in (self._reader_thread, self._guard_thread):
+            if th is not None and th.is_alive() and th is not cur_th:
+                th.join(timeout=0.5)
+        self._reader_thread = None
+        self._guard_thread = None
+        self._state = "stopped"
+        self.buffer.clear()
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "backend": "wgc_bridge",
+            "state": self._state,
+            "fps_target": round(self._fps, 2),
+            "wgc_supported": self._wgc_supported,
+            "dropped_native": self._dropped_native,
+            "resize_count": self._resize_count,
+            "sensitive_blocks": self._sensitive_blocks,
+            "window_closed": self._window_closed,
+            "last_error": self._last_error,
+            **self.buffer.stats(),
+        }
+
+
+class LiveCaptureSession:
+    """Safe lifecycle manager ensuring zero leaked capture threads or in-memory frames."""
+
+    def __init__(self, backend: CaptureBackend | None = None) -> None:
+        self.buffer = LatestFrameBuffer(max_frames=2)
+        self.backend: CaptureBackend = backend if backend is not None else MssCaptureBackend(self.buffer)
+        self.target: CaptureTarget | None = None
+        atexit.register(self.stop)
+
+    def start(self, target: CaptureTarget, *, fps: float = 12.0) -> dict[str, Any]:
+        if target.kind == "window" and target.expected_title_substr and is_sensitive_window(target.expected_title_substr):
+            return {"ok": False, "state": "blocked_sensitive", "error": "Sensitive window refused before capture."}
+        self.target = target
+        ok = self.backend.start(target, fps=fps)
+        return {"ok": bool(ok), **self.backend.stats()}
+
+    def pause(self) -> dict[str, Any]:
+        self.backend.pause()
+        return {"ok": True, **self.backend.stats()}
+
+    def resume(self) -> dict[str, Any]:
+        self.backend.resume()
+        return {"ok": True, **self.backend.stats()}
+
+    def stop(self) -> dict[str, Any]:
+        self.backend.stop()
+        self.buffer.clear()
+        return {"ok": True, **self.backend.stats()}
+
+    def health(self) -> dict[str, Any]:
+        return self.backend.stats()

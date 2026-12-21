@@ -16,6 +16,7 @@ from mcp.server.fastmcp import FastMCP, Image as McpImage
 from mcp.types import ToolAnnotations
 
 from aero_core.act.interrupt import UserInputMonitor
+from aero_core.safety import acting as _acting_lock
 from aero_core.safety.killswitch import KillSwitch
 
 from .app_index import AppIndex
@@ -34,6 +35,7 @@ from .models import Intent
 from .router import IntentRouter
 from .screen_find import get_foreground_title, get_screen_context, read_screen_text
 from .visual_target import is_sensitive_window
+from .window_reuse import get_process_exe_path
 
 mcp = FastMCP(
     "aero-local",
@@ -47,7 +49,25 @@ _ROUTER: IntentRouter | None = None
 _EXECUTOR: WindowsExecutor | None = None
 _MONITOR: UserInputMonitor | None = None
 
-_MCP_REFUSED_KINDS = frozenset({"send_message", "email_draft", "job_search", "add_contact", "brain_config", "goal_task", "vision_task", "mcp_call", "file_ops", "office_ops", "learn"})
+_MCP_REFUSED_KINDS = frozenset({
+    "send_message",
+    "email_draft",
+    "job_search",
+    "add_contact",
+    "brain_config",
+    "goal_task",
+    "vision_task",
+    "mcp_call",
+    "file_ops",
+    "office_ops",
+    "learn",
+    "hotkey",
+    "type_text",
+    "fill_field",
+    "click_target",
+    "close_app",
+    "open_url",
+})
 _MEM_WIPE_KEYS = frozenset({"all", "everything", "sab", "all memory", "memory"})
 # Tight allowlist excluding return, space, control+v, control+w, control+shift+n, cmd+d, cmd+shift+s, option+f4, win+r.
 _MCP_SAFE_HOTKEYS = frozenset(
@@ -86,6 +106,43 @@ _MCP_SAFE_HOTKEYS = frozenset(
 )
 
 
+def _foreground_sensitive_check() -> tuple[bool, int, str, str]:
+    """Return (blocked, hwnd, title, proc_name) checking BOTH window title and process exe name."""
+    try:
+        hwnd, title = _foreground_info()
+    except Exception:
+        return False, 0, "", ""
+    proc_name = ""
+    if hwnd:
+        try:
+            exe = get_process_exe_path(hwnd) or ""
+            proc_name = Path(exe).name if exe else ""
+        except Exception:
+            proc_name = ""
+    return is_sensitive_window(title, process_name=proc_name), int(hwnd or 0), str(title or ""), proc_name
+
+
+def _guard_mutating_mcp(ex: WindowsExecutor, *, action_label: str, check_sensitive: bool = True) -> str | None:
+    """Enforce persistent KillSwitch (Esc x2) and sensitive-window guard; returns refusal text or None."""
+    if ex.killswitch.stopped:
+        why = ex.killswitch.reason or "Esc x2 emergency stop"
+        return f"Refused over MCP (-32003): kill switch active ({_scrub(str(why))}). Clear locally before resuming."
+    if check_sensitive:
+        blocked, _h, _t, _p = _foreground_sensitive_check()
+        if blocked:
+            return f"Refused over MCP (-32004): active window is sensitive (auth/password/OTP/banking) — {action_label} blocked."
+    return None
+
+
+def _run_with_acting_lock(ex: WindowsExecutor, fn):
+    """Ensure only one Aero actor drives the desktop at a time (shared acting.lock)."""
+    try:
+        with _acting_lock.acting():
+            return fn()
+    except _acting_lock.AgentActing as exc:
+        return f"Refused over MCP (-32003): {_scrub(str(exc))}"
+
+
 def _stop_monitor() -> None:
     global _MONITOR
     if _MONITOR is not None:
@@ -104,12 +161,6 @@ def _get_router() -> IntentRouter:
     if _ROUTER is None:
         _ROUTER = IntentRouter()
     return _ROUTER
-
-
-def _reset_killswitch(ks: KillSwitch) -> None:
-    ks._stopped.clear()
-    ks.reason = None
-    ks._last_esc = None
 
 
 def _get_executor() -> WindowsExecutor:
@@ -158,8 +209,8 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
         from .screen_find import _select_monitor_for_rect, get_window_rect
 
         enable_dpi_awareness()
-        hwnd, title = _foreground_info()
-        if is_sensitive_window(title):
+        blocked_pre, hwnd, title, _proc = _foreground_sensitive_check()
+        if blocked_pre:
             return [
                 json.dumps(
                     {
@@ -179,6 +230,23 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
             mon = _select_monitor_for_rect(sct, get_window_rect(hwnd) if hwnd else None)
             raw = sct.grab(mon)
             im = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+        # Post-grab TOCTOU re-check: discard screenshot if a sensitive window appeared mid-capture.
+        blocked_post, hwnd_post, title_post, _proc_post = _foreground_sensitive_check()
+        if blocked_post:
+            im.close()
+            return [
+                json.dumps(
+                    {
+                        "ok": False,
+                        "blocked_sensitive": True,
+                        "foreground_hwnd": hwnd_post,
+                        "error": "Sensitive window appeared during capture — screenshot discarded.",
+                    },
+                    ensure_ascii=False,
+                )
+            ]
+        hwnd, title = hwnd_post or hwnd, title_post or title
 
         w, h = im.size
         cap = max(320, min(1920, int(max_edge)))
@@ -214,11 +282,17 @@ def desktop_click(query: str, button: str = "left", count: int = 1) -> str:
         if _GOAL_IRREVERSIBLE_RE.search(q):
             return f"Refused over MCP (-32001): clicking irreversible target '{_scrub(q)}' requires local confirmation."
         ex = _get_executor()
-        _reset_killswitch(ex.killswitch)
-        res = ex.run_one(
-            Intent("click_target", target=q, args={"button": button, "count": int(count)}, raw_text=f"click {q}")
-        )
-        return _scrub(f"ok={res.ok} | {res.message}")
+        err = _guard_mutating_mcp(ex, action_label="desktop_click")
+        if err:
+            return err
+
+        def _do() -> str:
+            res = ex.run_one(
+                Intent("click_target", target=q, args={"button": button, "count": int(count)}, raw_text=f"click {q}")
+            )
+            return _scrub(f"ok={res.ok} | {res.message}")
+
+        return _run_with_acting_lock(ex, _do)
 
     return _run_guarded(_impl)
 
@@ -234,9 +308,15 @@ def desktop_fill(field_label: str, text: str) -> str:
         if _PASSWORD_FIELD_RE.search(fld):
             return f"Refused over MCP (-32001): filling password/secret field '{_scrub(fld)}' is blocked."
         ex = _get_executor()
-        _reset_killswitch(ex.killswitch)
-        res = ex.run_one(Intent("fill_field", target=fld, args={"text": text}, raw_text=f"fill {fld}"))
-        return _scrub(f"ok={res.ok} | {res.message}")
+        err = _guard_mutating_mcp(ex, action_label="desktop_fill")
+        if err:
+            return err
+
+        def _do() -> str:
+            res = ex.run_one(Intent("fill_field", target=fld, args={"text": text}, raw_text=f"fill {fld}"))
+            return _scrub(f"ok={res.ok} | {res.message}")
+
+        return _run_with_acting_lock(ex, _do)
 
     return _run_guarded(_impl)
 
@@ -262,11 +342,17 @@ def desktop_run(command: str) -> str:
             if it.kind == "schedule" and it.target in {"daily", "delete"}:
                 return f"Refused over MCP (-32001): schedule '{it.target}' requires local confirmation."
         ex = _get_executor()
-        _reset_killswitch(ex.killswitch)
-        results = ex.run_all(intents)
-        if results:
-            _get_router().remember(_scrub(cmd), _scrub(results[-1].message))
-        return _scrub(" | ".join(f"{'OK' if r.ok else 'FAIL'}: {r.message}" for r in results))
+        err = _guard_mutating_mcp(ex, action_label="desktop_run")
+        if err:
+            return err
+
+        def _do() -> str:
+            results = ex.run_all(intents)
+            if results:
+                _get_router().remember(_scrub(cmd), _scrub(results[-1].message))
+            return _scrub(" | ".join(f"{'OK' if r.ok else 'FAIL'}: {r.message}" for r in results))
+
+        return _run_with_acting_lock(ex, _do)
 
     return _run_guarded(_impl)
 
@@ -313,12 +399,8 @@ def desktop_screen_read(mode: str = "both", max_chars: int = 3200) -> str:
         if m not in {"ocr", "uia", "both"}:
             return "Supported modes: ocr, uia, both."
         cap = max(100, min(8000, int(max_chars)))
-        fg_pre = ""
-        try:
-            fg_pre = get_foreground_title() or ""
-        except Exception:
-            fg_pre = ""
-        if is_sensitive_window(fg_pre):
+        blocked_pre, _hp, _tp, proc_pre = _foreground_sensitive_check()
+        if blocked_pre:
             return json.dumps(
                 {
                     "ok": False,
@@ -334,7 +416,7 @@ def desktop_screen_read(mode: str = "both", max_chars: int = 3200) -> str:
         }
         if m in {"uia", "both"}:
             fg_title, labels = get_screen_context(max_labels=18)
-            if is_sensitive_window(fg_title):
+            if is_sensitive_window(fg_title, process_name=proc_pre):
                 return json.dumps(
                     {
                         "ok": False,
@@ -349,7 +431,7 @@ def desktop_screen_read(mode: str = "both", max_chars: int = 3200) -> str:
             payload["uia_labels"] = [_scrub(x) for x in labels]
         if m in {"ocr", "both"}:
             fg_ocr, text = read_screen_text(max_chars=cap)
-            if is_sensitive_window(fg_ocr):
+            if is_sensitive_window(fg_ocr, process_name=proc_pre):
                 return json.dumps(
                     {
                         "ok": False,
@@ -396,20 +478,26 @@ def desktop_app(action: str = "list", name: str = "", profile: str = "") -> str:
         if act not in {"open", "focus", "close"}:
             return "Supported actions: list, open, focus, close."
         ex = _get_executor()
-        _reset_killswitch(ex.killswitch)
-        if act == "open":
-            app_it = ex._goal_resolve_app(target, profile_hint=(profile or "").strip())
-            if app_it is None:
+        err = _guard_mutating_mcp(ex, action_label=f"desktop_app:{act}", check_sensitive=False)
+        if err:
+            return err
+
+        def _do() -> str:
+            if act == "open":
+                app_it = ex._goal_resolve_app(target, profile_hint=(profile or "").strip())
+                if app_it is None:
+                    return _scrub(f"ok=False | App '{target}' not found.")
+                res = ex.run_one(app_it)
+                return _scrub(f"ok={res.ok} | {res.message}")
+            entry = idx.resolve_app(target)
+            if entry is None:
                 return _scrub(f"ok=False | App '{target}' not found.")
-            res = ex.run_one(app_it)
+            procs = idx.resolve_process_names(entry)
+            kind = "focus_app" if act == "focus" else "close_app"
+            res = ex.run_one(Intent(kind, target=entry.name, args={"process_names": procs}, raw_text=f"{act} {target}"))
             return _scrub(f"ok={res.ok} | {res.message}")
-        entry = idx.resolve_app(target)
-        if entry is None:
-            return _scrub(f"ok=False | App '{target}' not found.")
-        procs = idx.resolve_process_names(entry)
-        kind = "focus_app" if act == "focus" else "close_app"
-        res = ex.run_one(Intent(kind, target=entry.name, args={"process_names": procs}, raw_text=f"{act} {target}"))
-        return _scrub(f"ok={res.ok} | {res.message}")
+
+        return _run_with_acting_lock(ex, _do)
 
     return _run_guarded(_impl)
 
@@ -425,9 +513,15 @@ def desktop_hotkey(combo: str) -> str:
         if norm not in _MCP_SAFE_HOTKEYS:
             return f"Refused over MCP (-32001): hotkey '{_scrub(combo)}' is not in the safe MCP allowlist."
         ex = _get_executor()
-        _reset_killswitch(ex.killswitch)
-        res = ex.run_one(Intent("hotkey", target=norm, raw_text=f"hotkey {norm}"))
-        return _scrub(f"ok={res.ok} | {res.message}")
+        err = _guard_mutating_mcp(ex, action_label="desktop_hotkey")
+        if err:
+            return err
+
+        def _do() -> str:
+            res = ex.run_one(Intent("hotkey", target=norm, raw_text=f"hotkey {norm}"))
+            return _scrub(f"ok={res.ok} | {res.message}")
+
+        return _run_with_acting_lock(ex, _do)
 
     return _run_guarded(_impl)
 
@@ -443,9 +537,15 @@ def desktop_scroll(direction: str = "down", amount: int = 4) -> str:
         amt = max(1, min(15, int(amount)))
         dy = amt if d == "up" else (-amt if d == "down" else 0)
         ex = _get_executor()
-        _reset_killswitch(ex.killswitch)
-        res = ex.run_one(Intent("scroll", target=d, args={"dy": dy, "amount": amt}, raw_text=f"scroll {d} {amt}"))
-        return _scrub(f"ok={res.ok} | {res.message}")
+        err = _guard_mutating_mcp(ex, action_label="desktop_scroll")
+        if err:
+            return err
+
+        def _do() -> str:
+            res = ex.run_one(Intent("scroll", target=d, args={"dy": dy, "amount": amt}, raw_text=f"scroll {d} {amt}"))
+            return _scrub(f"ok={res.ok} | {res.message}")
+
+        return _run_with_acting_lock(ex, _do)
 
     return _run_guarded(_impl)
 
