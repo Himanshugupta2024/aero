@@ -34,9 +34,27 @@ _HWND_TOPMOST = -1
 _SWP_NOMOVE = 0x0002
 _SWP_NOSIZE = 0x0001
 _SWP_NOACTIVATE = 0x0010
+_WDA_MONITOR = 0x00000001
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
 _WM_DPICHANGED = 0x02E0
 _WM_DISPLAYCHANGE = 0x007E
+
+
+def _apply_display_affinity(hwnd: int) -> tuple[bool, int, int]:
+    """Exclude an overlay HWND from capture with proper 64-bit argtypes and WDA_MONITOR fallback."""
+    if os.name != "nt" or not hwnd:
+        return False, 0, 0
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    ctypes.set_last_error(0)
+    if u32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE):
+        return True, _WDA_EXCLUDEFROMCAPTURE, 0
+    err = int(ctypes.get_last_error())
+    ctypes.set_last_error(0)
+    if u32.SetWindowDisplayAffinity(hwnd, _WDA_MONITOR):
+        return True, _WDA_MONITOR, err
+    return False, 0, int(ctypes.get_last_error()) or err
 
 
 def _get_hwnd_dpi_scale(hwnd: int = 0) -> float:
@@ -737,6 +755,7 @@ def _serve_stdin() -> int:
     pill_x, pill_y = max(12, sw - pill_w - 16), 14
     ptr_w, ptr_h, ptr_cx, ptr_cy = 310, 84, 42, 42
 
+    u32.CreateWindowExW.restype = wintypes.HWND
     hwnd_pill = u32.CreateWindowExW(exstyle, cls_name, "AeroOverlay", _WS_POPUP, pill_x, pill_y, pill_w, pill_h, None, None, hinst, None)
     hwnd_ptr = u32.CreateWindowExW(exstyle, cls_name, "AeroPointer", _WS_POPUP, 0, 0, ptr_w, ptr_h, None, None, hinst, None)
     hwnd_nums = u32.CreateWindowExW(exstyle, cls_name, "AeroNumbers", _WS_POPUP, 0, 0, 64, 64, None, None, hinst, None)
@@ -750,10 +769,14 @@ def _serve_stdin() -> int:
 
     if os.environ.get("AERO_HUD_VISIBLE_IN_CAPTURE") != "1":
         for h in (hwnd_pill, hwnd_ptr, hwnd_nums):
+            if not h:
+                continue
             try:
-                ok_wda = u32.SetWindowDisplayAffinity(h, _WDA_EXCLUDEFROMCAPTURE)
+                ok_wda, flag_wda, err_wda = _apply_display_affinity(int(h))
                 if not ok_wda:
-                    print(f"[overlay] SetWindowDisplayAffinity failed hwnd={h} err={k32.GetLastError()}", file=sys.stderr, flush=True)
+                    print(f"[overlay] SetWindowDisplayAffinity failed hwnd={h} err={err_wda}", file=sys.stderr, flush=True)
+                elif flag_wda != _WDA_EXCLUDEFROMCAPTURE:
+                    print(f"[overlay] SetWindowDisplayAffinity fallback flag={flag_wda} hwnd={h} orig_err={err_wda}", file=sys.stderr, flush=True)
             except Exception as exc:
                 print(f"[overlay] SetWindowDisplayAffinity error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 

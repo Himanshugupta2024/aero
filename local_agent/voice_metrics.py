@@ -64,6 +64,14 @@ class VoiceTurnMetrics:
     model_used: str = ""
     verified: bool | None = None
     fallback_reason: str = ""
+    audio_callback_delay_ms: float = 0.0
+    audio_chunk_queue_depth: int = 0
+    wake_inference_ms: float = 0.0
+    wake_detection_latency_ms: float = 0.0
+    vad_silence_end_ms: int = 0
+    wake_to_ready_ms: int = 0
+    device_reconnect_count: int = 0
+    dropped_audio_chunks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -88,6 +96,22 @@ class VoiceTurnMetrics:
             out["verified"] = bool(self.verified)
         if self.fallback_reason:
             out["fallback_reason"] = str(self.fallback_reason)[:140]
+        if self.audio_callback_delay_ms > 0:
+            out["audio_callback_delay_ms"] = round(float(self.audio_callback_delay_ms), 2)
+        if self.audio_chunk_queue_depth > 0:
+            out["audio_chunk_queue_depth"] = max(0, int(self.audio_chunk_queue_depth))
+        if self.wake_inference_ms > 0:
+            out["wake_inference_ms"] = round(float(self.wake_inference_ms), 2)
+        if self.wake_detection_latency_ms > 0:
+            out["wake_detection_latency_ms"] = round(float(self.wake_detection_latency_ms), 2)
+        if self.vad_silence_end_ms > 0:
+            out["vad_silence_end_ms"] = max(0, int(self.vad_silence_end_ms))
+        if self.wake_to_ready_ms > 0:
+            out["wake_to_ready_ms"] = max(0, int(self.wake_to_ready_ms))
+        if self.device_reconnect_count > 0:
+            out["device_reconnect_count"] = max(0, int(self.device_reconnect_count))
+        if self.dropped_audio_chunks > 0:
+            out["dropped_audio_chunks"] = max(0, int(self.dropped_audio_chunks))
         return out
 
 
@@ -139,6 +163,11 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         "verification_failed_count": 0,
         "providers": {},
         "stt_by_provider": {},
+        "wake_det_p50_ms": 0,
+        "wake_det_p95_ms": 0,
+        "wake_inf_p50_ms": 0,
+        "wake_inf_p95_ms": 0,
+        "dropped_chunks_total": 0,
     }
     if not path or not path.is_file():
         return empty
@@ -163,6 +192,9 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         return empty
 
     stt_vals: list[int] = []
+    wake_det_vals: list[int] = []
+    wake_inf_vals: list[int] = []
+    dropped_chunks_total = 0
     route_vals: list[int] = []
     llm_vals: list[int] = []
     exec_vals: list[int] = []
@@ -181,6 +213,13 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         try:
             stt_v = max(0, int(m.get("stt_ms") or 0))
             stt_vals.append(stt_v)
+            wd_v = max(0, int(round(float(m.get("wake_detection_latency_ms") or 0))))
+            if wd_v > 0:
+                wake_det_vals.append(wd_v)
+            wi_v = max(0, int(round(float(m.get("wake_inference_ms") or 0))))
+            if wi_v > 0:
+                wake_inf_vals.append(wi_v)
+            dropped_chunks_total += max(0, int(m.get("dropped_audio_chunks") or 0))
             route_vals.append(max(0, int(m.get("route_ms") or 0)))
             llm_v = max(0, int(m.get("llm_ms") or 0))
             if llm_v > 0:
@@ -240,4 +279,9 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         "verification_failed_count": verification_failed_count,
         "providers": dict(providers),
         "stt_by_provider": stt_prov_stats,
+        "wake_det_p50_ms": _percentile(wake_det_vals, 50),
+        "wake_det_p95_ms": _percentile(wake_det_vals, 95),
+        "wake_inf_p50_ms": _percentile(wake_inf_vals, 50),
+        "wake_inf_p95_ms": _percentile(wake_inf_vals, 95),
+        "dropped_chunks_total": dropped_chunks_total,
     }

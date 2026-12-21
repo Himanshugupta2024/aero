@@ -489,6 +489,113 @@ class TestTerminalUI(unittest.TestCase):
         rv_mock.assert_awaited_once()
         rt_mock.assert_not_awaited()
 
+    def test_disable_and_restore_quick_edit_mode(self) -> None:
+        import ctypes
+        from local_agent import terminal_ui
+
+        terminal_ui._saved_console_input_mode = None
+        orig_mode = 0x0040 | 0x0010 | 0x0004  # QuickEdit + Mouse + Echo
+        state = {"mode": orig_mode}
+
+        class _FakeK32:
+            def __init__(self) -> None:
+                self.GetStdHandle = mock.Mock(return_value=1234)
+                self.GetConsoleMode = mock.Mock(side_effect=self._get_mode)
+                self.SetConsoleMode = mock.Mock(side_effect=self._set_mode)
+
+            def _get_mode(self, _h, out_ptr) -> int:
+                out_ptr._obj.value = state["mode"]
+                return 1
+
+            def _set_mode(self, _h, val) -> int:
+                state["mode"] = int(val)
+                return 1
+
+        fake_k32 = _FakeK32()
+        with (
+            mock.patch.object(terminal_ui.os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", return_value=fake_k32),
+        ):
+            self.assertTrue(terminal_ui.disable_quick_edit_mode())
+            self.assertEqual(state["mode"] & 0x0040, 0)
+            self.assertNotEqual(state["mode"] & 0x0080, 0)
+            self.assertNotEqual(state["mode"] & 0x0014, 0)
+            self.assertTrue(terminal_ui.restore_console_input_mode())
+            self.assertEqual(state["mode"], orig_mode)
+            self.assertIsNone(terminal_ui._saved_console_input_mode)
+
+    def test_overlay_apply_display_affinity_fallback(self) -> None:
+        import ctypes
+        from local_agent import overlay
+
+        calls: list[tuple[int, int]] = []
+        last_err = {"v": 0}
+
+        def _fake_set_wda(hwnd: int, flag: int) -> int:
+            calls.append((int(hwnd), int(flag)))
+            if flag == overlay._WDA_EXCLUDEFROMCAPTURE:
+                last_err["v"] = 8
+                return 0
+            return 1
+
+        fake_u32 = mock.Mock()
+        fake_u32.SetWindowDisplayAffinity = mock.Mock(side_effect=_fake_set_wda)
+        with (
+            mock.patch.object(overlay.os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", return_value=fake_u32),
+            mock.patch.object(ctypes, "set_last_error", side_effect=lambda v: last_err.__setitem__("v", v)),
+            mock.patch.object(ctypes, "get_last_error", side_effect=lambda: last_err["v"]),
+        ):
+            ok, flag, err = overlay._apply_display_affinity(4242)
+        self.assertTrue(ok)
+        self.assertEqual(flag, overlay._WDA_MONITOR)
+        self.assertEqual(err, 8)
+        self.assertEqual(calls, [(4242, overlay._WDA_EXCLUDEFROMCAPTURE), (4242, overlay._WDA_MONITOR)])
+        self.assertEqual(len(fake_u32.SetWindowDisplayAffinity.argtypes), 2)
+
+    def test_runner_quick_edit_lifecycle_and_offline_mic_notice(self) -> None:
+        import contextlib
+        import io
+        from local_agent import runner
+
+        with (
+            mock.patch("local_agent.terminal_ui.disable_quick_edit_mode", return_value=True) as dis_m,
+            mock.patch("local_agent.terminal_ui.restore_console_input_mode", return_value=True) as res_m,
+            mock.patch.object(runner, "acquire_voice_mutex", return_value=777),
+            mock.patch.object(runner, "release_voice_mutex"),
+            mock.patch.object(runner, "_run_voice", new_callable=mock.AsyncMock, return_value=0),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = runner.main(["--standby", "--no-menu", "--no-overlay", "--no-speak"])
+        self.assertEqual(rc, 0)
+        dis_m.assert_called_once()
+        res_m.assert_called_once()
+
+        # Verify offline saved-mic notice appears in standby startup output.
+        async def _empty_audio():
+            if False:
+                yield b"", 16000
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(runner, "_active_input_device_label", return_value="IN[1] Intel Array (saved mic 'realme Buds Air7' offline)"),
+            mock.patch.object(runner, "apply_learned_voice_defaults", return_value={"ptt_enabled": False, "double_space": False, "barge_in_during_tts": "auto", "show_latency": False, "duplicate_app_window_s": 3.0}),
+            contextlib.redirect_stdout(buf),
+        ):
+            import asyncio
+            asyncio.run(
+                runner._run_voice(
+                    audio_source=_empty_audio(),
+                    use_overlay=False,
+                    use_tts=False,
+                    standby=True,
+                    whisper_ready=True,
+                )
+            )
+        out_txt = buf.getvalue()
+        self.assertIn("Aero Standby Ready", out_txt)
+        self.assertIn("Mic notice: saved mic offline", out_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,6 +55,7 @@ from .router import (
     combine_clarification_reply,
     detect_reply_language,
     is_barge_in_stop,
+    is_continuation_request,
     is_corrupted_clarify_reply,
     is_followup_decline,
     is_noise_hallucination,
@@ -1241,6 +1242,7 @@ async def _run_voice(
     ptt_enabled: bool | None = None,
     double_space: bool | None = None,
     whisper_ready: bool | None = None,
+    wake_engine: Any = None,
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
@@ -1377,7 +1379,34 @@ async def _run_voice(
     stt_err_suppressed = 0
     stt_err_backoff_s = 0.5
     follow_up_enabled = os.environ.get("AERO_FOLLOWUP", "1").strip().lower() not in {"0", "off", "false", "no"}
+    try:
+        max_noise_streak = max(1, int(os.environ.get("AERO_MAX_CONSECUTIVE_NOISE", "3")))
+    except ValueError:
+        max_noise_streak = 3
+    noise_streak = 0
     last_active_ts = time.monotonic()
+    from .audio_pipeline import AudioChunk as _WakeAudioChunk
+    from .wake_engine import SherpaOnnxWakeEngine, WakeState as _WakeState, resolve_wake_engine_mode
+
+    wake_mode = resolve_wake_engine_mode()
+    wake_engine_obj: Any = wake_engine
+    if wake_engine_obj is None and standby and wake_mode == "sherpa":
+        wake_engine_obj = SherpaOnnxWakeEngine(mic_identity=_active_input_device_label())
+    wake_engine_active = False
+    wake_engine_failed = False
+    wake_seq = 0
+    if standby and wake_engine_obj is not None:
+        if wake_engine_obj.start():
+            wake_engine_active = True
+            print(f"[Wake] Streaming local engine active: {wake_engine_obj.get_status().engine} (no Whisper in standby).", flush=True)
+        else:
+            wake_engine_failed = True
+            w_err = wake_engine_obj.get_status().error
+            print(
+                f"[Wake] Warning: streaming wake engine failed ({w_err}). "
+                "Push-to-Talk (Ctrl+Alt+Space) remains ready; NOT falling back to slow Whisper standby.",
+                flush=True,
+            )
 
     def _set_ov_state(state: str, detail: str = "", *, fallback_text: str = "", fallback_color: str = "#38bdf8") -> None:
         fn = getattr(overlay, "set_state", None)
@@ -1408,6 +1437,10 @@ async def _run_voice(
 
     def _idle_status() -> tuple[str, str]:
         if standby and not active:
+            if wake_engine_failed:
+                return "Wake off · PTT: Ctrl+Alt+Space", "#f59e0b"
+            if wake_engine_active:
+                return f"Wake ready: {_wake_phrase_hint()}", "#64748b"
             if not local_whisper_ready:
                 return "Whisper off · PTT: Ctrl+Alt+Space", "#f59e0b"
             return f"Standby: {_wake_phrase_hint()}", "#64748b"
@@ -1479,7 +1512,9 @@ async def _run_voice(
     init_thresh = vad_threshold_db(vad)
     lang_label = cfg.stt_language or "auto"
     from .resources import format_resource_summary
-    from .terminal_ui import render_startup_banner
+    from .terminal_ui import TerminalMicMeter, render_startup_banner
+
+    mic_meter = TerminalMicMeter()
 
     def _aero_build_stamp() -> str:
         try:
@@ -1502,12 +1537,26 @@ async def _run_voice(
             f"VAD threshold: {init_thresh:.1f} dBFS (min={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label} | Voice: {'on' if speaker_obj.enabled else 'off'}",
             f"Wake word : '{_wake_phrase_hint()}' (or '{_wake_phrase_hint()} open Chrome')",
         ]
+        if "(saved mic" in mic_label.lower():
+            extras.append("Mic notice: saved mic offline -> using fallback. Reconnect headset & say 'use earbud mic' (or run 'aero mic status').")
         if ptt_active_label:
             extras.append(f"Push-to-Talk: {ptt_active_label} (press anytime to wake)")
         if ds_watcher is not None:
             extras.append("Double-Space: tap Space twice quickly to toggle Standby/Active")
         extras.append("Sleep/Quit: 'go to sleep' / 'stop listening' / Esc x2 | 'exit aero' or Ctrl+C")
-        if standby and not local_whisper_ready:
+        if standby and wake_engine_failed:
+            tip = (
+                "Aero Standby Degraded (Wake engine unavailable)",
+                "Push-to-Talk (Ctrl+Alt+Space) remains ready (no slow Whisper standby).",
+                "Check sherpa-onnx install & model files, or set AERO_WAKE_ENGINE=legacy.",
+            )
+        elif standby and wake_engine_active:
+            tip = (
+                "Aero Standby Ready (sherpa-onnx streaming wake -> Hybrid STT)",
+                f"Say '{_wake_phrase_hint()}' or press Ctrl+Alt+Space to wake.",
+                "Live mic wave below shows real-time audio level entering Aero.",
+            )
+        elif standby and not local_whisper_ready:
             tip = (
                 "Aero Standby Degraded (Local Whisper :8178 offline)",
                 "Wake phrase paused until Whisper recovers (auto-retries when headroom allows).",
@@ -1723,9 +1772,10 @@ async def _run_voice(
             await chunk_q.put(("eof", None))
 
     def _enter_standby_state() -> None:
-        nonlocal active, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot
+        nonlocal active, noise_streak, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot
         _stop_active_monitor()
         active = False
+        noise_streak = 0
         pending_send = None
         pending_ide_send = None
         pending_confirm = None
@@ -1735,6 +1785,9 @@ async def _run_voice(
         last_clarify_slot = ""
         pending_tab_choice = None
         _reset_killswitch()
+        if wake_engine_obj is not None and wake_engine_active:
+            wake_engine_obj.reset_after_detection()
+            wake_engine_obj.resume()
         idle_txt, idle_col = _idle_status()
         overlay.show_status(idle_txt, idle_col)
 
@@ -1758,7 +1811,7 @@ async def _run_voice(
             chunk_q.put_nowait(it)
 
     async def _handle_utterance(audio: bytes, rate: int, *, injected_text: str = "") -> str:
-        nonlocal discard_audio, active, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot, last_active_ts
+        nonlocal discard_audio, active, noise_streak, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot, last_active_ts
         nonlocal recent_barge_fp, last_standby_log_ts, standby_suppressed
         nonlocal local_whisper_ready, local_whisper_retry_at, local_whisper_retry_backoff_s
         nonlocal stt_err_last_msg, stt_err_last_ts, stt_err_suppressed, stt_err_backoff_s
@@ -2190,8 +2243,61 @@ async def _run_voice(
             if is_noise_hallucination(text) and not (pending_clarify is not None and text.strip(" .!?।").isdigit()):
                 if active and raw and not raw.strip().startswith("["):
                     print(f"[Mic] (ignored noise/silence: {raw.strip()!r})", flush=True)
+                if (
+                    standby
+                    and active
+                    and pending_send is None
+                    and pending_ide_send is None
+                    and pending_confirm is None
+                    and pending_clarify is None
+                    and pending_tab_choice is None
+                ):
+                    noise_streak += 1
+                    if noise_streak >= max_noise_streak:
+                        _enter_standby_state()
+                        print(
+                            f"[Standby] Auto-paused after {max_noise_streak} consecutive noise/silence turns.",
+                            flush=True,
+                        )
+                        rearm_listening = False
+                        return "noise_standby"
                 rearm_listening = True
                 return "noise"
+
+            noise_streak = 0
+
+            if (
+                active
+                and pending_send is None
+                and pending_ide_send is None
+                and pending_confirm is None
+                and pending_clarify is None
+                and paused_clarify is None
+                and pending_tab_choice is None
+                and is_continuation_request(text)
+                and callable(getattr(executor, "has_truncated_reply", None))
+                and callable(getattr(executor, "continue_truncated_reply", None))
+                and executor.has_truncated_reply()
+            ):
+                cont_lang = detect_reply_language(text)
+                print(f"\n[Heard] {text} -> Continuing truncated screen_qa reply", flush=True)
+                c_res = await asyncio.to_thread(executor.continue_truncated_reply, reply_lang=cont_lang)
+                c_ok = bool(c_res.ok)
+                c_msg = str(c_res.message)
+                print(f"  -> {c_msg}", flush=True)
+                fg_now = get_foreground_title()
+                router.remember(text, c_msg, app=fg_now)
+                _log_v(
+                    "screen_qa_continue" if c_ok else "screen_qa_continue_failed",
+                    intents=[Intent("screen_qa_continue", target="continue", raw_text=text)],
+                    ok=c_ok,
+                    msg=c_msg,
+                    lang=cont_lang,
+                    app_title=fg_now,
+                )
+                await _say_reply(c_msg, lang=cont_lang)
+                rearm_listening = True
+                return "ok"
 
             if active and pending_clarify is None and paused_clarify is not None:
                 if re.match(r"^(?:resume|continue(?:\s+(?:the\s+)?previous(?:\s+task)?)?|pehle\s+wala(?:\s+task)?|wapas\s+pehle\s+wala)$", text.strip(" .!?।"), re.I):
@@ -2715,8 +2821,11 @@ async def _run_voice(
                 if standby:
                     speaker_obj.cancel()
                     last_active_ts = time.monotonic()
+                    noise_streak = 0
                     if not active:
                         active = True
+                        if wake_engine_obj is not None and wake_engine_active:
+                            wake_engine_obj.pause()
                         _start_active_monitor()
                         print(f"\n[PTT] Activated ({ptt_active_label or 'Ctrl+Alt+Space'})", flush=True)
                         overlay.show_status("Active — Push-to-Talk", "#22c55e")
@@ -2729,6 +2838,9 @@ async def _run_voice(
                         print("\n[DoubleSpace] Returned to Standby.", flush=True)
                     else:
                         active = True
+                        noise_streak = 0
+                        if wake_engine_obj is not None and wake_engine_active:
+                            wake_engine_obj.pause()
                         last_active_ts = time.monotonic()
                         _start_active_monitor()
                         print("\n[DoubleSpace] Activated listening.", flush=True)
@@ -2779,6 +2891,39 @@ async def _run_voice(
             last_rate = rate
             if ks.stopped:
                 continue
+            _meter_lbl = "ACTIVE" if active else ("WAKE:off" if wake_engine_failed else ("WAKE:sherpa" if wake_engine_active else "STANDBY"))
+            mic_meter.update(rms_dbfs(pcm), label=_meter_lbl)
+            if standby and not active and (wake_engine_active or wake_engine_failed):
+                # Phase 9 streaming wake path: never run Whisper/cloud STT while in standby.
+                if wake_engine_failed:
+                    continue
+                wake_seq += 1
+                w_ev = wake_engine_obj.process_audio_chunk(
+                    _WakeAudioChunk(pcm=pcm, rate=rate, channels=1, ts=time.monotonic(), seq=wake_seq)
+                )
+                if w_ev is not None:
+                    active = True
+                    last_active_ts = time.monotonic()
+                    wake_engine_obj.pause()
+                    _start_active_monitor()
+                    reset_vad(vad, baseline_noise_db=baseline_noise_db)
+                    mic_meter.clear_line()
+                    print(
+                        f"\n[Wake] Activated by {w_ev.engine} ({w_ev.phrase}, inf={w_ev.inference_ms:.1f}ms, det={w_ev.detection_latency_ms:.1f}ms)",
+                        flush=True,
+                    )
+                    _set_ov_state("listening", "Wake detected — listening...", fallback_color="#22c55e")
+                elif wake_engine_obj.get_status().state == _WakeState.ERROR.value:
+                    wake_engine_active = False
+                    wake_engine_failed = True
+                    mic_meter.clear_line()
+                    print(
+                        "[Wake] Warning: streaming wake engine entered ERROR state. Push-to-Talk remains ready; NOT falling back to Whisper standby.",
+                        flush=True,
+                    )
+                    idle_txt, idle_col = _idle_status()
+                    overlay.show_status(idle_txt, idle_col)
+                continue
             if (
                 standby
                 and active
@@ -2800,9 +2945,11 @@ async def _run_voice(
                 if ev.kind == "start":
                     baseline_noise_db = vad.noise_db
                     if active:
+                        mic_meter.clear_line()
                         print("[Mic] Hearing...", flush=True)
                         overlay.show_status("Hearing speech...", "#f59e0b")
                 elif ev.kind == "end":
+                    mic_meter.clear_line()
                     status = await _handle_utterance(ev.pcm, rate)
                     if status == "exit":
                         exit_requested = True
@@ -2862,6 +3009,12 @@ async def _run_voice(
             ptt_listener.stop()
         if ds_watcher is not None:
             ds_watcher.stop()
+        mic_meter.clear_line()
+        if wake_engine_obj is not None:
+            try:
+                wake_engine_obj.stop()
+            except Exception:
+                pass
         _stop_active_monitor()
         if sched_obj is not None:
             if own_sched:
@@ -3024,6 +3177,7 @@ def main(argv: list[str] | None = None) -> int:
 
     use_overlay = not args.no_overlay
     use_tts = not args.no_speak
+    quick_edit_disabled = False
     try:
         if args.print_mcp:
             from .mcp_server import mcp_config_snippet
@@ -3042,6 +3196,10 @@ def main(argv: list[str] | None = None) -> int:
             ok, msg = remove_startup_shortcut()
             print(msg)
             return 0 if ok else 1
+        if args.standby or args.voice or args.repl:
+            from .terminal_ui import disable_quick_edit_mode
+
+            quick_edit_disabled = disable_quick_edit_mode()
         if args.standby:
             show_menu = (
                 not args.startup
@@ -3137,6 +3295,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nStopped.")
         return 0
+    finally:
+        if quick_edit_disabled:
+            from .terminal_ui import restore_console_input_mode
+
+            restore_console_input_mode()
     parser.print_help()
     return 2
 

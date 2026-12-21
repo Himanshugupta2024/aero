@@ -52,15 +52,20 @@ def _apply_exclude_from_capture(root) -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
         import sys
 
         root.update_idletasks()
-        u32 = ctypes.windll.user32
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetParent.argtypes = [wintypes.HWND]
+        u32.GetParent.restype = wintypes.HWND
         wid = int(root.winfo_id())
         hwnd = int(u32.GetParent(wid) or wid)
-        ok = bool(u32.SetWindowDisplayAffinity(hwnd, 0x00000011))  # WDA_EXCLUDEFROMCAPTURE
+        from .overlay import _apply_display_affinity
+
+        ok, _flag, err = _apply_display_affinity(hwnd)
         if not ok:
-            print(f"[quick_bar] SetWindowDisplayAffinity failed hwnd={hwnd}", file=sys.stderr, flush=True)
+            print(f"[quick_bar] SetWindowDisplayAffinity failed hwnd={hwnd} err={err}", file=sys.stderr, flush=True)
         return ok
     except Exception:
         return False

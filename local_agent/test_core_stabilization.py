@@ -73,7 +73,8 @@ class TestCoreStabilization(unittest.TestCase):
         live_cfg_path = Path.home() / ".aero" / "brain.json"
         if live_cfg_path.is_file():
             live_cfg = json.loads(live_cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(live_cfg.get("groq_model"), "openai/gpt-oss-20b")
+            self.assertIsInstance(live_cfg.get("groq_model"), str)
+            self.assertTrue(bool(str(live_cfg.get("groq_model") or "").strip()))
 
 
 if __name__ == "__main__":

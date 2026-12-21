@@ -185,7 +185,163 @@ def _format_provider_pills(brain: AeroBrain, *, use_color: bool, unicode_ok: boo
     return "  ".join(pills)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _ENABLE_VT_PROCESSING = 0x0004
+_ENABLE_QUICK_EDIT_MODE = 0x0040
+_ENABLE_EXTENDED_FLAGS = 0x0080
+_STD_INPUT_HANDLE = -10
 _STD_OUTPUT_HANDLE = -11
+_saved_console_input_mode: int | None = None
+
+
+def disable_quick_edit_mode() -> bool:
+    """Disable Win32 console QuickEdit selection so stray clicks cannot freeze Aero stdout."""
+    global _saved_console_input_mode
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetConsoleMode.restype = wintypes.BOOL
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetConsoleMode.restype = wintypes.BOOL
+
+        handle = k32.GetStdHandle(_STD_INPUT_HANDLE)
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            return False
+        mode = wintypes.DWORD(0)
+        if not k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        # Microsoft requires ENABLE_EXTENDED_FLAGS when clearing ENABLE_QUICK_EDIT_MODE.
+        new_mode = (mode.value | _ENABLE_EXTENDED_FLAGS) & ~_ENABLE_QUICK_EDIT_MODE
+        if mode.value == new_mode:
+            return True
+        if _saved_console_input_mode is None:
+            _saved_console_input_mode = int(mode.value)
+        return bool(k32.SetConsoleMode(handle, new_mode))
+    except Exception:
+        return False
+
+
+def restore_console_input_mode() -> bool:
+    """Restore console input mode previously saved by disable_quick_edit_mode()."""
+    global _saved_console_input_mode
+    if os.name != "nt" or _saved_console_input_mode is None:
+        return False
+    saved = _saved_console_input_mode
+    _saved_console_input_mode = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetConsoleMode.restype = wintypes.BOOL
+
+        handle = k32.GetStdHandle(_STD_INPUT_HANDLE)
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            return False
+        return bool(k32.SetConsoleMode(handle, saved))
+    except Exception:
+        return False
+
+
+class TerminalMicMeter:
+    """Flicker-free single-line live sound wave / dBFS meter for terminal standby & active listening."""
+
+    _UNI_BARS = "▁▂▃▄▅▆▇█"
+    _ASC_BARS = "._-=+*#@"
+
+    def __init__(
+        self,
+        *,
+        width: int = 16,
+        min_interval_s: float = 0.12,
+        stream: TextIO | None = None,
+        use_color: bool | None = None,
+        unicode_ok: bool | None = None,
+        enabled: bool | None = None,
+    ) -> None:
+        from collections import deque as _deque
+
+        self.width = max(6, int(width))
+        self.min_interval_s = max(0.05, float(min_interval_s))
+        self.stream = sys.stdout if stream is None else stream
+        is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.enabled = is_tty if enabled is None else bool(enabled)
+        self.use_color = should_use_truecolor(stream=self.stream) if use_color is None else bool(use_color)
+        self.unicode_ok = _supports_unicode(self.stream) if unicode_ok is None else bool(unicode_ok)
+        self._history = _deque([0] * self.width, maxlen=self.width)
+        self._last_draw_ts = 0.0
+        self._last_line_len = 0
+        self._silent_since: float | None = None
+
+    def _level_bucket(self, db: float) -> int:
+        # Map [-72 dBFS .. -10 dBFS] -> [0 .. 7]
+        clamped = max(-72.0, min(-10.0, float(db)))
+        return int(round(((clamped + 72.0) / 62.0) * 7.0))
+
+    def format_line(self, db: float, *, label: str = "STANDBY", now: float = 0.0) -> str:
+        bucket = self._level_bucket(db)
+        self._history.append(bucket)
+        palette = self._UNI_BARS if self.unicode_ok else self._ASC_BARS
+        wave = "".join(palette[max(0, min(7, b))] for b in self._history)
+        if db <= -75.0:
+            if self._silent_since is None:
+                self._silent_since = now
+        else:
+            self._silent_since = None
+        no_audio = self._silent_since is not None and (now - self._silent_since) >= 2.0
+        tag = "NO AUDIO?" if no_audio else label
+        raw_plain = f"[Mic] {wave} {db:5.1f} dBFS  {tag}"
+        if not self.use_color:
+            return raw_plain
+        if no_audio:
+            col = _AMBER
+        elif db > -12.0:
+            col = _RED
+        elif db > -42.0:
+            col = _GREEN
+        elif db > -60.0:
+            col = _CYAN
+        else:
+            col = _DIM
+        return f"{_MUTED}[Mic]{_RESET} {col}{wave}{_RESET} {_DIM}{db:5.1f} dBFS{_RESET}  {col}{tag}{_RESET}"
+
+    def update(self, db: float, *, label: str = "STANDBY", now: float | None = None) -> bool:
+        if not self.enabled:
+            return False
+        import time as _time
+
+        ts = _time.monotonic() if now is None else float(now)
+        if (ts - self._last_draw_ts) < self.min_interval_s:
+            return False
+        self._last_draw_ts = ts
+        line = self.format_line(db, label=label, now=ts)
+        vis_len = _vis_len(line)
+        pad = " " * max(0, self._last_line_len - vis_len)
+        self._last_line_len = vis_len
+        try:
+            self.stream.write("\r" + line + pad)
+            self.stream.flush()
+            return True
+        except Exception:
+            return False
+
+    def clear_line(self) -> None:
+        if not self.enabled or self._last_line_len <= 0:
+            return
+        try:
+            self.stream.write("\r" + (" " * self._last_line_len) + "\r")
+            self.stream.flush()
+        except Exception:
+            pass
+        self._last_line_len = 0
 
 
 def enable_vt_mode() -> bool:
