@@ -110,6 +110,7 @@ jobs:
           $env:AERO_USER_CONFIG = Join-Path $env:RUNNER_TEMP "aero-ci-user.json"
           python -m local_agent.cli replay --json
           python -m local_agent.eval_suite --json
+          python -m local_agent.cli connect status --json
 
       - name: Run unit & regression test suite
         shell: pwsh
@@ -119,3 +120,21 @@ jobs:
         run: |
           $env:AERO_USER_CONFIG = Join-Path $env:RUNNER_TEMP "aero-ci-user.json"
           python -m unittest discover -s local_agent -p "test_*.py" -v
+
+  native-bridge:
+    name: Windows · .NET 8 WGC Bridge Build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build AeroCaptureBridge (Release, win-x64)
+        shell: pwsh
+        run: |
+          dotnet build native/AeroCaptureBridge/AeroCaptureBridge.csproj -c Release -r win-x64 --nologo

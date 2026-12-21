@@ -569,7 +569,7 @@ class WgcBridgeBackend:
                 [self.bridge_exe],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 bufsize=0,
                 creationflags=_CREATE_NO_WINDOW,
             )
@@ -578,10 +578,13 @@ class WgcBridgeBackend:
             self._last_error = f"spawn_failed:{type(exc).__name__}"
             return False
         self._state = "running"
+        self._stderr_tail = ""
         self._reader_thread = threading.Thread(target=self._reader_loop, name="aero-wgc-reader", daemon=True)
         self._guard_thread = threading.Thread(target=self._guard_loop, name="aero-wgc-guard", daemon=True)
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, name="aero-wgc-stderr", daemon=True)
         self._reader_thread.start()
         self._guard_thread.start()
+        self._stderr_thread.start()
         ok_cmd = self._send_cmd(
             {
                 "cmd": "start",
@@ -590,6 +593,7 @@ class WgcBridgeBackend:
                 "monitor_index": int(target.monitor_index or 1),
                 "fps": round(self._fps, 2),
                 "max_width": self.max_width,
+                "max_height": self.max_width,
             }
         )
         if not ok_cmd:
@@ -598,6 +602,26 @@ class WgcBridgeBackend:
             self._last_error = "start_cmd_failed"
             return False
         return True
+
+    def _drain_stderr(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            chunks: list[str] = []
+            total = 0
+            while True:
+                data = proc.stderr.read(512)
+                if not data:
+                    break
+                txt = data.decode("utf-8", "replace")
+                chunks.append(txt)
+                total += len(txt)
+                while total > 1024 and len(chunks) > 1:
+                    total -= len(chunks.pop(0))
+            self._stderr_tail = "".join(chunks)[-512:]
+        except Exception:
+            pass
 
     def _guard_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -611,12 +635,13 @@ class WgcBridgeBackend:
                     self._send_cmd({"cmd": "stop"})
                     self._stop_evt.set()
                     break
-                bad = is_sensitive_window(title) or (
-                    bool(tgt.expected_proc) and bool(proc_name) and proc_name != tgt.expected_proc.lower()
-                )
+                title_mismatch = bool(tgt.expected_title_substr) and bool(title) and (tgt.expected_title_substr.lower() not in title.lower())
+                sens_hit = is_sensitive_window(title, process_name=proc_name)
+                proc_mismatch = bool(tgt.expected_proc) and bool(proc_name) and proc_name != tgt.expected_proc.lower()
+                bad = sens_hit or proc_mismatch or title_mismatch
                 if bad:
                     self._sensitive_blocks += 1
-                    self._state = "blocked_sensitive" if is_sensitive_window(title) else "blocked_mismatch"
+                    self._state = "blocked_sensitive" if sens_hit else "blocked_mismatch"
                     self.buffer.clear()
                     if not self._guard_paused:
                         self._guard_paused = True
@@ -783,11 +808,19 @@ class WgcBridgeBackend:
             except Exception:
                 pass
         cur_th = threading.current_thread()
-        for th in (self._reader_thread, self._guard_thread):
+        for th in (self._reader_thread, self._guard_thread, getattr(self, "_stderr_thread", None)):
             if th is not None and th.is_alive() and th is not cur_th:
                 th.join(timeout=0.5)
         self._reader_thread = None
         self._guard_thread = None
+        self._stderr_thread = None
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         self._state = "stopped"
         self.buffer.clear()
 

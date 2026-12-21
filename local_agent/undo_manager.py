@@ -639,13 +639,15 @@ class UndoManager:
             elif op in {"write", "edit"} and bp_raw:
                 src_p, es = _validate_target_path(src_raw, allowed_roots=allowed_roots, require_allowed_roots=True)
                 bp = Path(bp_raw).expanduser().resolve(strict=False)
-                if es or src_p is None or not bp.is_file() or bp.is_symlink():
-                    errors.append(es or f"Invalid backup for '{src_raw}'.")
+                in_store = _is_within_roots(bp, (self.store_dir,))
+                if es or src_p is None or not in_store or not bp.is_file() or bp.is_symlink():
+                    errors.append(es or f"Invalid or outside-store backup for '{src_raw}'.")
                     continue
+                expected_sha = str(entry.get("pre_sha256") or entry.get("sha256") or "")
                 if dry_run:
-                    actions.append({"path": str(src_p), "action": "would_restore"})
+                    actions.append({"path": str(src_p), "action": "would_restore", "expected_sha256": expected_sha})
                     continue
-                ok_r, r_info = _atomic_restore_copy(bp, src_p, "", None)
+                ok_r, r_info = _atomic_restore_copy(bp, src_p, expected_sha, None)
                 if ok_r:
                     actions.append({"path": str(src_p), "action": "restored", "sha256": r_info})
                 else:

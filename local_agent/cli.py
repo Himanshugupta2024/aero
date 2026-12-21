@@ -579,6 +579,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--remember", action="store_true", help="Opt-in: save scrubbed, non-sensitive UIA/OCR summaries to local SQLite memory (requires --perceive)")
     p_vis.add_argument("--query", default="", help="Optional search query for 'aero vision recall'")
     p_vis.add_argument("--limit", type=int, default=5, help="Max observations returned by 'aero vision recall' (1-20)")
+
+    p_conn = subs.add_parser("connect", help="Preview, apply, inspect, or remove Aero Desktop MCP client configs (backup-first)", parents=[common])
+    p_conn.add_argument("target", nargs="?", default="status", help="status|remove|all|codex|claude-code|cursor|antigravity|opencode")
+    p_conn.add_argument("client", nargs="?", default="", help="Client name when target is 'remove'")
+    p_conn.add_argument("--apply", action="store_true", help="Write backup + updated config (default is read-only preview)")
+    p_conn.add_argument("--project", default="", help="Optional project directory for project-local MCP configs")
     return root
 
 
@@ -4480,6 +4486,46 @@ def _cmd_vision(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_connect(args: argparse.Namespace) -> int:
+    from . import mcp_connect
+
+    tgt = str(getattr(args, "target", "status") or "status").strip().lower()
+    cli_arg = str(getattr(args, "client", "") or "").strip().lower()
+    apply_flag = bool(getattr(args, "apply", False))
+    proj_raw = str(getattr(args, "project", "") or "").strip()
+    proj_dir = Path(proj_raw) if proj_raw else None
+
+    if tgt == "status":
+        rows = mcp_connect.status_clients(project_dir=proj_dir)
+        lines = [
+            f"  {r['client']:12s} installed={str(r['installed']):5s} connected={str(r['connected']):5s} stale={str(r['stale_cwd']):5s} path={r['config_path']}"
+            for r in rows
+        ]
+        _emit(json_mode=args.json, ok=True, command="connect", status="ok", data={"clients": rows}, human_text="\n".join(lines))
+        return 0
+
+    if tgt == "remove":
+        names = list(mcp_connect.SUPPORTED_CLIENTS) if cli_arg == "all" else ([cli_arg] if cli_arg else [])
+        if not names or any(n not in mcp_connect.SUPPORTED_CLIENTS for n in names):
+            _emit(json_mode=args.json, ok=False, command="connect", status="usage_error", error=f"Usage: aero connect remove <{'|'.join(mcp_connect.SUPPORTED_CLIENTS)}|all> [--apply]")
+            return 2
+        res_list = [mcp_connect.remove_client(n, apply=apply_flag, project_dir=proj_dir) for n in names]
+        ok_all = all(r.get("ok") for r in res_list)
+        txt = "\n".join(f"{r['client']}: {r['status']}" + (f"\n{r['diff']}" if r.get("diff") else "") for r in res_list)
+        _emit(json_mode=args.json, ok=ok_all, command="connect", status="ok" if ok_all else "error", data={"results": res_list}, human_text=txt)
+        return 0 if ok_all else 1
+
+    names = list(mcp_connect.SUPPORTED_CLIENTS) if tgt == "all" else [tgt]
+    if any(n not in mcp_connect.SUPPORTED_CLIENTS for n in names):
+        _emit(json_mode=args.json, ok=False, command="connect", status="usage_error", error=f"Unknown client '{tgt}'. Supported: {', '.join(mcp_connect.SUPPORTED_CLIENTS)}, all, status, remove.")
+        return 2
+    res_list = [mcp_connect.connect_client(n, apply=apply_flag, project_dir=proj_dir) for n in names]
+    ok_all = all(r.get("ok") for r in res_list)
+    txt = "\n".join(f"{r['client']}: {r['status']} ({r['config_path']})" + (f"\n{r['diff']}" if r.get("diff") else "") for r in res_list)
+    _emit(json_mode=args.json, ok=ok_all, command="connect", status="ok" if ok_all else "error", data={"results": res_list}, human_text=txt)
+    return 0 if ok_all else 1
+
+
 def _cmd_proposals(args: argparse.Namespace) -> int:
     from .skill_proposals import get_proposal, list_proposals, review_proposal
 
@@ -4585,6 +4631,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_proposals(args)
     if cmd == "vision":
         return _cmd_vision(args)
+    if cmd == "connect":
+        return _cmd_connect(args)
     if cmd == "credentials":
         return _cmd_credentials(args)
     if cmd == "task":

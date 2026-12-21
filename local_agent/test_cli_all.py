@@ -829,6 +829,15 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(json.loads(out_v3)["status"], "usage_error")
             tested.add("vision")
 
+            # 51. connect (read-only status & usage error check; never mutates real client configs)
+            with mock.patch("local_agent.mcp_connect.status_clients", return_value=[]):
+                rc_c1, out_c1, err_c1 = _run_cli(["connect", "status", "--json"])
+                rc_c2, out_c2, err_c2 = _run_cli(["connect", "bogus", "--json"])
+            self.assertEqual((rc_c1, rc_c2), (0, 2), err_c1 + err_c2)
+            self.assertEqual(json.loads(out_c1)["data"]["clients"], [])
+            self.assertEqual(json.loads(out_c2)["status"], "usage_error")
+            tested.add("connect")
+
         self.assertEqual(
             tested,
             set(subs),

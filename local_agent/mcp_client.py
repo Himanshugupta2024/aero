@@ -14,7 +14,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from .audit import fence_untrusted_text
 from .brain import DEFAULT_HOME_DIR, load_dotenv, scrub_secrets
+from .redaction import redact_obj, redact_text
 
 DEFAULT_MCP_CONFIG_PATH = DEFAULT_HOME_DIR / "mcp.json"
 DEFAULT_MCP_CACHE_PATH = DEFAULT_HOME_DIR / "mcp_cache.json"
@@ -48,10 +50,11 @@ _SECRET_FILE_RE = re.compile(
 _MUTATING_TOOL_RE = re.compile(
     r"(?:^|[_.\-/])("
     r"write|edit|update|patch|put|post|delete|del|remove|rm|unlink|erase|rmdir|"
-    r"move|mv|rename|copy|cp|create|mkdir|touch|append|overwrite|truncate|"
-    r"send|email|mail|message|msg|sms|whatsapp|slack|discord|tweet|publish|deploy|"
-    r"push|merge|rebase|commit|close|reopen|comment|review|"
-    r"click|fill|type|press|hotkey|key|drag|drop|submit|upload|install|uninstall|"
+    r"move|mv|rename|copy|cp|create|mkdir|touch|append|overwrite|truncate|wipe|drop|reset|"
+    r"send|email|mail|message|msg|sms|whatsapp|slack|discord|tweet|publish|deploy|share|forward|reply|"
+    r"push|merge|rebase|commit|close|reopen|comment|review|approve|login|auth|"
+    r"pay|buy|purchase|transfer|charge|export|download|fetch|browse|navigate|"
+    r"click|fill|type|press|hotkey|key|drag|submit|upload|install|uninstall|kill|shutdown|restart|"
     r"exec|eval|execute|run|shell|bash|powershell|cmd|sql|insert|alter|grant|revoke"
     r")(?:$|[_.\-/])",
     re.I,
@@ -77,7 +80,8 @@ def scrub_mcp_text(text: str, extra: tuple[str, ...] = ()) -> str:
     """Scrub API keys, tokens, Bearer headers, and --header values from MCP text."""
     out = scrub_secrets(text or "", extra)
     out = _HEADER_FLAG_RE.sub(r"\1***", out)
-    return _EXTRA_SECRET_RE.sub("***", out)
+    out = _EXTRA_SECRET_RE.sub("***", out)
+    return redact_text(out, extra)
 
 
 def scrub_mcp_obj(value: Any, extra: tuple[str, ...] = ()) -> Any:
@@ -130,6 +134,8 @@ def _blocked_dir_prefixes() -> list[Path]:
         home / ".ssh",
         home / ".aws",
         home / ".gnupg",
+        home / ".kube",
+        home / ".docker",
         home / ".gemini" / "config",
         home / "AppData",
     ]
@@ -436,14 +442,33 @@ def _looks_like_path_str(val: str) -> bool:
     )
 
 
+def _normalize_path_candidate(raw: str) -> str:
+    s = raw.strip()
+    if s.lower().startswith("file://"):
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(s)
+        p = urllib.parse.unquote(parsed.path or "")
+        if re.match(r"^/[A-Za-z]:/", p):
+            p = p[1:]
+        return p
+    return s
+
+
 def _iter_path_candidates(arguments: dict[str, Any] | None) -> list[str]:
     found: list[str] = []
 
     def _walk(obj: Any, key: str = "") -> None:
         if isinstance(obj, str):
-            if key.lower() in _PATH_ARG_KEYS or _looks_like_path_str(obj):
-                if obj.strip() and not obj.strip().startswith(("http://", "https://")):
-                    found.append(obj.strip())
+            raw_s = obj.strip()
+            if not raw_s:
+                return
+            if raw_s.lower().startswith("file://"):
+                found.append(_normalize_path_candidate(raw_s))
+                return
+            if (key.lower() in _PATH_ARG_KEYS or _looks_like_path_str(raw_s) or is_secret_filename(Path(raw_s).name)):
+                if not raw_s.startswith(("http://", "https://")):
+                    found.append(_normalize_path_candidate(raw_s))
         elif isinstance(obj, dict):
             for k, v in obj.items():
                 _walk(v, str(k))
@@ -467,7 +492,7 @@ def _read_annotation_flag(annotations: Any, attr: str) -> bool | None:
 
 
 _KNOWN_READONLY_MCP_TOOLS: dict[str, frozenset[str]] = {
-    "ddg-search": frozenset({"search", "fetch_content", "expand_link"}),
+    "ddg-search": frozenset({"search"}),
     "youtube-transcript": frozenset({"get_transcript"}),
 }
 
@@ -539,10 +564,7 @@ def _resolve_subprocess_env(server_cfg: dict[str, Any]) -> tuple[dict[str, str] 
                 resolved[ks] = val
                 if len(val) >= 8:
                     secrets.append(val)
-        elif vs:
-            resolved[ks] = vs
-            if len(vs) >= 8:
-                secrets.append(vs)
+        # Reject raw literal env secrets even if manually written into mcp.json.
     return (resolved or None), tuple(secrets)
 
 
@@ -794,11 +816,13 @@ def call_tool(
     if len(scrubbed_txt) > limit:
         scrubbed_txt = scrubbed_txt[:limit].rstrip() + "...[truncated]"
         truncated = True
-    structured = scrub_mcp_obj(getattr(res, "structuredContent", None), extra_secrets)
+    structured = redact_obj(scrub_mcp_obj(getattr(res, "structuredContent", None), extra_secrets), extra_secrets)
+    fenced_txt = fence_untrusted_text(f"MCP:{server_name}:{tool_name}", scrubbed_txt, max_chars=limit) if scrubbed_txt else ""
     base.update(
         {
             "ok": not is_err,
             "text": scrubbed_txt,
+            "fenced_text": fenced_txt,
             "structured": structured,
             "is_error": is_err,
             "truncated": truncated,
@@ -857,4 +881,5 @@ def compact_tool_prompt(
                 continue
             lines.append(line)
             used += len(line) + 1
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    return fence_untrusted_text("MCP_TOOL_CATALOG", body, max_chars=max_chars + 160) if body else ""

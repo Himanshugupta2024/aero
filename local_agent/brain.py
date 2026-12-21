@@ -1465,7 +1465,7 @@ class AeroBrain:
         models_to_try = [primary_model]
         if primary_model != "whisper-large-v3":
             models_to_try.append("whisper-large-v3")
-        wav_bytes = _pcm_to_wav(pcm, rate)
+        wav_bytes = _pcm_to_wav(pcm[: max(3200, int(rate) * 2 * 20)], rate)
         lang_hint = (language or "").strip().lower()
         last_err = ""
         last_model = primary_model
@@ -1514,7 +1514,7 @@ class AeroBrain:
         task_type: str = "general",
         cancel_evt: threading.Event | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Request a validated native tool/function call (Groq, Gemini, Ollama) with 1 repair retry fallback."""
+        """Request a validated native tool/function call (Groq, Gemini, OpenRouter, custom, Ollama) with 1 repair retry fallback."""
         from .tool_calling import (
             build_gemini_tools,
             build_openai_tools,
@@ -1680,9 +1680,10 @@ class AeroBrain:
                     "model": o_model,
                     "stream": False,
                     "think": False,
+                    "keep_alive": "5m",
                     "messages": o_msgs,
                     "tools": oai_tools,
-                    "options": {"temperature": 0.1, "num_predict": max_tokens},
+                    "options": {"temperature": 0.1, "num_predict": max_tokens, "num_ctx": 2048},
                 }
                 code, data, err = _http_post_json(
                     o_chat_url,
@@ -1694,7 +1695,7 @@ class AeroBrain:
                     return None, "cancelled"
                 if err or not data:
                     last_err = err or f"HTTP {code}"
-                    # Graceful JSON fallback if local Ollama model does not support native tools.
+                    # Local-safe JSON fallback if Ollama lacks native tools; cooled cloud providers are skipped automatically.
                     # Always validate fallback output through validator_fn (never bypass validation).
                     if code == 400 or "does not support tools" in last_err.lower():
                         fb_cand, fb_prov = self.ask_json(prompt, system=system, max_tokens=max_tokens, timeout_s=timeout_s, task_type=norm_task, cancel_evt=cancel_evt)
@@ -1707,6 +1708,7 @@ class AeroBrain:
                     self._note_provider_failure("ollama", last_err)
                     self._last_attempts.append(("ollama", self._short_failure_tag(last_err)))
                     continue
+                self._clear_cooldown("ollama")
                 msg_o = data.get("message") or {}
                 tcs_o = msg_o.get("tool_calls") or []
                 if tcs_o and isinstance(tcs_o[0], dict):
@@ -1714,6 +1716,63 @@ class AeroBrain:
                     cand = normalize_tool_call_to_decision(str(fn_o.get("name") or ""), fn_o.get("arguments"), allowed_names=allowed_names)
                 elif msg_o.get("content"):
                     cand = extract_json_object(str(msg_o["content"]))
+            elif prov == "openrouter" or prov.startswith("custom:"):
+                if prov == "openrouter":
+                    key = self.get_key("openrouter")
+                    if not key:
+                        continue
+                    url = _OPENROUTER_URL
+                    model = cfg["openrouter_model"]
+                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                else:
+                    cname = prov.split(":", 1)[1]
+                    info = self._sanitize_custom_providers(self._load_raw_config_dict().get("custom_providers")).get(cname)
+                    if not info or not info.get("enabled", True):
+                        continue
+                    url = str(info["base_url"])
+                    is_local = url.lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+                    key = self.get_key(cname) or ("local" if is_local else "")
+                    if not key:
+                        continue
+                    model = str(info["model"])
+                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                model_used = f"{prov}:{model}"
+                self.last_call_count += 1
+                c_msgs: list[dict[str, Any]] = []
+                if system.strip():
+                    c_msgs.append({"role": "system", "content": system.strip()})
+                c_msgs.append({"role": "user", "content": prompt})
+                c_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": c_msgs,
+                    "tools": oai_tools,
+                    "tool_choice": "auto",
+                    "max_tokens": max_tokens,
+                    "temperature": 0.1,
+                }
+                code, data, err = _http_post_json(
+                    url,
+                    headers,
+                    c_payload,
+                    timeout_s=timeout_s,
+                    secrets=self._active_secrets(),
+                )
+                if cancel_evt is not None and cancel_evt.is_set():
+                    return None, "cancelled"
+                if err or not data:
+                    last_err = err or f"HTTP {code}"
+                    fail_msg = last_err if (f"http {code}" in last_err.lower() or not code) else f"HTTP {code}: {last_err}"
+                    self._note_provider_failure(prov, fail_msg)
+                    self._last_attempts.append((prov, self._short_failure_tag(fail_msg)))
+                    continue
+                self._clear_cooldown(prov)
+                msg_c = ((data.get("choices") or [{}])[0].get("message") or {})
+                tcs_c = msg_c.get("tool_calls") or []
+                if tcs_c and isinstance(tcs_c[0], dict):
+                    fn_c = tcs_c[0].get("function") or {}
+                    cand = normalize_tool_call_to_decision(str(fn_c.get("name") or ""), fn_c.get("arguments"), allowed_names=allowed_names)
+                elif msg_c.get("content"):
+                    cand = extract_json_object(str(msg_c["content"]))
             else:
                 continue
 
@@ -1722,7 +1781,8 @@ class AeroBrain:
                 return cand, f"{model_used}:native_tool"
             raw_bad = cand
             last_err = v_err
-            break
+            self._last_attempts.append((prov, "invalid tool output"))
+            continue
 
         # Single repair retry fallback via JSON mode when output failed schema validation.
         if raw_bad is not None or last_prov:

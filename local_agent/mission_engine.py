@@ -81,6 +81,40 @@ def _resolve_placeholders(
     return obj
 
 
+_MUTATING_FILE_SKILLS = frozenset({
+    "files.apply_sort",
+    "files.move",
+    "files.rename",
+    "files.copy",
+    "files.mkdir",
+    "files.write",
+    "files.trash",
+    "files.delete",
+})
+_READONLY_GOAL_RE = re.compile(
+    r"^(?:which\s+file|what\s+is\s+the\s+(?:newest|oldest|largest|smallest)|list\s+(?:the\s+)?\d*\s*(?:largest|newest|oldest|recent)|find\s+(?:files|duplicates?))\b",
+    re.I,
+)
+_EXPLICIT_WRITE_GOAL_RE = re.compile(
+    r"\b(?:save\s+(?:it\s+)?as|write\s+to|export\s+to|move|copy|rename|sort|create\s+folder|mkdir|unzip|zip|delete|trash|remove)\b",
+    re.I,
+)
+_NO_DELETE_GOAL_RE = re.compile(r"\b(?:do\s+not|don['’]?t|never)\s+(?:delete|trash|remove)\b", re.I)
+
+
+def _check_goal_mutation_guard(goal: str, skill_name: str) -> str | None:
+    """Block accidental mutating file skills on strictly read-only or no-delete goals (e.g., F14 / F06)."""
+    sk = (skill_name or "").strip().lower()
+    if sk not in _MUTATING_FILE_SKILLS:
+        return None
+    g = (goal or "").strip()
+    if sk in {"files.trash", "files.delete"} and _NO_DELETE_GOAL_RE.search(g):
+        return f"Blocked '{skill_name}': goal explicitly forbids deleting files."
+    if _READONLY_GOAL_RE.search(g) and not _EXPLICIT_WRITE_GOAL_RE.search(g):
+        return f"Blocked mutating skill '{skill_name}' on read-only query."
+    return None
+
+
 def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
     """Map common high-value goals into validated multi-skill step plans without needing LLM."""
     raw = " ".join((goal or "").split()).strip()
@@ -1538,6 +1572,13 @@ class MissionEngine:
                 decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "invalid", "reason": in_err})
                 consec_fail += 1
                 return "continue", {"ok": False, "error": in_err}
+
+            mut_block = _check_goal_mutation_guard(goal, skill_name)
+            if mut_block:
+                _add_reflection(step_id, skill_name, params_d, mut_block)
+                decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "readonly_blocked", "reason": mut_block})
+                consec_fail += 1
+                return "continue", {"ok": False, "error": mut_block}
 
             # Authoritative permission check.
             dec = permission_policy.classify_skill_permission(skill_name, params_d, declared_tier=tier_for_check)

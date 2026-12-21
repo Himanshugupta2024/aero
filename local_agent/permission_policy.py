@@ -61,22 +61,37 @@ def classify_action_verb(action: str) -> PermissionDecision:
     )
 
 HARD_BLOCKED_SEGMENTS: frozenset[str] = frozenset(
-    {".ssh", ".aws", ".gnupg", "appdata", ".aero"}
+    {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".gemini", "system32", "appdata", ".aero"}
 )
 HARD_BLOCKED_FILENAMES: frozenset[str] = frozenset(
     {
         ".env",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        ".git-credentials",
         "id_rsa",
         "id_ed25519",
         "credentials.json",
         "brain.json",
         "mcp.json",
+        "mcp_allowlist.json",
+        "desktop_state.json",
+        "utterances.jsonl",
         "contacts.json",
         "autoapply_policy.json",
         "candidate_profile.json",
         "permission_policy.py",
+        "policy_engine.py",
+        "redaction.py",
         "audit.py",
         "killswitch.py",
+        "mcp_client.py",
+        "mcp_skills.py",
+        "mcp_server.py",
+        "credential_vault.py",
+        "telegram_approval.py",
+        "undo_manager.py",
     }
 )
 HARD_BLOCKED_EXTS: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".sqlite", ".db", ".log"})

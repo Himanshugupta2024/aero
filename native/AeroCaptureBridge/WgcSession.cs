@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -15,6 +16,9 @@ namespace AeroCaptureBridge;
 
 internal sealed class WgcSession : IDisposable
 {
+    public const int IpcVersion = 2;
+    public const string BridgeVersion = "2.0.0";
+    private const uint MonitorInfoPrimary = 0x00000001;
     private static readonly Guid GraphicsCaptureItemIid = new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
     private static readonly Guid D3D11Texture2DIid = new("6F15AAF2-D208-4E89-9AB4-489535D34F9C");
     private static readonly byte[] Magic = [(byte)'A', (byte)'W', (byte)'G', (byte)'C'];
@@ -48,14 +52,30 @@ internal sealed class WgcSession : IDisposable
     [DllImport("user32.dll")]
     private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
     private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
     private readonly Stream _stdout;
     private readonly object _writeLock = new();
     private readonly object _stateLock = new();
+    private readonly object _lifecycleLock = new();
     private readonly long _qpcFreq = Stopwatch.Frequency;
 
     private ID3D11Device? _d3dDevice;
@@ -75,6 +95,8 @@ internal sealed class WgcSession : IDisposable
     private int _credits = 2;
     private double _fps = 12.0;
     private int _maxWidth = 1280;
+    private int _maxHeight = 1280;
+    private bool _usedWarp;
     private long _hwnd;
     private volatile bool _paused;
     private volatile bool _disposed;
@@ -106,7 +128,7 @@ internal sealed class WgcSession : IDisposable
     public void Pause() => _paused = true;
     public void Resume() => _paused = false;
 
-    public void Start(string kind, long hwnd, int monitorIndex, double fps, int maxWidth)
+    public void Start(string kind, long hwnd, int monitorIndex, double fps, int maxWidth, int maxHeight = 1280)
     {
         Stop();
         if (!GraphicsCaptureSession.IsSupported())
@@ -116,62 +138,95 @@ internal sealed class WgcSession : IDisposable
         }
         SetFps(fps);
         _maxWidth = Math.Clamp(maxWidth, 160, 1920);
+        _maxHeight = Math.Clamp(maxHeight, 160, 1920);
         _hwnd = hwnd;
         _paused = false;
         _droppedNative = 0;
         _seq = 0;
         _lastEmitQpc = 0;
+        _usedWarp = false;
         lock (_stateLock) { _credits = 2; }
 
-        // Create hardware D3D11 device with BGRA support (required by WGC).
-        var hr = D3D11.D3D11CreateDevice(
-            null,
-            DriverType.Hardware,
-            DeviceCreationFlags.BgraSupport,
-            null,
-            out _d3dDevice,
-            out _d3dContext);
-        if (hr.Failure || _d3dDevice is null || _d3dContext is null)
+        try
         {
-            EmitEvent("error", $"d3d11_create_failed:{hr.Code}");
-            Stop();
-            return;
+            // Try Hardware D3D11 first, falling back to WARP software adapter on driver/GPU failure.
+            var hr = D3D11.D3D11CreateDevice(
+                null!,
+                DriverType.Hardware,
+                DeviceCreationFlags.BgraSupport,
+                null!,
+                out _d3dDevice,
+                out _d3dContext);
+            if (hr.Failure || _d3dDevice is null || _d3dContext is null)
+            {
+                _usedWarp = true;
+                hr = D3D11.D3D11CreateDevice(
+                    null!,
+                    DriverType.Warp,
+                    DeviceCreationFlags.BgraSupport,
+                    null!,
+                    out _d3dDevice,
+                    out _d3dContext);
+            }
+            if (hr.Failure || _d3dDevice is null || _d3dContext is null)
+            {
+                EmitEvent("error", $"d3d11_create_failed:{hr.Code}");
+                Stop();
+                return;
+            }
+
+            using var dxgiDevice = _d3dDevice.QueryInterface<IDXGIDevice>();
+            _winrtDevice = CreateWinRTDevice(dxgiDevice.NativePointer);
+
+            var item = CreateCaptureItem(kind, hwnd, monitorIndex);
+            if (item is null)
+            {
+                EmitEvent("error", kind == "window" ? "invalid_hwnd" : "invalid_monitor");
+                Stop();
+                return;
+            }
+            lock (_lifecycleLock)
+            {
+                _item = item;
+                _lastSize = item.Size;
+                if (_lastSize.Width <= 0 || _lastSize.Height <= 0)
+                {
+                    EmitEvent("error", "empty_capture_size");
+                    _item = null;
+                    return;
+                }
+                _item.Closed += OnItemClosed;
+
+                _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(
+                    _winrtDevice,
+                    DirectXPixelFormat.B8G8R8A8UIntNormalized,
+                    2,
+                    _lastSize);
+                _pool.FrameArrived += OnFrameArrived;
+
+                _session = _pool.CreateCaptureSession(_item);
+                // Keep native OS capture border intact for user visibility & consent transparency.
+                TrySetCaptureBool(_session, "IsCursorCaptureEnabled", false);
+                TrySetCaptureBool(_session, "IsBorderRequired", true);
+                _session.StartCapture();
+            }
+
+            if (_item is null)
+            {
+                Stop();
+                return;
+            }
+            EmitEvent(
+                "started",
+                $"size={_lastSize.Width}x{_lastSize.Height};driver={(_usedWarp ? "warp" : "hw")}",
+                _lastSize.Width,
+                _lastSize.Height);
         }
-
-        using var dxgiDevice = _d3dDevice.QueryInterface<IDXGIDevice>();
-        _winrtDevice = CreateWinRTDevice(dxgiDevice.NativePointer);
-
-        var item = CreateCaptureItem(kind, hwnd, monitorIndex);
-        if (item is null)
+        catch (Exception ex)
         {
-            EmitEvent("error", kind == "window" ? "invalid_hwnd" : "invalid_monitor");
+            EmitEvent("error", $"start_failed:{ex.GetType().Name}");
             Stop();
-            return;
         }
-        _item = item;
-        _lastSize = item.Size;
-        if (_lastSize.Width <= 0 || _lastSize.Height <= 0)
-        {
-            EmitEvent("error", "empty_capture_size");
-            Stop();
-            return;
-        }
-        _item.Closed += OnItemClosed;
-
-        _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(
-            _winrtDevice,
-            DirectXPixelFormat.B8G8R8A8UIntNormalized,
-            2,
-            _lastSize);
-        _pool.FrameArrived += OnFrameArrived;
-
-        _session = _pool.CreateCaptureSession(_item);
-        // Keep native OS capture border intact for user visibility & consent transparency.
-        TrySetCaptureBool(_session, "IsCursorCaptureEnabled", false);
-        TrySetCaptureBool(_session, "IsBorderRequired", true);
-        _session.StartCapture();
-
-        EmitEvent("started", $"size={_lastSize.Width}x{_lastSize.Height}", _lastSize.Width, _lastSize.Height);
     }
 
     private static void TrySetCaptureBool(GraphicsCaptureSession session, string propName, bool value)
@@ -241,16 +296,33 @@ internal sealed class WgcSession : IDisposable
 
     private static IntPtr ResolveMonitorHandle(int oneBasedIndex)
     {
-        var list = new List<IntPtr>();
+        // Sort primary monitor first so monitor_index matches aero_core/capture/displays_win.py.
+        var list = new List<(IntPtr Handle, bool Primary, int Left, int Top)>();
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hm, _hdc, _rc, _data) =>
         {
-            list.Add(hm);
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            bool isPrimary = false;
+            int left = 0, top = 0;
+            if (GetMonitorInfoW(hm, ref mi))
+            {
+                isPrimary = (mi.dwFlags & MonitorInfoPrimary) != 0;
+                left = mi.rcMonitor.Left;
+                top = mi.rcMonitor.Top;
+            }
+            list.Add((hm, isPrimary, left, top));
             return true;
         }, IntPtr.Zero);
         if (list.Count == 0)
             return MonitorFromPoint(new POINT { X = 0, Y = 0 }, 1);
+        list.Sort((a, b) =>
+        {
+            int pCmp = b.Primary.CompareTo(a.Primary);
+            if (pCmp != 0) return pCmp;
+            int xCmp = a.Left.CompareTo(b.Left);
+            return xCmp != 0 ? xCmp : a.Top.CompareTo(b.Top);
+        });
         int idx = Math.Clamp(oneBasedIndex - 1, 0, list.Count - 1);
-        return list[idx];
+        return list[idx].Handle;
     }
 
     private void OnItemClosed(GraphicsCaptureItem sender, object args)
@@ -262,104 +334,115 @@ internal sealed class WgcSession : IDisposable
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
         if (_disposed) return;
-        Direct3D11CaptureFrame? frame = null;
-        try
+        lock (_lifecycleLock)
         {
-            frame = sender.TryGetNextFrame();
-            if (frame is null) return;
-
-            var contentSize = frame.ContentSize;
-            bool resized = contentSize.Width != _lastSize.Width || contentSize.Height != _lastSize.Height;
-            if (resized && contentSize.Width > 0 && contentSize.Height > 0 && _winrtDevice is not null)
-            {
-                _lastSize = contentSize;
-                sender.Recreate(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
-                EmitEvent("resize", $"size={contentSize.Width}x{contentSize.Height}", contentSize.Width, contentSize.Height);
-            }
-
-            if (_paused)
+            if (_disposed || _pool is null || _d3dDevice is null || _d3dContext is null)
                 return;
-
-            long nowQpc = Stopwatch.GetTimestamp();
-            double intervalTicks;
-            lock (_stateLock)
-            {
-                intervalTicks = _qpcFreq / Math.Max(0.5, _fps);
-                if (_lastEmitQpc != 0 && (nowQpc - _lastEmitQpc) < intervalTicks)
-                {
-                    _droppedNative++;
-                    return;
-                }
-                if (_credits <= 0)
-                {
-                    _droppedNative++;
-                    return;
-                }
-                _credits--;
-                _lastEmitQpc = nowQpc;
-            }
-
-            var access = frame.Surface.As<IDirect3DDxgiInterfaceAccess>();
-            var iid = D3D11Texture2DIid;
-            IntPtr texPtr = access.GetInterface(ref iid);
-            if (texPtr == IntPtr.Zero)
-            {
-                AddCredits(1);
-                return;
-            }
-
-            using var srcTex = new ID3D11Texture2D(texPtr);
-            var desc = srcTex.Description;
-            if (_d3dDevice is null || _d3dContext is null || desc.Width <= 0 || desc.Height <= 0)
-            {
-                AddCredits(1);
-                return;
-            }
-
-            EnsureStagingTexture((int)desc.Width, (int)desc.Height);
-            if (_staging is null)
-            {
-                AddCredits(1);
-                return;
-            }
-
-            _d3dContext.CopyResource(_staging, srcTex);
-            var map = _d3dContext.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
-            byte[] payload;
-            int outW, outH;
+            Direct3D11CaptureFrame? frame = null;
+            byte[]? pooled = null;
             try
             {
-                (payload, outW, outH) = DownscaleToRgb(map.DataPointer, (int)map.RowPitch, (int)desc.Width, (int)desc.Height, _maxWidth);
+                frame = sender.TryGetNextFrame();
+                if (frame is null) return;
+
+                var contentSize = frame.ContentSize;
+                bool resized = contentSize.Width != _lastSize.Width || contentSize.Height != _lastSize.Height;
+                if (resized && contentSize.Width > 0 && contentSize.Height > 0 && _winrtDevice is not null)
+                {
+                    _lastSize = contentSize;
+                    sender.Recreate(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
+                    EmitEvent("resize", $"size={contentSize.Width}x{contentSize.Height}", contentSize.Width, contentSize.Height);
+                    // Skip reading the pre-recreate frame; next event carries the resized surface.
+                    return;
+                }
+
+                if (_paused)
+                    return;
+
+                long nowQpc = Stopwatch.GetTimestamp();
+                double intervalTicks;
+                lock (_stateLock)
+                {
+                    intervalTicks = _qpcFreq / Math.Max(0.5, _fps);
+                    if (_lastEmitQpc != 0 && (nowQpc - _lastEmitQpc) < intervalTicks)
+                    {
+                        _droppedNative++;
+                        return;
+                    }
+                    if (_credits <= 0)
+                    {
+                        _droppedNative++;
+                        return;
+                    }
+                    _credits--;
+                    _lastEmitQpc = nowQpc;
+                }
+
+                var access = frame.Surface.As<IDirect3DDxgiInterfaceAccess>();
+                var iid = D3D11Texture2DIid;
+                IntPtr texPtr = access.GetInterface(ref iid);
+                if (texPtr == IntPtr.Zero)
+                {
+                    AddCredits(1);
+                    return;
+                }
+
+                using var srcTex = new ID3D11Texture2D(texPtr);
+                var desc = srcTex.Description;
+                if (desc.Width <= 0 || desc.Height <= 0)
+                {
+                    AddCredits(1);
+                    return;
+                }
+
+                EnsureStagingTexture((int)desc.Width, (int)desc.Height);
+                if (_staging is null)
+                {
+                    AddCredits(1);
+                    return;
+                }
+
+                _d3dContext.CopyResource(_staging, srcTex);
+                var map = _d3dContext.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                int outW, outH, payloadLen;
+                try
+                {
+                    (pooled, payloadLen, outW, outH) = DownscaleToRgbPooled(
+                        map.DataPointer, (int)map.RowPitch, (int)desc.Width, (int)desc.Height, _maxWidth, _maxHeight);
+                }
+                finally
+                {
+                    _d3dContext.Unmap(_staging, 0);
+                }
+
+                long seq = Interlocked.Increment(ref _seq);
+                double tsMs = (nowQpc * 1000.0) / _qpcFreq;
+                var header = new
+                {
+                    type = "frame",
+                    ipc_version = IpcVersion,
+                    seq,
+                    ts_qpc_ms = Math.Round(tsMs, 2),
+                    width = outW,
+                    height = outH,
+                    fmt = "rgb24",
+                    hwnd = _hwnd,
+                    resize = resized,
+                    dropped_native = Interlocked.Read(ref _droppedNative),
+                };
+                WritePacket(header, pooled.AsSpan(0, payloadLen));
+            }
+            catch (Exception ex)
+            {
+                EmitEvent("error", $"frame_err:{ex.GetType().Name}");
+                AddCredits(1);
             }
             finally
             {
-                _d3dContext.Unmap(_staging, 0);
+                if (pooled is not null)
+                    ArrayPool<byte>.Shared.Return(pooled);
+                frame?.Dispose();
             }
-
-            long seq = Interlocked.Increment(ref _seq);
-            double tsMs = (nowQpc * 1000.0) / _qpcFreq;
-            var header = new
-            {
-                type = "frame",
-                seq,
-                ts_qpc_ms = Math.Round(tsMs, 2),
-                width = outW,
-                height = outH,
-                fmt = "rgb24",
-                hwnd = _hwnd,
-                resize = resized,
-                dropped_native = Interlocked.Read(ref _droppedNative),
-            };
-            WritePacket(header, payload);
-        }
-        catch (Exception ex)
-        {
-            EmitEvent("error", $"frame_err:{ex.GetType().Name}");
-            AddCredits(1);
-        }
-        finally
-        {
-            frame?.Dispose();
         }
     }
 
@@ -387,17 +470,19 @@ internal sealed class WgcSession : IDisposable
         _stagingH = h;
     }
 
-    private static unsafe (byte[] Rgb, int OutW, int OutH) DownscaleToRgb(IntPtr srcBase, int rowPitch, int srcW, int srcH, int maxWidth)
+    private static unsafe (byte[] Rgb, int Length, int OutW, int OutH) DownscaleToRgbPooled(
+        IntPtr srcBase, int rowPitch, int srcW, int srcH, int maxWidth, int maxHeight)
     {
-        int outW = srcW;
-        int outH = srcH;
+        // Fit within both maxWidth and maxHeight so tall portrait windows never exceed pipe cap.
+        double scale = 1.0;
         if (srcW > maxWidth)
-        {
-            double scale = maxWidth / (double)srcW;
-            outW = Math.Max(2, maxWidth);
-            outH = Math.Max(2, (int)Math.Round(srcH * scale));
-        }
-        var rgb = new byte[outW * outH * 3];
+            scale = Math.Min(scale, maxWidth / (double)srcW);
+        if (srcH > maxHeight)
+            scale = Math.Min(scale, maxHeight / (double)srcH);
+        int outW = Math.Max(2, (int)Math.Round(srcW * scale));
+        int outH = Math.Max(2, (int)Math.Round(srcH * scale));
+        int len = outW * outH * 3;
+        byte[] rgb = ArrayPool<byte>.Shared.Rent(len);
         byte* basePtr = (byte*)srcBase.ToPointer();
         int dstIdx = 0;
         for (int y = 0; y < outH; y++)
@@ -413,7 +498,7 @@ internal sealed class WgcSession : IDisposable
                 rgb[dstIdx++] = px[0]; // B
             }
         }
-        return (rgb, outW, outH);
+        return (rgb, len, outW, outH);
     }
 
     public void EmitEvent(string ev, string detail = "", int width = 0, int height = 0)
@@ -421,16 +506,17 @@ internal sealed class WgcSession : IDisposable
         var header = new
         {
             type = "event",
+            ipc_version = IpcVersion,
             ev,
             detail,
             width,
             height,
             dropped_native = Interlocked.Read(ref _droppedNative),
         };
-        WritePacket(header, []);
+        WritePacket(header, ReadOnlySpan<byte>.Empty);
     }
 
-    private void WritePacket(object headerObj, byte[] payload)
+    private void WritePacket(object headerObj, ReadOnlySpan<byte> payload)
     {
         byte[] headerBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(headerObj));
         byte[] lenBytes = BitConverter.GetBytes(headerBytes.Length);
@@ -450,28 +536,31 @@ internal sealed class WgcSession : IDisposable
 
     public void Stop()
     {
-        if (_item is not null)
+        lock (_lifecycleLock)
         {
-            _item.Closed -= OnItemClosed;
-            _item = null;
+            if (_item is not null)
+            {
+                _item.Closed -= OnItemClosed;
+                _item = null;
+            }
+            if (_pool is not null)
+            {
+                _pool.FrameArrived -= OnFrameArrived;
+            }
+            try { _session?.Dispose(); } catch { }
+            _session = null;
+            try { _pool?.Dispose(); } catch { }
+            _pool = null;
+            try { _staging?.Dispose(); } catch { }
+            _staging = null;
+            _stagingW = 0;
+            _stagingH = 0;
+            _winrtDevice = null;
+            try { _d3dContext?.Dispose(); } catch { }
+            _d3dContext = null;
+            try { _d3dDevice?.Dispose(); } catch { }
+            _d3dDevice = null;
         }
-        if (_pool is not null)
-        {
-            _pool.FrameArrived -= OnFrameArrived;
-        }
-        try { _session?.Dispose(); } catch { }
-        _session = null;
-        try { _pool?.Dispose(); } catch { }
-        _pool = null;
-        try { _staging?.Dispose(); } catch { }
-        _staging = null;
-        _stagingW = 0;
-        _stagingH = 0;
-        _winrtDevice = null;
-        try { _d3dContext?.Dispose(); } catch { }
-        _d3dContext = null;
-        try { _d3dDevice?.Dispose(); } catch { }
-        _d3dDevice = null;
     }
 
     public void Dispose()
