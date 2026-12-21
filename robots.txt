@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://himanshugupta2024.github.io/aero/sitemap.xml
