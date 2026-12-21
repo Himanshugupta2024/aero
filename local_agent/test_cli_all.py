@@ -172,7 +172,7 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             with (
                 mock.patch.object(cli, "acquire_voice_mutex", return_value=123),
                 mock.patch.object(cli, "release_voice_mutex") as m_rel,
-                mock.patch.object(cli, "ensure_local_servers") as m_srv,
+                mock.patch.object(cli, "ensure_local_servers", return_value=(True, True)) as m_srv,
                 mock.patch.object(cli, "IntentRouter", return_value=iso_router),
                 mock.patch.object(cli, "_run_voice", side_effect=_fake_voice) as m_voice,
             ):
@@ -813,6 +813,21 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(rc_pr, 0, err_pr)
             self.assertEqual(json.loads(out_pr)["data"]["count"], 0)
             tested.add("proposals")
+
+            # 50. vision (local-only read-only status & targets; zero capture/cloud egress)
+            with (
+                mock.patch("local_agent.live_capture.list_capture_targets", return_value=[]),
+                mock.patch("local_agent.desktop_state.read_desktop_state", return_value={"state": "idle", "capture_state": "off", "capture_fps": 0.0, "dropped_frames": 0, "cloud_sharing": False}),
+                mock.patch("local_agent.resources.assess_resource_pressure", return_value={"level": "normal"}),
+            ):
+                rc_v1, out_v1, err_v1 = _run_cli(["vision", "targets", "--json"])
+                rc_v2, out_v2, err_v2 = _run_cli(["vision", "status", "--json"])
+                rc_v3, out_v3, err_v3 = _run_cli(["vision", "start", "--json"])
+            self.assertEqual((rc_v1, rc_v2, rc_v3), (0, 0, 2), err_v1 + err_v2 + err_v3)
+            self.assertFalse(json.loads(out_v1)["data"]["cloud_sharing"])
+            self.assertFalse(json.loads(out_v2)["data"]["cloud_sharing"])
+            self.assertEqual(json.loads(out_v3)["status"], "usage_error")
+            tested.add("vision")
 
         self.assertEqual(
             tested,

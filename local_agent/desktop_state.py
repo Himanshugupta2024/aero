@@ -96,6 +96,7 @@ def publish_desktop_state(
     *,
     path: Path | None = None,
     state: str = "",
+    capture: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically publish the latest Aero voice/overlay status for the floating Control Bar."""
     dst = path or DEFAULT_DESKTOP_STATE_PATH
@@ -103,13 +104,18 @@ def publish_desktop_state(
     clean_color = (color or "#38bdf8").strip()
     if not (clean_color.startswith("#") and len(clean_color) == 7):
         clean_color = "#38bdf8"
-    payload = {
+    payload: dict[str, Any] = {
         "state": (state or classify_status_state(clean_label)).strip().lower()[:24],
         "label": clean_label or "Idle",
         "color": clean_color,
         "ts": round(time.time(), 3),
         "pid": os.getpid(),
     }
+    if isinstance(capture, dict):
+        payload["capture_state"] = str(capture.get("state") or "off")[:24]
+        payload["capture_fps"] = round(float(capture.get("fps") or 0.0), 1)
+        payload["dropped_frames"] = int(capture.get("dropped_frames") or 0)
+        payload["cloud_sharing"] = bool(capture.get("cloud_sharing", False))
     return _atomic_write_json(dst, payload)
 
 
@@ -155,13 +161,19 @@ def read_desktop_state(
         color = str(raw.get("color") or fallback["color"]).strip()
         if not (color.startswith("#") and len(color) == 7):
             color = fallback["color"]
-        return {
+        out: dict[str, Any] = {
             "state": state,
             "label": label,
             "color": color,
             "age_s": round(age, 1),
             "standby_running": alive,
         }
+        if "capture_state" in raw:
+            out["capture_state"] = str(raw.get("capture_state") or "off")[:24]
+            out["capture_fps"] = round(float(raw.get("capture_fps") or 0.0), 1)
+            out["dropped_frames"] = int(raw.get("dropped_frames") or 0)
+            out["cloud_sharing"] = bool(raw.get("cloud_sharing", False))
+        return out
     except Exception:
         return fallback
 

@@ -54,6 +54,10 @@ whisper.cpp/
 *.pt
 *.pth
 
+# Native capture bridge build outputs
+native/**/bin/
+native/**/obj/
+
 # OS junk
 Thumbs.db
 Desktop.ini

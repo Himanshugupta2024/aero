@@ -593,6 +593,7 @@ class MissionEngine:
         max_seconds: float | None = None,
         budget: resources.ExecutionBudget | None = None,
         budget_profile: str = "normal",
+        vision_pipeline: Any = None,
     ) -> dict[str, Any]:
         """Execute validated mission steps in topological order with timeouts, pause safety, verification & resume."""
         self.store.expire_stale_missions()
@@ -870,6 +871,16 @@ class MissionEngine:
                     side_effects_attempted += 1
                 if need_idem_guard:
                     self.store.mark_inflight_key(st["idempotency_key"], task_id, sid)
+                vis_before_seq = 0
+                if vision_pipeline is not None:
+                    try:
+                        if hasattr(vision_pipeline, "set_active_task"):
+                            vision_pipeline.set_active_task(True)
+                        vis_buf = getattr(vision_pipeline, "buffer", None)
+                        if vis_buf is not None:
+                            vis_before_seq = int(vis_buf.stats().get("last_seq") or 0)
+                    except Exception:
+                        vis_before_seq = 0
                 if sid in prefetched_outputs and run_attempts == 1:
                     last_out = prefetched_outputs.pop(sid)
                 else:
@@ -893,16 +904,44 @@ class MissionEngine:
                         self.store.transition(task_id, "EXECUTING")
                     break
                 v_ok, v_msg, v_ev = verification_engine.verify_step_output(st["verifier"], last_out, st.get("expect"))
-                last_ver = {"ok": v_ok, "reason": v_msg, "evidence": v_ev}
-                if v_ok:
-                    step_ok = True
-                    break
                 is_abandoned = bool(
                     last_out.get("abandoned")
                     or last_out.get("timed_out")
                     or last_out.get("killed")
                     or last_out.get("result_state") == "UNKNOWN"
                 )
+                if vision_pipeline is not None and not is_abandoned:
+                    try:
+                        vis_ev = vision_pipeline.step(killswitch=killswitch)
+                        if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+                            cancelled = True
+                            break
+                        if vis_ev is not None:
+                            v_ev = dict(v_ev or {})
+                            v_ev["live_vision"] = {
+                                "before_seq": vis_before_seq,
+                                "seq": int(getattr(vis_ev, "seq", 0) or 0),
+                                "change_score": float(getattr(vis_ev, "change_score", 0.0) or 0.0),
+                                "changed_after_action": (
+                                    int(getattr(vis_ev, "seq", 0) or 0) > vis_before_seq
+                                    and float(getattr(vis_ev, "change_score", 0.0) or 0.0) > 0.0
+                                ),
+                                "source": str(getattr(vis_ev, "source", "none") or "none"),
+                                "popup_detected": bool(getattr(vis_ev, "popup_detected", False)),
+                                "pressure_level": str(getattr(vis_ev, "pressure_level", "normal") or "normal"),
+                            }
+                            if getattr(vis_ev, "source", "") == "blocked_sensitive":
+                                v_ok = False
+                                v_msg = "Live vision blocked on sensitive window during verification."
+                            elif getattr(vis_ev, "popup_detected", False) and v_ok:
+                                v_msg = f"{v_msg} (popup detected)"
+                    except Exception as exc:
+                        v_ev = dict(v_ev or {})
+                        v_ev["live_vision_error"] = type(exc).__name__
+                last_ver = {"ok": v_ok, "reason": v_msg, "evidence": v_ev}
+                if v_ok:
+                    step_ok = True
+                    break
                 if need_idem_guard and not is_abandoned:
                     self.store.clear_inflight_key(st["idempotency_key"])
                 last_err = v_msg if not is_abandoned else str(last_out.get("error") or v_msg)
@@ -991,6 +1030,11 @@ class MissionEngine:
                 failed_n += 1
                 self.store.transition(task_id, "EXECUTING")
 
+        if vision_pipeline is not None and hasattr(vision_pipeline, "set_active_task"):
+            try:
+                vision_pipeline.set_active_task(False)
+            except Exception:
+                pass
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         snap = resources.get_resource_snapshot()
         res_usage = dict(prev_res)

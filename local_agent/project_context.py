@@ -12,6 +12,7 @@ from typing import Any
 from .brain import scrub_secrets
 from .dev_copilot import _is_safe_repo_path, inspect_repo
 from .memory import MemoryStore
+from .visual_target import is_sensitive_window
 
 
 def _read_facts(memory: MemoryStore, limit: int = 3) -> list[tuple[str, str]]:
@@ -76,11 +77,20 @@ def build_project_context(
     all_eps = mem.recent_episodes(limit=16)
     name_low = name.lower()
     matched_eps: list[str] = []
+    last_screen = ""
     for cmd, out, app in reversed(all_eps):
-        hay = f"{cmd} {app}".lower()
-        if not name_low or name_low in hay or len(matched_eps) == 0:
-            matched_eps.append(scrub_secrets(f"{cmd} -> {out}")[:90])
-        if len(matched_eps) >= 2:
+        cmd_s = str(cmd or "")
+        out_s = str(out or "")
+        app_s = str(app or "")
+        if app_s.lower() == "live_vision" or cmd_s.lower().startswith("vision:"):
+            if not last_screen and name_low and name_low in f"{cmd_s} {out_s}".lower():
+                if not is_sensitive_window(cmd_s):
+                    last_screen = scrub_secrets(f"{cmd_s} -> {out_s}")[:90]
+            continue
+        hay = f"{cmd_s} {app_s}".lower()
+        if (not name_low or name_low in hay or len(matched_eps) == 0) and len(matched_eps) < 2:
+            matched_eps.append(scrub_secrets(f"{cmd_s} -> {out_s}")[:90])
+        if len(matched_eps) >= 2 and (last_screen or not name_low):
             break
 
     facts = _read_facts(mem, limit=3)
@@ -112,6 +122,9 @@ def build_project_context(
         for ep in matched_eps:
             lines.append(f"  - {ep}")
 
+    if last_screen:
+        lines.append(f"Last screen (context only): {last_screen}")
+
     if facts:
         lines.append("Facts: " + "; ".join(f"{k}={v}" for k, v in facts))
 
@@ -131,6 +144,7 @@ def build_project_context(
             "next_step": scrub_secrets(str(proj.get("next_step") or ""))[:120] if proj else "",
         },
         "recent_episodes": matched_eps,
+        "last_screen": last_screen,
         "facts": [{"key": k, "value": v} for k, v in facts],
         "context_text": text,
     }
