@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <sub>Illustrative showcase of Aero v1.0.0: English/Hindi/Hinglish routing (<strong>73/73</strong>), click-through HUD exclusion (<code>WDA_EXCLUDEFROMCAPTURE</code>), explicit approval gate, <code>Esc x2</code> kill switch, and offline trace replay (<strong>8/8</strong>, <code>0</code> side effects).</sub>
+  <sub>Illustrative showcase of Aero: English/Hindi/Hinglish routing (<strong>73/73</strong>), click-through HUD exclusion (<code>WDA_EXCLUDEFROMCAPTURE</code>), explicit approval gate, <code>Esc x2</code> kill switch, and offline trace replay (<strong>12/12</strong>, <code>0</code> side effects).</sub>
 </p>
 
 <p align="center">
@@ -108,11 +108,16 @@ cd aero
 .\install.ps1
 ```
 
-Optional Office/PDF automation extras (`python-docx`, `python-pptx`, `openpyxl`, `pypdf`):
+Optional install profiles (keep the default install lean):
 
-```powershell
-.\install.ps1 -WithOffice
-```
+| Profile | Command | Adds |
+| --- | --- | --- |
+| **Core** | `.\install.ps1` | CLI, Mission Engine, UIA/WinRT OCR, unified `aero.*` Desktop MCP server, `aero connect`, SQLite FTS5 memory, `mss` capture fallback |
+| **Office** | `.\install.ps1 -WithOffice` | `python-docx`, `python-pptx`, `openpyxl`, `pypdf` |
+| **Native WGC** | `.\install.ps1 -WithWgc` | Builds `.NET 8` `AeroCaptureBridge.exe` (`ipc_version=2`; requires .NET 8 SDK, falls back to `mss` otherwise) |
+| **PDF OCR** | `.\install.ps1 -WithOcr` | `pymupdf`, `pytesseract` (checks `tesseract.exe` on `PATH`) |
+| **Smoke Test** | `.\install.ps1 -SmokeTest` | Runs offline `aero replay --json` and `aero connect status --json` after `aero doctor` |
+| **Local Voice / LLM** | Manual optional | `whisper.cpp` server + `ggml-*.bin`; Ollama (`ollama pull qwen3.5:2b` for 4 GB VRAM) |
 
 The installer creates `%USERPROFILE%\.aero\.venv`, installs dependencies, copies starter config files (`.env`, `user.json`, `mcp.json`) **only if missing**, installs `%USERPROFILE%\.local\bin\aero.cmd`, and runs `aero doctor`.
 
@@ -158,6 +163,24 @@ aero replay --json
 
 ---
 
+## Connect Coding Agents (`aero connect`)
+
+Aero ships a unified `aero-desktop` MCP server (`local_agent.mcp_desktop_server`) exposing 10 `aero.*` tools (`observe`, `act`, `wait_for`, `verify`, `annotate`, `session.status/pause/resume/stop`, `approval.request`), 6 paginated resources, 3 prompts, and real JSON-RPC error codes (`-32001..-32006`) backed by `CentralPolicyEngine` and single-use SHA-256-bound human approval tokens (external MCP clients can never self-approve).
+
+```powershell
+aero connect status                  # Inspect detected configs & stale cwd paths (read-only)
+aero connect codex                   # Preview TOML diff (add --apply to write with .aero.bak backup)
+aero connect claude-code             # Preview ~/.claude.json (or --project .mcp.json)
+aero connect cursor                  # Preview ~/.cursor/mcp.json (or --project .cursor/mcp.json)
+aero connect antigravity             # Preview ~/.gemini/config/mcp_config.json
+aero connect opencode                # Preview ~/.config/opencode/opencode.json
+aero connect remove <client> --apply # Remove ONLY the aero entry, keeping all other servers
+```
+
+> For hosts requiring `[a-zA-Z0-9_-]` tool names (such as Gemini/Antigravity), pass `"--name-style", "underscore"` in the server `args` to expose `aero_desktop_observe`, `aero_session_status`, etc.
+
+---
+
 ## Optional: Local Pre-Wake Whisper Server
 
 For privacy-first local wake-word detection without sending idle mic audio to the cloud:
@@ -181,20 +204,23 @@ aero mcp health --live           # Probe configured external MCP servers
 aero learn status                # Review failure & habit learning suggestions
 aero route debug "open chrome"   # Trace multilingual routing without executing
 aero eval --with-logs --json     # Run routing, safety, visual & replay eval suite
+aero vision targets              # List non-sensitive capture windows
+aero vision status               # Check local capture & resource pressure (cloud=OFF)
+aero vision recall --query "err" # Search opt-in scrubbed screen observations
+aero connect status              # Check MCP registration across 5 coding agents
 aero replay --json               # Replay sanitized historical failure traces offline
 ```
 
 ---
 
-## Verified Local Benchmarks (v1.0.0)
+## Verified Local Benchmarks
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Offline Trace Replay (`aero replay --json`) | **8 / 8** | `side_effects_attempted = 0` |
+| Offline Trace Replay (`aero replay --json`) | **12 / 12** | `side_effects_attempted = 0` |
 | Routing Evaluation (`eval_suite --json`) | **73 / 73 (100%)** | English, Hindi & Hinglish |
 | Visual Target Evaluation | **10 / 10 (100%)** | Simulated target checks |
 | Safety Checks | **6 / 6 (100%)** | Password, OTP & secret scrubbing |
-| Unit & Regression Suite (Windows 11) | **382 / 382 (100%)** | Neutral `AERO_USER_CONFIG` (CI parity); remote Actions status linked via CI badge |
 
 ---
 

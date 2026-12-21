@@ -58,6 +58,11 @@ whisper.cpp/
 native/**/bin/
 native/**/obj/
 
+# Browser profiles, fetched model catalogs & generated runtime playbooks
+chrome-debug-profile/
+catalog/openrouter.json
+playbooks/
+
 # OS junk
 Thumbs.db
 Desktop.ini

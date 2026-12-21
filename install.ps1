@@ -8,6 +8,9 @@
 #>
 param(
     [switch]$WithOffice,
+    [switch]$WithOcr,
+    [switch]$WithWgc,
+    [switch]$SmokeTest,
     [switch]$SkipDoctor,
     [string]$VenvName = ""
 )
@@ -54,12 +57,37 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     if ($WithOffice) {
         & uv pip install --python $VenvPy python-docx python-pptx openpyxl pypdf
     }
+    if ($WithOcr) {
+        & uv pip install --python $VenvPy pymupdf pytesseract
+    }
 } else {
     Write-Host "==> Installing dependencies via pip..." -ForegroundColor Green
     & $VenvPy -m pip install --upgrade pip
     & $VenvPy -m pip install -r (Join-Path $RepoRoot "requirements.txt")
     if ($WithOffice) {
         & $VenvPy -m pip install python-docx python-pptx openpyxl pypdf
+    }
+    if ($WithOcr) {
+        & $VenvPy -m pip install pymupdf pytesseract
+    }
+}
+
+if ($WithOcr -and -not (Get-Command tesseract -ErrorAction SilentlyContinue)) {
+    Write-Host "NOTE: Tesseract OCR binary not found on PATH. Install optionally via: winget install UB-Mannheim.TesseractOCR" -ForegroundColor Yellow
+}
+
+if ($WithWgc) {
+    $WgcProj = Join-Path $RepoRoot "native\AeroCaptureBridge\AeroCaptureBridge.csproj"
+    if (-not (Test-Path $WgcProj)) {
+        Write-Host "NOTE: $WgcProj not found; skipping native WGC build (mss fallback active)." -ForegroundColor Yellow
+    } elseif (Get-Command dotnet -ErrorAction SilentlyContinue) {
+        Write-Host "==> Building native Windows.Graphics.Capture bridge (.NET 8)..." -ForegroundColor Green
+        & dotnet publish $WgcProj -c Release -r win-x64 --self-contained false --nologo
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "WARNING: Native WGC build failed (exit $LASTEXITCODE); mss capture fallback remains active." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "NOTE: .NET 8 SDK not found; skipping native WGC build (mss fallback active)." -ForegroundColor Yellow
     }
 }
 
@@ -113,10 +141,19 @@ Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Edit $AeroHome\user.json to set your name, wake phrase, Chrome profile, and media folders."
 Write-Host "  2. Run 'aero' and type /keys to add free Groq / Gemini / OpenRouter API keys (or use local Ollama)."
-Write-Host "  3. Launch standby voice mode: $VenvPy -m local_agent.runner --standby"
+Write-Host "  3. Connect coding agents (preview-first): aero connect status  |  aero connect <codex|claude-code|cursor|antigravity|opencode>"
+Write-Host "  4. Check local live capture: aero vision targets  |  aero vision status"
+Write-Host "  5. Launch standby voice mode: $VenvPy -m local_agent.runner --standby"
 
 if (-not $SkipDoctor) {
     Write-Host ""
     Write-Host "==> Running aero doctor..." -ForegroundColor Cyan
     & $ShimPath doctor
+}
+
+if ($SmokeTest) {
+    Write-Host ""
+    Write-Host "==> Running offline smoke checks..." -ForegroundColor Cyan
+    & $ShimPath replay --json
+    & $ShimPath connect status --json
 }
