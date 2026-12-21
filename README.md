@@ -12,6 +12,20 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/MCP-stdio%20server%20%2B%20client-0ea5e9?style=flat-square" alt="MCP stdio server and client" />
+  <img src="https://img.shields.io/badge/languages-English%20%7C%20Hindi%20%7C%20Hinglish-16a34a?style=flat-square" alt="English, Hindi, Hinglish" />
+  <img src="https://img.shields.io/badge/safety-WDA__EXCLUDEFROMCAPTURE%20%7C%20Esc%20x2-d97706?style=flat-square" alt="Safety Guardrails" />
+</p>
+
+<p align="center">
+  <img src="assets/aero-demo.gif" alt="Aero 3-slide showcase: Hinglish voice routing, HUD-excluded UIA/OCR pipeline, and local human confirmation gate" width="880" />
+</p>
+
+<p align="center">
+  <sub>Illustrative showcase of Aero v1.0.0: English/Hindi/Hinglish routing (<strong>73/73</strong>), click-through HUD exclusion (<code>WDA_EXCLUDEFROMCAPTURE</code>), explicit approval gate, <code>Esc x2</code> kill switch, and offline trace replay (<strong>8/8</strong>, <code>0</code> side effects).</sub>
+</p>
+
+<p align="center">
   <strong>An open-source, local-first personal AI agent for Windows 10/11</strong> supporting <strong>English, Hindi, and Hinglish</strong>.<br/>
   Wake-word voice · UIA + OCR desktop control · Multi-provider AI routing · MCP client &amp; server · Bounded mission engine.
 </p>
@@ -229,5 +243,7 @@ aero/
 - Review [CHANGELOG.md](CHANGELOG.md) for release notes across `v0.3.0` → `v1.0.0`.
 - Report bugs or request Hinglish/Hindi aliases via [GitHub Issues](https://github.com/Himanshugupta2024/aero/issues).
 - Report security issues privately per [SECURITY.md](SECURITY.md).
+- Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and third-party attributions in [NOTICE](NOTICE).
+- Machine-readable docs index: [llms.txt](llms.txt) · Live site: [himanshugupta2024.github.io/aero](https://himanshugupta2024.github.io/aero/)
 
 Released under the [MIT License](LICENSE).

@@ -1,0 +1,19 @@
+Aero
+Copyright (c) 2026 Himanshu Gupta (Himanshugupta2024)
+https://github.com/Himanshugupta2024/aero
+Licensed under the MIT License (see LICENSE).
+
+Third-party notices and credits
+-------------------------------
+
+aero_core/
+Derived from Freefall (MIT License).
+Copyright (c) 2026 Freefall contributors
+Full license text retained at: aero_core/LICENSE
+
+Optional / external tools (not bundled)
+---------------------------------------
+- whisper.cpp (optional local pre-wake server, downloaded separately by users)
+- Ollama (optional local LLM runtime, installed separately by users)
+- External MCP servers configured in ~/.aero/mcp.json
+- .NET 8 runtime (required only if building/running native/AeroCaptureBridge)

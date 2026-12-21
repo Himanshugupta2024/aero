@@ -160,7 +160,7 @@ class Phase2SkillsTests(unittest.TestCase):
 
             with self._allow_only_tmp(root), mock.patch("send2trash.send2trash", side_effect=_fake_trash) as mk_trash:
                 r = self.reg.execute("files.trash", {"path": str(target)}, {})
-            mk_trash.assert_called_once_with(str(target))
+            mk_trash.assert_called_once_with(str(target.resolve()))
             self.assertTrue(verification_engine.verify_step_output("file_trashed", r, {})[0])
             # Reject fake ok=True without recycle_bin=True
             self.assertFalse(verification_engine.verify_step_output("file_trashed", {"ok": True, "src": str(target)}, {})[0])

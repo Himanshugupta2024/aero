@@ -284,7 +284,7 @@ class TestAntigravityIdeInspector(unittest.TestCase):
         # 3) "Open Antigravity, check" must chain open_app -> wait_ms -> ide_inspect (never drop 'check').
         idx_ag = AppIndex()
         from local_agent.models import AppEntry
-        idx_ag.apps = {"antigravity": AppEntry(name="Antigravity", launch_target="C:\\fake\\Antigravity.lnk", source="start_menu")}
+        idx_ag.entries = {"antigravity": AppEntry(name="Antigravity", launch_target="C:\\fake\\Antigravity.lnk", source="start_menu")}
         r_ag = IntentRouter(idx_ag, memory=self.mem)
         steps = r_ag.route("Open Antigravity, check")
         self.assertEqual([s.kind for s in steps], ["open_app", "wait_ms", "ide_inspect"])

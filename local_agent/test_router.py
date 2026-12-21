@@ -114,6 +114,22 @@ class TestLocalAgentRouter(unittest.TestCase):
         _mcp_server._EXECUTOR = None
         cls._test_seq = 0
         cls.index = AppIndex()
+        # Seed minimal synthetic entries only when absent so tests pass on clean CI runners.
+        from local_agent.models import AppEntry
+
+        _ci_seed_dir = tmp_root / "ci_fake_apps"
+        _ci_seed_dir.mkdir(exist_ok=True)
+        for _query, _key, _name, _exe, _must in (
+            ("bravebrowser", "brave", "Brave", "brave.exe", "brave"),
+            ("vlc", "vlc media player", "VLC media player", "vlc.exe", "vlc"),
+            ("spotify", "spotify", "Spotify", "spotify.exe", "spotify"),
+            ("antigravity", "antigravity", "Antigravity", "Antigravity.exe", "antigravity"),
+        ):
+            _hit = cls.index.resolve_app(_query)
+            if _hit is None or _must not in _hit.name.lower():
+                _fp = _ci_seed_dir / _exe
+                _fp.write_bytes(b"")
+                cls.index.entries[_key] = AppEntry(name=_name, launch_target=str(_fp), source="start_menu")
         cls.brain = AeroBrain(
             env_path=tmp_root / ".env",
             config_path=tmp_root / "brain.json",
