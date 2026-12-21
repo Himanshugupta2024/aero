@@ -615,11 +615,31 @@ def _prompts_catalog() -> list[types.Prompt]:
     ]
 
 
-def create_desktop_mcp_server(runtime: DesktopRuntime | None = None, *, page_size: int = DEFAULT_PAGE_SIZE) -> Server:
-    """Create the unified MCP 1.x `aero.*` server with explicit -32001..-32006 errors."""
+def _encode_tool_name(canonical: str, name_style: str) -> str:
+    return canonical.replace(".", "_") if name_style == "underscore" else canonical
+
+
+def create_desktop_mcp_server(
+    runtime: DesktopRuntime | None = None,
+    *,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    name_style: str = "dotted",
+) -> Server:
+    """Create the unified MCP 1.x `aero.*` server with explicit -32001..-32006 errors.
+
+    Set `name_style="underscore"` for hosts (e.g., Gemini/Antigravity) that require
+    tool names matching `^[a-zA-Z0-9_-]+$`.
+    """
+    style = "underscore" if str(name_style).strip().lower() == "underscore" else "dotted"
     rt = runtime if runtime is not None else DesktopRuntime()
     server = Server(SERVER_NAME)
-    tools = _tool_definitions()
+    canonical_tools = _tool_definitions()
+    canon_by_exposed: dict[str, str] = {}
+    tools: list[types.Tool] = []
+    for t in canonical_tools:
+        exposed = _encode_tool_name(t.name, style)
+        canon_by_exposed[exposed] = t.name
+        tools.append(t if exposed == t.name else t.model_copy(update={"name": exposed}))
     tools_by_name = {t.name: t for t in tools}
 
     async def _handle_list_tools(req: types.ListToolsRequest) -> types.ServerResult:
@@ -700,18 +720,19 @@ def create_desktop_mcp_server(runtime: DesktopRuntime | None = None, *, page_siz
         )
 
     async def _handle_call_tool(req: types.CallToolRequest) -> types.ServerResult:
-        tool_name = req.params.name
+        exposed_name = req.params.name
         arguments = dict(req.params.arguments or {})
-        tool = tools_by_name.get(tool_name)
-        if tool is None:
-            raise _err(types.INVALID_PARAMS, f"Unknown tool: {tool_name}")
+        tool = tools_by_name.get(exposed_name)
+        canonical_name = canon_by_exposed.get(exposed_name, "")
+        if tool is None or not canonical_name:
+            raise _err(types.INVALID_PARAMS, f"Unknown tool: {exposed_name}")
         try:
             jsonschema.validate(instance=arguments, schema=tool.inputSchema)
         except jsonschema.ValidationError as exc:
-            raise _err(types.INVALID_PARAMS, f"Invalid arguments for '{tool_name}': {exc.message}") from exc
+            raise _err(types.INVALID_PARAMS, f"Invalid arguments for '{exposed_name}': {exc.message}") from exc
 
         try:
-            result = await _dispatch_tool(server, rt, tool_name, arguments, page_size=page_size)
+            result = await _dispatch_tool(server, rt, canonical_name, arguments, page_size=page_size)
         except anyio.get_cancelled_exc_class():
             rt._cancelled_ops += 1
             with anyio.move_on_after(3.0, shield=True):
@@ -1004,19 +1025,24 @@ async def _dispatch_tool(
     raise _err(types.INVALID_PARAMS, f"Unhandled tool: {tool_name}")
 
 
-async def _serve_stdio() -> int:
+async def _serve_stdio(*, name_style: str = "dotted") -> int:
     rt = attach_live_executor(DesktopRuntime())
-    server = create_desktop_mcp_server(runtime=rt)
+    server = create_desktop_mcp_server(runtime=rt, name_style=name_style)
     init_opts = server.create_initialization_options()
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, init_opts)
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--name-style", choices=("dotted", "underscore"), default="dotted")
+    ns, _unknown = parser.parse_known_args(argv)
     # Do NOT redirect stdout around stdio_server(): JSON-RPC frames travel on real stdout.
-    # Stray prints inside tool dispatch are redirected to stderr inside _handle_call_tool.
-    return asyncio.run(_serve_stdio())
+    # Stray prints inside tool dispatch are redirected to stderr inside _run_action().
+    return asyncio.run(_serve_stdio(name_style=ns.name_style))
 
 
 if __name__ == "__main__":
