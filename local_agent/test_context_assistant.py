@@ -243,9 +243,11 @@ class TestContextAssistant(unittest.TestCase):
         self.assertIn("last_app=Google Chrome", ctx)
         self.assertIn("active_project=flatflick", ctx.lower())
 
-        # Missing app context asks instead of guessing!
+        # Missing app context (and no unambiguous foreground app) asks instead of guessing!
         fresh = IntentRouter(app_index=self.idx, brain=self.brain, memory=self.mem)
-        self.assertEqual(fresh.route("close it")[0].kind, "ask_user")
+        no_fg = mock.Mock(hwnd=0, window_title="", sensitive=False, capture_state="unavailable", app_identity="", process_name="")
+        with mock.patch.object(fresh, "_observe_screen", return_value=no_fg):
+            self.assertEqual(fresh.route("close it")[0].kind, "ask_user")
 
 
 if __name__ == "__main__":

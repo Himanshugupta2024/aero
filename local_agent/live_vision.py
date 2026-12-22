@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from .audit import fence_untrusted_text, sanitize_untrusted_text, scrub_audit_detail
 from .brain import scrub_secrets
+from .frame_change_gate import ChangeGate, GateConfig, downscale_for_ai
 from .live_capture import (
     CapturedFrame,
     CaptureTarget,
@@ -44,6 +45,9 @@ class VisionTuning:
     max_buffered_frames: int = 2
     max_frame_age_ms: float = 750.0
     change_threshold: float = 0.04
+    heartbeat_interval_s: float = 4.0
+    max_ai_image_edge: int = 1280
+    thumb_size: tuple[int, int] = (160, 90)
 
 
 @dataclass(slots=True)
@@ -63,6 +67,15 @@ class ChangeEvent:
     pressure_level: str = "normal"
     blacked_out: bool = False
     privacy_reason: str = ""
+    gate_reason: str = ""
+    region_change_ratio: float = 0.0
+    phash_distance: float = 0.0
+    frame_delivery_latency_ms: float = 0.0
+    gate_processing_ms: float = 0.0
+    baseline_reset: bool = False
+    capture_ts_mono: float = 0.0
+    delivery_ts_mono: float = 0.0
+    is_cached_heartbeat: bool = False
 
 
 def _compute_thumb_and_diff(
@@ -118,13 +131,14 @@ def choose_adaptive_rates(
     t = tuning or VisionTuning()
     lvl = str(pressure.get("level") or "normal").lower()
     if lvl == "critical":
-        return {"level": "critical", "capture_fps": 2.0, "ai_fps": 0.0, "max_frames": 1, "ai_paused": True}
+        return {"level": "critical", "capture_fps": 2.0, "ai_fps": 0.0, "max_frames": 1, "max_image_edge": 640, "ai_paused": True}
     if lvl == "constrained":
         return {
             "level": "constrained",
             "capture_fps": min(6.0, max(4.0, t.capture_fps * 0.5)),
             "ai_fps": 1.0 if active_task else 0.5,
             "max_frames": 1,
+            "max_image_edge": min(960, t.max_ai_image_edge),
             "ai_paused": False,
         }
     return {
@@ -132,6 +146,7 @@ def choose_adaptive_rates(
         "capture_fps": t.capture_fps,
         "ai_fps": t.active_ai_fps if active_task else t.idle_ai_fps,
         "max_frames": t.max_buffered_frames,
+        "max_image_edge": t.max_ai_image_edge,
         "ai_paused": False,
     }
 
@@ -155,13 +170,25 @@ class LiveVisionPipeline:
         rect_refresh_s: float = 0.5,
         rect_max_age_s: float = 2.0,
         mask_pad: int = 4,
+        change_gate: ChangeGate | None = None,
+        hwnd_check_fn: Callable[[int], tuple[bool, str, str, tuple[int, int, int, int] | None, bool]] | None = None,
     ) -> None:
         self.buffer = buffer
         self.target = target
         self.tuning = tuning or VisionTuning()
+        self.change_gate = change_gate or ChangeGate(
+            GateConfig(
+                thumb_size=self.tuning.thumb_size,
+                change_threshold=self.tuning.change_threshold,
+                heartbeat_interval_s=self.tuning.heartbeat_interval_s,
+                max_frame_age_ms=self.tuning.max_frame_age_ms,
+                max_image_edge=self.tuning.max_ai_image_edge,
+            )
+        )
         self._uia_probe_fn = uia_probe_fn
         self._ocr_fn = ocr_fn
         self._pressure_fn = pressure_fn or resources.assess_resource_pressure
+        self._hwnd_check_fn = hwnd_check_fn
         self.measurement_mode = measurement_mode
         self._private_mode = bool(private_mode)
         self._frame_guard = frame_guard
@@ -174,6 +201,7 @@ class LiveVisionPipeline:
         self._prev_pressure_level = "normal"
         self._last_ai_mono = 0.0
         self._last_event: ChangeEvent | None = None
+        self._session_start_mono = time.monotonic()
         self._ai_ticks = 0
         self._diff_ms_total = 0.0
         self._diff_count = 0
@@ -183,7 +211,18 @@ class LiveVisionPipeline:
         self._window_mismatches = 0
         self._paused_critical_ticks = 0
         self._last_perception_ms = 0.0
+        self._last_delivery_latency_ms = 0.0
+        self._last_safe_meta: dict[str, Any] | None = None
+        self._consumer_deliveries = 0
         self._active_task = False
+
+    def request_post_action(self) -> None:
+        """Bypass duplicate suppression once so the next fresh frame verifies an action."""
+        self.change_gate.request_post_action()
+
+    def notify_uia_change(self, tag: str = "") -> None:
+        """Request semantic observation on UIA change even with minor pixel delta."""
+        self.change_gate.notify_uia_change(tag)
 
     def set_active_task(self, active: bool) -> None:
         self._active_task = bool(active)
@@ -191,8 +230,13 @@ class LiveVisionPipeline:
     def reset_state(self) -> None:
         self._prev_thumb = None
         self._last_event = None
+        self._session_start_mono = time.monotonic()
+        self._last_delivery_latency_ms = 0.0
+        self._last_safe_meta = None
+        self._consumer_deliveries = 0
         self._rect_cache.invalidate()
         self._last_privacy_reason = ""
+        self.change_gate.reset()
         self.buffer.clear()
 
     def last_event(self) -> ChangeEvent | None:
@@ -203,10 +247,13 @@ class LiveVisionPipeline:
         *,
         killswitch: Any = None,
         force_perceive: bool = False,
+        post_action: bool = False,
+        deliver_only: bool = False,
         now_mono: float | None = None,
     ) -> ChangeEvent | None:
-        """Process at most one latest buffered frame (non-blocking, fail-closed)."""
+        """Process at most one latest buffered frame (non-blocking, ChangeGate-filtered, fail-closed)."""
         if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+            self._last_safe_meta = None
             self.buffer.clear()
             return None
         now = time.monotonic() if now_mono is None else now_mono
@@ -217,15 +264,83 @@ class LiveVisionPipeline:
 
         frame: CapturedFrame | None = self.buffer.pop_latest(max_age_ms=self.tuning.max_frame_age_ms, now_mono=now)
         if frame is None:
-            return None
+            # Timer/poll-driven heartbeat using ONLY last safe metadata (zero new pixels fabricated).
+            if rates["ai_paused"] or self._last_safe_meta is None:
+                return None
+            if not self.change_gate.is_heartbeat_due(now):
+                return None
+            meta = self._last_safe_meta
+            hb_hwnd = int(meta["hwnd"])
+            hb_proc = str(meta["proc"])
+            hb_title = str(meta["title"])
+            if self._hwnd_check_fn is not None and hb_hwnd > 0:
+                exists, live_title, live_proc, _box, _min = self._hwnd_check_fn(hb_hwnd)
+                if not exists:
+                    self._last_safe_meta = None
+                    return None
+                hb_title = str(live_title or hb_title)
+                hb_proc = str(live_proc or hb_proc)
+            if is_sensitive_window(hb_title, process_name=hb_proc):
+                self._sensitive_blocks += 1
+                self._last_safe_meta = None
+                self.change_gate.record_sensitive_block()
+                self.buffer.clear()
+                ev_blk = ChangeEvent(
+                    seq=int(meta["seq"]), ts_mono=now, hwnd=hb_hwnd, proc=hb_proc, title="",
+                    change_score=0.0, roi_box=None, source="blocked_sensitive", pressure_level=rates["level"],
+                    gate_reason="sensitive_blocked", baseline_reset=True,
+                    capture_ts_mono=float(meta["capture_ts_mono"]), delivery_ts_mono=now,
+                    is_cached_heartbeat=True,
+                )
+                self._last_event = ev_blk
+                return ev_blk
+            if self._hwnd_check_fn is not None and hb_hwnd > 0 and self.target is not None and self.target.kind == "window":
+                if self.target.expected_proc and hb_proc and hb_proc.lower() != self.target.expected_proc.lower():
+                    self._window_mismatches += 1
+                    self._last_safe_meta = None
+                    return None
+                if self.target.expected_title_substr and hb_title and self.target.expected_title_substr.lower() not in hb_title.lower():
+                    self._window_mismatches += 1
+                    self._last_safe_meta = None
+                    return None
+            hb_dec = self.change_gate.emit_heartbeat(now_mono=now)
+            if hb_dec is None:
+                return None
+            cap_ts = float(meta["capture_ts_mono"])
+            deliv_lat_ms = max(0.0, (now - cap_ts) * 1000.0) if cap_ts > 0 else 0.0
+            self._last_delivery_latency_ms = deliv_lat_ms
+            self._consumer_deliveries += 1
+            ev_hb = ChangeEvent(
+                seq=int(meta["seq"]),
+                ts_mono=now,
+                hwnd=hb_hwnd,
+                proc=hb_proc,
+                title=hb_title[:80],
+                change_score=0.0,
+                roi_box=None,
+                source="heartbeat",
+                pressure_level=rates["level"],
+                gate_reason="heartbeat",
+                frame_delivery_latency_ms=round(deliv_lat_ms, 2),
+                gate_processing_ms=hb_dec.processing_ms,
+                capture_ts_mono=cap_ts,
+                delivery_ts_mono=now,
+                is_cached_heartbeat=True,
+            )
+            self._last_event = ev_hb
+            return ev_hb
         try:
             # Strict safety checks before reading pixels or running AI/OCR.
             if is_sensitive_window(frame.title, process_name=frame.proc):
                 self._sensitive_blocks += 1
                 self._prev_thumb = None
+                self._last_safe_meta = None
+                self.change_gate.record_sensitive_block()
+                self.buffer.clear()
                 ev = ChangeEvent(
                     seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title="",
                     change_score=0.0, roi_box=None, source="blocked_sensitive", pressure_level=rates["level"],
+                    gate_reason="sensitive_blocked", baseline_reset=True,
                 )
                 self._last_event = ev
                 return ev
@@ -242,11 +357,15 @@ class LiveVisionPipeline:
                 self._privacy_blackouts += 1
                 self._sensitive_blocks += 1
                 self._prev_thumb = None
+                self._last_safe_meta = None
+                self.change_gate.record_sensitive_block()
+                self.buffer.clear()
                 self._last_privacy_reason = frame.privacy_reason or "blacked_out"
                 ev = ChangeEvent(
                     seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title="",
                     change_score=0.0, roi_box=None, source="blocked_sensitive", pressure_level=rates["level"],
                     blacked_out=True, privacy_reason=self._last_privacy_reason,
+                    gate_reason="sensitive_blocked", baseline_reset=True,
                 )
                 self._last_event = ev
                 return ev
@@ -279,6 +398,7 @@ class LiveVisionPipeline:
                         self._privacy_blackouts += 1
                         self._sensitive_blocks += 1
                         self._prev_thumb = None
+                        self._last_safe_meta = None
                         self._last_privacy_reason = p_reason
                         ev = ChangeEvent(
                             seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title="",
@@ -301,27 +421,57 @@ class LiveVisionPipeline:
                     self._last_event = ev
                     return ev
 
+            # Evaluate frame through Freefall-inspired ChangeGate (160x90 thumb + tile ratio + dHash + hysteresis).
+            min_interval = (1.0 / max(0.1, float(rates["ai_fps"]))) if not rates["ai_paused"] else 1e9
             t_d0 = time.perf_counter()
-            thumb, score, roi = _compute_thumb_and_diff(frame.image, self._prev_thumb)
-            self._prev_thumb = thumb
+            img_for_gate = downscale_for_ai(frame.image, max_edge=int(rates.get("max_image_edge", self.tuning.max_ai_image_edge)))
+            gate_dec = self.change_gate.evaluate(
+                seq=frame.seq,
+                ts_mono=frame.ts_mono,
+                image=img_for_gate,
+                width=frame.width,
+                height=frame.height,
+                hwnd=frame.hwnd,
+                proc=frame.proc,
+                title=frame.title,
+                sensitive=False,
+                resource_paused=bool(rates["ai_paused"]),
+                force_post_action=bool(force_perceive or post_action),
+                min_interval_s=min_interval,
+                now_mono=now,
+            )
+            if img_for_gate is not frame.image and hasattr(img_for_gate, "close"):
+                try:
+                    img_for_gate.close()
+                except Exception:
+                    pass
             self._diff_ms_total += (time.perf_counter() - t_d0) * 1000.0
             self._diff_count += 1
+            self._last_delivery_latency_ms = gate_dec.delivery_latency_ms
+            score = gate_dec.change_score
+            roi = gate_dec.roi_box
 
-            if rates["ai_paused"]:
+            if rates["ai_paused"] or gate_dec.reason == "resource_paused":
                 self._paused_critical_ticks += 1
                 ev = ChangeEvent(
                     seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title=frame.title[:80],
                     change_score=score, roi_box=roi, source="paused_critical", pressure_level=rates["level"],
+                    gate_reason="resource_paused", region_change_ratio=gate_dec.region_change_ratio,
+                    phash_distance=gate_dec.phash_distance, frame_delivery_latency_ms=gate_dec.delivery_latency_ms,
+                    gate_processing_ms=gate_dec.processing_ms, baseline_reset=gate_dec.baseline_reset,
                 )
                 self._last_event = ev
                 return ev
 
-            min_interval = 1.0 / max(0.1, float(rates["ai_fps"]))
-            due = force_perceive or ((now - self._last_ai_mono) >= min_interval and score >= self.tuning.change_threshold)
-            if not due:
+            if not gate_dec.accepted:
+                if deliver_only:
+                    return None
                 ev = ChangeEvent(
                     seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title=frame.title[:80],
                     change_score=score, roi_box=roi, source="none", pressure_level=rates["level"],
+                    gate_reason="", region_change_ratio=gate_dec.region_change_ratio,
+                    phash_distance=gate_dec.phash_distance, frame_delivery_latency_ms=gate_dec.delivery_latency_ms,
+                    gate_processing_ms=gate_dec.processing_ms, baseline_reset=gate_dec.baseline_reset,
                 )
                 self._last_event = ev
                 return ev
@@ -343,7 +493,16 @@ class LiveVisionPipeline:
             p_ms = round((time.perf_counter() - t_p0) * 1000.0, 2)
             self._last_ai_mono = now
             self._ai_ticks += 1
+            self._consumer_deliveries += 1
             self._last_perception_ms = p_ms
+            # Retain lightweight safe metadata ONLY (zero raw pixels) for idle cached heartbeats.
+            self._last_safe_meta = {
+                "seq": int(frame.seq),
+                "capture_ts_mono": float(frame.ts_mono),
+                "hwnd": int(frame.hwnd),
+                "proc": str(frame.proc),
+                "title": str(frame.title),
+            }
 
             ev = ChangeEvent(
                 seq=frame.seq,
@@ -359,6 +518,15 @@ class LiveVisionPipeline:
                 plain_text=raw_text,
                 perception_ms=p_ms,
                 pressure_level=rates["level"],
+                gate_reason=gate_dec.reason,
+                region_change_ratio=gate_dec.region_change_ratio,
+                phash_distance=gate_dec.phash_distance,
+                frame_delivery_latency_ms=gate_dec.delivery_latency_ms,
+                gate_processing_ms=gate_dec.processing_ms,
+                baseline_reset=gate_dec.baseline_reset,
+                capture_ts_mono=float(frame.ts_mono),
+                delivery_ts_mono=now,
+                is_cached_heartbeat=False,
             )
             self._last_event = ev
             return ev
@@ -367,19 +535,31 @@ class LiveVisionPipeline:
 
     def snapshot_metrics(self) -> dict[str, Any]:
         buf_stats = self.buffer.stats()
+        gate_stats = self.change_gate.snapshot_metrics()
+        elapsed = max(0.001, time.monotonic() - self._session_start_mono)
+        cap_fps = round(buf_stats["captured_count"] / elapsed, 2)
+        deliv_fps = round(gate_stats["change_gate_accepted"] / elapsed, 2)
         avg_diff = round(self._diff_ms_total / self._diff_count, 3) if self._diff_count else 0.0
         return {
             "measurement_mode": self.measurement_mode,
             "pressure_level": self._prev_pressure_level,
             "active_task": self._active_task,
             "ai_ticks": self._ai_ticks,
+            "perception_consumer_callbacks": self._consumer_deliveries,
             "diff_avg_ms": avg_diff,
             "last_perception_ms": self._last_perception_ms,
+            "perception_inference_latency_ms": self._last_perception_ms,
+            "frame_delivery_latency_ms": round(self._last_delivery_latency_ms, 2),
+            "capture_fps": cap_fps,
+            "perception_delivery_fps": deliv_fps,
+            "native_frames_received": buf_stats["captured_count"],
+            "native_frames_dropped": buf_stats["dropped_count"],
             "sensitive_blocks": self._sensitive_blocks,
             "privacy_blackouts": self._privacy_blackouts,
             "last_privacy_reason": self._last_privacy_reason,
             "window_mismatches": self._window_mismatches,
             "paused_critical_ticks": self._paused_critical_ticks,
+            **gate_stats,
             **buf_stats,
         }
 

@@ -292,6 +292,8 @@ class WindowsExecutor:
         auto_confirm: bool = False,
         notify_fn: Callable[[str, str], None] | None = None,
         dup_suppress_s: float | None = None,
+        screen_resolver: Any = None,
+        policy_engine: Any = None,
     ) -> None:
         self.backend = WindowsBackend()
         self.overlay = overlay
@@ -302,6 +304,10 @@ class WindowsExecutor:
         self.confirm_fn = confirm_fn
         self.auto_confirm = bool(auto_confirm)
         self.notify_fn = notify_fn
+        self._screen_resolver = screen_resolver
+        self._policy_engine = policy_engine
+        self._closed_loop: Any = None
+        self._app_action_fn: Callable[..., dict[str, Any]] | None = None
         if dup_suppress_s is None:
             try:
                 dup_suppress_s = float(os.environ.get("AERO_DUP_APP_WINDOW_S", "3.0"))
@@ -505,7 +511,7 @@ class WindowsExecutor:
         elif k == "open_folder" and t:
             name = Path(t).name or t
             msg = f"{name} फ़ोल्डर खोल दिया है।" if reply_lang == "hi" else f"{name} folder khol diya hai."
-        elif k == "open_url" and res.action_taken not in {"await_tab_choice", "tab_reuse"}:
+        elif k == "open_url" and res.action_taken not in {"await_tab_choice", "tab_reuse", "spotify_search_opened", "youtube_search_opened"}:
             lbl = str(intent.args.get("label") or t)
             prof = str(intent.args.get("profile_name") or "").strip()
             prof_tag = f" ({prof})" if prof else ""
@@ -740,10 +746,181 @@ class WindowsExecutor:
         if k == "ide_relay":
             return self._ide_relay(intent, reply_lang=reply_lang)
 
+        if k == "app_action":
+            return self._app_action(intent, reply_lang=reply_lang)
+
+        if k == "screenshot_to_ai":
+            return self._screenshot_to_ai(intent, reply_lang=reply_lang)
+
         if k == "ask_user":
             return ExecutionResult(False, intent.target.strip() or "Clarification required before continuing.", verified=True, action_taken="clarify_blocked")
 
         return ExecutionResult(False, f"Rejected unsupported intent: {k}", verified=False, action_taken="intent_rejected")
+
+    def _get_closed_loop(self):
+        if self._closed_loop is not None:
+            return self._closed_loop
+        from .closed_loop_controller import ClosedLoopController
+        from .policy_engine import CentralPolicyEngine
+        from .screen_context_resolver import ScreenContextResolver
+
+        if self._screen_resolver is None:
+            self._screen_resolver = ScreenContextResolver()
+        if self._policy_engine is None:
+            self._policy_engine = CentralPolicyEngine(killswitch=self.killswitch)
+        self._closed_loop = ClosedLoopController(self._screen_resolver, self._policy_engine)
+        return self._closed_loop
+
+    def _app_action(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Execute a screen-aware app action via ClosedLoopController + adapter verifier."""
+        from urllib.parse import quote_plus as _qp
+        from .app_adapters import SpotifyAdapter
+        from .screen_context_resolver import OutcomeStatus
+
+        query = str(intent.target or "").strip()
+        app_id = str(intent.args.get("app") or "").strip().lower()
+        verb = str(intent.args.get("verb") or "click").strip().lower()
+        postcondition = str(intent.args.get("postcondition") or "action_verified").strip().lower()
+        explicit_app = str(intent.args.get("explicit_app") or "").strip().lower()
+        expected_app = explicit_app or (app_id if app_id not in {"", "generic"} else "")
+        ctrl = self._get_closed_loop()
+
+        # Spotify fallback when no test hook is installed and Spotify isn't active or target isn't visible:
+        # open Spotify in-app search honestly (NEVER redirect to YouTube and NEVER claim playback started).
+        if self._app_action_fn is None and app_id == "spotify" and query:
+            snap = ctrl.resolver.resolve(allow_ocr=True)
+            if snap.sensitive or snap.capture_state == "blocked_sensitive":
+                return ExecutionResult(
+                    False,
+                    "Blocked: active window is sensitive (auth/password/OTP/banking).",
+                    verified=True,
+                    action_taken="app_action:BLOCKED",
+                    data={"outcome_status": "BLOCKED", "app_identity": snap.app_identity},
+                )
+            if snap.capture_state == "paused_pressure":
+                return ExecutionResult(
+                    False,
+                    "Paused screen perception due to critical host resource pressure.",
+                    verified=False,
+                    action_taken="app_action:BLOCKED",
+                    data={"outcome_status": "BLOCKED", "app_identity": snap.app_identity},
+                )
+            need_search = snap.app_identity != "spotify"
+            if not need_search:
+                sp_res = SpotifyAdapter().resolve_target(query, snap)
+                if sp_res.status == "ambiguous":
+                    return ExecutionResult(
+                        False,
+                        sp_res.reason,
+                        verified=False,
+                        action_taken="app_action:UNKNOWN",
+                        data={
+                            "outcome_status": OutcomeStatus.UNKNOWN.value,
+                            "app_identity": "spotify",
+                            "candidates": list(sp_res.candidates),
+                        },
+                    )
+                need_search = sp_res.status == "not_visible"
+            if need_search:
+                has_app = False
+                try:
+                    if self._app_index is None:
+                        self._app_index = AppIndex()
+                    has_app = self._app_index.resolve_app("spotify") is not None
+                except Exception:
+                    has_app = False
+                sp_url = f"spotify:search:{_qp(query)}" if has_app else f"https://open.spotify.com/search/{_qp(query)}"
+                open_res = self._open_url(Intent("open_url", target=sp_url, args={"label": f"Spotify: {query}"}, raw_text=intent.raw_text), reply_lang=reply_lang)
+                return ExecutionResult(
+                    ok=open_res.ok,
+                    message=f"Spotify search opened for '{query}'. Playback has not started yet.",
+                    verified=False,
+                    action_taken="app_action:URL_OPENED",
+                    data={"outcome_status": "URL_OPENED", "app_identity": "spotify", "playback_started": False, "url": sp_url},
+                )
+
+        def _default_act(action, snap, resolution) -> dict[str, Any]:
+            if self._app_action_fn is not None:
+                return dict(self._app_action_fn(action, snap, resolution) or {})
+            target_lbl = str((resolution.target or {}).get("label") or query)
+            url_arg = str(intent.args.get("url") or "").strip()
+            if url_arg and expected_app in {"chrome", "edge"}:
+                ores = self._open_url(
+                    Intent("open_url", target=url_arg, args={"label": target_lbl, "browser": expected_app}, raw_text=intent.raw_text),
+                    reply_lang=reply_lang,
+                )
+                return {"ok": ores.ok, "expected_browser": expected_app, "url": url_arg, "outcome_status": "URL_OPENED"}
+            hit = uia_act(target_lbl, "invoke")
+            if hit is not None:
+                return {"ok": True, "selected_item": target_lbl, "clicked": True}
+            return {"ok": False, "error": f"No UIA invoke target available for '{target_lbl}'."}
+
+        cl_res = ctrl.execute_step(
+            query=query,
+            verb=verb,
+            expected_postcondition=postcondition,
+            action_fn=_default_act,
+            expected_app=expected_app,
+            allow_ocr=True,
+            require_visible_target=bool(query),
+        )
+        return ExecutionResult(
+            ok=cl_res.ok,
+            message=cl_res.message,
+            verified=cl_res.verified,
+            action_taken=f"app_action:{cl_res.outcome_status.value}",
+            data=cl_res.to_dict(),
+        )
+
+    def _screenshot_to_ai(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Capture non-sensitive screen to clipboard (memory only) and focus AI chat tab for manual paste & send."""
+        from .router_matchers import _resolve_ai_site
+        from .screen_find import capture_screen_frame, write_clipboard_image_png
+        from .window_reuse import find_matching_browser_tab, focus_and_restore
+
+        hit = _resolve_ai_site(intent.target)
+        if hit is None:
+            return ExecutionResult(False, f"Unsupported AI destination: '{intent.target}'.", verified=True, action_taken="screenshot_to_ai_blocked")
+        _norm_k, url, label = hit
+        lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+
+        snap = capture_screen_frame(allow_sensitive=False)
+        if snap is None:
+            msg = {
+                "hi": "स्क्रीनशॉट ब्लॉक किया गया (सेंसिटिव विंडो या कैप्चर उपलब्ध नहीं)।",
+                "hinglish": "Screenshot block kiya gaya (sensitive window ya capture unavailable).",
+                "en": "Screenshot blocked (sensitive window detected or capture unavailable).",
+            }[lang]
+            self._status("Screenshot blocked", "#f59e0b")
+            return ExecutionResult(False, msg, verified=True, action_taken="screenshot_to_ai_blocked")
+
+        if not write_clipboard_image_png(snap[0]):
+            msg = {
+                "hi": "स्क्रीनशॉट क्लिपबोर्ड पर कॉपी नहीं हो सका।",
+                "hinglish": "Screenshot clipboard par copy nahi ho saka.",
+                "en": "Could not copy the screenshot to the clipboard.",
+            }[lang]
+            self._status("Clipboard copy failed", "#ef4444")
+            return ExecutionResult(False, msg, verified=True, action_taken="screenshot_to_ai_failed")
+
+        tab_win = find_matching_browser_tab(url)
+        focused = False
+        if tab_win and focus_and_restore(int(tab_win["hwnd"])):
+            focused = True
+        else:
+            open_res = self._open_url(
+                Intent("open_url", target=url, args={"label": label, "caller_mode": "voice"}, raw_text=intent.raw_text),
+                reply_lang=lang,
+            )
+            focused = bool(open_res.ok)
+
+        msg = {
+            "hi": f"स्क्रीनशॉट क्लिपबोर्ड पर कॉपी करके {label} खोल दिया है। Ctrl+V दबाकर खुद भेज दें।",
+            "hinglish": f"Screenshot clipboard par copy kar diya aur {label} focus kar diya. Ctrl+V karke manually bhej do.",
+            "en": f"Screenshot copied (memory only) and focused {label}. Press Ctrl+V and send manually.",
+        }[lang]
+        self._status(f"Ready — Ctrl+V in {label[:16]}", "#22c55e" if focused else "#f59e0b")
+        return ExecutionResult(focused, msg, verified=focused, action_taken="screenshot_to_ai_handoff")
 
     def _wait_foreground_change(self, before_hwnd: int, before_title: str, timeout_s: float = 2.5) -> tuple[bool, str]:
         deadline = time.monotonic() + timeout_s
@@ -1177,17 +1354,63 @@ class WindowsExecutor:
                     ver = bool(vp.get("verified"))
                     msg = f"Playing '{v_title}' (verified)." if ver else f"Opened '{v_title}' (playback pending — press Space if paused)."
                     self._status(msg[:34], "#22c55e" if ver else "#f59e0b")
-                    return ExecutionResult(True, msg, verified=ver, action_taken="video_play")
+                    return ExecutionResult(
+                        True,
+                        msg,
+                        verified=ver,
+                        action_taken="video_play",
+                        data={
+                            "outcome_status": "PLAYBACK_STARTED" if ver else "PAGE_LOADED",
+                            "playback_started": ver,
+                            "actual_url": v_url,
+                            "title": v_title,
+                        },
+                    )
             except Exception:
                 pass
+
+        low_url = url.lower()
+        if "spotify:search:" in low_url or "open.spotify.com/search/" in low_url:
+            sp_lbl = str(label).removeprefix("Spotify:").strip() or url
+            msg = f"Spotify search opened for '{sp_lbl}'. Playback has not started yet."
+            self._status(msg[:34], "#f59e0b")
+            return ExecutionResult(
+                True,
+                msg,
+                verified=False,
+                action_taken="spotify_search_opened",
+                data={"outcome_status": "URL_OPENED", "playback_started": False, "app_identity": "spotify", "url": url},
+            )
+        if "youtube.com/results" in low_url:
+            msg = f"YouTube search opened for '{label}'{prof_tag}. Playback has not started yet."
+            self._status(msg[:34], "#f59e0b")
+            return ExecutionResult(
+                True,
+                msg,
+                verified=False,
+                action_taken="youtube_search_opened",
+                data={"outcome_status": "URL_OPENED", "playback_started": False, "app_identity": browser or "chrome", "url": url},
+            )
 
         if launched_via_exe:
             browser_name = browser or os.path.splitext(os.path.basename(browser_exe))[0]
             self._status(f"Opened {label[:22]} in {browser_name}{prof_tag}", "#22c55e")
-            return ExecutionResult(True, f"Opened {label} in {browser_name}{prof_tag}{prompt_note}", verified=True, action_taken="open_url")
+            return ExecutionResult(
+                True,
+                f"Opened {label} in {browser_name}{prof_tag}{prompt_note}",
+                verified=False,
+                action_taken="open_url",
+                data={"outcome_status": "URL_OPENED", "expected_browser": browser or "", "url": url},
+            )
 
         self._status(f"Opened {label[:32]}", "#22c55e")
-        return ExecutionResult(True, f"Opened {url}{prompt_note}", verified=True, action_taken="open_url")
+        return ExecutionResult(
+            True,
+            f"Opened {url}{prompt_note}",
+            verified=False,
+            action_taken="open_url",
+            data={"outcome_status": "URL_OPENED", "expected_browser": browser or "", "url": url},
+        )
 
     def _press_combo(self, combo: str) -> ExecutionResult:
         keys = parse_combo(combo)

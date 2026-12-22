@@ -657,31 +657,61 @@ def _match_job_search(text: str) -> Intent | None:
 
 
 def _match_spotify_song(text: str, *, reply_lang: str = "en", app_index: Any = None) -> Intent | None:
-    """Handle Spotify song prompts and raw song titles without Hindi word-map corruption."""
+    """Handle Spotify song/playlist prompts and raw song titles without Hindi word-map corruption."""
     raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।;:")
     if not raw:
         return None
-    low = raw.lower()
+    raw_no_now = re.sub(r"^(?:now|ab|abhi)\s+", "", raw, flags=re.I).strip()
+    low = raw_no_now.lower()
     lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
     if re.match(
-        r"^(?:(?:open|launch|start)\s+spotify\s+(?:and|aur|then)\s+(?:play|bajao|chalao)(?:\s+(?:a|any|some|koi))?(?:\s+(?:song|music|track|gaana|gana))?|"
-        r"play\s+(?:a|any|some)\s+(?:song|music|track)\s+on\s+spotify|"
-        r"spotify\s+(?:kholo|open\s+karo)\s+(?:aur|and)\s+(?:(?:koi|ek)\s+)?(?:gaana|gana|song)\s+(?:bajao|chalao|play\s+karo)|"
-        r"spotify\s+(?:par|pe)\s+(?:(?:koi|ek)\s+)?(?:gaana|gana|song)\s+(?:bajao|chalao|play\s+karo))$",
+        r"^(?:(?:open|launch|start)\s+spotify\s+(?:and|aur|then)\s+(?:play|bajao|chalao)(?:\s+(?:a|any|some|koi))?(?:\s+(?:song|music|track|playlist|gaana|gana))?|"
+        r"play\s+(?:(?:a|any|some|my|the)\s+)?(?:song|music|track|playlist)\s+(?:on|in)\s+spotify|"
+        r"spotify\s+(?:kholo|open\s+karo)\s+(?:aur|and)\s+(?:(?:koi|ek)\s+)?(?:gaana|gana|song|music|playlist)\s+(?:bajao|chalao|play\s+karo)|"
+        r"spotify\s+(?:par|pe|me|mein)\s+(?:(?:koi|ek)\s+)?(?:gaana|gana|song|music|playlist)\s+(?:bajao|chalao|play\s+karo))$",
         low,
     ):
         msg = {
-            "hi": "Spotify पर कौन सा गाना चलाऊँ?",
-            "hinglish": "Spotify par kaunsa gaana play karoon?",
-            "en": "Which song would you like me to play on Spotify?",
+            "hi": "Spotify पर कौन सा गाना या प्लेलिस्ट चलाऊँ?",
+            "hinglish": "Spotify par kaunsa gaana ya playlist play karoon?",
+            "en": "Which song or playlist should I play on Spotify?",
         }[lang]
         return Intent("ask_user", target=msg, args={"slot": "spotify_song", "original_text": "play on spotify"}, raw_text=raw)
 
+    # Explicit playlist requests stay on Spotify app adapter (never redirect to YouTube).
+    m_pl = re.match(
+        r"^(?:play|open|start)\s+(?:the\s+|my\s+)?(.+?)\s+playlist(?:\s+(?:on|in)\s+spotify)?$",
+        raw_no_now,
+        re.I,
+    )
+    if not m_pl:
+        m_pl = re.match(
+            r"^(?:play|open|start)\s+(?:the\s+|my\s+)?playlist\s+(?:called\s+|named\s+)?(.+?)(?:\s+(?:on|in)\s+spotify)?$",
+            raw_no_now,
+            re.I,
+        )
+    if m_pl:
+        pl_name = m_pl.group(1).strip(" .!?,।\"'")
+        on_spotify = bool(re.search(r"\b(?:on|in)\s+spotify$", raw_no_now, re.I))
+        if pl_name and pl_name.lower() not in {"a", "any", "some", "my", "the", "koi", "ek", "spotify"}:
+            return Intent(
+                "app_action",
+                target=pl_name,
+                args={
+                    "app": "spotify",
+                    "verb": "click",
+                    "postcondition": "playback_started",
+                    "is_playlist": True,
+                    "explicit_app": "spotify" if on_spotify else "",
+                },
+                raw_text=raw,
+            )
+
     # Match BEFORE normalize_spoken/hindi_to_hinglish so titles like "तारे जमीन पर" stay intact!
-    m_play = re.match(r"^(?:play|search)\s+(.+?)\s+on\s+spotify$", raw, re.I)
+    m_play = re.match(r"^(?:play|search)\s+(.+?)\s+(?:on|in)\s+spotify$", raw_no_now, re.I)
     if m_play:
         q = m_play.group(1).strip(" .!?,।")
-        if q and q.lower() not in {"a song", "song", "music", "track", "a track"}:
+        if q and q.lower() not in {"a song", "song", "music", "track", "a track", "playlist", "a playlist"}:
             has_app = False
             try:
                 has_app = app_index is not None and app_index.resolve_app("spotify") is not None
@@ -1504,6 +1534,83 @@ def _match_ai_web_task(text: str, reply_lang: str = "en") -> list[Intent] | None
             return [Intent("open_url", target=url, args={"label": label, "copy_prompt": q, "web_ai_prompt": q}, raw_text=s)]
 
     return None
+
+
+def _match_screenshot_to_ai(
+    text: str,
+    *,
+    last_ai_site: str = "",
+    reply_lang: str = "en",
+) -> Intent | None:
+    """Match 'take screenshot and send/share to ChatGPT/Gemini/Claude' (always confirm=True)."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    norm = normalize_spoken(raw, romanize_unknown=True)
+    low = re.sub(r"\s+", " ", norm.lower()).strip(" .!?,।")
+    if not re.search(r"\b(?:screenshot|screen\s+shot|ss)\b", low):
+        return None
+    if not re.search(r"\b(?:send|share|upload|bhejo|bhej\s+do|dalo|daal\s+do|dikhao|de\s+do)\b", low):
+        return None
+    # Leave WhatsApp/email/team-chat sends to their dedicated outbound messaging flows.
+    if re.search(r"\b(?:whatsapp|email|gmail|mail|telegram|slack|discord|teams)\b", low):
+        return None
+
+    # Prefer an explicit AI site mentioned in the utterance.
+    site_key = ""
+    for cand in sorted(_AI_WEB_SITES.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(cand)}\b", low):
+            hit = _resolve_ai_site(cand)
+            if hit is not None:
+                site_key = hit[0]
+                break
+    # Allow pronoun binding ('usko', 'isko', 'it') only when a fresh AI tab context exists.
+    if not site_key and last_ai_site and re.search(r"\b(?:usko|isko|use|ise|ussi|usi|it|there)\b", low):
+        hit = _resolve_ai_site(last_ai_site)
+        if hit is not None:
+            site_key = hit[0]
+    if not site_key:
+        return None
+    hit_final = _resolve_ai_site(site_key)
+    if hit_final is None:
+        return None
+    norm_key, url, label = hit_final
+    return Intent(
+        "screenshot_to_ai",
+        target=norm_key,
+        args={"url": url, "label": label, "source": "screenshot"},
+        confirm=True,
+        raw_text=raw,
+    )
+
+
+def _match_clipped_fragment(
+    text: str,
+    *,
+    active_title: str = "",
+    reply_lang: str = "en",
+) -> Intent | None:
+    """Catch obvious 1-2 word clipped STT fragments (e.g. 'in karo') without wasting an LLM call."""
+    norm = normalize_spoken(text or "").strip(" .!?,।")
+    low = norm.lower()
+    if not re.fullmatch(r"(?:in|on|out|to|for)\s+(?:karo|kar\s+do|do)", low):
+        return None
+    lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+    t_low = (active_title or "").lower()
+    on_browser = any(k in t_low for k in ("chrome", "edge", "brave", "firefox", "google search", "chatgpt", "sign in", "login"))
+    if on_browser:
+        msg = {
+            "hi": "क्या लॉगिन/साइन इन करना था, या कुछ और खोलना था?",
+            "hinglish": "Login ya sign in karna tha, ya kuch aur?",
+            "en": "Did you mean sign in / login, or something else?",
+        }[lang]
+    else:
+        msg = {
+            "hi": "आवाज़ कट गई थी — कृपया पूरी कमांड दोबारा बोलें।",
+            "hinglish": "Awaaz kat gayi thi — please poori command dobara bolo.",
+            "en": "The start got cut off — please repeat the full command.",
+        }[lang]
+    return Intent("ask_user", target=msg, args={"slot": "detail", "original_text": (text or "").strip()}, raw_text=(text or "").strip())
 
 
 def _match_recording_task(self_router: Any, text: str) -> list[Intent] | None:

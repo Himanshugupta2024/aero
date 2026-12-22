@@ -301,6 +301,46 @@ class TestAntigravityIdeInspector(unittest.TestCase):
         self.assertEqual(its_d[0].kind, "screen_qa")
         self.assertEqual(its_d[0].target, "draft_reply")
 
+    def test_08_last_message_prefers_chat_panel_and_filters_status_bar(self) -> None:
+        wins = [{"hwnd": 300, "proc": "antigravity ide.exe", "title": "aero-public - Antigravity IDE", "minimized": False}]
+        ocr_boom = mock.Mock(side_effect=AssertionError("Full-window OCR must NOT run when chat probe succeeds"))
+        rep = ide_inspector.inspect_antigravity_ide(
+            mode="last_message",
+            brain=None,
+            allow_cloud=False,
+            reply_lang="hinglish",
+            windows=wins,
+            ocr_fn=ocr_boom,
+            chat_probe_fn=lambda _h, max_chars=8000: {
+                "ok": True,
+                "chat_panel_verified": True,
+                "terminal_like": False,
+                "text": "Saare checks pass ho gaye.\nide_\ninspect\nready hai.",
+            },
+        )
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["source_method"], "uia_chat")
+        ocr_boom.assert_not_called()
+        self.assertIn("Saare checks pass ho gaye.", rep["summary"])
+        self.assertIn("ide_inspect ready hai.", rep["summary"])
+        self.assertNotIn("0 file(s)", rep["summary"])
+
+        # Fallback OCR path still strips VS Code / Antigravity bottom status bar.
+        rep_fb = ide_inspector.inspect_antigravity_ide(
+            mode="last_message",
+            brain=None,
+            allow_cloud=False,
+            reply_lang="hinglish",
+            windows=wins,
+            uia_dump_fn=lambda _h: [],
+            rect_fn=lambda _h: (0, 0, 1280, 720),
+            ocr_fn=lambda _h: "Assistant reply line cleanly visible.\nGemini Helium High | Tab Settings | Turbo | aero-public main | user@example.com",
+        )
+        self.assertTrue(rep_fb["ok"])
+        self.assertIn("Assistant reply line cleanly visible.", rep_fb["summary"])
+        self.assertNotIn("Tab Settings", rep_fb["summary"])
+        self.assertNotIn("user@example.com", rep_fb["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

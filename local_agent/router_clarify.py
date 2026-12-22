@@ -286,6 +286,9 @@ def _coerce_plan_step(item: object) -> dict[str, str] | None:
         elif action == "ide_relay":
             arg = _p("mode", "target") or "draft"
             extra = _p("project_hint", "project", "extra")
+        elif action == "screenshot_to_ai":
+            arg = _p("site", "app", "destination", "target") or "chatgpt"
+            extra = _p("prompt", "question", "extra")
         else:
             arg, extra = _p("target", "arg"), _p("extra")
     else:
@@ -319,6 +322,11 @@ def _coerce_plan_step(item: object) -> dict[str, str] | None:
         return None
     if action == "system_info" and arg.lower() not in {"time", "date", "battery"}:
         return None
+    if action == "screenshot_to_ai":
+        from .router_matchers import _resolve_ai_site
+
+        if _resolve_ai_site(arg) is None:
+            return None
     if action == "mcp_call" and ":" not in arg:
         return None
     if action == "answer":
@@ -351,6 +359,18 @@ def _match_clarify_slot(text: str, reply_lang: str = "en") -> Intent | None:
         return _q("कौन सा फ़ोल्डर खोलूँ?", "Kaunsa folder kholoon?", "Which folder should I open?", "folder")
     if re.match(r"^(?:summarize|summarise)\s+(?:a\s+|the\s+|my\s+)?(?:file|pdf|doc|document)$|^(?:file|pdf)\s+summarize\s+karo$", low):
         return _q("कौन सी फ़ाइल समराइज़ करूँ?", "Kaunsi file summarize karoon?", "Which file should I summarize?", "file")
+    if re.match(
+        r"^(?:(?:take|grab|capture)\s+(?:a\s+)?(?:screenshot|screen\s+shot|ss)\s+(?:and\s+)?(?:send|share|upload)(?:\s+it)?|"
+        r"(?:send|share)\s+(?:a\s+)?(?:screenshot|screen\s+shot|ss)|"
+        r"(?:screenshot|ss)\s+(?:lekar\s+|leke\s+)?(?:bhejo|bhej\s+do|send\s+karo|share\s+karo))$",
+        low,
+    ):
+        return _q(
+            "स्क्रीनशॉट कहाँ भेजना है — ChatGPT, Gemini, WhatsApp, या ईमेल?",
+            "Screenshot kahan bhejna hai — ChatGPT, Gemini, WhatsApp, ya email?",
+            "Send the screenshot where — ChatGPT, Gemini, WhatsApp, or email?",
+            "screenshot_dest",
+        )
     return None
 
 
@@ -409,6 +429,17 @@ def combine_clarification_reply(
         if re.search(r"\b(?:pdf|docx?|xlsx?|pptx?|csv|txt)\b", low_rep) or re.search(r"\.[a-z0-9]{2,5}\b", low_rep):
             return f"open {rep}"
         return f"open {app_cand or rep}"
+    if slot == "screenshot_dest":
+        from .router_matchers import _resolve_ai_site
+
+        ai_hit = _resolve_ai_site(re.sub(r"^(?:to|on|in|par|pe|ko)\s+", "", low_rep).strip())
+        if ai_hit is not None:
+            return f"take screenshot and send to {ai_hit[0]}"
+        if re.search(r"\b(?:whatsapp|email|gmail|mail)\b", low_rep):
+            return f"take screenshot and send on {rep}"
+        if len(rep.split()) >= 5 or re.search(r"(?:screenshot|screen|chat\s*gpt|chatgpt|gemini|claude)", rep, re.I):
+            return rep
+        return f"take screenshot and send to {rep}"
     if slot == "image_prompt":
         m_site = re.search(rf"\bon\s+({_AI_SITE_ALT})\b", orig, re.I)
         site = m_site.group(1) if m_site else "gemini"

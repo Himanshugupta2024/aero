@@ -16,6 +16,12 @@ from aero_core.act.keys import parse_combo
 from .app_index import AppIndex
 from .brain import AeroBrain
 from .context_state import ConversationContext
+from .screen_context_resolver import (
+    ObservationCategory,
+    ObservationPolicy,
+    ScreenContextResolver,
+    classify_observation_policy,
+)
 from .intent_schema import (
     ALLOWED_LLM_TOOLS as _CANONICAL_ALLOWED_LLM_TOOLS,
     EXECUTABLE_LEGACY_KINDS as _CANONICAL_EXECUTABLE_KINDS,
@@ -88,6 +94,7 @@ from .router_matchers import (
     _match_brain_config,
     _match_calendar_op,
     _match_clipboard_ai,
+    _match_clipped_fragment,
     _match_compound_control_priority,
     _match_dev_copilot,
     _match_email_draft,
@@ -109,6 +116,7 @@ from .router_matchers import (
     _match_reply_lang_pref,
     _match_resume_video,
     _match_screen_qa,
+    _match_screenshot_to_ai,
     _match_site_search,
     _match_spotify_song,
     _match_ui_numbers,
@@ -467,21 +475,105 @@ class IntentRouter:
         app_index: AppIndex | None = None,
         brain: AeroBrain | None = None,
         memory: MemoryStore | None = None,
+        screen_resolver: ScreenContextResolver | None = None,
     ) -> None:
         self.app_index = app_index or AppIndex()
         self.brain = brain or AeroBrain()
         self.memory = memory or MemoryStore()
+        self._screen_resolver = screen_resolver
         self._history: deque[tuple[str, str]] = deque(maxlen=4)
         self._recent_actions: deque[str] = deque(maxlen=6)
         self.last_reply_lang: str = "en"
         self.last_llm_unavailable: bool = False
         self.last_llm_error: str = ""
+        self.last_observation_policy: ObservationPolicy | None = None
+        self.last_resolve_ms: float = 0.0
         self.last_app: str = ""
         self._last_app_fresh: bool = False
         self.last_folder: str = ""
         self.last_file: str = ""
         self.active_project: str = ""
         self.context: ConversationContext = ConversationContext()
+
+    def _get_screen_resolver(self) -> ScreenContextResolver:
+        if self._screen_resolver is None:
+            self._screen_resolver = ScreenContextResolver()
+        return self._screen_resolver
+
+    def _observe_screen(self, *, allow_ocr: bool = False, force_refresh: bool = False):
+        import time as _t
+
+        t0 = _t.perf_counter()
+        snap = self._get_screen_resolver().resolve(
+            allow_ocr=allow_ocr,
+            force_refresh=force_refresh,
+            conversation_context=self.context,
+            last_known_app=self.last_app,
+        )
+        self.last_resolve_ms = (_t.perf_counter() - t0) * 1000.0
+        return snap
+
+    def record_outcome(self, intents: list[Intent], result: Any, *, raw_text: str = "") -> None:
+        """Persist evidence-backed outcome status into ConversationContext & ActiveTaskContext."""
+        if not intents or result is None:
+            return
+        data = dict(getattr(result, "data", None) or {})
+        action_taken = str(getattr(result, "action_taken", "") or "")
+        msg = str(getattr(result, "message", "") or "")
+        ver = bool(getattr(result, "verified", False))
+        ok = bool(getattr(result, "ok", False))
+        out_status = str(data.get("outcome_status") or "").upper()
+        if not out_status:
+            if action_taken in {"spotify_search_opened", "youtube_search_opened"}:
+                out_status = "URL_OPENED"
+            elif action_taken == "video_play":
+                out_status = "PLAYBACK_STARTED" if ver else "PAGE_LOADED"
+            elif action_taken == "open_url":
+                out_status = "URL_OPENED"
+            elif action_taken == "open_app":
+                out_status = "APP_OPENED"
+            else:
+                out_status = "ACTION_VERIFIED" if (ok and ver) else ("FAILED" if not ok else "UNKNOWN")
+        primary = intents[-1]
+        app_id = str(data.get("app_identity") or primary.args.get("app") or self.last_app or "")
+        target_lbl = str(data.get("target_label") or primary.target or "")
+        self.context.record_verified_action(
+            app=app_id,
+            action=primary.kind,
+            target=target_lbl,
+            outcome_status=out_status,
+            detail=msg,
+            verified=ver,
+        )
+        if primary.kind == "open_url" and "spotify" in (primary.target or "").lower():
+            self.last_app = "Spotify"
+            self.context.last_app = "Spotify"
+            self._last_app_fresh = True
+            self.context.set_active_task(
+                task_id=f"spotify-{len(self._history)}",
+                previous_request=raw_text or primary.raw_text or primary.target,
+                resolved_intent="spotify_play",
+                active_app="spotify",
+                target_query=str(primary.args.get("label") or "").removeprefix("Spotify:").strip(),
+                last_action_status=out_status,
+                last_action_result=msg,
+                ttl_s=120.0,
+            )
+        elif primary.kind == "app_action" and app_id:
+            self.last_app = app_id.capitalize() if app_id.islower() else app_id
+            self.context.last_app = self.last_app
+            self._last_app_fresh = True
+            self.context.set_active_task(
+                task_id=f"{app_id}-{len(self._history)}",
+                previous_request=raw_text or primary.raw_text or target_lbl,
+                resolved_intent=str(primary.args.get("postcondition") or "app_action"),
+                active_app=app_id.lower(),
+                target_query=target_lbl,
+                last_verified_target=target_lbl if ver else "",
+                last_action_status=out_status,
+                last_action_result=msg,
+                ttl_s=120.0,
+            )
 
     def remember_context(self, intents: list[Intent], *, ok: bool = True) -> None:
         """Track last opened app/folder/media/file/search/shortlist so follow-up pronouns resolve accurately."""
@@ -511,6 +603,49 @@ class IntentRouter:
                     self.last_app = ""
                     self.context.last_app = ""
                     self._last_app_fresh = False
+                at_cur = self.context.get_active_task()
+                if at_cur is not None and at_cur.active_app and (at_cur.active_app in t.lower() or t.lower() in at_cur.active_app):
+                    self.context.clear_active_task()
+            elif k == "ask_user" and str(it.args.get("slot") or "") == "spotify_song":
+                self.context.set_active_task(
+                    task_id=f"spotify-{len(self._history)}",
+                    previous_request=it.raw_text or str(it.args.get("original_text") or "play on spotify"),
+                    resolved_intent="spotify_play",
+                    active_app="spotify",
+                    pending_clarification=t,
+                    ttl_s=120.0,
+                )
+            elif k == "open_url" and t and ("spotify:search:" in t.lower() or "open.spotify.com" in t.lower()):
+                self.context.last_url = t
+                self.last_app = "Spotify"
+                self.context.last_app = "Spotify"
+                self._last_app_fresh = True
+                self.context.set_active_task(
+                    task_id=f"spotify-{len(self._history)}",
+                    previous_request=it.raw_text or t,
+                    resolved_intent="spotify_play",
+                    active_app="spotify",
+                    target_query=str(it.args.get("label") or "").removeprefix("Spotify:").strip(),
+                    last_action_status="URL_OPENED",
+                    last_action_result="Spotify search opened. Playback has not started yet.",
+                    ttl_s=120.0,
+                )
+            elif k == "open_url" and t:
+                self.context.last_url = t
+                if "youtube.com" in t.lower() or "google.com" in t.lower():
+                    at_cur = self.context.get_active_task()
+                    if at_cur is not None and at_cur.active_app == "spotify":
+                        self.context.clear_active_task()
+                    exp_b = str(it.args.get("browser") or "chrome").lower()
+                    self.context.set_active_task(
+                        task_id=f"web-{len(self._history)}",
+                        previous_request=it.raw_text or t,
+                        resolved_intent="browser_navigate",
+                        active_app=exp_b,
+                        target_query=str(it.args.get("label") or t),
+                        last_action_status="URL_OPENED",
+                        ttl_s=120.0,
+                    )
             elif k == "local_media_control":
                 pl = str(it.args.get("player") or "").strip().lower()
                 if pl:
@@ -544,8 +679,33 @@ class IntentRouter:
                 }
             elif k == "mission_op" and it.args.get("op") == "start" and t:
                 self.context.active_mission_id = t[:40]
-            elif k == "open_url" and t:
-                self.context.last_url = t
+            if k in {"job_search", "email_draft", "office_ops", "open_folder", "play_media"}:
+                at_cur = self.context.get_active_task()
+                if at_cur is not None and at_cur.active_app == "spotify":
+                    self.context.clear_active_task()
+
+    def _last_ai_site(self) -> str:
+        """Return normalized AI site key from recent context (e.g. 'chatgpt', 'gemini') or ''."""
+        last_u = str(getattr(self.context, "last_url", "") or "").lower()
+        for needle, key in (
+            ("chatgpt.com", "chatgpt"),
+            ("gemini.google.com", "gemini"),
+            ("claude.ai", "claude"),
+            ("perplexity.ai", "perplexity"),
+            ("copilot.microsoft.com", "copilot"),
+            ("grok.com", "grok"),
+        ):
+            if needle in last_u:
+                return key
+        for act in reversed(self._recent_actions):
+            low_a = act.lower()
+            if "chatgpt" in low_a:
+                return "chatgpt"
+            if "gemini" in low_a:
+                return "gemini"
+            if "claude" in low_a:
+                return "claude"
+        return ""
 
     def _next_media_in_last_folder(self) -> str | None:
         if not self.last_folder or not Path(self.last_folder).is_dir():
@@ -715,6 +875,34 @@ class IntentRouter:
                     procs = self.app_index.resolve_process_names(app)
                     if procs:
                         return Intent("close_app", target=app.name, args={"process_names": procs}, raw_text=s)
+            # Fall back to live foreground HWND only when unambiguous, non-sensitive,
+            # and never a Windows shell host (Quick Settings, Start Menu, DWM, etc.).
+            _SHELL_PROCS = {
+                "shellhost.exe",
+                "shellexperiencehost.exe",
+                "searchhost.exe",
+                "startmenuexperiencehost.exe",
+                "applicationframehost.exe",
+                "lockapp.exe",
+                "dwm.exe",
+                "textinputhost.exe",
+            }
+            snap = self._observe_screen(allow_ocr=False)
+            if (
+                snap.hwnd > 0
+                and bool(snap.window_title)
+                and not snap.sensitive
+                and snap.capture_state not in {"blocked_sensitive", "paused_pressure"}
+                and snap.app_identity not in {"", "none", "generic"}
+                and snap.process_name
+                and snap.process_name.lower() not in _SHELL_PROCS
+            ):
+                return Intent(
+                    "close_app",
+                    target=snap.app_identity,
+                    args={"process_names": [snap.process_name], "hwnd": snap.hwnd, "source": "live_foreground"},
+                    raw_text=s,
+                )
             q = {"hi": "कौन सा ऐप बंद करूँ?", "hinglish": "Kaunsa app band karoon?", "en": "Which app should I close?"}[lang]
             return Intent("ask_user", target=q, args={"slot": "detail", "original_text": "close"}, raw_text=s)
 
@@ -772,37 +960,179 @@ class IntentRouter:
             self._history.append((u, o))
             self.memory.log_episode(u, o, app=app)
 
+    def _resolve_follow_up_or_screen_intent(self, text: str, policy: ObservationPolicy) -> Intent | None:
+        """Resolve Category B/C screen-dependent & follow-up requests against active context + fresh HWND."""
+        raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।;:")
+        if not raw:
+            return None
+        raw_no_now = re.sub(r"^(?:now|ab|abhi)\s+", "", raw, flags=re.I).strip()
+        low = raw_no_now.lower()
+        lang = self.last_reply_lang if self.last_reply_lang in {"hi", "hinglish", "en"} else "en"
+        active_task = self.context.get_active_task()
+
+        # 1. Explicit "continue the previous task" / "continue there"
+        if re.match(r"^(?:continue|resume)\s+(?:the\s+)?(?:previous|last)\s+(?:task|action|work)$|^continue\s+there$|^use\s+the\s+previous\s+app(?:lication)?$", low):
+            if active_task is not None:
+                prev_app = active_task.active_app or "generic"
+                prev_tgt = active_task.target_query or active_task.last_verified_target
+                if prev_tgt:
+                    return Intent(
+                        "app_action",
+                        target=prev_tgt,
+                        args={
+                            "app": prev_app,
+                            "verb": "click",
+                            "postcondition": "playback_started" if prev_app == "spotify" else "action_verified",
+                            "resumed_task_id": active_task.task_id,
+                        },
+                        raw_text=raw,
+                    )
+                msg = f"Continuing previous task in {prev_app}: {active_task.previous_request}"
+                return Intent("answer", target=msg, args={"resumed_task_id": active_task.task_id, "active_app": prev_app}, raw_text=raw)
+            q = {
+                "hi": "पिछले काम का संदर्भ समाप्त हो गया है। अब क्या करूँ?",
+                "hinglish": "Pichle task ka context expire ho gaya hai. Ab kya karoon?",
+                "en": "The previous task context has expired. What would you like me to do?",
+            }[lang]
+            return Intent("ask_user", target=q, args={"slot": "detail", "original_text": raw}, raw_text=raw)
+
+        # 2. Generic ordinal result/option follow-up: "open the second result" / "select the second option"
+        m_ord = re.match(
+            r"^(?:open|select|choose|pick|click)\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|[1-5])\s+(?:result|option|item|link|playlist|one)$",
+            low,
+        )
+        if m_ord:
+            ord_map = {
+                "first": 1, "1st": 1, "1": 1,
+                "second": 2, "2nd": 2, "2": 2,
+                "third": 3, "3rd": 3, "3": 3,
+                "fourth": 4, "4th": 4, "4": 4,
+                "fifth": 5, "5th": 5, "5": 5,
+            }
+            n = ord_map.get(m_ord.group(1), 0)
+            self.context.expire()
+            if n and self.context.last_result_items and len(self.context.last_result_items) >= n:
+                chosen = self.context.last_result_items[n - 1]
+                r_app = self.context.last_result_app or (active_task.active_app if active_task else "chrome")
+                lbl = str(chosen.get("title") or chosen.get("label") or f"result {n}")
+                url = str(chosen.get("url") or "")
+                post = "navigation" if r_app in {"chrome", "edge"} else "item_selected"
+                return Intent(
+                    "app_action",
+                    target=lbl,
+                    args={"app": r_app, "verb": "click", "postcondition": post, "result_index": n, "url": url, "explicit_app": r_app},
+                    raw_text=raw,
+                )
+            # No stored result list -> observe fresh screen for visible selectable controls.
+            snap = self._observe_screen(allow_ocr=True)
+            if snap.sensitive or snap.capture_state == "blocked_sensitive":
+                return Intent("ask_user", target="Screen reading is blocked for this sensitive window.", args={"slot": "detail", "original_text": raw}, raw_text=raw)
+            if snap.capture_state == "paused_pressure":
+                return Intent("ask_user", target="Screen perception is paused due to critical resource pressure.", args={"slot": "detail", "original_text": raw}, raw_text=raw)
+            if n and len(snap.visible_controls) >= n:
+                ctrl = snap.visible_controls[n - 1]
+                lbl = str(ctrl.get("label") or ctrl.get("name") or f"option {n}")
+                return Intent(
+                    "app_action",
+                    target=lbl,
+                    args={"app": snap.app_identity, "verb": "click", "postcondition": "item_selected", "result_index": n},
+                    raw_text=raw,
+                )
+            if self.context.last_shortlist:
+                return None  # Let existing job_workflow matcher handle job shortlists.
+            return Intent("ask_user", target=f"I couldn't find option #{n} on the current screen. Which item should I select?", args={"slot": "detail", "original_text": raw}, raw_text=raw)
+
+        # 3. "open that file" / "open the document I am viewing"
+        if re.match(r"^(?:open\s+(?:that|this)\s+(?:file|document)|open\s+the\s+(?:document|file)\s+i(?:'m|\s+am)\s+viewing)$", low):
+            if self.last_file and Path(self.last_file).exists():
+                return Intent("find_file", target=self.last_file, args={"path": self.last_file, "source": "context_last_file"}, raw_text=raw)
+            snap = self._observe_screen(allow_ocr=False)
+            if snap.sensitive or snap.capture_state == "blocked_sensitive":
+                return Intent("ask_user", target="Screen reading is blocked for this sensitive window.", args={"slot": "detail", "original_text": raw}, raw_text=raw)
+            for ctrl in snap.visible_controls:
+                if ctrl.get("selected") and ctrl.get("label"):
+                    lbl = str(ctrl["label"]).strip()
+                    return Intent(
+                        "app_action",
+                        target=lbl,
+                        args={"app": snap.app_identity, "verb": "open", "postcondition": "file_opened", "hwnd": snap.hwnd},
+                        raw_text=raw,
+                    )
+            return Intent("ask_user", target="Which file would you like me to open?", args={"slot": "file", "original_text": raw}, raw_text=raw)
+
+        # 4. Spotify-context follow-up: "Now play only music." / "Only Music." / "Play <playlist>."
+        if re.search(r"\b(?:on|in)\s+youtube\b", low):
+            return None
+        if re.search(r"\b(?:vlc|mpv|potplayer|windows\s+media\s+player|wmp)\b", low):
+            return None
+        is_play_fu = re.match(r"^play\s+(.+)$", raw_no_now, re.I)
+        is_only_fu = re.match(r"^(only\s+.+)$", raw_no_now, re.I)
+        is_bare_clarify_fu = (
+            active_task is not None
+            and active_task.active_app == "spotify"
+            and bool(active_task.pending_clarification)
+            and len(raw_no_now.split()) <= 4
+            and not re.match(r"^(?:open|close|volume|brightness|lock|exit|sleep|search|google|youtube)\b", low)
+        )
+        if is_play_fu or is_only_fu or is_bare_clarify_fu:
+            query = (is_play_fu.group(1) if is_play_fu else (is_only_fu.group(1) if is_only_fu else raw_no_now)).strip(" .!?,।\"'")
+            if query and query.lower() not in {"video", "my video", "the video", "this video", "movie", "my movie", "the movie"}:
+                if active_task is not None and active_task.active_app == "spotify":
+                    return Intent(
+                        "app_action",
+                        target=query,
+                        args={"app": "spotify", "verb": "click", "postcondition": "playback_started", "is_playlist": True, "explicit_app": "spotify"},
+                        raw_text=raw,
+                    )
+                if policy.needs_fresh_screen:
+                    snap = self._observe_screen(allow_ocr=False)
+                    if not snap.sensitive and snap.app_identity == "spotify":
+                        return Intent(
+                            "app_action",
+                            target=query,
+                            args={"app": "spotify", "verb": "click", "postcondition": "playback_started", "is_playlist": True, "explicit_app": "spotify"},
+                            raw_text=raw,
+                        )
+        return None
+
     def _build_llm_context(self, query: str = "") -> str:
         parts: list[str] = []
-        fg_is_sensitive = False
-        try:
-            from .visual_target import is_sensitive_window
-
-            fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
-            if fg_title and is_sensitive_window(fg_title):
-                fg_is_sensitive = True
-                parts.append("Active window: [sensitive window redacted]")
-            else:
-                if fg_title:
-                    parts.append(f"Active window: {fg_title[:70]}")
-                if labels:
-                    parts.append("Visible controls: " + ", ".join(labels[:10]))
-        except Exception:
-            pass
-        if needs_screen_ocr_context(query) and not fg_is_sensitive:
+        if self._screen_resolver is not None:
+            try:
+                snap = self._observe_screen(allow_ocr=needs_screen_ocr_context(query))
+                if snap.hwnd > 0 or snap.sensitive:
+                    parts.append(snap.to_prompt_summary(max_chars=950))
+            except Exception:
+                pass
+        else:
+            fg_is_sensitive = False
             try:
                 from .visual_target import is_sensitive_window
 
-                _t, ocr_txt = read_screen_text(max_chars=900, timeout_s=1.8)
-                if _t and is_sensitive_window(_t):
+                fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
+                if fg_title and is_sensitive_window(fg_title):
                     fg_is_sensitive = True
-                elif ocr_txt:
-                    from .audit import fence_untrusted_text
-
-                    fenced_ocr = fence_untrusted_text("SCREEN_OCR", ocr_txt, max_chars=900)
-                    parts.append(fenced_ocr)
+                    parts.append("Active window: [sensitive window redacted]")
+                else:
+                    if fg_title:
+                        parts.append(f"Active window: {fg_title[:70]}")
+                    if labels:
+                        parts.append("Visible controls: " + ", ".join(labels[:10]))
             except Exception:
                 pass
+            if needs_screen_ocr_context(query) and not fg_is_sensitive:
+                try:
+                    from .visual_target import is_sensitive_window
+
+                    _t, ocr_txt = read_screen_text(max_chars=900, timeout_s=1.8)
+                    if _t and is_sensitive_window(_t):
+                        fg_is_sensitive = True
+                    elif ocr_txt:
+                        from .audit import fence_untrusted_text
+
+                        parts.append(fence_untrusted_text("SCREEN_OCR", ocr_txt, max_chars=900))
+                except Exception:
+                    pass
         mem_ctx = self.memory.format_context(query, fact_limit=5, ep_limit=3)
         if mem_ctx:
             parts.append(mem_ctx)
@@ -855,9 +1185,30 @@ class IntentRouter:
         if brain_cfg is not None:
             return [brain_cfg]
 
+        self.last_resolve_ms = 0.0
+        self.last_observation_policy = classify_observation_policy(
+            text,
+            has_active_task=self.context.get_active_task() is not None,
+            has_pending_clarify=self.context.pending_clarify is not None,
+        )
+
         sp_it = _match_spotify_song(text, reply_lang=self.last_reply_lang, app_index=self.app_index)
         if sp_it is not None:
+            if sp_it.kind == "ask_user" and sp_it.args.get("slot") == "spotify_song":
+                self.context.set_active_task(
+                    task_id=f"spotify-{len(self._history)}",
+                    previous_request=sp_it.raw_text or "play on spotify",
+                    resolved_intent="spotify_play",
+                    active_app="spotify",
+                    pending_clarification=sp_it.target,
+                    ttl_s=120.0,
+                )
             return [sp_it]
+
+        if self.last_observation_policy.category in {ObservationCategory.FOLLOW_UP, ObservationCategory.SCREEN_DEPENDENT}:
+            fu_it = self._resolve_follow_up_or_screen_intent(text, self.last_observation_policy)
+            if fu_it is not None:
+                return [fu_it]
 
         mem_it = _match_memory_intent(text, self.memory)
         if mem_it is not None:
@@ -888,6 +1239,15 @@ class IntentRouter:
         sq_raw = _match_screen_qa(text)
         if sq_raw is not None:
             return [sq_raw]
+
+        ss_ai_raw = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
+        if ss_ai_raw is not None:
+            return [ss_ai_raw]
+
+        # Keep "take screenshot and send" intact before compound-splitting on " and ".
+        ss_clar_raw = _match_clarify_slot(normalize_spoken(text, romanize_unknown=True), reply_lang=self.last_reply_lang)
+        if ss_clar_raw is not None and ss_clar_raw.args.get("slot") == "screenshot_dest":
+            return [ss_clar_raw]
 
         if is_unclear_transcript(text):
             return []
@@ -1263,7 +1623,9 @@ class IntentRouter:
     def _match_open_site_in_browser(self, text: str) -> Intent | None:
         from .app_index import WEBSITE_SHORTCUTS
 
-        s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        raw_s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        s = normalize_spoken(raw_s, romanize_unknown=True)
+        s = re.sub(r"^(?:tum|aap|you)\s+", "", s, flags=re.I).strip()
         low = s.lower()
         site_map: dict[str, tuple[str, str]] = {
             k: (v, k.title()) for k, v in WEBSITE_SHORTCUTS.items()
@@ -1282,8 +1644,29 @@ class IntentRouter:
                     "ask_user",
                     target=f"Which browser should I open {s_lbl} in — {', '.join(installed)}?",
                     args={"slot": "browser", "original_text": f"open {m_amb.group(1)}"},
-                    raw_text=s,
+                    raw_text=raw_s,
                 )
+
+        prof_clause = r"(?:\s+([a-z0-9 _'-]{1,28}?)\s+profile\s+(?:mein|me|in|par|pe))?"
+        m_prof = re.match(
+            rf"^({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe){prof_clause}\s+({sites_alt})\s+(?:kholo|khol\s+do|open(?:\s+karo|\s+kar\s+do)?)$",
+            low,
+        )
+        if m_prof:
+            br_k, prof_raw, site_k = m_prof.group(1), (m_prof.group(2) or "").strip(), m_prof.group(3)
+            url, label = site_map[site_k]
+            b_disp, b_query = _BROWSER_ALIASES[br_k]
+            b_exe = self.app_index.resolve_browser_exe(b_query)
+            args_p: dict[str, Any] = {"label": label, "browser": b_disp}
+            if b_exe:
+                args_p["browser_exe"] = b_exe
+            if prof_raw:
+                prof_hit = self.app_index.resolve_browser_profile(b_query, prof_raw)
+                if prof_hit is not None:
+                    args_p["profile_dir"], args_p["profile_name"] = prof_hit
+                else:
+                    args_p["profile_query"] = prof_raw
+            return Intent("open_url", target=url, args=args_p, raw_text=raw_s)
 
         m_prep = (
             re.match(rf"^(?:open|launch|go\s+to)\s+({sites_alt})\s+(?:in|on|with)\s+({browsers_alt})(?:\s+browser)?$", low)
@@ -1307,7 +1690,7 @@ class IntentRouter:
         args: dict[str, Any] = {"label": label, "browser": b_disp}
         if b_exe:
             args["browser_exe"] = b_exe
-        return Intent("open_url", target=url, args=args, raw_text=s)
+        return Intent("open_url", target=url, args=args, raw_text=raw_s)
 
     def _fast_path(self, text: str) -> list[Intent]:
         """Exact short deterministic commands that skip LLM latency (<1 ms)."""
@@ -1453,9 +1836,30 @@ class IntentRouter:
             return self.route(text)
 
         # Priority 1-2: Deterministic domain matchers preserving raw Devanagari text.
+        self.last_resolve_ms = 0.0
+        self.last_observation_policy = classify_observation_policy(
+            text,
+            has_active_task=self.context.get_active_task() is not None,
+            has_pending_clarify=self.context.pending_clarify is not None,
+        )
+
         sp_it = _match_spotify_song(text, reply_lang=self.last_reply_lang, app_index=self.app_index)
         if sp_it is not None:
+            if sp_it.kind == "ask_user" and sp_it.args.get("slot") == "spotify_song":
+                self.context.set_active_task(
+                    task_id=f"spotify-{len(self._history)}",
+                    previous_request=sp_it.raw_text or "play on spotify",
+                    resolved_intent="spotify_play",
+                    active_app="spotify",
+                    pending_clarification=sp_it.target,
+                    ttl_s=120.0,
+                )
             return [sp_it]
+
+        if self.last_observation_policy.category in {ObservationCategory.FOLLOW_UP, ObservationCategory.SCREEN_DEPENDENT}:
+            fu_it = self._resolve_follow_up_or_screen_intent(text, self.last_observation_policy)
+            if fu_it is not None:
+                return [fu_it]
         mem_it = _match_memory_intent(text, self.memory)
         if mem_it is not None:
             return [mem_it]
@@ -1469,6 +1873,15 @@ class IntentRouter:
         sq_raw = _match_screen_qa(text)
         if sq_raw is not None:
             return [sq_raw]
+        ss_ai_it = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
+        if ss_ai_it is not None:
+            return [ss_ai_it]
+        ss_clar_it = _match_clarify_slot(normalize_spoken(text, romanize_unknown=True), reply_lang=self.last_reply_lang)
+        if ss_clar_it is not None and ss_clar_it.args.get("slot") == "screenshot_dest":
+            return [ss_clar_it]
+        sb_llm_it = self._match_open_site_in_browser(text)
+        if sb_llm_it is not None:
+            return [sb_llm_it]
         dc_it = _match_dev_copilot(text)
         if dc_it is not None:
             return [dc_it]
@@ -1528,6 +1941,17 @@ class IntentRouter:
 
         if len(cleaned.split()) < 2:
             return self.route(text)
+
+        fg_title_hint = ""
+        try:
+            from .screen_find import get_foreground_title
+
+            fg_title_hint = get_foreground_title()
+        except Exception:
+            fg_title_hint = ""
+        clip_it = _match_clipped_fragment(text, active_title=fg_title_hint, reply_lang=self.last_reply_lang)
+        if clip_it is not None:
+            return [clip_it]
 
         raw_clean = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:")
         raw_clean = _POLITE_PREFIX.sub("", raw_clean).strip()
@@ -1686,8 +2110,9 @@ class IntentRouter:
             "Return a structured JSON plan: {\"steps\":[{\"action\":\"<action>\",\"params\":{...}}]} (1-10 steps). "
             "Allowed actions ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, screen_qa, ide_inspect, ide_relay, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
-            "Use ask_user (params={\"question\":\"<1 short clarifying question>\",\"slot\":\"message|timer|search|folder|file|detail\"}) whenever a request is missing a required target/detail or is ambiguous — NEVER guess blindly. "
+            "type_text, send_message, screen_qa, screenshot_to_ai, ide_inspect, ide_relay, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
+            "Use ask_user (params={\"question\":\"<1 short clarifying question>\",\"slot\":\"message|screenshot_dest|timer|search|folder|file|detail\"}) whenever a request is missing a required target/detail or is ambiguous — NEVER guess blindly. "
+            "Use screenshot_to_ai when the user asks to take a screenshot and send/share it to ChatGPT, Gemini, or Claude (params={\"site\":\"chatgpt|gemini|claude\",\"prompt\":\"\"}); NEVER use send_message for AI websites. "
             "Use ide_inspect for read-only inspection of Antigravity IDE activity, latest agent response/result, or terminal output (params={\"mode\":\"activity|last_message|terminal|changes\"}). "
             "Use ide_relay when the user asks to open/read Antigravity IDE's latest output/result, write/draft a contextual reply, and optionally send it back into Antigravity ONLY (never email/WhatsApp/social; params={\"mode\":\"draft|send\",\"project_hint\":\"\"}). "
             "Use screen_qa when user asks about text/errors/content visible on screen (params={\"mode\":\"summarize|explain|read|question\",\"question\":\"...\"}). "
@@ -1951,6 +2376,22 @@ class IntentRouter:
                         "project_hint": extra,
                         "reply_instruction": redact_spoken_secrets(raw_text),
                     },
+                    raw_text=raw_text,
+                )
+            ]
+        if tool == "screenshot_to_ai":
+            from .router_matchers import _resolve_ai_site
+
+            hit_ai = _resolve_ai_site(arg)
+            if hit_ai is None:
+                return []
+            norm_k, url_ai, lbl_ai = hit_ai
+            return [
+                Intent(
+                    "screenshot_to_ai",
+                    target=norm_k,
+                    args={"url": url_ai, "label": lbl_ai, "source": "screenshot"},
+                    confirm=True,
                     raw_text=raw_text,
                 )
             ]
@@ -2570,7 +3011,7 @@ class IntentRouter:
             q = m.group(1).strip()
             return [Intent("open_url", target=f"spotify:search:{quote_plus(q)}", args={"label": f"Spotify: {q}"}, raw_text=text)]
 
-        m = re.match(r"^play\s+(.+)$", text, re.I)
+        m = re.match(r"^(?:now\s+)?play\s+(.+)$", text, re.I)
         if m:
             play_target = m.group(1).strip()
             # Explicit local player names always stay on local player control (never open a second instance or YouTube).
@@ -2579,6 +3020,18 @@ class IntentRouter:
                 rp = " ".join(pm_local.group(1).lower().split())
                 p_name = "vlc" if rp.startswith("vlc") else ("windows media player" if rp in {"wmp", "media player", "windows media player"} else rp)
                 return [Intent("local_media_control", target="resume", args={"player": p_name}, raw_text=text)]
+            # Never redirect Spotify-context / playlist requests to YouTube!
+            at_play = self.context.get_active_task()
+            if (at_play is not None and at_play.active_app == "spotify") or re.search(r"\bplaylist\b", play_target, re.I):
+                clean_pl = re.sub(r"^(?:the\s+|my\s+)|(?:\s+playlist)$", "", play_target, flags=re.I).strip()
+                return [
+                    Intent(
+                        "app_action",
+                        target=clean_pl or play_target,
+                        args={"app": "spotify", "verb": "click", "postcondition": "playback_started", "is_playlist": True, "explicit_app": "spotify"},
+                        raw_text=text,
+                    )
+                ]
             local_media = self.app_index.resolve_media(play_target)
             if local_media:
                 return [

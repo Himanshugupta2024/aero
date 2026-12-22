@@ -1484,7 +1484,12 @@ class MissionEngine:
                 )
                 if vision_pipeline is not None and not is_abandoned:
                     try:
-                        vis_ev = vision_pipeline.step(killswitch=killswitch)
+                        if hasattr(vision_pipeline, "request_post_action"):
+                            vision_pipeline.request_post_action()
+                        try:
+                            vis_ev = vision_pipeline.step(killswitch=killswitch, post_action=True)
+                        except TypeError:
+                            vis_ev = vision_pipeline.step(killswitch=killswitch)
                         if killswitch is not None and getattr(killswitch, "stopped", False) is True:
                             cancelled = True
                             break
@@ -1494,6 +1499,7 @@ class MissionEngine:
                                 "before_seq": vis_before_seq,
                                 "seq": int(getattr(vis_ev, "seq", 0) or 0),
                                 "change_score": float(getattr(vis_ev, "change_score", 0.0) or 0.0),
+                                "gate_reason": str(getattr(vis_ev, "gate_reason", "") or ""),
                                 "changed_after_action": (
                                     int(getattr(vis_ev, "seq", 0) or 0) > vis_before_seq
                                     and float(getattr(vis_ev, "change_score", 0.0) or 0.0) > 0.0

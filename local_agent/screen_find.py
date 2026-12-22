@@ -124,6 +124,10 @@ _END_SENTINEL = "__FF_END__"
 
 _PS_WARM_PREAMBLE = r"""
 $ErrorActionPreference = 'SilentlyContinue'
+$script:FfUtf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = $script:FfUtf8NoBom
+[Console]::OutputEncoding = $script:FfUtf8NoBom
+$OutputEncoding = $script:FfUtf8NoBom
 Add-Type -TypeDefinition '
 using System;
 using System.Runtime.InteropServices;
@@ -987,12 +991,13 @@ class _PsBridge:
         p = self._proc
         self._proc = None
         if p is not None:
-            for stream in (p.stdin, p.stdout, p.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            # Close stdin first (signals EOF to PowerShell), kill process tree to break any
+            # blocked stdout read in _pump, then close stdout/stderr without deadlocking.
+            if p.stdin is not None:
+                try:
+                    p.stdin.close()
+                except Exception:
+                    pass
             try:
                 from aero_core.safety.procs import kill_tree
 
@@ -1004,6 +1009,12 @@ class _PsBridge:
                     p.wait(timeout=0.5)
                 except Exception:
                     pass
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def close(self) -> None:
         with self._lock:
@@ -1766,6 +1777,33 @@ def snapshot_clipboard_state() -> dict[str, Any]:
     except Exception:
         return snap
     return snap
+
+
+def write_clipboard_image_png(image: Any) -> bool:
+    """Copy a PIL Image to the Windows clipboard as CF_DIB (in-memory only, zero temp files)."""
+    if os.name != "nt" or image is None:
+        return False
+    try:
+        import io
+        import win32clipboard  # type: ignore[import-untyped]
+        import win32con  # type: ignore[import-untyped]
+
+        buf = io.BytesIO()
+        rgb = image.convert("RGB")
+        rgb.save(buf, format="BMP")
+        # Strip the 14-byte BITMAPFILEHEADER so Win32 receives a raw CF_DIB payload.
+        dib = buf.getvalue()[14:]
+        if not dib:
+            return False
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
+            return True
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        return False
 
 
 def restore_clipboard_state(snap: dict[str, Any]) -> bool:

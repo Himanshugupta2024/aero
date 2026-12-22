@@ -19,7 +19,7 @@ from typing import Any
 
 from .audit import fence_untrusted_text
 from .brain import scrub_secrets
-from .screen_find import capture_window_ocr_text, get_window_rect, uia_dump_hwnd
+from .screen_find import capture_window_ocr_text, get_window_rect, probe_ide_chat_uia, uia_dump_hwnd
 from .visual_target import is_sensitive_window
 from .window_reuse import list_visible_windows
 
@@ -29,9 +29,37 @@ _ANTIGRAVITY_PROCS = frozenset({"antigravity ide.exe", "antigravity.exe"})
 _NOISE_UI_RE = re.compile(
     r"^(?:file|edit|selection|view|go|run|terminal|help|minimize|maximize|close|restore|"
     r"new chat|history|settings|extensions|explorer|search|source control|debug|ports|"
-    r"ask anything|send|attach|copy|thumbs up|thumbs down|good|bad|retry|dismiss|\d{1,2}:\d{2}(?:\s*[ap]m)?)$",
+    r"ask anything|send|attach|copy|thumbs up|thumbs down|good|bad|retry|dismiss|\d{1,2}:\d{2}(?:\s*[ap]m)?|"
+    r"tab settings|good response|bad response)$",
     re.I,
 )
+_STATUS_BAR_LINE_RE = re.compile(
+    r"(?:\bturbo\s*\|\s*|\b\w+/\w+\s+main\b|\btab settings\b|\bnotifications\b|\bln\s+\d+,\s*col\s+\d+|\butf-8\b|\bcrlf\b)",
+    re.I,
+)
+
+
+def _trim_word_boundary(text: str, max_chars: int = 480) -> str:
+    s = " ".join((text or "").split()).strip()
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max_chars - 3].rsplit(" ", 1)[0].strip()
+    return (cut if len(cut) >= max_chars // 2 else s[: max_chars - 3].strip()) + "..."
+
+
+def _normalize_chat_message(raw_text: str) -> str:
+    """Re-join Chromium/Electron UIA inline span fragments cleanly while keeping paragraph breaks."""
+    cleaned: list[str] = []
+    for raw_ln in (raw_text or "").splitlines():
+        s = scrub_secrets(" ".join(raw_ln.split()).strip())
+        if not s or _NOISE_UI_RE.match(s):
+            continue
+        if cleaned and (len(s) <= 2 or s[0] in ",.;:!?)" or cleaned[-1].endswith(("_", "(", "/"))):
+            sep = "" if (s[0] in ",.;:!?)" or cleaned[-1].endswith(("_", "(", "/"))) else " "
+            cleaned[-1] = f"{cleaned[-1]}{sep}{s}"
+        else:
+            cleaned.append(s)
+    return "\n".join(cleaned)
 
 # Evidence regexes (case-insensitive) for execution status — conservative, never invent completion.
 _RUNNING_CUE_RE = re.compile(
@@ -202,7 +230,13 @@ def _select_panel_text(
         ]
         pool = text_nodes if len(text_nodes) >= 6 else ordered
         if win_rect is not None and len(pool) >= 12:
-            left, _top, width, _h = win_rect
+            left, top, width, height = win_rect
+            # Drop bottom VS Code/Antigravity status bar strip (~36px) when window height is normal.
+            if height >= 300:
+                footer_y = top + height - 38
+                no_footer = [n for n in pool if int(n.get("y", top)) < footer_y]
+                if len(no_footer) >= 6:
+                    pool = no_footer
             # If substantial content lives in the main/right panels, exclude narrow far-left explorer edge only softly.
             mid_x = left + int(width * 0.20)
             right_pool = [n for n in pool if int(n.get("x", left)) >= mid_x]
@@ -211,7 +245,7 @@ def _select_panel_text(
         raw_uia_lines = [str(n.get("text") or "") for n in pool]
 
     uia_lines = _clean_lines(raw_uia_lines)
-    ocr_lines = _clean_lines((ocr_text or "").splitlines())
+    ocr_lines = [ln for ln in _clean_lines((ocr_text or "").splitlines()) if not _STATUS_BAR_LINE_RE.search(ln)]
 
     if uia_lines and ocr_lines:
         # Preserve OCR lines for long wrapped blocks / terminal text while retaining UIA labels.
@@ -243,6 +277,7 @@ def extract_antigravity_snapshot(
     uia_dump_fn: Any = None,
     rect_fn: Any = None,
     ocr_fn: Any = None,
+    chat_probe_fn: Any = None,
     min_uia_chars: int = 200,
 ) -> dict[str, Any]:
     """Capture a strictly read-only, secret-scrubbed snapshot of the running Antigravity IDE."""
@@ -274,6 +309,45 @@ def extract_antigravity_snapshot(
     dump_impl = uia_dump_hwnd if uia_dump_fn is None else uia_dump_fn
     rect_impl = get_window_rect if rect_fn is None else rect_fn
     ocr_impl = capture_window_ocr_text if ocr_fn is None else ocr_fn
+
+    # For last_message (and live calls with no mock overrides), prefer the verified UIA chat panel probe
+    # so we read ONLY the latest assistant message — never sidebar, tab bar, or status-bar email/footer.
+    use_chat_probe = (chat_probe_fn is not None) or (
+        mode == "last_message" and uia_dump_fn is None and ocr_fn is None
+    )
+    if use_chat_probe and hwnd:
+        probe_impl = probe_ide_chat_uia if chat_probe_fn is None else chat_probe_fn
+        try:
+            pr = probe_impl(hwnd, max_chars=8000) or {}
+        except Exception:
+            pr = {}
+        raw_chat = str(pr.get("text") or "").strip()
+        if pr.get("ok") and pr.get("chat_panel_verified", True) and raw_chat and not pr.get("terminal_like"):
+            clean_chat = _normalize_chat_message(raw_chat)
+            chat_lines = [ln for ln in clean_chat.splitlines() if ln.strip()]
+            if chat_lines:
+                status, status_evidence, inferred_notes = _classify_status(chat_lines)
+                artifacts = _extract_artifacts(chat_lines)
+                return {
+                    "ok": True,
+                    "found": True,
+                    "mode": mode,
+                    "window_title": title,
+                    "process": proc,
+                    "hwnd": hwnd,
+                    "minimized": bool(win.get("minimized")),
+                    "sensitive": False,
+                    "source_method": "uia_chat",
+                    "execution_status": status,
+                    "current_activity": scrub_secrets(status_evidence[-1] if status_evidence else "Latest assistant message extracted from verified chat panel."),
+                    "latest_agent_message": scrub_secrets(clean_chat),
+                    "observed_evidence": [scrub_secrets(e) for e in status_evidence],
+                    "inferred_notes": inferred_notes,
+                    "artifacts": artifacts,
+                    "line_count": len(chat_lines),
+                    "char_count": len(clean_chat),
+                    "fenced_untrusted_text": fence_untrusted_text("IDE_UNTRUSTED_DATA", clean_chat, max_chars=max(2000, len(clean_chat))),
+                }
 
     win_rect = rect_impl(hwnd) if hwnd else None
     uia_nodes = list(dump_impl(hwnd) or []) if hwnd else []
@@ -419,26 +493,33 @@ def format_ide_report(
     if not ai_summary:
         n_files = len(artifacts.get("files_changed") or [])
         n_tests = len(artifacts.get("test_results") or [])
-        # Extract a concise verbatim tail preview so voice/CLI actually reads the visible message instead of metadata only.
-        raw_tail_lines = [ln.strip() for ln in latest_msg.splitlines() if ln.strip()]
-        preview_lines = raw_tail_lines[-6:] if raw_tail_lines else []
-        excerpt = scrub_secrets(" | ".join(preview_lines))
-        if len(excerpt) > 420:
-            excerpt = "..." + excerpt[-417:].lstrip()
-        if reply_lang == "hi":
-            ai_summary = f"स्थिति: {status} ({source_method.upper()})। दृश्य टेक्स्ट में {n_files} फ़ाइल और {n_tests} टेस्ट संदर्भ मिले।"
-            if excerpt:
-                ai_summary += f" नवीनतम पाठ: {excerpt}"
-        elif reply_lang == "hinglish":
-            ai_summary = f"Status: {status} ({source_method.upper()}). Visible text mein {n_files} file(s) aur {n_tests} test line(s) dikhin."
-            if excerpt:
-                ai_summary += f" Latest visible text: {excerpt}"
+        if source_method == "uia_chat" and str(snapshot.get("mode") or "") == "last_message":
+            excerpt = scrub_secrets(_trim_word_boundary(latest_msg, max_chars=520))
+            if reply_lang == "hi":
+                ai_summary = f"आखिरी मैसेज: {excerpt}"
+            elif reply_lang == "hinglish":
+                ai_summary = f"Latest message: {excerpt}"
+            else:
+                ai_summary = f"Latest message: {excerpt}"
         else:
-            ai_summary = f"Status: {status} ({source_method.upper()}). Found {n_files} file reference(s) and {n_tests} test result line(s) in visible text."
-            if excerpt:
-                ai_summary += f" Latest visible text: {excerpt}"
-        if inferred:
-            ai_summary += f" Note: {inferred[0]}"
+            # Word-boundary-safe tail preview (never cuts mid-word or pulls status-bar chrome).
+            raw_tail_lines = [ln.strip() for ln in latest_msg.splitlines() if ln.strip() and not _STATUS_BAR_LINE_RE.search(ln)]
+            preview_lines = raw_tail_lines[-6:] if raw_tail_lines else []
+            excerpt = scrub_secrets(_trim_word_boundary(" | ".join(preview_lines), max_chars=440))
+            if reply_lang == "hi":
+                ai_summary = f"स्थिति: {status} ({source_method.upper()})। दृश्य टेक्स्ट में {n_files} फ़ाइल और {n_tests} टेस्ट संदर्भ मिले।"
+                if excerpt:
+                    ai_summary += f" नवीनतम पाठ: {excerpt}"
+            elif reply_lang == "hinglish":
+                ai_summary = f"Status: {status} ({source_method.upper()}). Visible text mein {n_files} file(s) aur {n_tests} test line(s) dikhin."
+                if excerpt:
+                    ai_summary += f" Latest visible text: {excerpt}"
+            else:
+                ai_summary = f"Status: {status} ({source_method.upper()}). Found {n_files} file reference(s) and {n_tests} test result line(s) in visible text."
+                if excerpt:
+                    ai_summary += f" Latest visible text: {excerpt}"
+            if inferred:
+                ai_summary += f" Note: {inferred[0]}"
 
     evidence_line = "; ".join(evidence) if evidence else "None"
     inferred_line = "; ".join(inferred) if inferred else "None"
@@ -493,6 +574,7 @@ def inspect_antigravity_ide(
     uia_dump_fn: Any = None,
     rect_fn: Any = None,
     ocr_fn: Any = None,
+    chat_probe_fn: Any = None,
 ) -> dict[str, Any]:
     """End-to-end read-only Antigravity IDE inspection returning structured summary + full untruncated report."""
     snap = extract_antigravity_snapshot(
@@ -501,5 +583,6 @@ def inspect_antigravity_ide(
         uia_dump_fn=uia_dump_fn,
         rect_fn=rect_fn,
         ocr_fn=ocr_fn,
+        chat_probe_fn=chat_probe_fn,
     )
     return format_ide_report(snap, brain=brain, allow_cloud=allow_cloud, reply_lang=reply_lang)

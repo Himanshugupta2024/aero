@@ -223,6 +223,8 @@ INTENT_SPECS: tuple[IntentSpec, ...] = (
     IntentSpec("dev.open_error", "dev_open_error", "readonly", "result_ok", True, True, False, "Open file/line referenced by an error"),
     IntentSpec("ide.activity_inspect", "ide_inspect", "readonly", "result_ok", True, False, True, "Read-only inspection of Antigravity IDE activity, latest agent message, or terminal output"),
     IntentSpec("ide.relay", "ide_relay", "reversible_local", "result_ok", True, True, False, "Read latest Antigravity IDE output, draft contextual reply, and send only when explicitly requested"),
+    IntentSpec("app.action", "app_action", "reversible_local", "result_ok", True, True, False, "Context-aware action executed through app adapter & closed-loop verifier"),
+    IntentSpec("screen.share_to_ai", "screenshot_to_ai", "external_confirmed", "result_ok", True, False, False, "Capture non-sensitive screen to clipboard and focus ChatGPT/Gemini/Claude tab for manual paste & send (confirm required)"),
 )
 
 INTENT_BY_CANONICAL: dict[str, IntentSpec] = {s.canonical_id: s for s in INTENT_SPECS}
@@ -293,6 +295,8 @@ def canonical_from_intent(
         target_app = str(args.get("browser") or "")
     elif canonical_id == "ide.relay":
         target_app = str(args.get("app") or "antigravity")
+    elif canonical_id == "app.action":
+        target_app = str(args.get("app") or "")
     elif canonical_id == "mission.op":
         execution_mode = "mission"
     elif canonical_id == "control.session":

@@ -423,6 +423,122 @@ def verify_dir_exists(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[
     return True, f"Verified directory exists: {p}", {"path": str(p)}
 
 
+def verify_playback_started(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify actual media playback started (NEVER accepts URI/search launch alone)."""
+    if not isinstance(output, dict):
+        return False, "Missing playback evidence.", {"outcome_status": "FAILED"}
+    raw_status = str(output.get("outcome_status") or "").strip().upper()
+    if raw_status == "BLOCKED":
+        return False, str(output.get("error") or "Playback blocked by policy."), {"outcome_status": "BLOCKED"}
+    if not output.get("ok") and raw_status not in {"SEARCH_RESULTS_VISIBLE", "URL_OPENED", "ITEM_SELECTED"}:
+        return False, str(output.get("error") or "Playback did not start."), {"outcome_status": raw_status or "FAILED"}
+    playing = bool(
+        output.get("media_playing") is True
+        or str(output.get("playback_state") or "").strip().lower() == "playing"
+        or output.get("pause_button_visible") is True
+        or output.get("audio_verified") is True
+    )
+    if playing:
+        meta = {
+            "outcome_status": "PLAYBACK_STARTED",
+            "track": str(output.get("track") or output.get("title") or "")[:120],
+            "app": str(output.get("app") or "")[:40],
+        }
+        return True, f"Playback started ({meta['track'] or meta['app'] or 'verified'}).", meta
+    if raw_status == "SEARCH_RESULTS_VISIBLE" or output.get("search_results_count", 0) > 0:
+        return False, "Search results opened, but playback has not started yet.", {"outcome_status": "SEARCH_RESULTS_VISIBLE"}
+    if raw_status in {"URL_OPENED", "APP_OPENED", "ITEM_SELECTED"}:
+        return False, f"{raw_status} only — playback has not started yet.", {"outcome_status": raw_status}
+    return False, "Playback state could not be verified (no active media session or Pause state).", {"outcome_status": "UNKNOWN"}
+
+
+def verify_page_loaded(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Distinguish verified PAGE_LOADED (actual URL + title/load marker) from bare URL_OPENED."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Page load failed."), {"outcome_status": "FAILED"}
+    actual = str(output.get("actual_url") or "").strip()
+    title = str(output.get("page_title") or output.get("window_title") or "").strip()
+    if not actual and not output.get("dom_ready"):
+        return False, "URL opened, but page load was not verified.", {"outcome_status": "URL_OPENED"}
+    if actual:
+        ok_u, msg_u, ev_u = verify_browser_url(output, expect)
+        if not ok_u:
+            return False, msg_u, {**ev_u, "outcome_status": "FAILED"}
+    if not (title or output.get("dom_ready")):
+        return False, "Actual URL seen, but page title/load state missing.", {"outcome_status": "URL_OPENED", "actual_url": actual}
+    return True, f"Verified page loaded: {title[:80] or actual[:80]}.", {
+        "outcome_status": "PAGE_LOADED",
+        "actual_url": actual[:200],
+        "page_title": title[:120],
+    }
+
+
+def verify_search_results_visible(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify actual search results are visible (count > 0 or non-empty results list)."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Search failed."), {"outcome_status": "FAILED"}
+    items = output.get("results") or output.get("items") or []
+    cnt = len(items) if (isinstance(items, list) and items) else int(output.get("results_count") or output.get("result_count") or 0)
+    if cnt > 0:
+        return True, f"Search results visible ({cnt} item(s)).", {"outcome_status": "SEARCH_RESULTS_VISIBLE", "count": cnt}
+    return False, "Search view opened, but no visible results were confirmed.", {"outcome_status": "URL_OPENED"}
+
+
+def verify_item_selected(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify a concrete target item was selected (rejects generic ok=True without identity)."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Item selection failed."), {"outcome_status": "FAILED"}
+    selected = str(output.get("selected_label") or output.get("target_label") or "").strip()
+    if not selected:
+        return False, "No selected item identity evidence.", {"outcome_status": "UNKNOWN"}
+    want = str(expect.get("expected_label") or "").strip().lower()
+    if want and want not in selected.lower():
+        return False, f"Selected item mismatch: got '{selected}', expected '{want}'.", {"outcome_status": "FAILED", "selected_label": selected}
+    return True, f"Verified item selected: {selected}.", {"outcome_status": "ITEM_SELECTED", "selected_label": selected}
+
+
+def classify_action_outcome(
+    action_kind: str,
+    *,
+    ok: bool,
+    verified: bool,
+    action_taken: str = "",
+    data: dict[str, Any] | None = None,
+) -> str:
+    """Return an explicit OutcomeStatus string so launches never masquerade as task completion."""
+    d = data if isinstance(data, dict) else {}
+    explicit = str(d.get("outcome_status") or "").strip().upper()
+    valid_statuses = {
+        "APP_OPENED", "URL_OPENED", "PAGE_LOADED", "SEARCH_RESULTS_VISIBLE",
+        "ITEM_SELECTED", "PLAYBACK_STARTED", "FILE_OPENED", "FILE_SAVED",
+        "ACTION_VERIFIED", "BLOCKED", "FAILED", "UNKNOWN",
+    }
+    if explicit in valid_statuses:
+        return explicit
+    at = (action_taken or "").lower()
+    if "blocked" in at or "policy" in at:
+        return "BLOCKED"
+    if "timeout" in at or "unknown" in at:
+        return "UNKNOWN"
+    if not ok:
+        return "FAILED"
+    if action_kind == "open_url":
+        if "search" in at:
+            return "SEARCH_RESULTS_VISIBLE" if d.get("results_visible") else "URL_OPENED"
+        if at == "video_play":
+            return "PLAYBACK_STARTED" if verified else "PAGE_LOADED"
+        return "PAGE_LOADED" if d.get("page_loaded") else "URL_OPENED"
+    if action_kind in {"open_app", "focus_app"}:
+        return "APP_OPENED"
+    if action_kind == "play_media":
+        return "PLAYBACK_STARTED" if verified else "APP_OPENED"
+    if action_kind == "file_ops" and "save" in at:
+        return "FILE_SAVED" if verified else "UNKNOWN"
+    if action_kind in {"open_folder", "find_file"}:
+        return "FILE_OPENED"
+    return "ACTION_VERIFIED" if verified else "UNKNOWN"
+
+
 VERIFIERS: dict[str, VerifierFn] = {
     "file_exists": verify_file_exists,
     "dir_exists": verify_dir_exists,
@@ -438,6 +554,10 @@ VERIFIERS: dict[str, VerifierFn] = {
     "duplicate_report": verify_duplicate_report,
     "git_diff_and_tests": verify_git_diff_and_tests,
     "browser_url": verify_browser_url,
+    "playback_started": verify_playback_started,
+    "page_loaded": verify_page_loaded,
+    "search_results_visible": verify_search_results_visible,
+    "item_selected": verify_item_selected,
     "job_shortlist": verify_job_shortlist,
     "application_state": verify_application_state,
     "publish_state": verify_publish_state,

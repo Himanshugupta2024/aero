@@ -367,6 +367,7 @@ def ide_relay(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execu
         brain=executor.brain,
         use_llm=True,
         reply_mode="contextual",
+        reply_lang=reply_lang,
     )
     draft_text = str(draft_res.get("draft_prompt") or "").strip()
     draft_hash = str(draft_res.get("draft_hash") or "").strip()
@@ -385,9 +386,7 @@ def ide_relay(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execu
         )
 
     # 7) Mandatory 10-step confirm-before-send: NEVER auto-submit from initial utterance.
-    pending_reasons: list[str] = ["confirmation required before sending"]
-    if not explicit_send:
-        pending_reasons.append("explicit send not requested")
+    pending_reasons: list[str] = ["confirm before sending"]
     if draft_res.get("needs_human"):
         r_list = [str(x) for x in (draft_res.get("reasons") or []) if str(x).strip()]
         pending_reasons.append("; ".join(r_list) if r_list else "review requires human confirmation")
@@ -401,10 +400,17 @@ def ide_relay(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execu
     if not draft_hash:
         pending_reasons.append("missing draft_hash")
 
-    resp_summary = str(draft_res.get("done_summary") or read_res.get("summary") or "").strip()[:240]
+    def _trim_wb(s: str, limit: int) -> str:
+        t = " ".join((s or "").split()).strip()
+        if len(t) <= limit:
+            return t
+        cut = t[: limit - 3].rsplit(" ", 1)[0].strip()
+        return (cut if len(cut) >= limit // 2 else t[: limit - 3].strip()) + "..."
+
+    resp_summary = _trim_wb(str(draft_res.get("done_summary") or read_res.get("summary") or ""), 280)
     # 8) Always show summary + draft and await explicit confirmation before typing/submitting.
     reason_note = "; ".join(pending_reasons)
-    preview = draft_text if len(draft_text) <= 260 else f"{draft_text[:260]}..."
+    preview = _trim_wb(draft_text, 520)
     sum_part = f"Summary: {resp_summary} | " if resp_summary else ""
     msg = (
         f"Antigravity ({conv_title or 'chat'}) — {sum_part}Draft ready ({reason_note}): \"{preview}\" — send karun?"

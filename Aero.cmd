@@ -15,7 +15,7 @@ if not exist "%VOICE_PY%" set "VOICE_PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=python"
 if not defined AERO_WAKE_ENGINE set "AERO_WAKE_ENGINE=legacy"
 if not defined AERO_WHISPER_MODEL set "AERO_WHISPER_MODEL=base"
-set "WHISPER_PROMPT=Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open WhatsApp, Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, message bhejo."
+set "WHISPER_PROMPT=Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open WhatsApp, Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT, login, sign in, profile, screenshot bhejo, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, message bhejo."
 
 pushd "%AERO_APP_DIR%"
 set "AERO_ARGS=%*"

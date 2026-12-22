@@ -1672,7 +1672,7 @@ async def _run_voice(
                     text = trailing_cl
                 # Only merge into typed, specific slots; never glue free-form text onto stale 'detail' prompts.
                 _MERGEABLE_SLOTS = {
-                    "message", "message_body", "timer", "search", "spotify_song", "song", "music",
+                    "message", "message_body", "screenshot_dest", "timer", "search", "spotify_song", "song", "music",
                     "folder", "file", "image_prompt", "ui_number", "job_role", "job_select", "app", "contact",
                 }
                 if cl_slot not in _MERGEABLE_SLOTS or is_standalone_command(text):
@@ -1697,9 +1697,11 @@ async def _run_voice(
                         text,
                         app_index=router.app_index,
                     )
-                    if combined and combined != str(cur_cl.get("original_text") or ""):
+                    if combined and combined != str(cur_cl.get("original_text") or "") and combined != text:
                         print(f"\n[Clarify] Combined '{text}' -> '{combined}'", flush=True)
                         text = combined
+                    elif combined == text and combined != str(cur_cl.get("original_text") or ""):
+                        print(f"\n[Clarify] Standalone reply: '{text}'", flush=True)
 
             raw_lang = detect_reply_language(text)
             woke, trailing = match_wake_phrase(text)
@@ -1868,11 +1870,20 @@ async def _run_voice(
                         "lang": reply_lang,
                         "expires": time.monotonic() + 30.0,
                     }
+                    if cur_slot == "spotify_song" and hasattr(router, "context"):
+                        router.context.set_active_task(
+                            task_id=f"spotify-{turn_id}",
+                            previous_request=str(ask_it.args.get("original_text") or text),
+                            resolved_intent="spotify_play",
+                            active_app="spotify",
+                            pending_clarification=question,
+                            ttl_s=120.0,
+                        )
                     print(f"[Ask] {question}", flush=True)
                     overlay.show_status("Waiting for your reply...", "#38bdf8")
                 last_active_ts = time.monotonic()
-                _log_v("clarify_prompted", intents=[ask_it], ok=True, msg=question, lang=reply_lang, app_title=get_foreground_title())
                 await _say_reply(question, lang=reply_lang)
+                _log_v("clarify_prompted", intents=[ask_it], ok=True, msg=question, lang=reply_lang, app_title=get_foreground_title())
                 rearm_listening = True
                 return "clarify_prompted"
             intents = exec_intents
@@ -2042,6 +2053,8 @@ async def _run_voice(
                 all_ok = all(r.ok for r in results) if results else False
                 if hasattr(router, "remember_context"):
                     router.remember_context(intents, ok=all_ok)
+                if hasattr(router, "record_outcome"):
+                    router.record_outcome(intents, chosen, raw_text=text)
                 router.remember(text, chosen.message, app=fg_now)
                 if chosen.action_taken != "tts_off":
                     speak_msg = chosen.message
@@ -2058,6 +2071,15 @@ async def _run_voice(
                                 "lang": reply_lang,
                                 "expires": time.monotonic() + 35.0,
                             }
+                            if str(trailing_ask.args.get("slot") or "") == "spotify_song" and hasattr(router, "context"):
+                                router.context.set_active_task(
+                                    task_id=f"spotify-{turn_id}",
+                                    previous_request=str(trailing_ask.args.get("original_text") or text),
+                                    resolved_intent="spotify_play",
+                                    active_app="spotify",
+                                    pending_clarification=q_tail,
+                                    ttl_s=120.0,
+                                )
                             print(f"[Ask] {q_tail}", flush=True)
                             speak_msg = f"{chosen.message} {q_tail}"
                     await _say_reply(speak_msg, lang=reply_lang)

@@ -231,7 +231,10 @@ class LatestFrameBuffer:
         self._buf: deque[CapturedFrame] = deque()
         self.captured_count = 0
         self.dropped_count = 0
+        self.overwrite_count = 0
+        self.suppressed_count = 0
         self.stale_dropped_count = 0
+        self.out_of_order_count = 0
         self.last_seq = 0
         self._latencies_ms: deque[float] = deque(maxlen=120)
 
@@ -242,19 +245,28 @@ class LatestFrameBuffer:
             while len(self._buf) > cap:
                 evicted = self._buf.popleft()
                 evicted.release()
+                self.overwrite_count += 1
                 self.dropped_count += 1
 
-    def push(self, frame: CapturedFrame) -> None:
+    def push(self, frame: CapturedFrame) -> bool:
         with self._lock:
+            # Reject strictly out-of-order frames immediately without leaking image memory.
+            if frame.seq > 0 and self.last_seq > 0 and frame.seq < self.last_seq:
+                self.out_of_order_count += 1
+                frame.release()
+                return False
             self.captured_count += 1
-            self.last_seq = frame.seq
+            if frame.seq > 0:
+                self.last_seq = frame.seq
             if frame.arrival_latency_ms > 0:
                 self._latencies_ms.append(float(frame.arrival_latency_ms))
             while len(self._buf) >= self._max_frames:
                 evicted = self._buf.popleft()
                 evicted.release()
+                self.overwrite_count += 1
                 self.dropped_count += 1
             self._buf.append(frame)
+            return True
 
     def pop_latest(self, *, max_age_ms: float = 750.0, now_mono: float | None = None) -> CapturedFrame | None:
         now = time.monotonic() if now_mono is None else now_mono
@@ -265,6 +277,7 @@ class LatestFrameBuffer:
             while len(self._buf) > 1:
                 old = self._buf.popleft()
                 old.release()
+                self.suppressed_count += 1
                 self.dropped_count += 1
             cand = self._buf.popleft()
             age_ms = (now - cand.ts_mono) * 1000.0
@@ -284,7 +297,10 @@ class LatestFrameBuffer:
         with self._lock:
             self.captured_count = 0
             self.dropped_count = 0
+            self.overwrite_count = 0
+            self.suppressed_count = 0
             self.stale_dropped_count = 0
+            self.out_of_order_count = 0
             self.last_seq = 0
             self._latencies_ms.clear()
 
@@ -298,7 +314,12 @@ class LatestFrameBuffer:
                 "max_frames": self._max_frames,
                 "captured_count": self.captured_count,
                 "dropped_count": self.dropped_count,
+                "overwrite_count": self.overwrite_count,
+                "buffer_overwrites": self.overwrite_count,
+                "suppressed_count": self.suppressed_count,
                 "stale_dropped_count": self.stale_dropped_count,
+                "stale_frames_discarded": self.stale_dropped_count,
+                "out_of_order_count": self.out_of_order_count,
                 "last_seq": self.last_seq,
                 "frame_arrival_p50_ms": p50,
                 "frame_arrival_p95_ms": p95,
@@ -748,7 +769,13 @@ class WgcBridgeBackend:
         self._state = "unavailable" if not bridge_exe else "stopped"
         self._last_error = "wgc_bridge_not_built" if not bridge_exe else ""
         self._wgc_supported: bool | None = None
+        self._native_frames_received = 0
+        self._last_native_seq = 0
         self._dropped_native = 0
+        self._ipc_packets_received = 0
+        self._ipc_header_bytes = 0
+        self._ipc_payload_bytes = 0
+        self._started_mono = 0.0
         self._resize_count = 0
         self._sensitive_blocks = 0
         self._privacy_blackouts = 0
@@ -820,7 +847,13 @@ class WgcBridgeBackend:
         self._last_error = ""
         self._privacy_blackouts = 0
         self._last_privacy_reason = ""
+        self._native_frames_received = 0
+        self._last_native_seq = 0
         self._dropped_native = 0
+        self._ipc_packets_received = 0
+        self._ipc_header_bytes = 0
+        self._ipc_payload_bytes = 0
+        self._started_mono = time.monotonic()
         self._paused = False
         self._guard_paused = False
         try:
@@ -948,6 +981,12 @@ class WgcBridgeBackend:
                     break
                 header, payload = pkt
                 ptype = str(header.get("type") or "")
+                self._ipc_packets_received += 1
+                self._ipc_payload_bytes += len(payload)
+                # Approximate wire header bytes (12-byte AWGC prefix + compact JSON UTF-8 header).
+                import json as _json
+
+                self._ipc_header_bytes += 12 + len(_json.dumps(header, separators=(",", ":")).encode("utf-8"))
                 self._dropped_native = int(header.get("dropped_native") or self._dropped_native)
                 if ptype == "event":
                     ev = str(header.get("ev") or "")
@@ -969,6 +1008,10 @@ class WgcBridgeBackend:
                     continue
                 # Always return 1 credit so max 2 frames stay in flight.
                 self._send_cmd({"cmd": "credit", "count": 1})
+                self._native_frames_received += 1
+                hdr_seq = int(header.get("seq") or 0)
+                if hdr_seq > self._last_native_seq:
+                    self._last_native_seq = hdr_seq
                 if self._paused or self._guard_paused:
                     continue
                 w = int(header.get("width") or 0)
@@ -1133,12 +1176,25 @@ class WgcBridgeBackend:
         return self._proc is not None and self._proc.poll() is None
 
     def stats(self) -> dict[str, Any]:
+        elapsed = max(0.001, time.monotonic() - self._started_mono) if self._started_mono > 0 else 0.0
+        cap_fps = round(self._native_frames_received / elapsed, 2) if elapsed > 0 else 0.0
+        ipc_total = self._ipc_header_bytes + self._ipc_payload_bytes
+        ipc_mb_s = round((ipc_total / (1024.0 * 1024.0)) / elapsed, 3) if elapsed > 0 else 0.0
         return {
             "backend": "wgc_bridge",
             "state": self._state,
             "fps_target": round(self._fps, 2),
+            "capture_fps": cap_fps,
             "wgc_supported": self._wgc_supported,
+            "native_frames_sent": self._last_native_seq,
+            "native_frames_received": self._native_frames_received,
+            "native_frames_dropped": self._dropped_native,
             "dropped_native": self._dropped_native,
+            "ipc_packets_received": self._ipc_packets_received,
+            "ipc_header_bytes": self._ipc_header_bytes,
+            "ipc_payload_bytes": self._ipc_payload_bytes,
+            "ipc_bytes_received": ipc_total,
+            "ipc_mb_per_s": ipc_mb_s,
             "resize_count": self._resize_count,
             "sensitive_blocks": self._sensitive_blocks,
             "private_mode": bool(self._private_mode or self._target.private_mode),

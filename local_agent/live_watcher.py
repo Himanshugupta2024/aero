@@ -270,6 +270,7 @@ class LiveVisionDaemon:
             ocr_fn=ocr_fn,
             pressure_fn=self._pressure_fn,
             measurement_mode="live_watcher",
+            hwnd_check_fn=live_capture._inspect_hwnd_meta if chosen_target.kind == "window" else None,
         )
 
         if cfg.mode == "gemini_live":
@@ -378,6 +379,13 @@ class LiveVisionDaemon:
             "plain_text": plain,
             "perception_ms": float(ev.perception_ms),
             "pressure_level": str(ev.pressure_level),
+            "gate_reason": str(getattr(ev, "gate_reason", "") or ""),
+            "region_change_ratio": float(getattr(ev, "region_change_ratio", 0.0) or 0.0),
+            "phash_distance": float(getattr(ev, "phash_distance", 0.0) or 0.0),
+            "frame_delivery_latency_ms": float(getattr(ev, "frame_delivery_latency_ms", 0.0) or 0.0),
+            "capture_ts_mono": float(getattr(ev, "capture_ts_mono", 0.0) or 0.0),
+            "delivery_ts_mono": float(getattr(ev, "delivery_ts_mono", 0.0) or 0.0),
+            "is_cached_heartbeat": bool(getattr(ev, "is_cached_heartbeat", False)),
             "cloud_sharing": bool(self._config.cloud_sharing),
         }
 
@@ -428,7 +436,7 @@ class LiveVisionDaemon:
     def _forward_live_frame_if_needed(self, ev: ChangeEvent, raw_frame_img: Any = None) -> None:
         if not self._config.cloud_sharing or self._live_provider is None:
             return
-        if ev.source == "blocked_sensitive" or is_sensitive_window(ev.title, process_name=ev.proc):
+        if ev.source == "blocked_sensitive" or getattr(ev, "is_cached_heartbeat", False) or is_sensitive_window(ev.title, process_name=ev.proc):
             return
         if ev.change_score < self._tuning.change_threshold and not ev.popup_detected:
             return
@@ -461,10 +469,10 @@ class LiveVisionDaemon:
                             if top.image is not None and not is_sensitive_window(top.title, process_name=top.proc):
                                 cloud_img = top.image.copy()
 
-                ev = pipe.step(killswitch=self._killswitch)
+                ev = pipe.step(killswitch=self._killswitch, deliver_only=True)
                 if cloud_img is not None:
                     try:
-                        if ev is not None:
+                        if ev is not None and getattr(ev, "gate_reason", ""):
                             self._forward_live_frame_if_needed(ev, cloud_img)
                     finally:
                         if hasattr(cloud_img, "close"):

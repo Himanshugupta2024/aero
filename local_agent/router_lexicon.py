@@ -35,11 +35,13 @@ _WEAK_HINGLISH_RE = re.compile(
 )
 
 
-def hindi_to_hinglish(text: str, *, wake_mode: bool = False) -> str:
+def hindi_to_hinglish(text: str, *, wake_mode: bool = False, romanize_unknown: bool = False) -> str:
     """Convert Devanagari digits and recognized Hindi command/app words into conservative Hinglish tokens.
 
     `wake_mode=True` enables wake-phrase-only phonetic overrides ('मैं'->'i am', 'हूँ'->'here')
     strictly inside `match_wake_phrase()`.
+    `romanize_unknown=True` falls back to `hinglish.romanize()` for unmapped Devanagari words
+    (intended strictly for deterministic matchers / profile fuzzy-matching, never raw LLM display).
     """
     if not text:
         return ""
@@ -47,10 +49,19 @@ def hindi_to_hinglish(text: str, *, wake_mode: bool = False) -> str:
     if not _DEVANAGARI_WORD_RE.search(s):
         return s
     wmap = _WAKE_HINDI_WORD_MAP if wake_mode else _HINDI_WORD_MAP
+    rom_fn = None
+    if romanize_unknown and not wake_mode:
+        from .hinglish import romanize_word
+
+        rom_fn = romanize_word
 
     def _repl(match: re.Match[str]) -> str:
         word = match.group(0)
-        return wmap.get(word, word)
+        if word in wmap:
+            return wmap[word]
+        if rom_fn is not None:
+            return rom_fn(word) or word
+        return word
 
     return _DEVANAGARI_WORD_RE.sub(_repl, s)
 
@@ -434,9 +445,10 @@ _FOLLOWUP_ACTIONS = frozenset(
 )
 
 
-def normalize_spoken(text: str) -> str:
-    s = hindi_to_hinglish(text or "")
+def normalize_spoken(text: str, *, romanize_unknown: bool = False) -> str:
+    s = hindi_to_hinglish(text or "", romanize_unknown=romanize_unknown)
     s = " ".join(s.replace("’", "'").split())
+    s = re.sub(r"\bchat\s+(?:gpt|gekriti|jekriti|jekiti|g\s*p\s*t)\b", "chatgpt", s, flags=re.I)
     s = re.sub(r"\b(?:o\s+pin\s*(?:colo|karo)|opin\s*(?:colo|karo))\b", "open karo", s, flags=re.I)
     s = re.sub(r"(?:\bek\s+jit|एक\s+jit|\bekjit|\begjut|\begjit|\begzit)\s+(?=(?:aero|arrow|airo|voice|agent)\b)", "exit ", s, flags=re.I)
     s = _VERB_COMMA.sub(r"\1 ", s)

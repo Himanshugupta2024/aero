@@ -449,6 +449,50 @@ class TestIdeRelayPhaseB(unittest.TestCase):
             if td2 is not None:
                 td2.cleanup()
 
+    def test_08_contextual_mode_rejects_meta_reply_and_strips_generic_hint(self) -> None:
+        # 1) Generic Hindi/Hinglish relay trigger commands must not leak into the drafted prompt.
+        for generic in (
+            "Antigravity का last result पढ़के prompt draft करो",
+            "अभी तुम स्क्री देखो, हम Antigravity के एप पर हैं, उस पर मैं Coding कर रहा हूँ, तुम Last Message उसका पढ़ो, Draft आप पढ़कर, उसके लिए एक Draft तयार करकर उसको Prompt लेकर Synth करो",
+        ):
+            self.assertEqual(ide_relay_review._clean_contextual_user_instruction(generic), "", msg=generic)
+
+        # 2) Substantive follow-up instructions MUST be preserved verbatim.
+        substantive = "Antigravity का last result पढ़कर बोलो कि login tests run करे"
+        self.assertEqual(ide_relay_review._clean_contextual_user_instruction(substantive), substantive)
+        self.assertEqual(ide_relay_review._clean_contextual_user_instruction("test output maango"), "test output maango")
+
+        # 3) Meta-reply speaking AS Aero TO the user must be rejected and replaced by a direct Antigravity reply.
+        meta_llm = _MockBrain(
+            '{"done_summary":"Status ready.","missing_or_risky":"None",'
+            '"draft_prompt":"Please provide the specific coding task, error message, or file context you want me to address in Antigravity. Once you share the details, I will draft the next prompt for your review."}'
+        )
+        res = ide_relay_review.draft_next_prompt(
+            {
+                "ok": True,
+                "state": "idle",
+                "source": "uia",
+                "text": "Agent said\nUpdated local_agent/ide_inspector.py cleanly.",
+                "window_title": "aero-public - Antigravity IDE",
+            },
+            project_name="aero-public",
+            user_instruction="Antigravity का last result पढ़के prompt draft करो",
+            brain=meta_llm,
+            use_llm=True,
+            reply_mode="contextual",
+            reply_lang="hi",
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["llm_used"])
+        self.assertEqual(res["llm_error"], "llm_meta_reply_rejected")
+        self.assertNotIn("Please provide the specific coding task", res["draft_prompt"])
+        self.assertNotIn("Antigravity का last result", res["draft_prompt"])
+        self.assertNotIn("## Hard Constraints (Carried Over)", res["draft_prompt"])
+        self.assertIn("Got your update", res["draft_prompt"])
+        self.assertIn("UNTRUSTED", meta_llm.calls[0])
+        self.assertIn("CRITICAL ROLE SEPARATION", meta_llm.calls[0])
+        self.assertIn("Hindi (Devanagari)", meta_llm.calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

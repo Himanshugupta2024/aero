@@ -222,7 +222,10 @@ class TestRoutingArchitectureMatrix(unittest.TestCase):
         clar_ok = 0
         failures: list[str] = []
 
-        with mock.patch("local_agent.media_agent.detect_active_media_player", return_value=vlc_det):
+        with (
+            mock.patch("local_agent.media_agent.detect_active_media_player", return_value=vlc_det),
+            mock.patch("local_agent.screen_context_resolver._default_foreground_hwnd", return_value=0),
+        ):
             for cat, phrase, exp_intent, exp_app, exp_clar in cases:
                 env = self.router.resolve(phrase)
                 dbg = env.to_debug_dict()
