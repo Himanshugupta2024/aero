@@ -505,6 +505,7 @@ class WindowsExecutor:
                 dup_suppress_s = 3.0
         self.dup_suppress_s = max(0.0, float(dup_suppress_s))
         self._last_open_app: tuple[str, float] = ("", 0.0)
+        self._last_truncated_qa: dict[str, Any] | None = None
         self._app_index: AppIndex | None = None
         self._ui_numbers: dict[str, Any] = {"hwnd": 0, "expires": 0.0, "items": {}}
 
@@ -2473,7 +2474,11 @@ class WindowsExecutor:
                 pass
 
         img_png = None
-        if mode != "read_message" and not win_info["sensitive"] and len(ocr_text) < 40:
+        if (
+            mode != "read_message"
+            and not win_info["sensitive"]
+            and (len(ocr_text) < 40 or screen_context.needs_visual_capture(prompt_q))
+        ):
             img_png = capture_screen_png(max_width=1024)
 
         if not ocr_text and not img_png:
@@ -2523,6 +2528,17 @@ class WindowsExecutor:
 
         ok = bool(res.get("ok"))
         msg = str(res.get("message") or "Could not analyze the screen.")
+        if ok and res.get("truncated") and not win_info["sensitive"]:
+            self._last_truncated_qa = {
+                "active_window": str(win_info["title"]),
+                "question": prompt_q,
+                "partial_answer": str(res.get("raw_answer") or msg)[:3000],
+                "ocr_text": str(ocr_text or "")[:3600],
+                "reply_lang": reply_lang,
+                "ts": time.monotonic(),
+            }
+        elif ok:
+            self._last_truncated_qa = None
         if ok:
             self._status(msg[:40], "#22c55e")
             prov = str(res.get("provider") or "ocr")
@@ -2530,6 +2546,53 @@ class WindowsExecutor:
         else:
             self._status("Screen Q&A failed", "#ef4444")
         return ExecutionResult(ok, msg, verified=ok, action_taken=action_tag)
+
+    def has_truncated_reply(self, *, max_age_s: float = 180.0) -> bool:
+        st = self._last_truncated_qa
+        if not st:
+            return False
+        if (time.monotonic() - float(st.get("ts") or 0.0)) > max_age_s:
+            self._last_truncated_qa = None
+            return False
+        return True
+
+    def continue_truncated_reply(self, *, reply_lang: str = "") -> ExecutionResult:
+        """Continue the most recent truncated non-sensitive screen_qa reply."""
+        from . import screen_context
+
+        if not self.has_truncated_reply():
+            return ExecutionResult(False, "No truncated reply available to continue.", verified=True, action_taken="continue_reply")
+        st = dict(self._last_truncated_qa or {})
+        active_window = str(st.get("active_window") or "")
+        lang = str(reply_lang or st.get("reply_lang") or "en")
+        win_info = screen_context.identify_active_window(title_override=active_window)
+        if win_info["sensitive"] and not screen_context._allow_local_only_brain(self.brain):
+            self._last_truncated_qa = None
+            blk = screen_context._sensitive_block_result("screen_qa", win_info["title"], lang)
+            return ExecutionResult(False, str(blk["message"]), verified=True, action_taken="screen_qa_blocked")
+        cont_q = (
+            "Continue your previous answer seamlessly from where it stopped. Do NOT repeat points already covered "
+            "or restart with a refusal. Complete the remaining points clearly and concisely.\n\n"
+            f"Original question: {st.get('question', '')}\n\n"
+            f"Already answered (stopped mid-way):\n{st.get('partial_answer', '')}"
+        )
+        res = screen_context.explain_visible_message(
+            cont_q,
+            brain=self.brain,
+            ocr_text=str(st.get("ocr_text") or ""),
+            active_window=active_window,
+            reply_lang=lang,
+            op="screen_qa",
+        )
+        ok = bool(res.get("ok"))
+        msg = str(res.get("message") or "Could not continue the previous answer.")
+        if ok and res.get("truncated"):
+            st["partial_answer"] = (str(st.get("partial_answer") or "") + "\n" + str(res.get("raw_answer") or msg))[-3000:]
+            st["ts"] = time.monotonic()
+            self._last_truncated_qa = st
+        elif ok:
+            self._last_truncated_qa = None
+        return ExecutionResult(ok, msg, verified=ok, action_taken="screen_qa_continue")
 
     def _clipboard_ai(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         from . import screen_context as _sc

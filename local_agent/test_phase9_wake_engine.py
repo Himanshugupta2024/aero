@@ -403,6 +403,30 @@ class TestPhase9WakeEngine(unittest.TestCase):
         self.assertIn("sherpa-onnx streaming wake", out_buf.getvalue())
         self.assertNotIn("Local Whisper pre-wake", out_buf.getvalue())
 
+    def test_runner_enables_sherpa_auto_gain_by_default_and_allows_opt_out(self) -> None:
+        async def _empty_audio():
+            if False:
+                yield b"", 16000
+
+        seen_kwargs: list[dict] = []
+
+        def _fake_ctor(**kwargs):
+            seen_kwargs.append(kwargs)
+            return SherpaOnnxWakeEngine(spotter_factory=lambda **_k: _FakeSpotter(), **kwargs)
+
+        with (
+            mock.patch.dict("os.environ", {"AERO_WAKE_ENGINE": "sherpa"}, clear=False),
+            mock.patch("local_agent.wake_engine.SherpaOnnxWakeEngine", side_effect=_fake_ctor),
+            mock.patch.object(runner, "apply_learned_voice_defaults", return_value={"ptt_enabled": False, "double_space": False, "barge_in_during_tts": "auto", "show_latency": False, "duplicate_app_window_s": 3.0}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            asyncio.run(runner._run_voice(audio_source=_empty_audio(), use_overlay=False, use_tts=False, standby=True, whisper_ready=True))
+            with mock.patch.dict("os.environ", {"AERO_WAKE_AUTO_GAIN": "0"}, clear=False):
+                asyncio.run(runner._run_voice(audio_source=_empty_audio(), use_overlay=False, use_tts=False, standby=True, whisper_ready=True))
+        self.assertEqual(len(seen_kwargs), 2)
+        self.assertTrue(seen_kwargs[0]["auto_gain"])
+        self.assertFalse(seen_kwargs[1]["auto_gain"])
+
 
 if __name__ == "__main__":
     unittest.main()

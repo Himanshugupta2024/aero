@@ -97,12 +97,18 @@ def hindi_to_hinglish(text: str, *, wake_mode: bool = False) -> str:
 # Short Whisper silence hallucinations should not trigger unintended UI clicks.
 _NOISE_HALLUCINATIONS = {
     "thank you",
+    "thank you very much",
+    "thank you so much",
     "thanks",
     "thanks a lot",
+    "thanks very much",
+    "thank you for your time",
     "thanks for watching",
     "thank you for watching",
     "you're welcome",
     "you",
+    "you know",
+    "i see",
     "bye",
     "bye bye",
     "bye-bye",
@@ -115,6 +121,11 @@ _NOISE_HALLUCINATIONS = {
     "okay",
     "all right",
     "alright",
+    "yeah",
+    "yep",
+    "yup",
+    "uh-huh",
+    "uh huh",
     "hmm",
     "mm",
     "mmm",
@@ -127,6 +138,10 @@ _NOISE_HALLUCINATIONS = {
     "eh",
     "huh",
     "shh",
+    "gracias",
+    "merci",
+    "danke",
+    "ben",
     "subtitles by",
     "blank_audio",
     "silence",
@@ -135,13 +150,6 @@ _NOISE_HALLUCINATIONS = {
     "laughter",
     "inaudible",
     "foreign",
-    "thank you",
-    "thank you very much",
-    "thank you so much",
-    "thanks very much",
-    "thank you for your time",
-    "thanks for watching",
-    "thank you for watching",
 }
 
 _VOWELS = frozenset("aeiouy")
@@ -598,13 +606,50 @@ _PROMPT_ECHO_RE = re.compile(
 )
 
 
+_CONTINUATION_RE = re.compile(
+    r"^(?:continue|go\s+on|keep\s+going|continue\s+(?:your\s+)?(?:answer|reply|response)|"
+    r"finish\s+(?:your\s+)?(?:answer|reply|response)|tell\s+me\s+the\s+rest|"
+    r"aage\s+(?:batao|bataiye|bolo|jawab\s+do|ka\s+batao)|batao\s+aage(?:\s+jawab\s+do)?(?:\s+kya\s+hai)?|"
+    r"poora\s+jawab\s+do|pura\s+jawab\s+do|baaki\s+batao|baki\s+batao|"
+    r"आगे\s*(?:बताओ|बताइए|बोलो|जवाब\s*दो|क्या\s*है)|"
+    r"बताओ\s*आगे(?:\s*जवाब\s*दो)?(?:\s*क्या\s*है)?|"
+    r"पूरा\s*जवाब\s*दो|बाकी\s*(?:बताओ|जवाब\s*दो))$",
+    re.I,
+)
+
+
+def is_continuation_request(text: str) -> bool:
+    """True when the user asks Aero to continue a cut-off answer (does not match media/project commands)."""
+    s = re.sub(r"[\s,.!?।]+", " ", (text or "").strip()).strip()
+    if not s:
+        return False
+    return bool(_CONTINUATION_RE.match(s))
+
+
+def _collapse_repeated_noise_phrase(low: str) -> str:
+    tokens = re.findall(r"[a-zA-Z'\-]+|[\u0900-\u097F]+", low)
+    if len(tokens) >= 2 and len(set(tokens)) == 1:
+        return tokens[0]
+    # Also collapse repeated 2-word chunks such as "thank you thank you".
+    if len(tokens) >= 4 and len(tokens) % 2 == 0 and tokens[:2] == tokens[2:4] and all(
+        tokens[i : i + 2] == tokens[:2] for i in range(0, len(tokens), 2)
+    ):
+        return " ".join(tokens[:2])
+    return " ".join(tokens)
+
+
 def is_noise_hallucination(text: str) -> bool:
     if not text or _WHISPER_TAG_ONLY.match(text):
         return True
     if _PROMPT_ECHO_RE.search(text):
         return True
     low = normalize_spoken(text).lower()
-    return not low or len(low) < 2 or low in _NOISE_HALLUCINATIONS
+    if not low or len(low) < 2:
+        return True
+    if low in _NOISE_HALLUCINATIONS:
+        return True
+    collapsed = _collapse_repeated_noise_phrase(low)
+    return bool(collapsed in _NOISE_HALLUCINATIONS)
 
 
 def is_unclear_transcript(text: str) -> bool:

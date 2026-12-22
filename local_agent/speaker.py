@@ -58,6 +58,72 @@ def _mci(cmd: str) -> tuple[int, str]:
     return rc, buf.value.strip()
 
 
+def _mci_error_text(rc: int) -> str:
+    """Return human-readable WinMM MCI error description for a non-zero return code."""
+    if rc == 0:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        fn = ctypes.windll.winmm.mciGetErrorStringW
+        fn.argtypes = [ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        if fn(int(rc), buf, 255):
+            return buf.value.strip()
+    except Exception:
+        pass
+    return f"mci_err_{rc}"
+
+
+def get_default_output_info() -> dict[str, object]:
+    """Inspect active OS default audio output device read-only (no stream opened)."""
+    try:
+        import sounddevice as sd
+
+        dev = sd.query_devices(kind="output")
+        if not isinstance(dev, dict):
+            return {"index": None, "name": "unknown", "host": "", "rate": 0, "channels": 0, "is_bluetooth_a2dp": False}
+        idx = dev.get("index")
+        if idx is None and sd.default.device and len(sd.default.device) > 1:
+            idx = sd.default.device[1]
+        name = str(dev.get("name") or "unknown").strip()
+        host = ""
+        try:
+            host = str(sd.query_hostapis(dev["hostapi"]).get("name") or "")
+        except Exception:
+            host = ""
+        low = name.lower()
+        is_a2dp = "headphones" in low and not any(tok in low for tok in ("realtek", "speakers"))
+        return {
+            "index": int(idx) if idx is not None else None,
+            "name": name,
+            "host": host,
+            "rate": int(dev.get("default_samplerate") or 0),
+            "channels": int(dev.get("max_output_channels") or 0),
+            "is_bluetooth_a2dp": is_a2dp,
+        }
+    except Exception as exc:
+        return {"index": None, "name": f"unavailable ({type(exc).__name__})", "host": "", "rate": 0, "channels": 0, "is_bluetooth_a2dp": False}
+
+
+def _extract_bt_device_name(label: str) -> str:
+    raw = re.sub(r"\(\s*saved mic[^)]*\)", "", str(label or ""), flags=re.I)
+    m = re.search(r"\(([^()]{3,})\)", raw)
+    return " ".join((m.group(1) if m else "").lower().split())
+
+
+def is_bt_hfp_output_conflict(input_label: str, output_label: str) -> bool:
+    """True when active input is a BT Headset/HFP mic and output is A2DP Headphones on the same device."""
+    in_raw = re.sub(r"\(\s*saved mic[^)]*\)", "", str(input_label or ""), flags=re.I).lower()
+    out_raw = str(output_label or "").lower()
+    if not any(tok in in_raw for tok in ("headset", "hands-free", "hfp")):
+        return False
+    if "headphones" not in out_raw:
+        return False
+    in_dev = _extract_bt_device_name(input_label)
+    out_dev = _extract_bt_device_name(output_label)
+    return bool(in_dev and out_dev and (in_dev == out_dev or in_dev in out_dev or out_dev in in_dev))
+
+
 _ABBREV_RE = re.compile(r"(?:\b(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\.g|i\.e|no))\.$", re.I)
 
 
@@ -161,6 +227,7 @@ class Speaker:
         self._voice_factory = voice_factory
         self._use_neural = bool(use_neural) and (voice_factory is None) and (edge_tts is not None)
         self._neural_cooldown_until = 0.0
+        self.last_error: str = ""
         self._q: queue.Queue[tuple[str, float, threading.Event, str, int, threading.Event] | None] = queue.Queue()
         self._cancel_evt = threading.Event()
         self._gen_lock = threading.Lock()
@@ -235,6 +302,7 @@ class Speaker:
         if not self._use_neural or edge_tts is None:
             return None
         if time.monotonic() < self._neural_cooldown_until:
+            self.last_error = "edge_tts_cooldown"
             return None
         if self._is_cancelled(evt=cancel_evt):
             return None
@@ -255,6 +323,7 @@ class Speaker:
                 return None
             if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 128:
                 self._neural_cooldown_until = time.monotonic() + 25.0
+                self.last_error = f"edge_tts_empty_mp3 ({voice_name})"
                 try:
                     os.remove(mp3_path)
                 except OSError:
@@ -262,9 +331,10 @@ class Speaker:
                 return None
             self._neural_cooldown_until = 0.0
             return mp3_path
-        except Exception:
+        except Exception as exc:
             if not self._is_cancelled(evt=cancel_evt):
                 self._neural_cooldown_until = time.monotonic() + 25.0
+                self.last_error = f"edge_tts_{type(exc).__name__} ({voice_name})"
             try:
                 if os.path.exists(mp3_path):
                     os.remove(mp3_path)
@@ -288,12 +358,15 @@ class Speaker:
                 return False
             rc, _ = _mci(f'open "{mp3_path}" type mpegvideo alias {alias}')
             if rc != 0:
+                self.last_error = f"mci_open_rc={rc} ({_mci_error_text(rc)})"
                 return False
             opened = True
             _mci(f"setaudio {alias} volume to {self._volume * 10}")
             rc_p, _ = _mci(f"play {alias}")
             if rc_p != 0:
+                self.last_error = f"mci_play_rc={rc_p} ({_mci_error_text(rc_p)})"
                 return False
+            self.last_error = ""
             self._speaking = True
             if on_start is not None:
                 try:
@@ -309,7 +382,8 @@ class Speaker:
                     return True
                 time.sleep(0.04)
             return not self._is_cancelled(evt=cancel_evt)
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"mci_exc_{type(exc).__name__}"
             return False
         finally:
             self._speaking = False
@@ -423,7 +497,11 @@ class Speaker:
                         if self._speak_neural_sync(text, timeout_s=timeout_s, lang=lang, cancel_evt=cancel_evt):
                             continue
                         if voice is None or _DEVANAGARI_RE.search(text) or self._is_cancelled(gen=gen, evt=cancel_evt):
-                            # Local SAPI unavailable, lacks a hi-IN voice, or cancelled; avoid stalling.
+                            # Local SAPI unavailable, lacks a hi-IN voice, or cancelled; record sanitized reason.
+                            if not self._is_cancelled(gen=gen, evt=cancel_evt) and not self.last_error:
+                                self.last_error = "sapi_unavailable_or_no_hi_voice"
+                            elif not self._is_cancelled(gen=gen, evt=cancel_evt) and _DEVANAGARI_RE.search(text):
+                                self.last_error = f"{self.last_error}; no_local_hi_voice"
                             continue
                         voice.Speak(text, _SVS_ASYNC | _SVS_PURGE)
                         self._speaking = True
@@ -523,7 +601,11 @@ class Speaker:
                 gen, cancel_evt = self._begin_utterance()
                 mp3 = self._call_synth_neural(chunks[0], timeout_s=min(8.0, float(timeout_s)), lang=lang, cancel_evt=cancel_evt)
                 if mp3:
-                    return self._call_play_mp3(mp3, timeout_s=timeout_s, on_start=_fire_first, cancel_evt=cancel_evt)
+                    if self._call_play_mp3(mp3, timeout_s=timeout_s, on_start=_fire_first, cancel_evt=cancel_evt):
+                        return True
+                    if self._is_cancelled(gen=gen, evt=cancel_evt):
+                        return False
+                    # Neural playback failed (e.g., MCI error) — fall through to SAPI if not Devanagari.
                 if self._is_cancelled(gen=gen, evt=cancel_evt):
                     return False
             _fire_first()

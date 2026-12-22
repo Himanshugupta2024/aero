@@ -95,6 +95,8 @@ class BrainReply:
     error: str = ""
     last_task_type: str = ""
     last_model_used: str = ""
+    truncated: bool = False
+    finish_reason: str = ""
 
 
 def parse_dotenv(text: str) -> dict[str, str]:
@@ -979,9 +981,11 @@ class AeroBrain:
             return BrainReply(True, "", "gemini", model) if allow_empty else BrainReply(False, "", "gemini", model, "Empty Gemini response")
         res_parts = (cands[0].get("content") or {}).get("parts") or []
         txt = "".join(str(p.get("text", "")) for p in res_parts if isinstance(p, dict)).strip()
+        finish_reason = str(cands[0].get("finishReason") or "")
+        is_trunc = finish_reason.upper() == "MAX_TOKENS"
         if not txt and not allow_empty:
-            return BrainReply(False, "", "gemini", model, "No text returned by Gemini")
-        return BrainReply(True, txt, "gemini", model)
+            return BrainReply(False, "", "gemini", model, "No text returned by Gemini", finish_reason=finish_reason)
+        return BrainReply(True, txt, "gemini", model, truncated=is_trunc, finish_reason=finish_reason)
 
     def _call_openai_chat(
         self,
@@ -1033,11 +1037,13 @@ class AeroBrain:
             txt = "".join(str(x.get("text", "")) for x in raw_content if isinstance(x, dict)).strip()
         else:
             txt = str(raw_content or "").strip()
+        finish_reason = str(choices[0].get("finish_reason") or "")
+        is_trunc = finish_reason.lower() == "length"
         if not txt:
-            if msg_obj.get("reasoning") or choices[0].get("finish_reason") == "length":
-                return BrainReply(False, "", provider, model, f"No text returned by {provider} (reasoning-only/truncated)")
-            return BrainReply(False, "", provider, model, f"No text returned by {provider}")
-        return BrainReply(True, txt, provider, model)
+            if msg_obj.get("reasoning") or is_trunc:
+                return BrainReply(False, "", provider, model, f"No text returned by {provider} (reasoning-only/truncated)", finish_reason=finish_reason)
+            return BrainReply(False, "", provider, model, f"No text returned by {provider}", finish_reason=finish_reason)
+        return BrainReply(True, txt, provider, model, truncated=is_trunc, finish_reason=finish_reason)
 
     def _call_openrouter(
         self,
@@ -1192,9 +1198,11 @@ class AeroBrain:
         if err or not data:
             return BrainReply(False, "", "ollama", model, err or f"HTTP {code}")
         txt = str((data.get("message") or {}).get("content", "")).strip()
+        done_reason = str(data.get("done_reason") or "")
+        is_trunc = done_reason.lower() == "length"
         if not txt:
-            return BrainReply(False, "", "ollama", model, "Empty Ollama response")
-        return BrainReply(True, txt, "ollama", model)
+            return BrainReply(False, "", "ollama", model, "Empty Ollama response", finish_reason=done_reason)
+        return BrainReply(True, txt, "ollama", model, truncated=is_trunc, finish_reason=done_reason)
 
     def _call_custom_provider(
         self,

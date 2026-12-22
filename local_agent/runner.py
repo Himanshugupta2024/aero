@@ -344,17 +344,20 @@ def ensure_local_servers(
         models_dir = home / "whisper.cpp" / "models"
         w_mod_en = models_dir / "ggml-small.en.bin"
         w_mod_multi = models_dir / "ggml-small-q5_1.bin"
-        if stt_lang.startswith("en") and w_mod_en.is_file():
+        base_mod = models_dir / "ggml-base.bin"
+        pref_w_mod = (os.environ.get("AERO_WHISPER_MODEL") or "auto").strip().lower()
+        if pref_w_mod in {"base", "fast"} and base_mod.is_file():
+            w_mod = base_mod
+        elif stt_lang.startswith("en") and w_mod_en.is_file():
             w_mod = w_mod_en
         elif w_mod_multi.is_file():
             w_mod = w_mod_multi
         else:
-            w_mod = models_dir / "ggml-base.bin"
+            w_mod = base_mod
         if w_exe.is_file() and w_mod.is_file():
             from .resources import get_resource_snapshot, preflight_local_server
 
             # Prefer lighter ggml-base.bin when RAM/commit headroom is tight.
-            base_mod = models_dir / "ggml-base.bin"
             snap_w = get_resource_snapshot(cache_ttl_s=2.0)
             if (
                 base_mod.is_file()
@@ -1391,7 +1394,11 @@ async def _run_voice(
     wake_mode = resolve_wake_engine_mode()
     wake_engine_obj: Any = wake_engine
     if wake_engine_obj is None and standby and wake_mode == "sherpa":
-        wake_engine_obj = SherpaOnnxWakeEngine(mic_identity=_active_input_device_label())
+        wake_auto_gain = os.environ.get("AERO_WAKE_AUTO_GAIN", "1").strip().lower() not in {"0", "off", "false", "no"}
+        wake_engine_obj = SherpaOnnxWakeEngine(
+            mic_identity=_active_input_device_label(),
+            auto_gain=wake_auto_gain,
+        )
     wake_engine_active = False
     wake_engine_failed = False
     wake_seq = 0
@@ -1512,9 +1519,13 @@ async def _run_voice(
     init_thresh = vad_threshold_db(vad)
     lang_label = cfg.stt_language or "auto"
     from .resources import format_resource_summary
+    from .speaker import get_default_output_info, is_bt_hfp_output_conflict
     from .terminal_ui import TerminalMicMeter, render_startup_banner
 
     mic_meter = TerminalMicMeter()
+    out_info = get_default_output_info()
+    out_label = str(out_info.get("name") or "unknown")
+    bt_out_conflict = is_bt_hfp_output_conflict(mic_label, out_label)
 
     def _aero_build_stamp() -> str:
         try:
@@ -1534,9 +1545,12 @@ async def _run_voice(
         extras = [
             f"Build: {build_stamp}",
             f"Mic: {mic_label}",
+            f"Out: {out_label}",
             f"VAD threshold: {init_thresh:.1f} dBFS (min={vad.min_db:.1f}, margin={vad.margin_db:.1f} dB) | STT lang: {lang_label} | Voice: {'on' if speaker_obj.enabled else 'off'}",
             f"Wake word : '{_wake_phrase_hint()}' (or '{_wake_phrase_hint()} open Chrome')",
         ]
+        if bt_out_conflict:
+            extras.append("Audio: BT mic + Headphones share device (switch output to Realtek if silent).")
         if "(saved mic" in mic_label.lower():
             extras.append("Mic notice: saved mic offline -> using fallback. Reconnect headset & say 'use earbud mic' (or run 'aero mic status').")
         if ptt_active_label:
@@ -1629,7 +1643,20 @@ async def _run_voice(
     stream_eof = False
     stream_err: BaseException | None = None
     last_rate = 16000
-    last_tts_metrics: dict[str, Any] = {"first_audio_ms": 0, "barge_in": False, "interrupted_cmd": ""}
+    last_tts_metrics: dict[str, Any] = {"first_audio_ms": 0, "first_audio_ts": 0.0, "barge_in": False, "interrupted_cmd": ""}
+    last_wake_meta: dict[str, Any] = {"source": "", "inference_ms": 0.0, "detection_latency_ms": 0.0}
+    last_tts_err_logged = ""
+
+    def _reset_tts_metrics() -> None:
+        last_tts_metrics["first_audio_ms"] = 0
+        last_tts_metrics["first_audio_ts"] = 0.0
+        last_tts_metrics["barge_in"] = False
+        last_tts_metrics["interrupted_cmd"] = ""
+
+    def _set_wake_meta(source: str, inference_ms: float = 0.0, detection_latency_ms: float = 0.0) -> None:
+        last_wake_meta["source"] = source
+        last_wake_meta["inference_ms"] = float(inference_ms or 0.0)
+        last_wake_meta["detection_latency_ms"] = float(detection_latency_ms or 0.0)
 
     def _drain_audio_chunks_only() -> None:
         """Drop stale queued PCM chunks while preserving control events (eof/error/kill/reminder/ptt)."""
@@ -1644,17 +1671,25 @@ async def _run_voice(
         for it in kept:
             chunk_q.put_nowait(it)
 
-    async def _watch_mid_tts_barge_in(stop_evt: asyncio.Event) -> tuple[bool, str]:
-        """Watch mic stream during TTS playback using +6 dB VAD and immediate cancel on sustained speech."""
+    async def _watch_mid_tts_barge_in(stop_evt: asyncio.Event, *, grace_s: float = 0.45) -> tuple[bool, str]:
+        """Watch mic stream during TTS playback with startup grace and +8 dB / 320 ms speech gate."""
         if not barge_in_enabled:
             await stop_evt.wait()
             return False, ""
         # Drop stale buffered PCM chunks captured before speech began without swallowing control events.
         _drain_audio_chunks_only()
+        if grace_s > 0.0:
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=grace_s)
+                return False, ""
+            except asyncio.TimeoutError:
+                pass
+            _drain_audio_chunks_only()
         b_vad = make_voice_vad(rate=last_rate)
         b_vad.noise_db = baseline_noise_db
-        b_vad.min_db = float(getattr(vad, "min_db", -54.0)) + 4.0
+        b_vad.min_db = float(getattr(vad, "min_db", -54.0)) + 8.0
         b_vad.margin_db = float(getattr(vad, "margin_db", 8.0)) + 6.0
+        b_vad.start_ms = max(320, int(getattr(b_vad, "start_ms", 120)))
         has_local_arg = "local_only" in inspect.signature(stt.transcribe).parameters
         cancelled_early = False
         while not stop_evt.is_set() and not ks.stopped:
@@ -1700,11 +1735,8 @@ async def _run_voice(
         return cancelled_early, ""
 
     async def _say_reply(msg: str, *, lang: str = "auto", allow_barge_in: bool = True) -> None:
-        nonlocal discard_audio
-        last_tts_metrics["first_audio_ms"] = 0
-        last_tts_metrics["first_audio_ts"] = 0.0
-        last_tts_metrics["barge_in"] = False
-        last_tts_metrics["interrupted_cmd"] = ""
+        nonlocal discard_audio, last_tts_err_logged
+        _reset_tts_metrics()
         if not speaker_obj.enabled or ks.stopped:
             return
         spoken = format_speech_text(msg, max_chars=360)
@@ -1754,6 +1786,12 @@ async def _run_voice(
             if new_cmd:
                 chunk_q.put_nowait(("injected_text", new_cmd))
             return
+        sp_err = str(getattr(speaker_obj, "last_error", "") or "")
+        if not spoke and not ks.stopped and sp_err and sp_err != last_tts_err_logged:
+            last_tts_err_logged = sp_err
+            print(f"[TTS error] {sp_err}", flush=True)
+        elif spoke:
+            last_tts_err_logged = ""
         if spoke and not ks.stopped:
             # Keep mic paused briefly so room echo from speakers cannot retrigger VAD.
             await asyncio.sleep(0.28)
@@ -1828,6 +1866,11 @@ async def _run_voice(
         turn_llm_calls = 0
         turn_model_used = ""
         raw = ""
+        _reset_tts_metrics()
+        turn_wake_source = str(last_wake_meta.get("source") or "")
+        turn_wake_inf_ms = float(last_wake_meta.get("inference_ms") or 0.0)
+        turn_wake_det_ms = float(last_wake_meta.get("detection_latency_ms") or 0.0)
+        _set_wake_meta("", 0.0, 0.0)
         if injected_text:
             fp_b = hashlib.sha1(" ".join(injected_text.lower().split()).encode("utf-8", "ignore")).hexdigest()[:12]
             if fp_b == recent_barge_fp[0] and (t_turn0 - recent_barge_fp[1]) < 1.5:
@@ -1963,6 +2006,9 @@ async def _run_voice(
                     model_used=turn_model_used,
                     verified=verified_val,
                     fallback_reason=fb_r,
+                    wake_inference_ms=turn_wake_inf_ms,
+                    wake_detection_latency_ms=turn_wake_det_ms,
+                    wake_source=turn_wake_source,
                 ).to_dict()
 
             def _log_v(
@@ -2826,6 +2872,7 @@ async def _run_voice(
                         active = True
                         if wake_engine_obj is not None and wake_engine_active:
                             wake_engine_obj.pause()
+                        _set_wake_meta("ptt")
                         _start_active_monitor()
                         print(f"\n[PTT] Activated ({ptt_active_label or 'Ctrl+Alt+Space'})", flush=True)
                         overlay.show_status("Active — Push-to-Talk", "#22c55e")
@@ -2841,6 +2888,7 @@ async def _run_voice(
                         noise_streak = 0
                         if wake_engine_obj is not None and wake_engine_active:
                             wake_engine_obj.pause()
+                        _set_wake_meta("doublespace")
                         last_active_ts = time.monotonic()
                         _start_active_monitor()
                         print("\n[DoubleSpace] Activated listening.", flush=True)
@@ -2905,6 +2953,7 @@ async def _run_voice(
                     active = True
                     last_active_ts = time.monotonic()
                     wake_engine_obj.pause()
+                    _set_wake_meta("sherpa", w_ev.inference_ms, w_ev.detection_latency_ms)
                     _start_active_monitor()
                     reset_vad(vad, baseline_noise_db=baseline_noise_db)
                     mic_meter.clear_line()

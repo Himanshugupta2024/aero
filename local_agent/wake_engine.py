@@ -205,8 +205,8 @@ class SherpaOnnxWakeEngine(WakeWordEngine):
         model_dir: Path | None = None,
         keywords_file: Path | None = None,
         num_threads: int = 1,
-        keywords_score: float = 3.0,
-        keywords_threshold: float = 0.02,
+        keywords_score: float = 3.5,
+        keywords_threshold: float = 0.015,
         refractory_s: float = 3.0,
         confirm_windows: int = 1,
         pre_roll_s: float = 1.8,
@@ -214,6 +214,7 @@ class SherpaOnnxWakeEngine(WakeWordEngine):
         auto_gain: bool = False,
         max_gain: float = 6.0,
         idle_reset_s: float = 4.0,
+        debug: bool | None = None,
         spotter_factory: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -226,6 +227,8 @@ class SherpaOnnxWakeEngine(WakeWordEngine):
         self.auto_gain = bool(auto_gain)
         self.max_gain = max(1.0, min(12.0, float(max_gain)))
         self.idle_reset_s = max(0.0, float(idle_reset_s))
+        env_dbg = (os.environ.get("AERO_WAKE_DEBUG") or "").strip().lower() in {"1", "true", "on", "yes"}
+        self.debug = env_dbg if debug is None else bool(debug)
         self._spotter_factory = spotter_factory
         self._clock = clock
 
@@ -411,9 +414,13 @@ class SherpaOnnxWakeEngine(WakeWordEngine):
             self._state = WakeState.WAKE_CANDIDATE
             return None
         if not fired:
+            if self.debug and matched:
+                print(f"[Wake Debug] rejected phrase={hit_phrase} reason={reason} inf={inf_ms:.1f}ms", flush=True)
             if self._state == WakeState.WAKE_CANDIDATE:
                 self._state = WakeState.STANDBY
             return None
+        if self.debug:
+            print(f"[Wake Debug] triggered phrase={hit_phrase} inf={inf_ms:.1f}ms", flush=True)
 
         det_ms = max(0.0, (now - float(chunk.ts)) * 1000.0) if chunk.ts > 0 else inf_ms
         pre_roll_pcm = self._pre_roll.snapshot_pcm()
