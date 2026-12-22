@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from local_agent import pc_skills, verification_engine
+from local_agent import pc_skills, permission_policy, verification_engine
 from local_agent.skill_registry import build_default_registry
 
 
@@ -24,6 +24,7 @@ class Phase2SkillsTests(unittest.TestCase):
             "files.list", "files.stat", "files.find_largest", "files.read",
             "files.write", "files.mkdir", "files.copy", "files.move",
             "files.rename", "files.trash", "files.apply_sort",
+            "files.zip", "files.unzip", "files.find_duplicates",
             "desktop.open_app", "desktop.focus_app", "desktop.close_app",
             "desktop.open_folder", "desktop.hotkey", "desktop.type_text",
             "desktop.fill_field", "desktop.scroll", "desktop.click_target",
@@ -181,6 +182,144 @@ class Phase2SkillsTests(unittest.TestCase):
         # dry-run volume works cleanly with zero OS side effects
         r_v = self.reg.execute("desktop.volume", {"level": 30}, {"dry_run": True})
         self.assertTrue(verification_engine.verify_step_output("volume_changed", r_v, {})[0])
+
+    def test_wp07_archive_and_duplicate_skills_permissions_and_guards(self) -> None:
+        # Permission tiers (explicitly checked, including downgrade attempts and files.trash).
+        d_dup = permission_policy.classify_skill_permission("files.find_duplicates", {"path": "downloads"}, declared_tier="readonly")
+        self.assertEqual(d_dup.tier, "readonly")
+        self.assertFalse(d_dup.requires_approval)
+        self.assertFalse(d_dup.blocked)
+        # Fail-closed when caller passes stricter declared tier.
+        self.assertEqual(
+            permission_policy.classify_skill_permission("files.find_duplicates", {"path": "downloads"}, declared_tier="financial_destructive").tier,
+            "financial_destructive",
+        )
+        for nm in ("files.zip", "files.unzip"):
+            dec = permission_policy.classify_skill_permission(nm, {"src": "a", "dst": "b"}, declared_tier="readonly")
+            self.assertEqual(dec.tier, "reversible_local")
+            self.assertFalse(dec.requires_approval)
+            self.assertFalse(dec.blocked)
+        d_trash = permission_policy.classify_skill_permission("files.trash", {"path": "a.txt"}, declared_tier="reversible_local")
+        self.assertEqual(d_trash.tier, "financial_destructive")
+        self.assertTrue(d_trash.requires_approval)
+
+        # Keep WP-02 F03 trigger words out of files.find_duplicates description.
+        dup_spec = self.reg.get("files.find_duplicates")
+        self.assertIsNotNone(dup_spec)
+        desc_low = dup_spec.description.lower()
+        for banned_word in ("move", "older", "days", "screenshots"):
+            self.assertNotIn(banned_word, desc_low)
+
+        # Protected paths / secret filenames refused via _check_path.
+        aero_path = str(Path.home() / ".aero" / "memory.sqlite")
+        ssh_dir = str(Path.home() / ".ssh")
+        env_path = str(Path(tempfile.gettempdir()) / ".env")
+        for bad_p in (aero_path, ssh_dir, env_path):
+            self.assertFalse(self.reg.execute("files.find_duplicates", {"path": bad_p}, {})["ok"])
+            self.assertFalse(self.reg.execute("files.zip", {"src": bad_p, "dst": str(Path(tempfile.gettempdir()) / "out.zip")}, {})["ok"])
+            self.assertFalse(self.reg.execute("files.zip", {"src": str(Path(tempfile.gettempdir()) / "ok.txt"), "dst": bad_p}, {})["ok"])
+            self.assertFalse(self.reg.execute("files.unzip", {"src": bad_p, "dst": str(Path(tempfile.gettempdir()) / "ext")}, {})["ok"])
+            self.assertFalse(self.reg.execute("files.unzip", {"src": str(Path(tempfile.gettempdir()) / "ok.zip"), "dst": bad_p}, {})["ok"])
+
+        # Real zip -> unzip -> find_duplicates lifecycle inside isolated temp root.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "Reports"
+            src_dir.mkdir()
+            (src_dir / "a.txt").write_text("duplicate payload", encoding="utf-8")
+            (src_dir / "b.txt").write_text("duplicate payload", encoding="utf-8")
+            (src_dir / "unique.txt").write_text("something else", encoding="utf-8")
+            (src_dir / ".env").write_text("SECRET=1", encoding="utf-8")
+            archive_p = root / "reports.zip"
+            extracted_p = root / "extracted"
+
+            with self._allow_only_tmp(root):
+                r_zip = self.reg.execute("files.zip", {"src": str(src_dir), "dst": str(archive_p)}, {})
+                v_ok, v_msg, _ = verification_engine.verify_step_output("zip_archive", r_zip, {})
+                self.assertTrue(v_ok, v_msg)
+                self.assertEqual(r_zip["entries"], 3)
+                self.assertEqual(r_zip["skipped"], 1)
+
+                r_unzip = self.reg.execute("files.unzip", {"src": str(archive_p), "dst": str(extracted_p)}, {})
+                v_ok, v_msg, _ = verification_engine.verify_step_output("unzip_output", r_unzip, {})
+                self.assertTrue(v_ok, v_msg)
+                self.assertEqual(r_unzip["extracted"], 3)
+                self.assertFalse((extracted_p / ".env").exists())
+
+                r_dup = self.reg.execute("files.find_duplicates", {"path": str(extracted_p)}, {})
+                v_ok, v_msg, _ = verification_engine.verify_step_output("duplicate_report", r_dup, {})
+                self.assertTrue(v_ok, v_msg)
+                self.assertEqual(r_dup["scanned"], 3)
+                self.assertEqual(len(r_dup["groups"]), 1)
+                self.assertEqual(len(r_dup["groups"][0]["paths"]), 2)
+
+                # Dry-run checks for zip/unzip leave no side effects.
+                dry_zip = self.reg.execute("files.zip", {"src": str(src_dir), "dst": str(root / "dry.zip")}, {"dry_run": True})
+                self.assertTrue(verification_engine.verify_step_output("zip_archive", dry_zip, {})[0])
+                self.assertFalse((root / "dry.zip").exists())
+                dry_uz = self.reg.execute("files.unzip", {"src": str(archive_p), "dst": str(root / "dry_ext")}, {"dry_run": True})
+                self.assertTrue(verification_engine.verify_step_output("unzip_output", dry_uz, {})[0])
+                self.assertFalse((root / "dry_ext").exists())
+
+    def test_wp07_verifiers_and_folder_sorted_skipped_message(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Corrupt zip fails verify_zip_archive; entry mismatch fails.
+            bad_zip = root / "corrupt.zip"
+            bad_zip.write_bytes(b"not a zip")
+            self.assertFalse(verification_engine.verify_zip_archive({"ok": True, "path": str(bad_zip)}, {})[0])
+            self.assertFalse(verification_engine.verify_zip_archive({"ok": True, "path": str(root / "missing.zip")}, {})[0])
+
+            import zipfile
+
+            good_zip = root / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("one.txt", "1")
+            self.assertTrue(verification_engine.verify_zip_archive({"ok": True, "path": str(good_zip), "entries": 1}, {})[0])
+            self.assertFalse(verification_engine.verify_zip_archive({"ok": True, "path": str(good_zip), "entries": 2}, {})[0])
+
+            # verify_unzip_output rejects missing dir, invalid count, and inflated count.
+            ext_dir = root / "out"
+            ext_dir.mkdir()
+            (ext_dir / "one.txt").write_text("1", encoding="utf-8")
+            self.assertTrue(verification_engine.verify_unzip_output({"ok": True, "dst": str(ext_dir), "extracted": 1}, {})[0])
+            self.assertFalse(verification_engine.verify_unzip_output({"ok": True, "dst": str(root / "missing"), "extracted": 0}, {})[0])
+            self.assertFalse(verification_engine.verify_unzip_output({"ok": True, "dst": str(ext_dir), "extracted": True}, {})[0])
+            self.assertFalse(verification_engine.verify_unzip_output({"ok": True, "dst": str(ext_dir), "extracted": 2}, {})[0])
+
+            # verify_duplicate_report checks root, scanned, and group shapes.
+            self.assertTrue(verification_engine.verify_duplicate_report({"ok": True, "root": str(ext_dir), "scanned": 1, "groups": []}, {})[0])
+            self.assertFalse(verification_engine.verify_duplicate_report({"ok": True, "root": str(root / "nope"), "scanned": 0, "groups": []}, {})[0])
+            self.assertFalse(verification_engine.verify_duplicate_report({"ok": True, "root": str(ext_dir), "scanned": False, "groups": []}, {})[0])
+            self.assertFalse(
+                verification_engine.verify_duplicate_report(
+                    {"ok": True, "root": str(ext_dir), "scanned": 2, "groups": [{"sha256": "abc", "size_bytes": 1, "paths": ["only_one"]}]},
+                    {},
+                )[0]
+            )
+            self.assertFalse(
+                verification_engine.verify_duplicate_report(
+                    {"ok": True, "root": str(ext_dir), "scanned": 2, "groups": [{"sha256": "", "size_bytes": 1, "paths": ["a", "b"]}]},
+                    {},
+                )[0]
+            )
+            self.assertFalse(
+                verification_engine.verify_duplicate_report(
+                    {"ok": True, "root": str(ext_dir), "scanned": 2, "groups": [{"sha256": "abc", "size_bytes": True, "paths": ["a", "b"]}]},
+                    {},
+                )[0]
+            )
+
+            # verify_folder_sorted surfaces skipped count when > 0 without changing skipped=0 wording.
+            ok0, msg0, ev0 = verification_engine.verify_folder_sorted({"ok": True, "moved": 2, "destinations": [], "skipped": 0}, {})
+            self.assertTrue(ok0)
+            self.assertEqual(msg0, "Verified 2 sorted file(s).")
+            self.assertNotIn("skipped", ev0)
+
+            ok3, msg3, ev3 = verification_engine.verify_folder_sorted({"ok": True, "moved": 2, "destinations": [], "skipped": 3}, {})
+            self.assertTrue(ok3)
+            self.assertIn("3 skipped", msg3)
+            self.assertEqual(ev3.get("skipped"), 3)
 
 
 if __name__ == "__main__":

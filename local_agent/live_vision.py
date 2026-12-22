@@ -17,7 +17,13 @@ from typing import Any, Callable
 
 from .audit import fence_untrusted_text, sanitize_untrusted_text, scrub_audit_detail
 from .brain import scrub_secrets
-from .live_capture import CapturedFrame, CaptureTarget, LatestFrameBuffer
+from .live_capture import (
+    CapturedFrame,
+    CaptureTarget,
+    LatestFrameBuffer,
+    _PasswordRectCache,
+    apply_privacy_mask,
+)
 from . import resources
 from .visual_target import is_sensitive_window
 
@@ -55,6 +61,8 @@ class ChangeEvent:
     plain_text: str = ""
     perception_ms: float = 0.0
     pressure_level: str = "normal"
+    blacked_out: bool = False
+    privacy_reason: str = ""
 
 
 def _compute_thumb_and_diff(
@@ -141,6 +149,12 @@ class LiveVisionPipeline:
         ocr_fn: Callable[[], dict[str, Any]] | None = None,
         pressure_fn: Callable[[], dict[str, Any]] | None = None,
         measurement_mode: str = "live_desktop",
+        private_mode: bool = False,
+        frame_guard: Any = None,
+        password_rects_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
+        rect_refresh_s: float = 0.5,
+        rect_max_age_s: float = 2.0,
+        mask_pad: int = 4,
     ) -> None:
         self.buffer = buffer
         self.target = target
@@ -149,6 +163,13 @@ class LiveVisionPipeline:
         self._ocr_fn = ocr_fn
         self._pressure_fn = pressure_fn or resources.assess_resource_pressure
         self.measurement_mode = measurement_mode
+        self._private_mode = bool(private_mode)
+        self._frame_guard = frame_guard
+        self._password_rects_fn = password_rects_fn
+        self._rect_refresh_s = float(rect_refresh_s)
+        self._rect_max_age_s = float(rect_max_age_s)
+        self._mask_pad = int(mask_pad)
+        self._rect_cache = _PasswordRectCache()
         self._prev_thumb: bytes | None = None
         self._prev_pressure_level = "normal"
         self._last_ai_mono = 0.0
@@ -157,6 +178,8 @@ class LiveVisionPipeline:
         self._diff_ms_total = 0.0
         self._diff_count = 0
         self._sensitive_blocks = 0
+        self._privacy_blackouts = 0
+        self._last_privacy_reason = ""
         self._window_mismatches = 0
         self._paused_critical_ticks = 0
         self._last_perception_ms = 0.0
@@ -168,6 +191,8 @@ class LiveVisionPipeline:
     def reset_state(self) -> None:
         self._prev_thumb = None
         self._last_event = None
+        self._rect_cache.invalidate()
+        self._last_privacy_reason = ""
         self.buffer.clear()
 
     def last_event(self) -> ChangeEvent | None:
@@ -195,7 +220,7 @@ class LiveVisionPipeline:
             return None
         try:
             # Strict safety checks before reading pixels or running AI/OCR.
-            if is_sensitive_window(frame.title):
+            if is_sensitive_window(frame.title, process_name=frame.proc):
                 self._sensitive_blocks += 1
                 self._prev_thumb = None
                 ev = ChangeEvent(
@@ -212,6 +237,69 @@ class LiveVisionPipeline:
                 if self.target.expected_proc and frame.proc and frame.proc.lower() != self.target.expected_proc.lower():
                     self._window_mismatches += 1
                     return None
+
+            if frame.blacked_out:
+                self._privacy_blackouts += 1
+                self._sensitive_blocks += 1
+                self._prev_thumb = None
+                self._last_privacy_reason = frame.privacy_reason or "blacked_out"
+                ev = ChangeEvent(
+                    seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title="",
+                    change_score=0.0, roi_box=None, source="blocked_sensitive", pressure_level=rates["level"],
+                    blacked_out=True, privacy_reason=self._last_privacy_reason,
+                )
+                self._last_event = ev
+                return ev
+
+            is_private = bool(self._private_mode or (self.target is not None and self.target.private_mode))
+            if is_private or self._frame_guard is not None or self._password_rects_fn is not None:
+                raw_img = frame.image
+                if raw_img is not None:
+                    masked_img, blacked_out, _mcount, p_reason = apply_privacy_mask(
+                        raw_img,
+                        hwnd=frame.hwnd,
+                        origin=(frame.origin_x, frame.origin_y),
+                        scale=frame.mask_scale,
+                        pad=self._mask_pad,
+                        private_mode=is_private,
+                        password_rects_fn=self._password_rects_fn,
+                        frame_guard=self._frame_guard,
+                        rect_cache=self._rect_cache,
+                        rect_refresh_s=self._rect_refresh_s,
+                        rect_max_age_s=self._rect_max_age_s,
+                        now_mono=now,
+                    )
+                    frame.image = masked_img
+                    if masked_img is not raw_img and hasattr(raw_img, "close"):
+                        try:
+                            raw_img.close()
+                        except Exception:
+                            pass
+                    if blacked_out:
+                        self._privacy_blackouts += 1
+                        self._sensitive_blocks += 1
+                        self._prev_thumb = None
+                        self._last_privacy_reason = p_reason
+                        ev = ChangeEvent(
+                            seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title="",
+                            change_score=0.0, roi_box=None, source="blocked_sensitive", pressure_level=rates["level"],
+                            blacked_out=True, privacy_reason=p_reason,
+                        )
+                        self._last_event = ev
+                        return ev
+                    self._last_privacy_reason = ""
+                elif is_private or self._frame_guard is not None:
+                    self._privacy_blackouts += 1
+                    self._sensitive_blocks += 1
+                    self._prev_thumb = None
+                    self._last_privacy_reason = "frame_missing"
+                    ev = ChangeEvent(
+                        seq=frame.seq, ts_mono=now, hwnd=frame.hwnd, proc=frame.proc, title="",
+                        change_score=0.0, roi_box=None, source="blocked_sensitive", pressure_level=rates["level"],
+                        blacked_out=True, privacy_reason="frame_missing",
+                    )
+                    self._last_event = ev
+                    return ev
 
             t_d0 = time.perf_counter()
             thumb, score, roi = _compute_thumb_and_diff(frame.image, self._prev_thumb)
@@ -288,6 +376,8 @@ class LiveVisionPipeline:
             "diff_avg_ms": avg_diff,
             "last_perception_ms": self._last_perception_ms,
             "sensitive_blocks": self._sensitive_blocks,
+            "privacy_blackouts": self._privacy_blackouts,
+            "last_privacy_reason": self._last_privacy_reason,
             "window_mismatches": self._window_mismatches,
             "paused_critical_ticks": self._paused_critical_ticks,
             **buf_stats,
@@ -321,7 +411,9 @@ def record_vision_observation(
         return False, f"ignored_source:{event.source}", None
     if str(event.pressure_level or "").lower() == "critical":
         return False, "paused_critical", None
-    if is_sensitive_window(event.title):
+    if getattr(event, "blacked_out", False):
+        return False, "blocked_sensitive", None
+    if is_sensitive_window(event.title, process_name=event.proc):
         return False, "blocked_sensitive", None
 
     raw = event.plain_text if event.plain_text else _strip_untrusted_fence(event.fenced_text)

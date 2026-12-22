@@ -202,11 +202,10 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
     """Capture current primary screen snapshot plus active foreground window title and cursor coordinates."""
 
     def _impl() -> list[Any]:
-        import mss
         from PIL import Image
 
         from . import enable_dpi_awareness
-        from .screen_find import _select_monitor_for_rect, get_window_rect
+        from .screen_find import _select_monitor_for_rect, create_mss, get_window_rect
 
         enable_dpi_awareness()
         blocked_pre, hwnd, title, _proc = _foreground_sensitive_check()
@@ -225,8 +224,7 @@ def desktop_observe(max_edge: int = 1280) -> list[Any]:
         pt = wintypes.POINT()
         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
 
-        mss_cls = getattr(mss, "MSS", mss.mss)
-        with mss_cls() as sct:
+        with create_mss() as sct:
             mon = _select_monitor_for_rect(sct, get_window_rect(hwnd) if hwnd else None)
             raw = sct.grab(mon)
             im = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")

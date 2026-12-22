@@ -21,36 +21,63 @@ PROVIDER_PORTALS: tuple[tuple[str, str, str, str], ...] = (
     ("openai", "OPENAI_API_KEY", "https://platform.openai.com/api-keys", "paid"),
 )
 
-# 12x12 pixel "A" logo (0 = transparent), rendered in 6 rows via upper half-block "▀".
+# 12x12 Glacial Aurora Prism "A" logo (0 = transparent), rendered in 6 rows via upper half-block "▀".
+# Palette matches local_agent/assets/aero_orb.png and aero_cursor.png:
+# ice white (#e0f2fe) -> glacial cyan (#38bdf8) -> electric blue (#3b82f6) -> aurora violet (#a78bfa).
 _LOGO_PIXELS: tuple[tuple[tuple[int, int, int] | None, ...], ...] = (
-    (None, None, None, None, None, (251, 146, 60), (249, 115, 22), None, None, None, None, None),
-    (None, None, None, None, (250, 204, 21), (249, 115, 22), (239, 68, 68), (236, 72, 153), None, None, None, None),
-    (None, None, None, (250, 204, 21), (234, 179, 8), (251, 146, 60), (236, 72, 153), (217, 70, 239), (192, 132, 252), None, None, None),
-    (None, None, (163, 230, 53), (132, 204, 22), (234, 179, 8), None, None, (217, 70, 239), (168, 85, 247), (139, 92, 246), None, None),
-    (None, None, (132, 204, 22), (74, 222, 128), (52, 211, 153), None, None, (168, 85, 247), (129, 140, 248), (99, 102, 241), None, None),
-    (None, (74, 222, 128), (52, 211, 153), (45, 212, 191), None, None, None, None, (129, 140, 248), (99, 102, 241), (96, 165, 250), None),
-    (None, (74, 222, 128), (52, 211, 153), (56, 189, 248), (59, 130, 246), (99, 102, 241), (129, 140, 248), (99, 102, 241), (96, 165, 250), (59, 130, 246), (56, 189, 248), None),
-    (None, (52, 211, 153), (45, 212, 191), (56, 189, 248), None, None, None, None, (96, 165, 250), (59, 130, 246), (37, 99, 235), None),
-    ((45, 212, 191), (56, 189, 248), (96, 165, 250), None, None, None, None, None, None, (59, 130, 246), (56, 189, 248), (96, 165, 250)),
-    ((56, 189, 248), (96, 165, 250), (59, 130, 246), None, None, None, None, None, None, (37, 99, 235), (59, 130, 246), (56, 189, 248)),
-    ((96, 165, 250), (59, 130, 246), None, None, None, None, None, None, None, None, (37, 99, 235), (59, 130, 246)),
-    ((125, 211, 252), (56, 189, 248), None, None, None, None, None, None, None, None, (59, 130, 246), (96, 165, 250)),
+    (None, None, None, None, None, (224, 242, 254), (186, 230, 253), None, None, None, None, None),
+    (None, None, None, None, (125, 211, 252), (224, 242, 254), (196, 181, 253), (167, 139, 250), None, None, None, None),
+    (None, None, None, (56, 189, 248), (125, 211, 252), (186, 230, 253), (167, 139, 250), (139, 92, 246), (196, 181, 253), None, None, None),
+    (None, None, (34, 211, 238), (56, 189, 248), None, None, None, None, (129, 140, 248), (167, 139, 250), None, None),
+    (None, None, (6, 182, 212), (56, 189, 248), None, None, None, None, (99, 102, 241), (129, 140, 248), None, None),
+    (None, (14, 165, 233), (34, 211, 238), None, None, (224, 242, 254), (186, 230, 253), None, None, (99, 102, 241), (129, 140, 248), None),
+    (None, (2, 132, 199), (56, 189, 248), (125, 211, 252), (224, 242, 254), (240, 249, 255), (224, 242, 254), (186, 230, 253), (129, 140, 248), (99, 102, 241), (139, 92, 246), None),
+    (None, (37, 99, 235), (56, 189, 248), None, None, None, None, None, None, (99, 102, 241), (124, 58, 237), None),
+    ((59, 130, 246), (37, 99, 235), (56, 189, 248), None, None, None, None, None, None, (99, 102, 241), (109, 40, 217), (139, 92, 246)),
+    ((56, 189, 248), (59, 130, 246), None, None, None, None, None, None, None, None, (99, 102, 241), (167, 139, 250)),
+    ((125, 211, 252), (37, 99, 235), None, None, None, None, None, None, None, None, (79, 70, 229), (129, 140, 248)),
+    ((186, 230, 253), (56, 189, 248), None, None, None, None, None, None, None, None, (99, 102, 241), (196, 181, 253)),
+)
+
+# Dedicated 8x12 mirror-symmetric compact prism "A" logo (4 rows) for Command Center header.
+_LOGO_PIXELS_COMPACT: tuple[tuple[tuple[int, int, int] | None, ...], ...] = (
+    (None, None, None, None, None, (224, 242, 254), (196, 181, 253), None, None, None, None, None),
+    (None, None, None, None, (125, 211, 252), (186, 230, 253), (167, 139, 250), (139, 92, 246), None, None, None, None),
+    (None, None, None, (56, 189, 248), (125, 211, 252), None, None, (129, 140, 248), (167, 139, 250), None, None, None),
+    (None, None, (34, 211, 238), (56, 189, 248), None, None, None, None, (99, 102, 241), (129, 140, 248), None, None),
+    (None, (14, 165, 233), (56, 189, 248), (186, 230, 253), (224, 242, 254), (240, 249, 255), (224, 242, 254), (186, 230, 253), (129, 140, 248), (99, 102, 241), (139, 92, 246), None),
+    (None, (37, 99, 235), (56, 189, 248), None, None, None, None, None, None, (99, 102, 241), (124, 58, 237), None),
+    ((56, 189, 248), (37, 99, 235), None, None, None, None, None, None, None, None, (79, 70, 229), (167, 139, 250)),
+    ((186, 230, 253), (56, 189, 248), None, None, None, None, None, None, None, None, (99, 102, 241), (196, 181, 253)),
 )
 
 _RESET = "\x1b[0m"
-_BOLD_BLUE = "\x1b[1;38;2;96;165;250m"
+_BOLD_BLUE = "\x1b[1;38;2;125;211;252m"
+_ICE_BOLD = "\x1b[1;38;2;224;242;254m"
 _MUTED = "\x1b[38;2;148;163;184m"
 _DIM = "\x1b[38;2;100;116;139m"
+_TRACK = "\x1b[38;2;51;65;85m"
 _WHITE_BOLD = "\x1b[1;38;2;241;245;249m"
-_YELLOW_BAR = "\x1b[38;2;234;179;8m"
+_YELLOW_BAR = "\x1b[38;2;56;189;248m"  # glacial cyan accent rail (matches orb/cursor identity)
 _GREEN = "\x1b[38;2;34;197;94m"
 _AMBER = "\x1b[38;2;245;158;11m"
 _RED = "\x1b[38;2;239;68;68m"
 _CYAN = "\x1b[38;2;56;189;248m"
 _CYAN_BOLD = "\x1b[1;38;2;56;189;248m"
 _VIOLET = "\x1b[38;2;167;139;250m"
-_SLATE = "\x1b[38;2;71;85;105m"
-_SEL_BG = "\x1b[48;2;18;42;62m"
+_VIOLET_BOLD = "\x1b[1;38;2;167;139;250m"
+_SLATE = "\x1b[38;2;56;74;98m"
+_SEL_BG = "\x1b[48;2;14;42;68m"
+_BADGE_BG = "\x1b[48;2;16;42;67m"
+_GRAD_ACCENT: tuple[tuple[int, int, int], ...] = (
+    (125, 211, 252),
+    (56, 189, 248),
+    (14, 165, 233),
+    (59, 130, 246),
+    (99, 102, 241),
+    (139, 92, 246),
+    (167, 139, 250),
+)
 
 
 def _supports_unicode(stream: TextIO | None = None) -> bool:
@@ -60,7 +87,7 @@ def _supports_unicode(stream: TextIO | None = None) -> bool:
     if "utf" in enc:
         return True
     try:
-        "┌─┐│└┘█░●◐○▸".encode(enc)
+        "┌─┐│└┘╭╮╰╯━┃█░●◐○▸›".encode(enc)
         return True
     except Exception:
         return False
@@ -70,35 +97,44 @@ def _glyphs(unicode_ok: bool) -> dict[str, str]:
     if unicode_ok:
         return {
             "fill": "█", "empty": "░", "dot_on": "●", "dot_warn": "◐", "dot_off": "○",
-            "sel": "▸", "h": "─", "v": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘",
-            "sep": "·", "arrow": "->",
+            "sel": "▸", "h": "─", "hh": "━", "v": "│", "tl": "╭", "tr": "╮", "bl": "╰", "br": "╯",
+            "sep": "·", "arrow": "->", "diamond": "›",
         }
     return {
         "fill": "#", "empty": ".", "dot_on": "*", "dot_warn": "~", "dot_off": "o",
-        "sel": ">", "h": "-", "v": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+",
-        "sep": "|", "arrow": "->",
+        "sel": ">", "h": "-", "hh": "=", "v": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+",
+        "sep": "|", "arrow": "->", "diamond": "*",
     }
 
 
-def _vis_len(text: str) -> int:
-    return len(strip_ansi(text))
+def _gradient_rule(width: int, *, char: str = "━", use_color: bool = True) -> str:
+    """Render a sleek horizontal cyan -> blue -> violet accent rule."""
+    w = max(8, int(width))
+    if not use_color:
+        return char * w
+    stops = _GRAD_ACCENT
+    n_seg = len(stops) - 1
+    out: list[str] = []
+    for i in range(w):
+        pos = (i / max(1, w - 1)) * n_seg
+        idx = min(n_seg - 1, int(pos))
+        t = pos - idx
+        c0, c1 = stops[idx], stops[idx + 1]
+        rgb = (
+            int(round(c0[0] + (c1[0] - c0[0]) * t)),
+            int(round(c0[1] + (c1[1] - c0[1]) * t)),
+            int(round(c0[2] + (c1[2] - c0[2]) * t)),
+        )
+        out.append(f"{_fg(rgb)}{char}")
+    out.append(_RESET)
+    return "".join(out)
 
 
-def _pad_vis(text: str, width: int) -> str:
-    cur = _vis_len(text)
-    if cur >= width:
-        return text
-    return text + (" " * (width - cur))
-
-
-def _render_logo_rows_compact() -> list[str]:
-    """Compact 4-row half-block 'A' logo for Command Center header."""
+def _render_pixel_rows(grid: tuple[tuple[tuple[int, int, int] | None, ...], ...]) -> list[str]:
     rows: list[str] = []
-    # Downsample 12-row _LOGO_PIXELS by sampling pairs across 8 evenly spaced rows.
-    sample_idx = (0, 2, 4, 6, 7, 8, 10, 11)
-    for ri in range(0, len(sample_idx), 2):
-        top_row = _LOGO_PIXELS[sample_idx[ri]]
-        bot_row = _LOGO_PIXELS[sample_idx[ri + 1]]
+    for r in range(0, len(grid), 2):
+        top_row = grid[r]
+        bot_row = grid[r + 1] if r + 1 < len(grid) else (None,) * len(top_row)
         parts: list[str] = []
         for top, bot in zip(top_row, bot_row):
             if top is None and bot is None:
@@ -115,6 +151,22 @@ def _render_logo_rows_compact() -> list[str]:
                     parts.append(f"{_fg(top)}{_bg(bot)}▀{_RESET}")
         rows.append("".join(parts))
     return rows
+
+
+def _vis_len(text: str) -> int:
+    return len(strip_ansi(text))
+
+
+def _pad_vis(text: str, width: int) -> str:
+    cur = _vis_len(text)
+    if cur >= width:
+        return text
+    return text + (" " * (width - cur))
+
+
+def _render_logo_rows_compact() -> list[str]:
+    """Dedicated 4-row Glacial Aurora prism 'A' logo for Command Center header."""
+    return _render_pixel_rows(_LOGO_PIXELS_COMPACT)
 
 
 def _fmt_gb(mb: float) -> str:
@@ -142,12 +194,16 @@ def _render_meter_bar(
     used = max(0.0, tot - free)
     pct = round(used * 100.0 / tot, 1)
     filled = max(0, min(bar_w, int(round(pct * bar_w / 100.0))))
-    bar_raw = (g["fill"] * filled) + (g["empty"] * (bar_w - filled))
+    bar_fill = g["fill"] * filled
+    bar_empty = g["empty"] * (bar_w - filled)
     col = _GREEN if pct < 75.0 else (_AMBER if pct <= 88.0 else _RED)
     detail = f"{pct:5.1f}%  {_fmt_gb(used)} used / {_fmt_gb(free)} free ({_fmt_gb(tot)})"
     if use_color:
-        return f"  {_MUTED}{lbl}{_RESET} [{col}{bar_raw}{_RESET}] {col}{pct:5.1f}%{_RESET}  {_DIM}{_fmt_gb(used)} used / {_fmt_gb(free)} free ({_fmt_gb(tot)}){_RESET}"
-    return f"  {lbl} [{bar_raw}] {detail}"
+        return (
+            f"  {_MUTED}{lbl}{_RESET} {col}{bar_fill}{_RESET}{_TRACK}{bar_empty}{_RESET} "
+            f"{col}{pct:5.1f}%{_RESET}  {_DIM}{_fmt_gb(used)} used / {_fmt_gb(free)} free ({_fmt_gb(tot)}){_RESET}"
+        )
+    return f"  {lbl} [{bar_fill}{bar_empty}] {detail}"
 
 
 def _format_provider_pills(brain: AeroBrain, *, use_color: bool, unicode_ok: bool) -> str:
@@ -400,26 +456,7 @@ def _bg(rgb: tuple[int, int, int]) -> str:
 
 
 def _render_logo_rows() -> list[str]:
-    rows: list[str] = []
-    for r in range(0, len(_LOGO_PIXELS), 2):
-        top_row = _LOGO_PIXELS[r]
-        bot_row = _LOGO_PIXELS[r + 1] if r + 1 < len(_LOGO_PIXELS) else (None,) * len(top_row)
-        parts: list[str] = []
-        for top, bot in zip(top_row, bot_row):
-            if top is None and bot is None:
-                parts.append(" ")
-            elif top is not None and bot is None:
-                parts.append(f"{_fg(top)}▀{_RESET}")
-            elif top is None and bot is not None:
-                parts.append(f"{_fg(bot)}▄{_RESET}")
-            else:
-                assert top is not None and bot is not None
-                if top == bot:
-                    parts.append(f"{_fg(top)}█{_RESET}")
-                else:
-                    parts.append(f"{_fg(top)}{_bg(bot)}▀{_RESET}")
-        rows.append("".join(parts))
-    return rows
+    return _render_pixel_rows(_LOGO_PIXELS)
 
 
 def _truncate(text: str, max_len: int) -> str:
@@ -798,11 +835,25 @@ def render_startup_banner(
         return "\n".join(plain_lines)
 
     logo_rows = _render_logo_rows()
-    right_budget = max(28, term_w - 18)
+    right_budget = max(28, term_w - 19)
+    # Styled title with cyan pill subtitle.
+    title_trunc = _truncate(info_lines[0], right_budget)
+    if subtitle and " · " in title_trunc:
+        t_left, t_sub = title_trunc.split(" · ", 1)
+        styled_title = f"{_ICE_BOLD}{t_left}{_RESET} {_DIM}·{_RESET} {_BADGE_BG}{_CYAN_BOLD}{t_sub}{_RESET}"
+    else:
+        styled_title = f"{_ICE_BOLD}{title_trunc}{_RESET}"
+    # Colorize key status tokens without exposing secrets.
+    ks_trunc = _truncate(info_lines[1], right_budget)
+    ks_styled = (
+        ks_trunc.replace("=SET", f"={_GREEN}SET{_RESET}{_MUTED}")
+        .replace("=off", f"={_DIM}off{_RESET}{_MUTED}")
+        .replace("=429(", f"={_AMBER}429(")
+    )
     styled_info = [
-        f"{_BOLD_BLUE}{_truncate(info_lines[0], right_budget)}{_RESET}",
-        f"{_MUTED}{_truncate(info_lines[1], right_budget)}{_RESET}",
-        f"{_MUTED}{_truncate(info_lines[2], right_budget)}{_RESET}",
+        styled_title,
+        f"{_MUTED}{ks_styled}{_RESET}",
+        f"{_VIOLET}{_truncate(info_lines[2], right_budget)}{_RESET}",
     ]
     for idx_e, extra in enumerate(info_lines[3:]):
         trunc_e = _truncate(extra, right_budget)
@@ -818,17 +869,25 @@ def render_startup_banner(
         right = styled_info[i] if i < len(styled_info) else ""
         out_lines.append(f"  {left}   {right}" if right else f"  {left}")
 
+    accent_w = max(36, min(term_w - 4, 88))
     if detail_lines:
-        out_lines.append("")
+        out_lines.append(f"  {_gradient_rule(accent_w, char='─', use_color=True)}")
         for ln in detail_lines:
-            out_lines.append(f"  {_DIM}-{_RESET} {_MUTED}{_truncate(ln, max(24, term_w - 6))}{_RESET}")
+            trunc_d = _truncate(ln, max(24, term_w - 6))
+            if ":" in trunc_d:
+                dk, dv = trunc_d.split(":", 1)
+                low_v = dv.lower()
+                v_col = _AMBER if ("offline" in low_v or "conflict" in low_v or "share device" in low_v or "error" in low_v or "paused" in low_v) else _MUTED
+                out_lines.append(f"  {_CYAN}›{_RESET} {_DIM}{dk}:{_RESET}{v_col}{dv}{_RESET}")
+            else:
+                out_lines.append(f"  {_CYAN}›{_RESET} {_MUTED}{trunc_d}{_RESET}")
 
     if show_tip_box:
-        bar = f"{_YELLOW_BAR}┃{_RESET}"
+        bar = f"{_CYAN_BOLD}┃{_RESET}"
         out_lines.extend(
             [
                 "",
-                f"  {bar} {_WHITE_BOLD}{_truncate(tip_title, max(24, term_w - 6))}{_RESET}",
+                f"  {bar} {_ICE_BOLD}{_truncate(tip_title, max(24, term_w - 6))}{_RESET}",
                 f"  {bar} {_MUTED}{_truncate(tip_body, max(24, term_w - 6))}{_RESET}",
                 f"  {bar} {_DIM}{_truncate(tip_hint, max(24, term_w - 6))}{_RESET}",
                 "",
@@ -1407,7 +1466,11 @@ def _build_right_panel_lines(
             return f"{_SLATE}{g['v']}{_RESET} {padded} {_SLATE}{g['v']}{_RESET}"
         return f"{g['v']} {padded} {g['v']}"
 
-    for k, v, col in rows:
+    for r_idx, (k, v, col) in enumerate(rows):
+        if r_idx == 4:
+            # Visual divider between runtime services and workspace activity.
+            sep_line = f"{g['h'] * max(10, inner)}"
+            lines.append(_box_line(f"{_SLATE}{sep_line}{_RESET}" if use_color else sep_line))
         k_s = f"{k:<13}"
         if use_color:
             lines.append(_box_line(f"{_DIM}{k_s}{_RESET} {col}{_truncate(v, inner - 14)}{_RESET}"))
@@ -1451,18 +1514,21 @@ def render_command_center_frame(
     cfg_mode = str(brain.load_config().get("mode") or "auto").capitalize()
 
     out: list[str] = []
-    # 1. Header (compact 4-row logo on wide/color terminals, clean ASCII fallback otherwise).
+    # 1. Header (dedicated 4-row Glacial Aurora prism logo + gradient accent rule).
     title_l = f"Aero Command Center {g['sep']} v{AERO_CLI_VERSION}"
-    meta_l = f"{cfg_mode} {g['sep']} {cwd_str}"
+    meta_l = f"{g['diamond']} {cfg_mode} {g['sep']} {cwd_str}"
     if use_color and term_w >= 58:
         logo = _render_logo_rows_compact()
-        rb = max(32, term_w - 17)
-        gap_title = max(2, rb - len(title_l) - len(build_lbl))
+        rb = max(32, term_w - 19)
+        title_badge = f"{_ICE_BOLD}Aero Command Center{_RESET}  {_BADGE_BG}{_CYAN_BOLD} v{AERO_CLI_VERSION} {_RESET}"
+        title_plain_len = len("Aero Command Center") + 2 + len(f" v{AERO_CLI_VERSION} ")
+        gap_title = max(2, rb - title_plain_len - len(build_lbl))
+        meta_clean = f"{cfg_mode} {g['sep']} {cwd_str}"
         hdr_rows = [
-            f"{_CYAN_BOLD}{title_l}{_RESET}" + (" " * gap_title) + f"{_DIM}{build_lbl}{_RESET}",
+            title_badge + (" " * gap_title) + f"{_DIM}{build_lbl}{_RESET}",
             pills,
-            f"{_DIM}{_truncate(meta_l, rb)}{_RESET}",
-            "",
+            f"{_CYAN}{g['diamond']}{_RESET} {_DIM}{_truncate(meta_clean, max(20, rb - 2))}{_RESET}",
+            _gradient_rule(max(24, rb), char="─", use_color=True),
         ]
         out.append("")
         for i in range(4):
@@ -1473,11 +1539,24 @@ def render_command_center_frame(
         out.append(f"       {_truncate(meta_l, max(24, term_w - 8))}")
 
     out.append("")
-    # 2. Exact Resource Bars (never approximates missing totals).
+    # 2. Exact Resource Bars (compact rounded card on wide color terminals; clean lines otherwise).
     bar_w = 14 if two_col else 10
-    out.append(_render_meter_bar("RAM", pulse.get("ram_total_mb"), pulse.get("ram_avail_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok))
-    out.append(_render_meter_bar("VRAM", pulse.get("vram_total_mb"), pulse.get("vram_free_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok))
-    out.append(_render_meter_bar("Commit", pulse.get("commit_total_mb"), pulse.get("commit_avail_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok))
+    ram_ln = _render_meter_bar("RAM", pulse.get("ram_total_mb"), pulse.get("ram_avail_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok)
+    vram_ln = _render_meter_bar("VRAM", pulse.get("vram_total_mb"), pulse.get("vram_free_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok)
+    cmt_ln = _render_meter_bar("Commit", pulse.get("commit_total_mb"), pulse.get("commit_avail_mb"), bar_w=bar_w, use_color=use_color, unicode_ok=uni_ok)
+    if use_color and uni_ok and two_col:
+        res_w = max(56, term_w - 4)
+        res_inner = res_w - 4
+        r_tag = " System Health "
+        r_fill = max(1, res_w - 3 - len(r_tag))
+        out.append(f"  {_SLATE}{g['tl']}{g['h']}{_RESET}{_CYAN_BOLD}{r_tag}{_RESET}{_SLATE}{g['h'] * r_fill}{g['tr']}{_RESET}")
+        for mln in (ram_ln, vram_ln, cmt_ln):
+            out.append(f"  {_SLATE}{g['v']}{_RESET} {_pad_vis(mln[2:], res_inner)} {_SLATE}{g['v']}{_RESET}")
+        out.append(f"  {_SLATE}{g['bl']}{g['h'] * (res_w - 2)}{g['br']}{_RESET}")
+    else:
+        out.append(ram_ln)
+        out.append(vram_ln)
+        out.append(cmt_ln)
 
     if pulse.get("attention"):
         att = f"! {pulse['attention']}"
@@ -1486,27 +1565,33 @@ def render_command_center_frame(
     out.append("")
     # 3. Main Menu Lines
     if two_col:
-        panel_w = min(46, max(36, term_w // 2 - 4))
-        left_w = max(46, term_w - panel_w - 4)
+        panel_w = min(44, max(36, term_w // 2 - 4))
+        left_w = max(48, term_w - panel_w - 4)
         lbl_w = max((len(l) for l, _d in options), default=18) + 2
-        desc_budget = max(12, left_w - lbl_w - 7)
-        left_lines: list[str] = [f"{_SLATE}{g['h'] * (left_w - 2)}{_RESET}" if use_color else (g["h"] * (left_w - 2))]
+        desc_budget = max(12, left_w - lbl_w - 11)
+        m_hdr_w = left_w - 2
+        left_lines: list[str] = [f"  {_SLATE}{g['h'] * max(12, m_hdr_w - 2)}{_RESET}" if use_color else (g["h"] * m_hdr_w)]
         for i, (label, detail) in enumerate(options):
             if i in groups:
                 if i > 0:
                     left_lines.append("")
-                g_hdr = f"  {groups[i]}"
-                left_lines.append(f"{_VIOLET}{g_hdr}{_RESET}" if use_color else g_hdr)
+                g_lbl = groups[i]
+                g_rule = g["h"] * max(4, m_hdr_w - len(g_lbl) - 5)
+                left_lines.append(f"  {_VIOLET_BOLD}{g_lbl}{_RESET} {_SLATE}{g_rule}{_RESET}" if use_color else f"  {g_lbl}")
             elif i == len(options) - 1 and label.strip().lower() == "exit":
                 left_lines.append(f"  {_SLATE}{g['h'] * (left_w - 4)}{_RESET}" if use_color else f"  {g['h'] * (left_w - 4)}")
             short_d = _truncate(detail, desc_budget)
             shown_lbl = f"{label:<{lbl_w}}"
             if i == selected_idx:
                 raw_row = f"  {g['sel']} {i + 1}  {shown_lbl}{short_d}"
-                left_lines.append(f"  {_SEL_BG}{_CYAN_BOLD}{g['sel']} {i + 1}  {shown_lbl}{_RESET}{_SEL_BG}{_WHITE_BOLD}{_pad_vis(short_d, desc_budget)}{_RESET}" if use_color else raw_row)
+                left_lines.append(
+                    f"  {_SEL_BG}{_CYAN_BOLD}┃ {g['sel']} [{i + 1}] {_ICE_BOLD}{shown_lbl}{_RESET}{_SEL_BG}{_MUTED}{_pad_vis(short_d, desc_budget)} {_RESET}"
+                    if use_color
+                    else raw_row
+                )
             else:
                 if use_color:
-                    left_lines.append(f"    {_DIM}{i + 1}  {_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{short_d}{_RESET}")
+                    left_lines.append(f"    {_DIM}[{i + 1}] {_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{short_d}{_RESET}")
                 else:
                     left_lines.append(f"    {i + 1}  {shown_lbl}{short_d}")
         right_lines = _build_right_panel_lines(pulse, panel_w=panel_w, use_color=use_color, unicode_ok=uni_ok)
@@ -1523,20 +1608,40 @@ def render_command_center_frame(
         for i, (label, detail) in enumerate(options):
             if i in groups:
                 out.append("")
-                out.append(f"  {_VIOLET}{groups[i]}{_RESET}" if use_color else f"  {groups[i]}")
+                out.append(f"  {_VIOLET_BOLD}{groups[i]}{_RESET}" if use_color else f"  {groups[i]}")
             elif i == len(options) - 1 and label.strip().lower() == "exit":
                 out.append("")
-            desc_b = max(8, term_w - lbl_w - 10)
+            desc_b = max(8, term_w - lbl_w - 12)
             sd = _truncate(detail, desc_b)
             shown_lbl = f"{label:<{lbl_w}}"
             if i == selected_idx:
-                out.append(f"  {_SEL_BG}{_CYAN_BOLD}{g['sel']} {i + 1}  {shown_lbl}{_RESET}{_SEL_BG}{_WHITE_BOLD}{sd}{_RESET}" if use_color else f"  {g['sel']} {i + 1}  {shown_lbl}{sd}")
+                out.append(
+                    f"  {_SEL_BG}{_CYAN_BOLD}┃ {g['sel']} [{i + 1}] {_ICE_BOLD}{shown_lbl}{_RESET}{_SEL_BG}{_MUTED}{sd}{_RESET}"
+                    if use_color
+                    else f"  {g['sel']} {i + 1}  {shown_lbl}{sd}"
+                )
             else:
-                out.append(f"    {_DIM}{i + 1}  {_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{sd}{_RESET}" if use_color else f"    {i + 1}  {shown_lbl}{sd}")
+                out.append(
+                    f"    {_DIM}[{i + 1}] {_RESET}{_MUTED}{shown_lbl}{_RESET}{_DIM}{sd}{_RESET}"
+                    if use_color
+                    else f"    {i + 1}  {shown_lbl}{sd}"
+                )
 
     out.append("")
-    footer = f"  {('↑/↓' if uni_ok else 'up/dn')} move {g['sep']} Enter select {g['sep']} 1-9 jump {g['sep']} / palette {g['sep']} r refresh {g['sep']} Esc/q exit"
-    out.append(f"{_DIM}{footer}{_RESET}" if use_color else footer)
+    if use_color:
+        nav_k = "↑/↓" if uni_ok else "up/dn"
+        sep = f" {_SLATE}{g['sep']}{_RESET} "
+        out.append(
+            f"  {_CYAN}{nav_k}{_RESET} {_DIM}move{_RESET}{sep}"
+            f"{_CYAN}Enter{_RESET} {_DIM}select{_RESET}{sep}"
+            f"{_CYAN}1-9{_RESET} {_DIM}jump{_RESET}{sep}"
+            f"{_CYAN}/{_RESET} {_DIM}palette{_RESET}{sep}"
+            f"{_CYAN}r{_RESET} {_DIM}refresh{_RESET}{sep}"
+            f"{_CYAN}Esc/q{_RESET} {_DIM}exit{_RESET}"
+        )
+    else:
+        footer = f"  {('↑/↓' if uni_ok else 'up/dn')} move {g['sep']} Enter select {g['sep']} 1-9 jump {g['sep']} / palette {g['sep']} r refresh {g['sep']} Esc/q exit"
+        out.append(footer)
     return "\n".join(out)
 
 
@@ -1624,7 +1729,11 @@ def run_home_menu(
                 return
             lines = frame.split("\n")
             if first:
-                os.system("cls" if os.name == "nt" else "clear")
+                if should_use_truecolor(stream=out):
+                    out.write("\x1b[2J\x1b[H")
+                    out.flush()
+                else:
+                    os.system("cls" if os.name == "nt" else "clear")
             elif prev_lines > 0:
                 out.write(f"\x1b[{prev_lines}A")
             for ln in lines:

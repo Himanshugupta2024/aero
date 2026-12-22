@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from bench import run_bench
+from local_agent import env_context
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -122,6 +124,26 @@ class BenchCiPolishTests(unittest.TestCase):
             self.assertIsInstance(parsed, dict)
             self.assertIn("secret-scan", parsed["jobs"])
             self.assertIn("test", parsed["jobs"])
+
+    def test_env_context_includes_cwd_on_line_one(self) -> None:
+        ctx = env_context.get_env_context()
+        self.assertEqual(ctx.get("cwd"), os.getcwd())
+        self.assertTrue(ctx["cwd"])
+
+        block = env_context.format_env_context_block(env_ctx=ctx)
+        lines = block.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn(f" | Cwd={ctx['cwd']}", lines[0])
+
+        for empty_cwd in (None, "", "   "):
+            with self.subTest(cwd=empty_cwd):
+                c = {k: v for k, v in ctx.items() if k != "cwd"}
+                if empty_cwd is not None:
+                    c["cwd"] = empty_cwd
+                b = env_context.format_env_context_block(env_ctx=c)
+                b_lines = b.splitlines()
+                self.assertEqual(len(b_lines), 3)
+                self.assertNotIn("Cwd=", b_lines[0])
 
 
 if __name__ == "__main__":

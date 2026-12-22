@@ -6,12 +6,13 @@ import argparse
 import asyncio
 import getpass
 import json
+import math
 import os
 import re
 import shlex
 import sys
+import time
 import urllib.request
-from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -48,8 +49,20 @@ from .scheduler import ScheduleManager
 from .screen_find import get_foreground_title
 from .speaker import Speaker
 
-_WHISPER_PROBE_URL = "http://127.0.0.1:8178/"
-_OLLAMA_PROBE_URL = "http://127.0.0.1:11434/api/tags"
+from . import cli_jobs as _cli_jobs
+from . import cli_learn as _cli_learn
+from . import cli_ops as _cli_ops
+from .cli_ops import (
+    _OLLAMA_PROBE_URL,
+    _WHISPER_PROBE_URL,
+    _collect_model_availability,
+    _fetch_json_get,
+    _last_utterance_info,
+    _memory_headroom,
+    _probe_port,
+    _running_aero_processes,
+    _vram_headroom,
+)
 _REPL_HELP = (
     "Slash commands:\n"
     "  /help                        Show this help\n"
@@ -568,12 +581,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop.add_argument("--status", dest="filter_status", default="all", choices=("all", "pending_review", "approved_for_merge", "rejected"))
 
     p_vis = subs.add_parser("vision", help="Local-only continuous desktop perception controls (zero disk/cloud egress)", parents=[common])
-    p_vis.add_argument("action", nargs="?", default="status", choices=("targets", "status", "start", "pause", "resume", "stop", "recall"))
+    p_vis.add_argument("action", nargs="?", default="status", choices=("targets", "status", "start", "watch", "pause", "resume", "stop", "recall", "consent"))
+    p_vis.add_argument("subaction", nargs="?", default="status", choices=("status", "grant", "revoke"), help="Subaction for 'aero vision consent' (status|grant|revoke)")
     p_vis.add_argument("--window", type=int, default=0, help="Target HWND for window capture (preferred)")
     p_vis.add_argument("--monitor", type=int, default=0, help="Monitor index (1-based) for explicit full-monitor capture")
     p_vis.add_argument("--title", default="", help="Optional expected title substring guard for --window")
     p_vis.add_argument("--fps", type=float, default=12.0, help="Target local capture FPS (0.5-30, default 12)")
     p_vis.add_argument("--seconds", type=float, default=5.0, help="Bounded capture duration in seconds (0.2-60, default 5)")
+    p_vis.add_argument("--continuous", action="store_true", help="Run 'aero vision watch' continuously until Esc x2, stop signal, or Ctrl+C")
+    p_vis.add_argument("--mode", default="local_diff", choices=("local_diff", "gemini_live"), help="Watch mode (local_diff default; gemini_live requires verified --cloud-consent token)")
+    p_vis.add_argument("--keywords", default="", help="Comma-separated watch keywords for alert triggers")
+    p_vis.add_argument("--ollama-filter", action="store_true", help="Filter significant screen deltas through local Ollama (qwen3.5:2b)")
+    p_vis.add_argument("--cloud-consent", "--consent-token", dest="cloud_consent", default="", help="Explicit consent token to enable opt-in Gemini Live WebSocket streaming")
+    p_vis.add_argument("--provider", default="", help="Cloud vision provider ID for 'aero vision consent' (e.g. gemini_live_ws, openai_gpt_live_1_2)")
+    p_vis.add_argument("--ttl-hours", type=float, default=24.0, help="Consent token TTL in hours for 'aero vision consent grant' (default: 24)")
     p_vis.add_argument("--backend", default="auto", choices=("auto", "mss", "wgc"), help="Capture backend (auto prefers WGC bridge when built)")
     p_vis.add_argument("--perceive", action="store_true", help="Enable UIA-first + local WinRT OCR fallback on ROI change")
     p_vis.add_argument("--remember", action="store_true", help="Opt-in: save scrubbed, non-sensitive UIA/OCR summaries to local SQLite memory (requires --perceive)")
@@ -1454,536 +1475,19 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
-    from .trace_replay import (
-        builtin_regression_traces,
-        export_traces_from_jsonl,
-        load_trace_file,
-        replay_traces,
-    )
-
-    exp_from = str(getattr(args, "export_from", "") or "").strip()
-    if exp_from:
-        out_path = str(getattr(args, "out", "") or "").strip()
-        if not out_path:
-            _emit(json_mode=args.json, ok=False, command="replay", status="usage_error", error="Pass --out <path> with --export-from.")
-            return 2
-        brain = _make_brain(args)
-        rep = export_traces_from_jsonl(
-            Path(exp_from),
-            Path(out_path),
-            limit=int(getattr(args, "limit", 50) or 50),
-            only_failures=bool(getattr(args, "only_failures", False)),
-            secrets=brain._active_secrets(),
-        )
-        human = f"Exported {rep.get('exported', 0)} scrubbed trace(s) to {rep.get('path')}." if rep.get("ok") else str(rep.get("error"))
-        _emit(json_mode=args.json, ok=bool(rep.get("ok")), command="replay", status="ok" if rep.get("ok") else "error", data=rep, human_text=human, error=rep.get("error") or None)
-        return 0 if rep.get("ok") else 1
-
-    tf = str(getattr(args, "trace_file", "") or "").strip()
-    cases = load_trace_file(Path(tf)) if tf else builtin_regression_traces()
-    if not cases:
-        _emit(json_mode=args.json, ok=False, command="replay", status="empty", error="No replay cases found.")
-        return 1
-    summary = replay_traces(cases)
-    lines = [f"Offline replay: {summary['passed']}/{summary['total']} passed | side_effects_attempted={summary['side_effects_attempted']}"]
-    for c in summary["cases"]:
-        mark = "PASS" if c["ok"] else "FAIL"
-        lines.append(f"  [{mark}] {c['id']} ({c['category']}): {c['detail']}")
-    _emit(
-        json_mode=args.json,
-        ok=bool(summary["ok"]),
-        command="replay",
-        status="ok" if summary["ok"] else "failed",
-        data=summary,
-        human_text="\n".join(lines),
-    )
-    return 0 if summary["ok"] else 1
+    return _cli_ops._cmd_replay(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    import importlib.util
-
-    brain = _make_brain(args)
-    cfg = brain.load_config()
-    deep = bool(getattr(args, "deep", False))
-    live_mcp = bool(getattr(args, "live", False))
-    whisper_ok = _probe_http(_WHISPER_PROBE_URL)
-    ollama_ok = _probe_http(_OLLAMA_PROBE_URL)
-    aero_core_ok = importlib.util.find_spec("aero_core") is not None
-    _, mic_lbl = resolve_input_device(load_preferred_mic())
-    mutex_active = _mutex_held()
-    startup_lnk = startup_shortcut_path().is_file()
-    cloud_active = brain.has_active_cloud_key()
-    # Exit 3 only if Whisper :8178 is offline OR active ollama-only mode has :11434 down.
-    critical_down = (not whisper_ok) or (cfg["mode"] == "ollama" and not ollama_ok)
-    warnings: list[str] = []
-    if not ollama_ok and cfg["mode"] == "auto":
-        warnings.append("Ollama :11434 offline (using cloud fallback)." if cloud_active else "Ollama :11434 offline and no cloud key set.")
-    from .doc_edit_skills import pdf_capabilities
-    from .social_studio import check_linkedin_api_capability
-    from .telegram_approval import telegram_status
-
-    _pdf_caps = pdf_capabilities()
-    _li_cap = check_linkedin_api_capability()
-    _tg_cap = telegram_status()
-    _canva_key_set = bool((os.environ.get("CANVA_API_KEY") or "").strip())
-    _smtp_ready = all(bool((os.environ.get(k) or "").strip()) for k in ("AERO_SMTP_HOST", "AERO_SMTP_USER", "AERO_SMTP_PASSWORD"))
-    _google_tok_present = (DEFAULT_HOME_DIR / "google_token.json").is_file()
-    _ocr_missing = [k for k in ("pytesseract", "tesseract_binary", "pymupdf", "pillow") if not _pdf_caps["capabilities"].get(k)]
-    feature_readiness: dict[str, Any] = {
-        "pdf_ocr": {
-            "ready": bool(_pdf_caps.get("ocr_ready")),
-            "adapter_mode": "live" if _pdf_caps.get("ocr_ready") else "requires_dep",
-            "missing": _ocr_missing,
-        },
-        "canva_create_asset": {
-            "ready": False,
-            "adapter_mode": "gated_manual_handoff",
-            "api_key_set": _canva_key_set,
-            "note": "Canva Connect OAuth export adapter not wired (manual handoff / Pillow fallback).",
-        },
-        "social_publish": {
-            "ready": False,
-            "adapter_mode": "gated_manual_handoff",
-            "linkedin_env_set": bool(_li_cap.get("api_ready")),
-            "missing": list(_li_cap.get("missing") or []),
-            "note": "No live HTTP publish call wired (manual handoff / queued confirmation only).",
-        },
-        "google_workspace": {
-            "ready": _google_tok_present,
-            "token_present": _google_tok_present,
-        },
-        "smtp_recruiter_email": {
-            "ready": _smtp_ready,
-            "missing": [k for k in ("AERO_SMTP_HOST", "AERO_SMTP_USER", "AERO_SMTP_PASSWORD") if not (os.environ.get(k) or "").strip()],
-        },
-        "telegram_approval": {
-            "ready": bool(_tg_cap.get("configured") or _tg_cap.get("ready")),
-            "missing": list(_tg_cap.get("missing") or []),
-        },
-    }
-    if not _pdf_caps.get("ocr_ready"):
-        warnings.append(f"pdf.ocr unavailable (missing: {', '.join(_ocr_missing)}).")
-
-    data: dict[str, Any] = {
-        "whisper_ok": whisper_ok,
-        "ollama_ok": ollama_ok,
-        "aero_core_ok": aero_core_ok,
-        "brain_mode": cfg["mode"],
-        "brain_summary": brain.status_summary(),
-        "cloud_key_active": cloud_active,
-        "keys_set": {p: bool(brain.get_key(p)) for p in ("gemini", "groq", "openrouter", "openai")},
-        "mic": mic_lbl,
-        "standby_running": mutex_active,
-        "startup_shortcut": startup_lnk,
-        "feature_readiness": feature_readiness,
-        "warnings": warnings,
-    }
-    lines = [
-        f"Whisper :8178     : {'OK' if whisper_ok else 'OFFLINE'}",
-        f"Ollama  :11434    : {'OK' if ollama_ok else 'OFFLINE'}",
-        f"aero_core         : {'OK' if aero_core_ok else 'MISSING'}",
-        f"Brain             : {brain.status_summary()}",
-        f"Preferred mic     : {mic_lbl}",
-        f"Standby listener  : {'running' if mutex_active else 'stopped'}",
-        f"Startup shortcut  : {'installed' if startup_lnk else 'absent'}",
-        f"pdf.ocr           : {'OK' if _pdf_caps.get('ocr_ready') else 'MISSING (' + ', '.join(_ocr_missing) + ')'}",
-        f"canva.create_asset: manual_handoff (OAuth adapter not wired; key={'set' if _canva_key_set else 'unset'})",
-        f"Google OAuth      : {'token present' if _google_tok_present else 'not configured'}",
-        f"Recruiter SMTP    : {'configured' if _smtp_ready else 'not configured'}",
-        f"Telegram approval : {'configured' if feature_readiness['telegram_approval']['ready'] else 'not configured'}",
-    ]
-    if deep:
-        from . import resources
-        from .health_ptt import check_mcp_health
-        from .mic_config import inspect_input_selection
-        from .voice_metrics import summarize_voice_latency
-
-        snap = resources.get_resource_snapshot(cache_ttl_s=0.0, vram_ttl_s=0.0)
-        gpu_procs = resources.probe_gpu_process_memory(limit=8)
-        ollama_info = resources.probe_ollama_models_info(cfg.get("ollama_url", _OLLAMA_PROBE_URL))
-        mic_info = inspect_input_selection(load_preferred_mic())
-        mcp_health = check_mcp_health(live_probe=live_mcp, timeout_s=15.0)
-        latency = summarize_voice_latency(DEFAULT_UTTERANCE_LOG, limit=50)
-        recent_failures: list[dict[str, Any]] = []
-        try:
-            mem = MemoryStore()
-            for row in mem.list_audit(limit=5, ok=False):
-                recent_failures.append(
-                    {
-                        "action": row.get("action"),
-                        "target": scrub_secrets(str(row.get("target") or ""), brain._active_secrets())[:80],
-                        "verifier": row.get("verifier"),
-                        "detail": scrub_secrets(str(row.get("detail") or ""), brain._active_secrets())[:120],
-                    }
-                )
-        except Exception:
-            recent_failures = []
-        from . import overlay as _overlay_mod
-
-        _ptr_info = _overlay_mod.get_cursor_info()
-        pressure = resources.assess_resource_pressure(snap)
-        data["deep"] = {
-            "measurement_mode": "live_runtime",
-            "voice": {
-                "active_mic": mic_info.get("resolved_label") or mic_lbl,
-                "host": mic_info.get("resolved_host") or "",
-                "native_rate_hz": mic_info.get("resolved_native_rate"),
-                "whisper_ok": whisper_ok,
-                "groq_key_set": bool(brain.get_key("groq")),
-                "gemini_key_set": bool(brain.get_key("gemini")),
-                "last_latency": latency,
-            },
-            "performance": {
-                "ram_avail_mb": snap.ram_avail_mb,
-                "ram_total_mb": snap.ram_total_mb,
-                "commit_avail_mb": snap.commit_avail_mb,
-                "vram_free_mb": snap.vram_free_mb,
-                "vram_total_mb": snap.vram_total_mb,
-                "cpu_pct": pressure.get("cpu_pct"),
-                "pressure_level": pressure.get("level"),
-                "low_resource_mode": pressure.get("low_resource_mode"),
-                "model_mode": cfg["mode"],
-                "provider_chain": brain.provider_chain(),
-                "cooldowns": brain.active_cooldowns(),
-            },
-            "pointer": {
-                "cursor_visible": bool(_ptr_info.get("cursor_visible", True)),
-                "x": int(_ptr_info.get("x", 0)),
-                "y": int(_ptr_info.get("y", 0)),
-            },
-            "execution": {
-                "recent_failures": recent_failures,
-                "feature_readiness": feature_readiness,
-                "fallback_count": latency.get("fallback_count", 0),
-                "verification_failed_count": latency.get("verification_failed_count", 0),
-            },
-            "mic": mic_info,
-            "stt": {
-                "whisper_ok": whisper_ok,
-                "groq_key_set": bool(brain.get_key("groq")),
-                "gemini_key_set": bool(brain.get_key("gemini")),
-            },
-            "providers": {
-                "mode": cfg["mode"],
-                "chain": brain.provider_chain(),
-                "cooldowns": brain.active_cooldowns(),
-            },
-            "ollama": ollama_info,
-            "resources": {
-                "summary": resources.format_resource_summary(snap),
-                "ram_avail_mb": snap.ram_avail_mb,
-                "ram_total_mb": snap.ram_total_mb,
-                "commit_avail_mb": snap.commit_avail_mb,
-                "vram_free_mb": snap.vram_free_mb,
-                "vram_total_mb": snap.vram_total_mb,
-                "pressure": pressure,
-                "gpu_processes": gpu_procs,
-            },
-            "mcp": mcp_health,
-            "recent_failures": recent_failures,
-            "voice_latency": latency,
-        }
-        lines.extend(
-            [
-                f"Resources         : {resources.format_resource_summary(snap)}",
-                f"Pressure / CPU    : {pressure['level']} (low_resource={pressure['low_resource_mode']}, cpu={pressure['cpu_pct']}%, models={len(pressure['active_model_procs'])})",
-                f"Provider chain    : {' -> '.join(brain.provider_chain())}",
-                f"Cooldowns         : {brain.active_cooldowns() or 'none'}",
-                f"Ollama loaded     : {[m['name'] for m in ollama_info.get('loaded', [])] or 'none'}",
-                f"GPU procs (PDH)   : {len(gpu_procs.get('processes', []))} active (ok={gpu_procs.get('ok')})",
-                f"Mic host/rate     : {mic_info.get('resolved_host') or '?'} / {mic_info.get('resolved_native_rate')} Hz (variants={len(mic_info.get('variants', []))})",
-                f"Pointer           : visible={_ptr_info.get('cursor_visible')} pos=({_ptr_info.get('x')},{_ptr_info.get('y')})",
-                f"MCP servers       : {len(mcp_health) if isinstance(mcp_health, list) else mcp_health.get('total', '?')} (live={live_mcp})",
-                f"Voice latency p50 : stt={latency['stt_p50_ms']}ms route={latency['route_p50_ms']}ms tts1={latency['tts_first_p50_ms']}ms total={latency['total_p50_ms']}ms (n={latency['count']}, fallbacks={latency.get('fallback_count', 0)}, verify_fail={latency.get('verification_failed_count', 0)})",
-                f"Recent failures   : {len(recent_failures)}",
-            ]
-        )
-    lines.extend(f"WARN: {w}" for w in warnings)
-    _emit(
-        json_mode=args.json,
-        ok=not critical_down,
-        command="doctor",
-        status="ok" if not critical_down else "backend_offline",
-        data=data,
-        error="Critical local backend offline." if critical_down else None,
-        human_text="\n".join(lines),
-    )
-    return 3 if critical_down else 0
-
-
-def _last_utterance_info(path: Path = DEFAULT_UTTERANCE_LOG) -> dict[str, str]:
-    if not path.is_file():
-        return {}
-    try:
-        dq: deque[str] = deque(maxlen=1)
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            dq.extend(f)
-        if dq:
-            rec = json.loads(dq[0])
-            return {"dt": str(rec.get("dt") or ""), "status": str(rec.get("status") or "")}
-    except Exception:
-        pass
-    return {}
-
-
-def _probe_port(host: str, port: int, timeout: float = 0.35) -> bool:
-    import socket
-
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def _fetch_json_get(url: str, timeout: float = 1.0) -> dict[str, Any] | None:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            if int(getattr(resp, "status", 200)) >= 400:
-                return None
-            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
-
-
-def _memory_headroom() -> dict[str, float]:
-    """Read RAM and pagefile/commit headroom via shared resources.get_resource_snapshot()."""
-    from .resources import get_resource_snapshot
-
-    snap = get_resource_snapshot(cache_ttl_s=0.0, vram_ttl_s=15.0)
-    if snap.ram_total_mb <= 0:
-        return {}
-    return {
-        "ram_free_mb": float(snap.ram_avail_mb),
-        "ram_total_mb": float(snap.ram_total_mb),
-        "commit_free_mb": float(snap.commit_avail_mb),
-        "commit_total_mb": 0.0,
-    }
-
-
-def _vram_headroom() -> dict[str, Any]:
-    """Read NVIDIA GPU VRAM via shared resources.get_resource_snapshot()."""
-    from .resources import get_resource_snapshot
-
-    snap = get_resource_snapshot(cache_ttl_s=5.0, vram_ttl_s=0.0)
-    if snap.vram_total_mb is None or snap.vram_free_mb is None:
-        return {}
-    return {"gpu": "NVIDIA GPU", "vram_free_mb": int(snap.vram_free_mb), "vram_total_mb": int(snap.vram_total_mb)}
-
-
-def _running_aero_processes() -> dict[str, int]:
-    """Count relevant Aero/local-model processes via tasklist (zero extra deps)."""
-    targets = {
-        "whisper-server.exe": "whisper-server",
-        "ollama.exe": "ollama",
-        "llama-server.exe": "llama-server",
-        "python.exe": "python",
-    }
-    counts: dict[str, int] = {v: 0 for v in targets.values()}
-    if os.name != "nt":
-        return counts
-    import csv
-    import io
-    import subprocess
-
-    try:
-        proc = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=3.0)
-        if proc.returncode != 0:
-            return counts
-        for row in csv.reader(io.StringIO(proc.stdout or "")):
-            if not row:
-                continue
-            label = targets.get(row[0].strip().lower())
-            if label:
-                counts[label] += 1
-    except Exception:
-        pass
-    return counts
-
-
-def _collect_model_availability(home: Path = DEFAULT_HOME_DIR) -> dict[str, Any]:
-    tags = _fetch_json_get("http://127.0.0.1:11434/api/tags", timeout=1.0)
-    ps = _fetch_json_get("http://127.0.0.1:11434/api/ps", timeout=1.0)
-    installed = [str(m.get("name") or "") for m in (tags.get("models") if tags else []) or [] if isinstance(m, dict) and m.get("name")]
-    loaded = [str(m.get("name") or "") for m in (ps.get("models") if ps else []) or [] if isinstance(m, dict) and m.get("name")]
-    models_dir = home / "whisper.cpp" / "models"
-    whisper_models = sorted(p.name for p in models_dir.glob("ggml-*.bin")) if models_dir.is_dir() else []
-    return {
-        "ollama_installed": installed,
-        "ollama_loaded": loaded,
-        "whisper_models": whisper_models,
-    }
+    return _cli_ops._cmd_doctor(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    from . import cdp_client, resources
-    from .health_ptt import check_mcp_health
-    from .playbooks import load_playbooks
-
-    brain = _make_brain(args)
-    mem = MemoryStore()
-    facts = mem.list_facts(category="fact", limit=500)
-    macros = mem.list_facts(category="macro", limit=500)
-    contacts = ContactStore().load()
-    schedules = ScheduleManager().list_daily_tasks()
-    playbooks_map = load_playbooks()
-    pending_approvals = mem.list_approvals(status="pending", limit=50)
-    active_timers = mem.list_timers()
-    cdp_targets = cdp_client.probe_cdp(timeout_s=0.15)
-    cdp_up = cdp_targets is not None
-    _, mic_lbl = resolve_input_device(load_preferred_mic())
-    last_u = _last_utterance_info()
-    mutex_active = _mutex_held()
-    ports = {
-        "whisper_8178": _probe_http(_WHISPER_PROBE_URL),
-        "ollama_11434": _probe_http(_OLLAMA_PROBE_URL),
-        "brain_ws_8765": _probe_port("127.0.0.1", 8765),
-        "cdp_9222": cdp_up,
-    }
-    procs = _running_aero_processes()
-    models = _collect_model_availability()
-    snap = resources.get_resource_snapshot()
-    ram = (
-        {
-            "ram_free_mb": float(snap.ram_avail_mb),
-            "ram_total_mb": float(snap.ram_total_mb),
-            "commit_free_mb": float(snap.commit_avail_mb),
-            "commit_total_mb": float(snap.ram_total_mb),
-        }
-        if snap.ram_total_mb > 0
-        else _memory_headroom()
-    )
-    vram = (
-        {"gpu": "NVIDIA", "vram_free_mb": int(snap.vram_free_mb), "vram_total_mb": int(snap.vram_total_mb or 0)}
-        if snap.vram_free_mb is not None
-        else {}
-    )
-    res_summary = resources.format_resource_summary(snap)
-    mcp_h = check_mcp_health(live_probe=False)
-    mcp_counts = {k: mcp_h[k] for k in ("ok", "total", "healthy", "degraded", "disabled", "errors")}
-    from .learning import LearningEngine
-    from .runner import load_voice_settings
-    v_cfg = load_voice_settings()
-    learn_st = LearningEngine(mem).status_summary()
-    learn_pending = sum(learn_st[k]["pending"] for k in ("alias", "pattern", "failure", "preference", "feedback"))
-    data = {
-        "brain": brain.status_summary(),
-        "chain": brain.provider_chain(),
-        "standby_running": mutex_active,
-        "ptt_enabled": v_cfg["ptt_enabled"],
-        "double_space": v_cfg["double_space"],
-        "ports": ports,
-        "processes": procs,
-        "models": models,
-        "memory_headroom": ram,
-        "vram_headroom": vram,
-        "resources": res_summary,
-        "mcp_health": mcp_counts,
-        "mic": mic_lbl,
-        "memory_facts": len(facts),
-        "macros": len(macros),
-        "learning": {
-            "pending": learn_pending,
-            "outdated_habits": learn_st["outdated_habits"],
-            "recurring_failures": learn_st["recurring_failures"],
-            "verified_fixes": learn_st["verified_fixes"],
-        },
-        "playbooks": len(playbooks_map),
-        "pending_approvals": len(pending_approvals),
-        "active_timers": len(active_timers),
-        "cdp_9222": cdp_up,
-        "contacts": len(contacts),
-        "schedules": len(schedules),
-        "last_utterance": last_u,
-    }
-    port_str = (
-        f"whisper:8178={'UP' if ports['whisper_8178'] else 'DOWN'} | "
-        f"ollama:11434={'UP' if ports['ollama_11434'] else 'DOWN'} | "
-        f"ws:8765={'UP' if ports['brain_ws_8765'] else 'down'} | "
-        f"cdp:9222={'UP' if cdp_up else 'down'}"
-    )
-    proc_str = ", ".join(f"{k}={v}" for k, v in procs.items())
-    ol_inst = ", ".join(models["ollama_installed"]) or "none"
-    ol_load = ", ".join(models["ollama_loaded"]) or "none"
-    w_mods = ", ".join(models["whisper_models"]) or "none"
-    ram_str = (
-        f"RAM free {ram['ram_free_mb']:.0f}/{ram['ram_total_mb']:.0f} MB | "
-        f"Commit free {ram['commit_free_mb']:.0f}/{ram['commit_total_mb']:.0f} MB"
-        if ram
-        else "unavailable"
-    )
-    vram_str = (
-        f"{vram['gpu']} free {vram['vram_free_mb']}/{vram['vram_total_mb']} MiB"
-        if vram
-        else "unavailable"
-    )
-    human = "\n".join(
-        [
-            f"Brain     : {brain.status_summary()}",
-            f"Standby   : {'running' if mutex_active else 'stopped'}",
-            f"Ports     : {port_str}",
-            f"Processes : {proc_str}",
-            f"Models    : ollama=[{ol_inst}] (loaded: {ol_load}) | whisper=[{w_mods}]",
-            f"Headroom  : {ram_str}",
-            f"VRAM      : {vram_str}",
-            f"Resources : {res_summary}",
-            f"MCP       : {mcp_h['total']} total ({mcp_h['healthy']} healthy, {mcp_h['degraded']} degraded, {mcp_h['disabled']} disabled, {mcp_h['errors']} errors)",
-            f"Mic       : {mic_lbl}",
-            f"Memory    : {len(facts)} facts, {len(macros)} macros",
-            f"Learning  : {learn_pending} pending, {learn_st['outdated_habits']} outdated habits, {learn_st['recurring_failures']} recurring failures, {learn_st['verified_fixes']} verified fixes",
-            f"AI OS     : {len(playbooks_map)} playbooks, {len(pending_approvals)} pending approvals, {len(active_timers)} timers",
-            f"Contacts  : {len(contacts)}",
-            f"Schedules : {len(schedules)}",
-            f"Last log  : {last_u.get('dt', 'none')} ({last_u.get('status', '-')})",
-        ]
-    )
-    _emit(json_mode=args.json, ok=True, command="status", status="ok", data=data, human_text=human)
-    return 0
+    return _cli_ops._cmd_status(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_logs(args: argparse.Namespace) -> int:
-    if getattr(args, "latency", False):
-        from .voice_metrics import summarize_voice_latency
-
-        lim = max(1, min(500, int(args.lines) if int(args.lines) != 20 else 50))
-        summary = summarize_voice_latency(DEFAULT_UTTERANCE_LOG, limit=lim)
-        human = (
-            f"Voice Latency Summary (n={summary['count']}, barge_in={summary['barge_in_count']}):\n"
-            f"  STT p50/p95   : {summary['stt_p50_ms']} / {summary['stt_p95_ms']} ms\n"
-            f"  Route p50     : {summary['route_p50_ms']} ms\n"
-            f"  Exec p50      : {summary['exec_p50_ms']} ms\n"
-            f"  TTS 1st p50   : {summary['tts_first_p50_ms']} ms\n"
-            f"  Total p50/p95 : {summary['total_p50_ms']} / {summary['total_p95_ms']} ms\n"
-            f"  Providers     : {summary['providers'] or 'none'}"
-        )
-        _emit(json_mode=args.json, ok=True, command="logs", status="ok", data=summary, human_text=human)
-        return 0
-    n = max(1, min(500, int(args.lines)))
-    src = args.source
-    target: Path | None
-    if src == "utterances":
-        target = DEFAULT_UTTERANCE_LOG
-    elif src == "whisper":
-        target = DEFAULT_HOME_DIR / "whisper.err.log"
-    elif src == "ollama":
-        target = DEFAULT_HOME_DIR / "ollama.err.log"
-    else:
-        runs_dir = DEFAULT_HOME_DIR / "runs"
-        files = sorted(runs_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if runs_dir.is_dir() else []
-        target = files[0] if files else None
-    if target is None or not target.is_file():
-        _emit(json_mode=args.json, ok=False, command="logs", status="not_found", error=f"No log file found for '{src}'.")
-        return 1
-    brain = _make_brain(args)
-    secrets = brain._active_secrets()
-    dq: deque[str] = deque(maxlen=n)
-    with open(target, "r", encoding="utf-8", errors="ignore") as f:
-        dq.extend(line.rstrip("\r\n") for line in f)
-    lines = [scrub_secrets(ln, secrets) for ln in dq]
-    _emit(json_mode=args.json, ok=True, command="logs", status="ok", data={"source": src, "path": str(target), "lines": lines}, human_text="\n".join(lines))
-    return 0
+    return _cli_ops._cmd_logs(args, cli_mod=sys.modules[__name__])
 
 
 def _dispatch_slash(line: str, args: argparse.Namespace, router: IntentRouter) -> str | list[str]:
@@ -2151,900 +1655,19 @@ async def _run_slash_repl(args: argparse.Namespace) -> int:
 
 
 def _cmd_email(args: argparse.Namespace) -> int:
-    from .email_drafter import open_email_draft
-
-    to_target = str(args.to or "").strip()
-    body_text = " ".join(args.body or []).strip()
-    subj = str(getattr(args, "subject", "") or "").strip()
-    if not body_text and not subj:
-        _emit(json_mode=args.json, ok=False, command="email", status="usage_error", error='Usage: aero email <to> "<topic or message>" [--subject "..."] [--gmail]')
-        return 2
-    brain = None if (args.no_llm or args.dry_run) else _make_brain(args)
-    res = open_email_draft(
-        to_target,
-        body_text,
-        subject=subj,
-        mode="gmail" if getattr(args, "gmail", False) else "mailto",
-        brain=brain,
-        dry_run=bool(args.dry_run),
-    )
-    ok = bool(res.get("ok"))
-    status = "dry_run" if (ok and args.dry_run) else ("ok" if ok else "error")
-    _emit(json_mode=args.json, ok=ok, command="email", status=status, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("error") or ""))
-    return 0 if ok else 1
+    return _cli_jobs._cmd_email(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
-    import webbrowser
-    from .watch_history import resolve_resume_video
-
-    mem = MemoryStore()
-    act = str(getattr(args, "action", "video") or "video").strip().lower()
-    if act == "list":
-        rows = mem.list_watch_history(limit=max(1, min(100, int(getattr(args, "limit", 15)))))
-        lines = [
-            f"  [{r['id']}] ({r['kind']}, {r['position_sec']}s) {r['title']} -> {r['target']}"
-            for r in rows
-        ]
-        human = "\n".join(lines) if lines else "No watch history recorded yet."
-        _emit(json_mode=args.json, ok=True, command="resume", status="ok", data={"items": rows}, human_text=human)
-        return 0
-    day_off = 1 if getattr(args, "yesterday", False) else None
-    q = str(getattr(args, "query", "") or "").strip()
-    res = resolve_resume_video(mem, day_offset=day_off, query=q)
-    if not res.get("ok"):
-        _emit(json_mode=args.json, ok=False, command="resume", status="not_found", data=res, error=str(res.get("error") or "No video found."))
-        return 1
-    tgt = str(res["target"])
-    if not args.dry_run:
-        try:
-            if tgt.lower().startswith(("http://", "https://")):
-                webbrowser.open_new_tab(tgt)
-            else:
-                os.startfile(tgt)  # noqa: S606
-        except Exception as exc:
-            _emit(json_mode=args.json, ok=False, command="resume", status="error", data=res, error=str(exc))
-            return 1
-    verb = "Would resume" if args.dry_run else "Resumed"
-    human = f"{verb} '{res['title']}' ({res.get('note', '')}) -> {tgt}"
-    _emit(json_mode=args.json, ok=True, command="resume", status="dry_run" if args.dry_run else "ok", data=res, human_text=human)
-    return 0
+    return _cli_jobs._cmd_resume(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_jobs(args: argparse.Namespace) -> int:
-    from .job_assistant import load_candidate_profile, prepare_job_application, save_candidate_profile, search_jobs
-
-    toks = [str(t) for t in (args.role or [])]
-    first = toks[0].strip().lower() if toks else ""
-    if first == "profile":
-        sub = toks[1].strip().lower() if len(toks) > 1 else "show"
-        if sub == "show":
-            prof = load_candidate_profile()
-            lines = [f"  {k}: {v or '(not set)'}" for k, v in prof.items()]
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"profile": prof}, human_text="\n".join(lines))
-            return 0
-        if sub == "init":
-            prof = load_candidate_profile()
-            res = save_candidate_profile({k: v for k, v in prof.items()})
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text=f"Initialized profile: {res.get('path')}" if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
-            return 0 if res.get("ok") else 1
-        if sub == "set":
-            updates: dict[str, str] = {}
-            for pair in toks[2:]:
-                if "=" not in pair:
-                    _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs profile set key=value ...")
-                    return 2
-                k, v = pair.split("=", 1)
-                updates[k.strip()] = v.strip()
-            if not updates:
-                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs profile set key=value ...")
-                return 2
-            res = save_candidate_profile(updates)
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "blocked", data=res, human_text=f"Updated profile ({', '.join(updates.keys())})." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
-            return 0 if res.get("ok") else 1
-        _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs profile [show|init|set key=value]")
-        return 2
-
-    if first == "prefill":
-        raw_p = str(getattr(args, "platform", "") or "").strip()
-        hint = (raw_p.split(",")[0].strip().lower() if raw_p else (toks[1].strip().lower() if len(toks) > 1 else "linkedin"))
-        res = prepare_job_application(url_hint=hint, dry_run=bool(args.dry_run))
-        ok = bool(res.get("ok"))
-        st = "dry_run" if (ok and args.dry_run) else str(res.get("status") or ("ok" if ok else "error"))
-        _emit(json_mode=args.json, ok=ok, command="jobs", status=st, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("message") or res.get("error") or ""))
-        return 0 if ok else 1
-
-    if first == "autoapply":
-        from .auto_apply_engine import build_auto_apply_reports, run_auto_apply_cycle
-        from .auto_apply_policy import disable_auto_apply, load_auto_apply_policy, save_auto_apply_policy, set_auto_apply_paused
-
-        mem = MemoryStore()
-        sub = toks[1].strip().lower() if len(toks) > 1 else "status"
-        if sub in {"status", "report"}:
-            rep = build_auto_apply_reports(mem)
-            m = rep.get("metrics") or {}
-            p = rep.get("policy") or {}
-            txt = (
-                f"AutoApply: enabled={p.get('enabled')} paused={p.get('paused')} standing_auth={p.get('standing_auth_enabled')} "
-                f"cap={m.get('submitted_today', 0)}/{p.get('max_daily_applications', 10)}\n"
-                f"  discovered={m.get('jobs_discovered', 0)} shortlisted={m.get('jobs_shortlisted', 0)} "
-                f"prepared={m.get('applications_prepared', 0)} submitted={m.get('applications_submitted', 0)} "
-                f"delivered={m.get('applications_delivered', 0)} confirmed={m.get('applications_confirmed', 0)} "
-                f"recruiter_emails={m.get('recruiter_emails_sent', 0)} failed={m.get('failed_applications', 0)} "
-                f"interviews={m.get('interview_invitations', 0)}"
-            )
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data=rep, human_text=txt)
-            return 0
-        if sub == "policy":
-            pol = load_auto_apply_policy()
-            lines = [f"  {k}: {v}" for k, v in pol.items()]
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"policy": pol}, human_text="\n".join(lines))
-            return 0
-        if sub == "set":
-            updates: dict[str, Any] = {}
-            for pair in toks[2:]:
-                if "=" not in pair:
-                    _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs autoapply set key=value ...")
-                    return 2
-                k, v = pair.split("=", 1)
-                updates[k.strip()] = v.strip()
-            if not updates:
-                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs autoapply set key=value ...")
-                return 2
-            res = save_auto_apply_policy(updates)
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "blocked", data=res, human_text=f"Updated AutoApply policy (hash={res.get('policy_hash')})." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
-            return 0 if res.get("ok") else 1
-        if sub == "enable":
-            res = save_auto_apply_policy({"enabled": True, "paused": False, "standing_auth_enabled": True})
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply enabled with standing authorization on permitted channels." if res.get("ok") else None, error=None if res.get("ok") else str(res.get("error")))
-            return 0 if res.get("ok") else 1
-        if sub == "pause":
-            res = set_auto_apply_paused(True)
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply paused immediately.")
-            return 0 if res.get("ok") else 1
-        if sub == "resume":
-            res = set_auto_apply_paused(False)
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply resumed.")
-            return 0 if res.get("ok") else 1
-        if sub == "disable":
-            res = disable_auto_apply()
-            _emit(json_mode=args.json, ok=bool(res.get("ok")), command="jobs", status="ok" if res.get("ok") else "error", data=res, human_text="AutoApply disabled immediately.")
-            return 0 if res.get("ok") else 1
-        if sub == "audit":
-            rows = mem.list_application_audit(limit=50)
-            lines = [f"  [{r['day_key']}] {r['state']} {r['company']} — {r['role']} ({r['channel']}) ref={r['confirmation_id'] or r['message_id'] or '-'}" for r in rows]
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"audit": rows}, human_text="\n".join(lines) if lines else "No application audit entries yet.")
-            return 0
-        if sub == "run":
-            jobs = mem.list_discovered_jobs(limit=50)
-            res = run_auto_apply_cycle(jobs, memory=mem, dry_run=bool(args.dry_run))
-            c = res.get("counts") or {}
-            txt = f"AutoApply cycle ({'dry-run' if args.dry_run else 'live'}): prepared={c.get('prepared', 0)} submitted={c.get('submitted', 0)} delivered={c.get('delivered', 0)} confirmed={c.get('confirmed', 0)} failed={c.get('failed', 0)} blocked_policy={c.get('blocked_policy', 0)} blocked_scam={c.get('blocked_scam', 0)}"
-            _emit(json_mode=args.json, ok=True, command="jobs", status="dry_run" if args.dry_run else "ok", data=res, human_text=txt)
-            return 0
-        _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs autoapply [status|policy|set key=val|enable|pause|resume|disable|run|audit|report]")
-        return 2
-
-    if first == "track":
-        import datetime as _dt
-        from .job_assistant import format_job_stats, format_job_tracker_table
-
-        mem = MemoryStore()
-        sub = toks[1].strip().lower() if len(toks) > 1 else "list"
-        raw_fu = str(getattr(args, "followup", "") or "").strip()
-        fu_ts: float | None = None
-        if raw_fu:
-            try:
-                fu_ts = _dt.datetime.strptime(raw_fu, "%Y-%m-%d").timestamp()
-            except ValueError:
-                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Invalid --followup date (use YYYY-MM-DD).")
-                return 2
-        if sub == "stats":
-            st = mem.job_application_stats()
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data=st, human_text=format_job_stats(st))
-            return 0
-        if sub == "followup":
-            due_rows = mem.list_job_applications(due_before=_dt.datetime.now().timestamp(), limit=50)
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"applications": due_rows}, human_text=format_job_tracker_table(due_rows) if due_rows else "No overdue job follow-ups.")
-            return 0
-        if sub == "add":
-            comp = str(getattr(args, "company", "") or "").strip()
-            r_txt = " ".join(toks[2:]).strip()
-            if not comp or not r_txt:
-                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs track add <role> --company <name> [--status shortlisted] [--url https://...] [--followup YYYY-MM-DD]")
-                return 2
-            st_val = str(getattr(args, "status", "") or "shortlisted").strip().lower()
-            plat_val = str(getattr(args, "platform", "") or "").strip()
-            ok, jid, msg = mem.upsert_job_application(
-                comp,
-                r_txt,
-                location=str(getattr(args, "location", "") or ""),
-                platform=plat_val,
-                url=str(getattr(args, "url", "") or ""),
-                status=st_val,
-                next_followup_ts=fu_ts,
-                notes=str(getattr(args, "notes", "") or ""),
-            )
-            _emit(json_mode=args.json, ok=ok, command="jobs", status="ok" if ok else "error", data={"id": jid, "message": msg}, human_text=msg if ok else None, error=None if ok else msg)
-            return 0 if ok else 1
-        if sub == "update":
-            if len(toks) < 3 or not toks[2].isdigit():
-                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs track update <id> --status <status> [--followup YYYY-MM-DD] [--notes ...]")
-                return 2
-            st_val = str(getattr(args, "status", "") or "").strip().lower()
-            if not st_val:
-                _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Pass --status (shortlisted|applied|interview|offer|rejected|withdrawn).")
-                return 2
-            notes_arg = str(getattr(args, "notes", "") or "")
-            ok, msg = mem.update_job_status(int(toks[2]), st_val, next_followup_ts=fu_ts, notes=notes_arg if notes_arg else None)
-            _emit(json_mode=args.json, ok=ok, command="jobs", status="ok" if ok else "error", data={"id": int(toks[2]), "status": st_val}, human_text=msg if ok else None, error=None if ok else msg)
-            return 0 if ok else 1
-        if sub == "list":
-            st_flt = str(getattr(args, "status", "") or "").strip().lower() or None
-            rows = mem.list_job_applications(status=st_flt, limit=50)
-            _emit(json_mode=args.json, ok=True, command="jobs", status="ok", data={"applications": rows}, human_text=format_job_tracker_table(rows))
-            return 0
-        _emit(json_mode=args.json, ok=False, command="jobs", status="usage_error", error="Usage: aero jobs track [list|add|update|followup|stats]")
-        return 2
-
-    role = " ".join(toks).strip()
-    loc = str(getattr(args, "location", "India") or "India").strip()
-    raw_p = str(getattr(args, "platform", "") or "").strip()
-    plats = [p.strip().lower() for p in raw_p.split(",") if p.strip()] if raw_p else None
-    res = search_jobs(
-        role,
-        location=loc,
-        platforms=plats,
-        open_browser=not bool(getattr(args, "no_open", False)),
-        save_report=not bool(getattr(args, "no_save", False)),
-        dry_run=bool(args.dry_run),
-    )
-    ok = bool(res.get("ok"))
-    if ok and bool(getattr(args, "track", False)) and not args.dry_run:
-        mem = MemoryStore()
-        for entry in (res.get("urls") or [])[:5]:
-            if isinstance(entry, dict) and entry.get("url"):
-                mem.upsert_job_application(
-                    f"{entry.get('platform', 'search').title()} Search",
-                    role,
-                    location=loc,
-                    platform=str(entry.get("platform") or ""),
-                    url=str(entry.get("url") or ""),
-                    status="shortlisted",
-                )
-    status = "dry_run" if (ok and args.dry_run) else ("ok" if ok else "error")
-    _emit(json_mode=args.json, ok=ok, command="jobs", status=status, data=res, human_text=str(res.get("message") or ""), error=None if ok else str(res.get("error") or ""))
-    return 0 if ok else 1
+    return _cli_jobs._cmd_jobs(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_learn(args: argparse.Namespace) -> int:
-    from .learning import LearningEngine
-
-    eng = LearningEngine(MemoryStore())
-    act = str(args.action or "status").strip().lower()
-    items = list(getattr(args, "items", None) or [])
-    f_status = str(getattr(args, "filter_status", "") or "").strip().lower() or None
-
-    if act == "status":
-        from .lesson_loop import compute_skill_reliability
-
-        st = eng.status_summary()
-        rel = compute_skill_reliability(eng.memory, limit=10)
-        st["skill_reliability"] = rel
-        lines = [
-            f"Aliases     : pending={st['alias']['pending']} approved={st['alias']['approved']} rejected={st['alias']['rejected']} rolled_back={st['alias']['rolled_back']}",
-            f"Patterns    : pending={st['pattern']['pending']} approved={st['pattern']['approved']} rejected={st['pattern']['rejected']} rolled_back={st['pattern']['rolled_back']}",
-            f"Failures    : pending={st['failure']['pending']} approved={st['failure']['approved']} rejected={st['failure']['rejected']} rolled_back={st['failure']['rolled_back']}",
-            f"Preferences : pending={st['preference']['pending']} approved={st['preference']['approved']} rejected={st['preference']['rejected']} rolled_back={st['preference']['rolled_back']}",
-            f"Feedback    : pending={st['feedback']['pending']} approved={st['feedback']['approved']} rejected={st['feedback']['rejected']} rolled_back={st['feedback']['rolled_back']}",
-            f"Highlights  : outdated_habits={st['outdated_habits']} recurring_failures={st['recurring_failures']} verified_fixes={st['verified_fixes']}",
-            f"Audit events: {st['audit_events']}",
-        ]
-        if rel:
-            lines.append("Skill reliability:")
-            for r in rel[:8]:
-                err_s = f" err={r['top_error_category']}" if r["top_error_category"] else ""
-                lines.append(f"  - {r['skill']:24s} ok={r['success_rate']*100:5.1f}% (n={r['total']}, avg={r['avg_latency_ms']}ms){err_s}")
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
-        return 0
-
-    if act == "suggest":
-        from .recommendations import generate_recommendations
-
-        recs = generate_recommendations(memory=eng.memory, limit=int(getattr(args, "limit", 3) or 3))
-        lines = [
-            f"  [{r['kind']}] {r['title']} — {r['reason']} (run: {r['command_hint']})"
-            for r in recs
-        ] if recs else ["No proactive suggestions right now."]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=recs, human_text="\n".join(lines))
-        return 0
-
-    if act in {"review", "pending"}:
-        q = eng.review_queue(scan_habits_now=True)
-        lines = ["Pending Learning Review Queue:"]
-        for row in q["pending_aliases"]:
-            lines.append(f"  [{row['item_id']}] alias: '{row['normalized_phrase']}' -> '{row['target_command']}' (hits={row['hit_count']})")
-        for row in q["pending_patterns"]:
-            lines.append(f"  [{row['item_id']}] pattern (x{row['count']}): {' -> '.join(row['sequence'])} [macro={row['suggested_macro']}]")
-        for row in q["outdated_habits"]:
-            lines.append(f"  [{row['item_id']}] OUTDATED habit ({row['outdated_reason']}): macro='{row.get('source_macro_key') or row['suggested_macro']}'")
-        for row in q["pending_failures"]:
-            ver = "verified" if row["recovery_verified"] else "unverified"
-            lines.append(f"  [{row['item_id']}] failure ({row['error_category']} x{row['occurrences']}): {row['command']} | recovery='{row['recovery_command']}' ({ver})")
-        for row in q["pending_preferences"]:
-            lines.append(f"  [{row['item_id']}] pref {row['pref_type']}.{row['pref_key']} = {row['pref_value']}")
-        for row in q["pending_feedback"]:
-            lines.append(f"  [{row['item_id']}] feedback ({row['rating']:+d}): {row['task_text']}")
-        fw = q.get("feedback_warnings") or {}
-        for ref_w in fw.get("flagged_refs") or []:
-            lines.append(f"  [WARN] negative feedback on {ref_w['item_ref']} (count={ref_w['negative_count']})")
-        for dis in fw.get("recurring_disliked") or []:
-            lines.append(f"  [WARN] recurring disliked task '{dis['task']}' ({dis['negative_count']} negative)")
-        if len(lines) == 1:
-            lines.append("  (No pending learning items.)")
-        if q["recent_missed_utterances"]:
-            lines.append("Recent missed/unclear voice utterances:")
-            for m in q["recent_missed_utterances"][:5]:
-                lines.append(f"  - [{m['status']}] {m['utterance']}")
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=q, human_text="\n".join(lines))
-        return 0
-
-    if act == "corrections":
-        from .learning import parse_item_id
-
-        prop = getattr(args, "propose", None)
-        if prop is not None:
-            if len(prop) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error='Usage: aero learn corrections --propose "<heard>" "<target>"')
-                return 2
-            res = eng.propose_correction(prop[0], " ".join(prop[1:]))
-            ok = bool(res.get("ok"))
-            msg = f"Proposed {res.get('item_id')} ({res.get('status')}). Approve with: aero learn corrections approve {res.get('item_id')}" if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "blocked", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        sub = items[0].strip().lower() if items else ""
-        if sub == "review":
-            pending = eng.list_corrections(status="pending", limit=50)
-            lines = ["Correction Review Queue:"] + [
-                f"  [{r['item_id']}] '{r['normalized_phrase']}' -> '{r['target_command']}' (hits={r['hit_count']})" for r in pending
-            ]
-            if len(lines) == 1:
-                lines.append("  (No pending corrections.)")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": pending}, human_text="\n".join(lines))
-            return 0
-
-        if sub == "show":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn corrections show <AL-ID>")
-                return 2
-            det = eng.get_correction_detail(items[1])
-            ok = bool(det.get("ok"))
-            if not ok:
-                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
-                return 1
-            it = det["item"]
-            lines = [
-                f"[{it['item_id']}] ({it['status']}) '{it['normalized_phrase']}' -> '{it['target_command']}' (hits={it['hit_count']})",
-                f"  Source : {it.get('source') or '-'} | Reason: {it.get('reason') or '-'}",
-            ]
-            if det["events"]:
-                lines.append("  Audit history:")
-                for ev in det["events"][:5]:
-                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
-            return 0
-
-        if sub == "edit":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn corrections edit <AL-ID> --value '<target>'")
-                return 2
-            res = eng.edit_correction(items[1], target_command=getattr(args, "value", None))
-            ok = bool(res.get("ok"))
-            msg = f"Updated {res.get('item_id')} (pending approval)." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub in {"approve", "reject", "undo", "delete"}:
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn corrections {sub} <AL-ID>")
-                return 2
-            al_id = items[1]
-            itype, _row_id = parse_item_id(al_id)
-            if itype != "alias":
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected an alias ID like 'AL-1' (got '{al_id}').")
-                return 2
-            if sub == "approve":
-                res = eng.approve_item(al_id)
-            elif sub == "reject":
-                res = eng.reject_item(al_id)
-            elif sub == "undo":
-                res = eng.undo_item(al_id)
-            else:
-                res = eng.delete_correction(al_id)
-            ok = bool(res.get("ok"))
-            msg = f"{sub.title()}d {res.get('item_id')}." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub:
-            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown corrections action '{sub}'. Use review|show|edit|approve|reject|undo|delete.")
-            return 2
-
-        rows = eng.list_corrections(status=f_status)
-        lines = [f"[{r['item_id']}] ({r['status']}) '{r['normalized_phrase']}' -> '{r['target_command']}' (hits={r['hit_count']})" for r in rows] or ["No corrections logged."]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
-        return 0
-
-    if act == "habits":
-        from .learning import parse_item_id
-
-        if getattr(args, "scan", False):
-            res = eng.scan_habits()
-            rows = res["patterns"]
-            human = "\n".join(
-                [f"Scanned habits: +{res['created']} new, {res['updated']} updated, {res.get('outdated_flagged', 0)} outdated."]
-                + [
-                    f"[{r['item_id']}] ({r['status']}) [{r.get('workflow_group', 'general')}] {r['suggested_macro']} x{r['count']}: "
-                    f"{' -> '.join(r['sequence'])}" + (f" [OUTDATED: {r['outdated_reason']}]" if r.get("outdated") else "")
-                    for r in rows
-                ]
-            )
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=res, human_text=human)
-            return 0
-
-        sub = items[0].strip().lower() if items else ""
-        if sub == "review":
-            pending = eng.list_patterns(status="pending", limit=50)
-            outdated = eng.list_patterns(outdated_only=True, limit=50)
-            seen_ids = {r["item_id"] for r in pending}
-            review_rows = list(pending) + [r for r in outdated if r["item_id"] not in seen_ids]
-            lines = ["Habit Learning Review Queue:"]
-            for r in review_rows:
-                tag = f" [OUTDATED: {r['outdated_reason']}]" if r.get("outdated") else ""
-                lines.append(f"  [{r['item_id']}] ({r['status']}) [{r.get('workflow_group', 'general')}] macro='{r.get('source_macro_key') or r['suggested_macro']}' (x{r['count']}){tag}")
-                if r.get("description"):
-                    lines.append(f"    Description: {r['description']}")
-                for idx, st in enumerate(r.get("sequence") or [], 1):
-                    lines.append(f"    {idx}. {st}")
-                if r.get("suggested_update"):
-                    lines.append("    Proposed update:")
-                    for idx, st in enumerate(r["suggested_update"], 1):
-                        lines.append(f"      {idx}. {st}")
-            if len(lines) == 1:
-                lines.append("  (No pending or outdated habit suggestions.)")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": review_rows, "pending_count": len(pending), "outdated_count": len(outdated)}, human_text="\n".join(lines))
-            return 0
-
-        if sub == "stats":
-            st = eng.habit_stats()
-            c = st["counts"]
-            lines = [
-                f"Habits: total={c['total']} pending={c['pending']} approved={c['approved']} rejected={c['rejected']} outdated={c['outdated']}"
-            ]
-            for h in st["habits"]:
-                sr = f"{h['success_rate'] * 100:.0f}%" if h["success_rate"] is not None else "n/a"
-                flag = f" [OUTDATED: {h['outdated_reason']}]" if h["outdated_reason"] else ""
-                lines.append(f"  [{h['item_id']}] {h['macro_key']} ({h['workflow_group']}): seen={h['occurrences']} runs={h['exec_count']} ok={h['success_count']} fail={h['failure_count']} rate={sr}{flag}")
-            if st["playbooks"]:
-                lines.append("Playbooks:")
-                for p in st["playbooks"]:
-                    lines.append(f"  {p['playbook']}: runs={p['runs']} ok={p['successes']} fail={p['failures']}")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
-            return 0
-
-        if sub == "show":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn habits show <PT-ID>")
-                return 2
-            det = eng.get_habit_detail(items[1])
-            ok = bool(det.get("ok"))
-            if not ok:
-                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
-                return 1
-            it = det["item"]
-            sr = f"{it['success_rate'] * 100:.0f}%" if it.get("success_rate") is not None else "n/a"
-            lines = [
-                f"[{it['item_id']}] ({it['status']}) [{it.get('workflow_group', 'general')}] name='{it['suggested_macro']}' x{it['count']}",
-                f"  Description : {it.get('description') or '-'}",
-                f"  Macro saved : {det['macro_exists']} ({det['macro_current_value'] or '-'})",
-                f"  Execution   : runs={it['exec_count']} ok={it['success_count']} fail={it['failure_count']} rate={sr}",
-                "  Steps:",
-            ]
-            for idx, st_txt in enumerate(it.get("sequence") or [], 1):
-                lines.append(f"    {idx}. {st_txt}")
-            if it.get("outdated"):
-                lines.append(f"  Outdated    : {it['outdated_reason']}")
-                for idx, st_txt in enumerate(it.get("suggested_update") or [], 1):
-                    lines.append(f"    Update {idx}. {st_txt}")
-            if det["events"]:
-                lines.append("  Audit history:")
-                for ev in det["events"][:5]:
-                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
-            return 0
-
-        if sub == "edit":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn habits edit <PT-ID> [--name N] [--desc D] [--steps 's1 ; s2']")
-                return 2
-            raw_steps = getattr(args, "steps", None)
-            step_list = [s.strip() for s in str(raw_steps).split(";") if s.strip()] if raw_steps is not None else None
-            res = eng.edit_habit(items[1], name=getattr(args, "name", None), description=getattr(args, "desc", None), steps=step_list)
-            ok = bool(res.get("ok"))
-            msg = f"Updated {res.get('item_id')} (pending approval)." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub in {"approve", "reject", "delete"}:
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn habits {sub} <PT-ID>")
-                return 2
-            pid = items[1]
-            itype, _row_id = parse_item_id(pid)
-            if itype != "pattern":
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a habit ID like 'PT-1' (got '{pid}').")
-                return 2
-            if sub == "approve":
-                res = eng.approve_item(pid)
-                msg = f"Approved {res.get('item_id')} (macro saved; not auto-executed)." if res.get("ok") else ""
-            elif sub == "reject":
-                res = eng.reject_item(pid)
-                msg = f"Rejected {res.get('item_id')}." if res.get("ok") else ""
-            else:
-                res = eng.delete_habit(pid)
-                msg = f"Deleted {res.get('item_id')}." if res.get("ok") else ""
-            ok = bool(res.get("ok"))
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub:
-            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown habits action '{sub}'. Use review|show|approve|reject|stats|edit|delete.")
-            return 2
-
-        rows = eng.list_patterns(status=f_status)
-        lines = [
-            f"[{r['item_id']}] ({r['status']}) [{r.get('workflow_group', 'general')}] {r['suggested_macro']} x{r['count']} "
-            f"(runs={r['exec_count']}, S={r['success_count']}/F={r['failure_count']}): {' -> '.join(r['sequence'])}"
-            + (f" [OUTDATED: {r['outdated_reason']}]" if r.get("outdated") else "")
-            for r in rows
-        ] or ["No habits detected yet. Run: aero learn habits --scan"]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
-        return 0
-
-    if act == "patterns":
-        if getattr(args, "scan", False):
-            res = eng.scan_habits()
-            rows = res["patterns"]
-            human = "\n".join([f"Scanned habits: +{res['created']} new, {res['updated']} updated."] + [f"[{r['item_id']}] ({r['status']}) x{r['count']}: {' -> '.join(r['sequence'])}" for r in rows])
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=res, human_text=human)
-            return 0
-        rows = eng.list_patterns(status=f_status)
-        lines = [f"[{r['item_id']}] ({r['status']}) x{r['count']}: {' -> '.join(r['sequence'])} [macro={r['suggested_macro']}]" for r in rows] or ["No habit patterns detected yet."]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
-        return 0
-
-    if act == "failures":
-        from .learning import parse_item_id
-
-        rec = getattr(args, "recover", None)
-        ver_id = str(getattr(args, "verify", "") or "").strip()
-        if rec is not None:
-            res = eng.propose_recovery(rec[0], rec[1])
-            ok = bool(res.get("ok"))
-            msg = f"Proposed recovery for {res.get('item_id')} (unverified). Verify before approving." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-        if ver_id:
-            res = eng.verify_recovery(ver_id)
-            ok = bool(res.get("ok"))
-            msg = f"Verified recovery for {res.get('item_id')}. Approve with: aero learn failures approve {res.get('item_id')}" if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        sub = items[0].strip().lower() if items else ""
-        if sub == "review":
-            pending = eng.list_failures(status="pending", limit=50)
-            recurring = eng.list_failures(recurring_only=True, limit=50)
-            seen_ids = {r["item_id"] for r in pending}
-            review_rows = list(pending) + [r for r in recurring if r["item_id"] not in seen_ids]
-            lines = ["Failure Learning Review Queue:"]
-            for r in review_rows:
-                ver = "verified" if r["recovery_verified"] else "unverified"
-                gate = " [approval needed]" if r.get("requires_approval") else ""
-                task_lbl = f" task={r['task_name']}" if r.get("task_name") else ""
-                lines.append(
-                    f"  [{r['item_id']}] ({r['status']}) {r['error_category']} x{r['occurrences']}{task_lbl} "
-                    f"(grp={r.get('group_size', 1)}): {r['command']} | fix='{r['recovery_command']}' "
-                    f"({ver}, S={r['success_count']}/F={r['failure_count']}, conf={r['confidence']:.2f}){gate}"
-                )
-            if len(lines) == 1:
-                lines.append("  (No pending or recurring failures to review.)")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": review_rows, "pending_count": len(pending), "recurring_count": len(recurring)}, human_text="\n".join(lines))
-            return 0
-
-        if sub == "show":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn failures show <FL-ID>")
-                return 2
-            det = eng.get_failure_detail(items[1])
-            ok = bool(det.get("ok"))
-            if not ok:
-                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
-                return 1
-            it = det["item"]
-            lines = [
-                f"[{it['item_id']}] ({it['status']}) {it['error_category']} x{it['occurrences']} task={it.get('task_name') or '-'} origin={it.get('origin') or '-'}",
-                f"  Command   : {it['command']}",
-                f"  Error     : {it['error_detail']}",
-                f"  Group key : {it.get('group_key') or '-'} (similar={len(det['similar_failures'])})",
-                f"  Context   : {json.dumps(it.get('context') or {}, ensure_ascii=False)}",
-                f"  Top fix   : '{it['recovery_command']}' (verified={it['recovery_verified']}, S={it['success_count']}/F={it['failure_count']}, conf={it['confidence']:.2f}, approval_required={it['requires_approval']})",
-                f"  Rollback  : {'available' if det['rollback_available'] else 'none (rule-only)'}",
-            ]
-            if it.get("solutions"):
-                lines.append("  Candidate solutions:")
-                for s in it["solutions"]:
-                    lines.append(f"    - '{s.get('fix_command')}' [{s.get('status')}] verified={s.get('verified')} S={s.get('success_count')}/F={s.get('failure_count')} conf={float(s.get('confidence') or 0.0):.2f} origin={s.get('origin')}")
-            if det["events"]:
-                lines.append("  Audit history:")
-                for ev in det["events"][:5]:
-                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
-            return 0
-
-        if sub in {"approve", "reject", "undo"}:
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn failures {sub} <FL-ID>")
-                return 2
-            fid = items[1]
-            itype, _row_id = parse_item_id(fid)
-            if itype != "failure":
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a failure ID like 'FL-1' (got '{fid}').")
-                return 2
-            if sub == "approve":
-                res = eng.approve_item(fid)
-            elif sub == "reject":
-                res = eng.reject_item(fid)
-            else:
-                res = eng.undo_item(fid)
-            ok = bool(res.get("ok"))
-            msg = f"{sub.title()}d {res.get('item_id')} ({res.get('status')})." if ok else ""
-            if ok and sub == "undo" and res.get("os_rollback_note"):
-                msg += f" {res['os_rollback_note']}"
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub:
-            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown failures action '{sub}'. Use review|show|approve|reject|undo.")
-            return 2
-
-        rows = eng.list_failures(status=f_status)
-        lines = [
-            f"[{r['item_id']}] ({r['status']}) {r['error_category']} x{r['occurrences']} (grp={r.get('group_size', 1)}): "
-            f"{r['command']} | recovery='{r['recovery_command']}' "
-            f"({'verified' if r['recovery_verified'] else 'unverified'}, S={r['success_count']}/F={r['failure_count']}, conf={r['confidence']:.2f})"
-            for r in rows
-        ] or ["No failures recorded."]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
-        return 0
-
-    if act == "preferences":
-        from .learning import parse_item_id
-
-        prop = getattr(args, "propose", None)
-        if prop is not None:
-            if len(prop) < 3:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn preferences --propose <type> <key> <value>")
-                return 2
-            res = eng.propose_preference(
-                prop[0], prop[1], " ".join(prop[2:]),
-                description=str(getattr(args, "desc", None) or ""),
-                reason=str(getattr(args, "note", "") or ""),
-            )
-            ok = bool(res.get("ok"))
-            msg = f"Proposed preference {res.get('item_id')} (pending)." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "blocked", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        sub = items[0].strip().lower() if items else ""
-        if sub == "review":
-            pending = eng.list_preferences(status="pending", limit=50)
-            lines = ["Preference Review Queue:"]
-            for r in pending:
-                lines.append(f"  [{r['item_id']}] {r['pref_type']}.{r['pref_key']} = {r['pref_value']}" + (f" ({r['description']})" if r.get("description") else ""))
-            if len(lines) == 1:
-                lines.append("  (No pending preferences.)")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": pending}, human_text="\n".join(lines))
-            return 0
-
-        if sub == "show":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn preferences show <PR-ID>")
-                return 2
-            det = eng.get_preference_detail(items[1])
-            ok = bool(det.get("ok"))
-            if not ok:
-                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
-                return 1
-            it = det["item"]
-            lines = [
-                f"[{it['item_id']}] ({it['status']}) {it['pref_type']}.{it['pref_key']} = {it['pref_value']}",
-                f"  Description : {it.get('description') or '-'}",
-                f"  Reason      : {it.get('reason') or '-'}",
-                f"  Hits        : {it.get('hit_count', 0)} | Rollback: {'available' if det['rollback_available'] else 'none'}",
-            ]
-            if det["events"]:
-                lines.append("  Audit history:")
-                for ev in det["events"][:5]:
-                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
-            return 0
-
-        if sub == "edit":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn preferences edit <PR-ID> [--value V] [--desc D]")
-                return 2
-            res = eng.edit_preference(items[1], value=getattr(args, "value", None), description=getattr(args, "desc", None))
-            ok = bool(res.get("ok"))
-            msg = f"Updated {res.get('item_id')} (pending approval)." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub in {"approve", "reject", "undo", "delete"}:
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn preferences {sub} <PR-ID>")
-                return 2
-            pr_id = items[1]
-            itype, _row_id = parse_item_id(pr_id)
-            if itype != "preference":
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a preference ID like 'PR-1' (got '{pr_id}').")
-                return 2
-            if sub == "approve":
-                res = eng.approve_item(pr_id)
-            elif sub == "reject":
-                res = eng.reject_item(pr_id)
-            elif sub == "undo":
-                res = eng.undo_item(pr_id)
-            else:
-                res = eng.delete_preference(pr_id)
-            ok = bool(res.get("ok"))
-            msg = f"{sub.title()}d {res.get('item_id')}." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub:
-            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown preferences action '{sub}'. Use review|show|edit|approve|reject|undo|delete.")
-            return 2
-
-        rows = eng.list_preferences(status=f_status)
-        lines = [f"[{r['item_id']}] ({r['status']}) {r['pref_type']}.{r['pref_key']} = {r['pref_value']} (hits={r.get('hit_count', 0)})" for r in rows] or ["No preferences recorded."]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
-        return 0
-
-    if act == "feedback":
-        from .learning import parse_item_id
-
-        rate = int(getattr(args, "rate", 0) or 0)
-        task_txt = str(getattr(args, "task", "") or "").strip()
-        if rate in {-1, 1} and task_txt:
-            res = eng.record_feedback(
-                rate, task_txt,
-                note=str(getattr(args, "note", "") or ""),
-                category=str(getattr(args, "category", "general") or "general"),
-                item_ref=str(getattr(args, "ref", "") or ""),
-            )
-            ok = bool(res.get("ok"))
-            warn = f" {res['review_warning']}" if res.get("review_warning") else ""
-            msg = (f"Recorded feedback {res.get('item_id')} ({rate:+d}, pending).{warn}") if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "blocked", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        sub = items[0].strip().lower() if items else ""
-        if sub == "review":
-            pending = eng.list_feedback(status="pending", limit=50)
-            st = eng.feedback_stats()
-            lines = ["Feedback Review Queue:"]
-            for r in pending:
-                ref_tag = f" ref={r['item_ref']}" if r.get("item_ref") else ""
-                lines.append(f"  [{r['item_id']}] ({r['rating']:+d}) [{r.get('category', 'general')}]{ref_tag} {r['task_text']} {r['note']}".strip())
-            if st["recurring_disliked"]:
-                lines.append("Recurring disliked tasks:")
-                for item in st["recurring_disliked"]:
-                    lines.append(f"  - {item['task']} ({item['negative_count']} negative)")
-            if len(lines) == 1:
-                lines.append("  (No pending feedback.)")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": pending, "stats": st}, human_text="\n".join(lines))
-            return 0
-
-        if sub == "stats":
-            st = eng.feedback_stats()
-            t = st["totals"]
-            lines = [f"Feedback: total={t['total']} (+{t['positive']} / -{t['negative']}) pending={t['pending']} approved={t['approved']} rejected={t['rejected']}"]
-            if st["by_category"]:
-                lines.append("Categories: " + ", ".join(f"{k}={v}" for k, v in sorted(st["by_category"].items())))
-            if st["flagged_refs"]:
-                lines.append("Flagged refs: " + ", ".join(f"{x['item_ref']}({x['negative_count']}-)" for x in st["flagged_refs"]))
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=st, human_text="\n".join(lines))
-            return 0
-
-        if sub == "show":
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error="Usage: aero learn feedback show <FB-ID>")
-                return 2
-            det = eng.get_feedback_detail(items[1])
-            ok = bool(det.get("ok"))
-            if not ok:
-                _emit(json_mode=args.json, ok=False, command="learn", status="error", data=det, error=str(det.get("error") or ""))
-                return 1
-            it = det["item"]
-            lines = [
-                f"[{it['item_id']}] ({it['status']}) {it['rating']:+d} [{it.get('category', 'general')}] {it['task_text']}",
-                f"  Note        : {it.get('note') or '-'}",
-                f"  Item ref    : {it.get('item_ref') or '-'}",
-                f"  Rollback    : {'available' if det['rollback_available'] else 'none'}",
-            ]
-            if det["events"]:
-                lines.append("  Audit history:")
-                for ev in det["events"][:5]:
-                    lines.append(f"    - {ev['event']} ({ev['actor']}): {ev['detail']}")
-            _emit(json_mode=args.json, ok=True, command="learn", status="ok", data=det, human_text="\n".join(lines))
-            return 0
-
-        if sub in {"approve", "reject", "undo"}:
-            if len(items) < 2:
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn feedback {sub} <FB-ID>")
-                return 2
-            fb_id = items[1]
-            itype, _row_id = parse_item_id(fb_id)
-            if itype != "feedback":
-                _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Expected a feedback ID like 'FB-1' (got '{fb_id}').")
-                return 2
-            if sub == "approve":
-                res = eng.approve_item(fb_id)
-            elif sub == "reject":
-                res = eng.reject_item(fb_id)
-            else:
-                res = eng.undo_item(fb_id)
-            ok = bool(res.get("ok"))
-            msg = f"{sub.title()}d {res.get('item_id')} ({res.get('status')})." if ok else ""
-            _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-            return 0 if ok else 1
-
-        if sub:
-            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown feedback action '{sub}'. Use review|show|approve|reject|undo|stats.")
-            return 2
-
-        rows = eng.list_feedback(status=f_status)
-        lines = [f"[{r['item_id']}] ({r['status']}) {r['rating']:+d} [{r.get('category', 'general')}]: {r['task_text']} {r['note']}".strip() for r in rows] or ["No feedback recorded."]
-        _emit(json_mode=args.json, ok=True, command="learn", status="ok", data={"items": rows}, human_text="\n".join(lines))
-        return 0
-
-    if act in {"approve", "reject", "undo"}:
-        if not items:
-            _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Usage: aero learn {act} <ID>")
-            return 2
-        tid = items[0]
-        if act == "approve":
-            res = eng.approve_item(tid)
-        elif act == "reject":
-            res = eng.reject_item(tid)
-        else:
-            res = eng.undo_item(tid)
-        ok = bool(res.get("ok"))
-        msg = f"{act.title()}d {res.get('item_id')} ({res.get('status')})." if ok else ""
-        _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-        return 0 if ok else 1
-
-    if act == "export":
-        res = eng.export_learning(out_path=str(getattr(args, "out", "") or "") or None)
-        ok = bool(res.get("ok"))
-        msg = f"Exported learning snapshot to {res.get('path')}" if (ok and res.get("path")) else (json.dumps(res.get("data", {}), indent=2, ensure_ascii=False) if ok else "")
-        _emit(json_mode=args.json, ok=ok, command="learn", status="ok" if ok else "error", data=res, error=None if ok else str(res.get("error") or ""), human_text=msg)
-        return 0 if ok else 1
-
-    _emit(json_mode=args.json, ok=False, command="learn", status="usage_error", error=f"Unknown learn action: {act}")
-    return 2
+    return _cli_learn._cmd_learn(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_office(args: argparse.Namespace) -> int:
@@ -3513,39 +2136,7 @@ def _cmd_dev(args: argparse.Namespace) -> int:
 
 
 def _cmd_resources(args: argparse.Namespace) -> int:
-    from . import resources
-
-    snap = resources.get_resource_snapshot()
-    summary = resources.format_resource_summary(snap)
-    data: dict[str, Any] = {
-        "ram_total_mb": snap.ram_total_mb,
-        "ram_avail_mb": snap.ram_avail_mb,
-        "ram_used_pct": snap.ram_used_pct,
-        "commit_avail_mb": snap.commit_avail_mb,
-        "vram_total_mb": snap.vram_total_mb,
-        "vram_free_mb": snap.vram_free_mb,
-        "ts": snap.ts,
-        "summary": summary,
-    }
-    lines = [summary]
-    ok = True
-    if getattr(args, "unload", False):
-        model = (getattr(args, "model", None) or "").strip() or _active_model(_make_brain(args), None)
-        unloaded = bool(resources.unload_ollama(model=model))
-        data["unload_model"] = model
-        data["unloaded"] = unloaded
-        ok = unloaded
-        lines.append(f"Ollama unload ({model}): {'OK' if unloaded else 'failed'}")
-    _emit(
-        json_mode=args.json,
-        ok=ok,
-        command="resources",
-        status="ok" if ok else "error",
-        data=data,
-        error=None if ok else "Failed to unload Ollama model.",
-        human_text="\n".join(lines),
-    )
-    return 0 if ok else 1
+    return _cli_ops._cmd_resources(args, cli_mod=sys.modules[__name__])
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
@@ -4361,6 +2952,167 @@ def _cmd_vision(args: argparse.Namespace) -> int:
         items = live_vision.recall_vision_observations(MemoryStore(), query=q, limit=lim)
         lines = [f"- {it['title']}: {it['body']}" for it in items] or ["No saved screen observations found."]
         _emit(json_mode=args.json, ok=True, command="vision", status="ok", data={"items": items, "count": len(items), "query": q, "cloud_sharing": False}, human_text="\n".join(lines))
+        return 0
+    if act == "consent":
+        from . import cloud_consent
+
+        sub = str(getattr(args, "subaction", "status") or "status").strip().lower()
+        provider = str(getattr(args, "provider", "") or "").strip()
+        if sub == "status":
+            st = cloud_consent.consent_status(provider or None)
+            if provider:
+                state_lbl = "active" if st.get("active") else ("expired" if st.get("expired") else "denied")
+                txt = f"Consent [{st.get('provider')}]: {state_lbl} (remaining_s={st.get('remaining_s', 0.0)})"
+            else:
+                provs = st.get("providers") or {}
+                lines = [f"Cloud consent policy: {st.get('default_policy', 'deny')} ({len(provs)} provider(s))"]
+                for name, info in provs.items():
+                    state_lbl = "active" if info.get("active") else ("expired" if info.get("expired") else "denied")
+                    lines.append(f"  {name}: {state_lbl} (remaining_s={info.get('remaining_s', 0.0)})")
+                txt = "\n".join(lines)
+            _emit(json_mode=args.json, ok=True, command="vision", status="ok", data=st, human_text=txt)
+            return 0
+        if sub == "grant":
+            if not provider:
+                _emit(
+                    json_mode=args.json,
+                    ok=False,
+                    command="vision",
+                    status="usage_error",
+                    error="Usage: aero vision consent grant --provider <name> [--ttl-hours 24]",
+                )
+                return 2
+            try:
+                ttl_hours = float(getattr(args, "ttl_hours", 24.0))
+            except (TypeError, ValueError):
+                _emit(json_mode=args.json, ok=False, command="vision", status="usage_error", error="Invalid --ttl-hours value.")
+                return 2
+            ttl_s = ttl_hours * 3600.0
+            if not math.isfinite(ttl_s) or ttl_s <= 0.0:
+                _emit(json_mode=args.json, ok=False, command="vision", status="usage_error", error="--ttl-hours must be a positive finite number.")
+                return 2
+            res = cloud_consent.grant_consent(provider, ttl_s=ttl_s)
+            if not res.get("ok"):
+                err = str(res.get("error") or "consent_grant_failed")
+                status_lbl = "usage_error" if err in {"provider_required", "invalid_ttl"} else "error"
+                rc = 2 if status_lbl == "usage_error" else 1
+                _emit(json_mode=args.json, ok=False, command="vision", status=status_lbl, data=res, error=err)
+                return rc
+            txt = f"Granted consent for '{res['provider']}' (expires_at={res['expires_at']})\nToken: {res['token']}"
+            _emit(json_mode=args.json, ok=True, command="vision", status="ok", data=res, human_text=txt)
+            return 0
+        if sub == "revoke":
+            if not provider:
+                _emit(
+                    json_mode=args.json,
+                    ok=False,
+                    command="vision",
+                    status="usage_error",
+                    error="Usage: aero vision consent revoke --provider <name>",
+                )
+                return 2
+            res = cloud_consent.revoke_consent(provider)
+            if not res.get("ok"):
+                err = str(res.get("error") or "consent_revoke_failed")
+                _emit(json_mode=args.json, ok=False, command="vision", status="error", data=res, error=err)
+                return 1
+            txt = (
+                f"Revoked consent for '{res['provider']}'."
+                if res.get("revoked")
+                else f"No consent record found for '{res['provider']}'."
+            )
+            _emit(json_mode=args.json, ok=True, command="vision", status="ok", data=res, human_text=txt)
+            return 0
+        _emit(json_mode=args.json, ok=False, command="vision", status="usage_error", error="Usage: aero vision consent <status|grant|revoke>")
+        return 2
+    if act == "watch":
+        from . import cloud_consent
+        from .live_watcher import LiveVisionDaemon, resolve_capture_target
+
+        mode = str(getattr(args, "mode", "local_diff") or "local_diff").strip().lower()
+        consent_tok = str(getattr(args, "cloud_consent", "") or "").strip()
+        cloud_ok = bool(
+            mode == "gemini_live"
+            and consent_tok
+            and cloud_consent.verify_consent_token("gemini_live_ws", consent_tok)
+        )
+        if mode == "gemini_live" and not cloud_ok:
+            reason = "explicit_consent_required" if not consent_tok else "invalid_or_expired_consent_token"
+            err_msg = (
+                "Gemini Live requires an active consent token for provider 'gemini_live_ws'. "
+                "Run 'aero vision consent grant --provider gemini_live_ws' first."
+                if not consent_tok
+                else "Consent token for 'gemini_live_ws' is invalid, revoked, or expired. Cloud sharing refused."
+            )
+            _emit(
+                json_mode=args.json,
+                ok=False,
+                command="vision",
+                status=reason,
+                data={"cloud_sharing": False, "provider": "gemini_live_ws", "reason": reason},
+                error=err_msg,
+            )
+            return 1
+
+        hwnd = int(getattr(args, "window", 0) or 0)
+        mon = int(getattr(args, "monitor", 0) or 0)
+        if hwnd <= 0 and mon <= 0:
+            mon = 1
+        ok_t, target, t_err = resolve_capture_target(
+            hwnd=hwnd,
+            monitor_index=mon,
+            title_hint=str(getattr(args, "title", "") or ""),
+        )
+        if not ok_t or target is None:
+            _emit(json_mode=args.json, ok=False, command="vision", status="not_found", error=t_err)
+            return 1
+
+        use_perceive = bool(getattr(args, "perceive", True))
+        use_remember = bool(getattr(args, "remember", False))
+        kw_list = [k.strip() for k in str(getattr(args, "keywords", "") or "").split(",") if k.strip()]
+        fps = max(0.5, min(30.0, float(getattr(args, "fps", 6.0) or 6.0)))
+        continuous = bool(getattr(args, "continuous", False))
+        dur_s = None if continuous else max(0.5, min(300.0, float(getattr(args, "seconds", 15.0) or 15.0)))
+
+        mem_store = None
+        if use_remember:
+            from .memory import MemoryStore
+
+            mem_store = MemoryStore()
+
+        daemon = LiveVisionDaemon(
+            memory_store=mem_store,
+            publish_state=True,
+            on_alert=(lambda a: print(f"[WatchAlert:{a.get('rule')}] {a.get('summary')}", flush=True)) if not args.json else None,
+        )
+        res = daemon.start(
+            target,
+            mode=mode,
+            fps=fps,
+            backend=str(getattr(args, "backend", "auto") or "auto"),
+            perceive=use_perceive,
+            remember=use_remember,
+            ollama_filter=bool(getattr(args, "ollama_filter", False)),
+            cloud_sharing=cloud_ok,
+            consent_token=consent_tok if cloud_ok else "",
+            rules=kw_list or None,
+        )
+        if not res.get("ok"):
+            _emit(json_mode=args.json, ok=False, command="vision", status=str(res.get("state") or "blocked"), data=res, error=str(res.get("error") or "Watch start refused."))
+            return 1
+
+        try:
+            deadline = None if dur_s is None else (time.monotonic() + dur_s)
+            while daemon.is_running and (deadline is None or time.monotonic() < deadline):
+                if desktop_state.consume_remote_stop():
+                    break
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            final_stats = daemon.stop()
+        txt = f"Watched events={final_stats.get('events_seen', 0)} rules={final_stats.get('rule_hits', 0)} dropped={final_stats.get('dropped_frames', 0)} cloud={final_stats.get('cloud_sharing', False)}"
+        _emit(json_mode=args.json, ok=True, command="vision", status="ok", data=final_stats, human_text=txt)
         return 0
     # act == "start" (strictly local-only bounded session; requires explicit --window or --monitor).
     use_perceive = bool(getattr(args, "perceive", False))

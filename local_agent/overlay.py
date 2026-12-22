@@ -14,6 +14,7 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
@@ -27,6 +28,8 @@ _SW_SHOWNA = 8
 _SW_HIDE = 0
 _WM_NCHITTEST = 0x0084
 _HTTRANSPARENT = -1
+_HTCLIENT = 1
+_WM_LBUTTONUP = 0x0202
 _ULW_ALPHA = 0x00000002
 _AC_SRC_OVER = 0
 _AC_SRC_ALPHA = 1
@@ -40,21 +43,144 @@ _WM_DPICHANGED = 0x02E0
 _WM_DISPLAYCHANGE = 0x007E
 
 
+_EGRESS_BADGE_COLOR = "#e11d48"
+
+
 def _apply_display_affinity(hwnd: int) -> tuple[bool, int, int]:
-    """Exclude an overlay HWND from capture with proper 64-bit argtypes and WDA_MONITOR fallback."""
+    """Exclude an overlay HWND from capture with 64-bit argtypes and GetWindowDisplayAffinity readback verification."""
     if os.name != "nt" or not hwnd:
         return False, 0, 0
     u32 = ctypes.WinDLL("user32", use_last_error=True)
     u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
     u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-    ctypes.set_last_error(0)
-    if u32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE):
-        return True, _WDA_EXCLUDEFROMCAPTURE, 0
-    err = int(ctypes.get_last_error())
-    ctypes.set_last_error(0)
-    if u32.SetWindowDisplayAffinity(hwnd, _WDA_MONITOR):
-        return True, _WDA_MONITOR, err
-    return False, 0, int(ctypes.get_last_error()) or err
+    u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+
+    first_err = 0
+    last_verified = 0
+    last_err = 0
+    for target in (_WDA_EXCLUDEFROMCAPTURE, _WDA_MONITOR):
+        ctypes.set_last_error(0)
+        if not u32.SetWindowDisplayAffinity(hwnd, target):
+            err = int(ctypes.get_last_error())
+            last_err = err
+            if target == _WDA_EXCLUDEFROMCAPTURE:
+                first_err = err
+            continue
+        actual = wintypes.DWORD(0)
+        ctypes.set_last_error(0)
+        if not u32.GetWindowDisplayAffinity(hwnd, ctypes.byref(actual)):
+            rb_err = int(ctypes.get_last_error())
+            last_err = rb_err
+            if target == _WDA_EXCLUDEFROMCAPTURE:
+                first_err = rb_err
+            continue
+        verified = int(actual.value)
+        last_verified = verified
+        if verified == target and verified in (_WDA_EXCLUDEFROMCAPTURE, _WDA_MONITOR):
+            return True, verified, (first_err if target != _WDA_EXCLUDEFROMCAPTURE else 0)
+    return False, last_verified, last_err or first_err
+
+
+def format_affinity_warning(ok: bool, affinity: int, err: int) -> str:
+    """Return a concise warning string on display-affinity failure or silent downgrade, else ''."""
+    aff = int(affinity or 0)
+    code = int(err or 0)
+    if ok and aff == _WDA_EXCLUDEFROMCAPTURE:
+        return ""
+    if ok and aff == _WDA_MONITOR:
+        return (
+            f"SetWindowDisplayAffinity downgraded to WDA_MONITOR (0x{aff:x}, err={code}); "
+            "window may appear black in captures instead of excluded."
+        )
+    if not ok and aff == _WDA_MONITOR:
+        return (
+            f"SetWindowDisplayAffinity readback mismatch/downgrade (readback=0x{aff:x}, err={code}); "
+            "window may appear in captures."
+        )
+    return (
+        f"SetWindowDisplayAffinity failed/unverified (readback=0x{aff:x}, err={code}); "
+        "window may be visible in captures."
+    )
+
+
+def format_egress_badge(cloud_sharing: bool, egress_provider: str = "", *, max_provider_len: int = 22) -> str:
+    """Return compact 'Screen → <provider>' badge text when cloud egress is active, else ''."""
+    prov = " ".join((egress_provider or "").split()).strip()
+    if not cloud_sharing and not prov:
+        return ""
+    cap = max(4, int(max_provider_len))
+    shown = (prov or "cloud")[:cap]
+    return f"Screen → {shown}"
+
+
+def compute_egress_pill_rect(
+    pill_x: int,
+    pill_y: int,
+    pill_w: int,
+    pill_h: int,
+    *,
+    scale: float = 1.0,
+    gate_visible: bool = False,
+    gate_h: int | None = None,
+    egress_w: int = 280,
+    egress_h: int = 36,
+) -> tuple[int, int, int, int]:
+    """Compute non-overlapping (x, y, w, h) for the dedicated WDA-excluded egress pill.
+
+    Keeps hwnd_gate anchored at gy = pill_y + pill_h + round(8 * scale). When hwnd_gate
+    is visible, docks the egress pill cleanly below it; otherwise docks directly below hwnd_pill.
+    """
+    sc = max(1.0, min(2.5, float(scale or 1.0)))
+    ew = int(round(egress_w * sc))
+    eh = int(round(egress_h * sc))
+    gap = int(round(8 * sc))
+    ex = max(12, int(pill_x) + int(pill_w) - ew)
+    gy = int(pill_y) + int(pill_h) + gap
+    if gate_visible:
+        gh_px = int(gate_h) if gate_h is not None else int(round(112 * sc))
+        ey = gy + gh_px + gap
+    else:
+        ey = gy
+    return ex, ey, ew, eh
+
+
+def render_egress_pill(
+    egress_provider: str = "",
+    width: int = 280,
+    height: int = 36,
+    *,
+    scale: float = 1.0,
+    cloud_sharing: bool = True,
+):
+    """Render dedicated crimson 'Screen → <provider>' egress indicator pill (None when inactive)."""
+    label = format_egress_badge(cloud_sharing, egress_provider)
+    if not label:
+        return None
+    from PIL import Image, ImageDraw
+
+    sc = max(1.0, min(2.5, float(scale or 1.0)))
+    im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    crimson = _hex_rgba(_EGRESS_BADGE_COLOR)[:3]
+    font = _load_ui_font(max(9, int(round(12 * sc))))
+    tb = ImageDraw.Draw(im).textbbox((0, 0), label, font=font)
+    tw = max(int(round(48 * sc)), int(tb[2] - tb[0]))
+    pill_h = min(height - 10, int(round(26 * sc)))
+    y0 = max(1, (height - pill_h) // 2)
+    y1 = y0 + pill_h
+    cy = (y0 + y1) // 2
+    pad_l = int(round(26 * sc))
+    pad_r = int(round(14 * sc))
+    pill_w = min(width - int(round(14 * sc)), max(int(round(112 * sc)), pad_l + tw + pad_r))
+    x1 = width - int(round(7 * sc))
+    x0 = x1 - pill_w
+    im = _draw_glass_capsule(im, (x0, y0, x1, y1), radius=pill_h // 2, accent=crimson, fill_alpha=226)
+    d = ImageDraw.Draw(im)
+    dot_r = max(3, int(round(4 * sc)))
+    dot_cx = x0 + int(round(14 * sc))
+    d.ellipse((dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r), fill=(*crimson, 255))
+    d.text((x0 + int(round(23 * sc)), cy), label, fill=(255, 241, 242, 255), font=font, anchor="lm")
+    return im
 
 
 def _get_hwnd_dpi_scale(hwnd: int = 0) -> float:
@@ -428,6 +554,8 @@ class OverlayUI:
         self._controlled_app: str = ""
         self._last_pointer_label: str = ""
         self._last_pointer_pos: tuple[int, int] | None = None
+        self._gate_decisions: dict[str, str] = {}
+        self._stdout_thread: threading.Thread | None = None
 
     def _open_err_log(self):
         try:
@@ -450,18 +578,47 @@ class OverlayUI:
     def _spawn_locked(self) -> bool:
         try:
             env = os.environ.copy()
+            if self.state_path is not None:
+                env["AERO_DESKTOP_STATE_PATH"] = str(self.state_path)
             creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self._close_err_fh_locked()
             self._err_fh = self._open_err_log()
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "local_agent.overlay"],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=self._err_fh if self._err_fh is not None else subprocess.DEVNULL,
                 text=True,
+                bufsize=1,
                 env=env,
                 creationflags=creation,
             )
+            proc_ref = self._proc
+
+            def _read_stdout() -> None:
+                stream = getattr(proc_ref, "stdout", None) if proc_ref is not None else None
+                if stream is None:
+                    return
+                try:
+                    for raw in stream:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except Exception:
+                            continue
+                        if isinstance(msg, dict) and msg.get("kind") == "gate_decision":
+                            req_id = str(msg.get("request_id") or "").strip()
+                            dec = str(msg.get("decision") or "").strip().lower()
+                            if req_id and dec in {"confirm", "deny"}:
+                                with self._lock:
+                                    self._gate_decisions[req_id] = dec
+                except Exception:
+                    pass
+
+            self._stdout_thread = threading.Thread(target=_read_stdout, name="overlay-stdout", daemon=True)
+            self._stdout_thread.start()
             return True
         except Exception:
             self._close_err_fh_locked()
@@ -632,6 +789,43 @@ class OverlayUI:
     def hide_numbers(self) -> None:
         self._send({"kind": "hide_numbers"})
 
+    def show_approval_gate(
+        self,
+        request_id: str,
+        title: str,
+        detail: str = "",
+        *,
+        ttl_s: float = 45.0,
+    ) -> None:
+        req_id = str(request_id or "").strip()
+        if not req_id:
+            return
+        with self._lock:
+            self._gate_decisions.pop(req_id, None)
+        self._send(
+            {
+                "kind": "confirm_gate",
+                "request_id": req_id,
+                "title": str(title or "Confirm Action")[:80],
+                "detail": str(detail or "")[:160],
+                "ttl_s": float(max(5.0, min(300.0, ttl_s))),
+            }
+        )
+
+    def poll_approval_gate(self, request_id: str) -> str | None:
+        req_id = str(request_id or "").strip()
+        if not req_id:
+            return None
+        with self._lock:
+            return self._gate_decisions.get(req_id)
+
+    def clear_approval_gate(self, request_id: str = "") -> None:
+        req_id = str(request_id or "").strip()
+        if req_id:
+            with self._lock:
+                self._gate_decisions.pop(req_id, None)
+        self._send({"kind": "hide_confirm_gate", "request_id": req_id})
+
 
 def render_number_badges(badges: list[dict]):
     """Render numbered pill badges cropped to their bounding box on a transparent RGBA canvas."""
@@ -665,6 +859,111 @@ def render_number_badges(badges: list[dict]):
         )
         draw.text((cx, cy), num, fill=(248, 250, 252, 255), font=font, anchor="mm")
     return img, min_x, min_y
+
+
+def gate_button_rects(
+    width: int = 380,
+    height: int = 112,
+    *,
+    scale: float = 1.0,
+) -> dict[str, tuple[int, int, int, int]]:
+    """Return local-surface (x1, y1, x2, y2) hitboxes for Confirm and Deny HUD buttons."""
+    w = max(240, int(width))
+    h = max(84, int(height))
+    s = max(0.75, float(scale))
+    pad = int(round(12 * s))
+    btn_h = int(round(30 * s))
+    btn_y2 = h - pad
+    btn_y1 = max(int(h * 0.52), btn_y2 - btn_h)
+    gap = int(round(10 * s))
+    btn_w = max(80, (w - 2 * pad - gap) // 2)
+    confirm_rect = (pad, btn_y1, pad + btn_w, btn_y2)
+    deny_x1 = pad + btn_w + gap
+    deny_rect = (deny_x1, btn_y1, w - pad, btn_y2)
+    return {"confirm": confirm_rect, "deny": deny_rect}
+
+
+def hit_test_confirm_gate(
+    local_x: int,
+    local_y: int,
+    width: int = 380,
+    height: int = 112,
+    *,
+    scale: float = 1.0,
+) -> str | None:
+    """Map local gate surface click coordinates to 'confirm', 'deny', or None."""
+    rects = gate_button_rects(width, height, scale=scale)
+    x, y = int(local_x), int(local_y)
+    for name in ("confirm", "deny"):
+        x1, y1, x2, y2 = rects[name]
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            return name
+    return None
+
+
+def render_confirm_gate(
+    title: str,
+    detail: str = "",
+    *,
+    request_id: str = "",
+    width: int = 380,
+    height: int = 112,
+    scale: float = 1.0,
+):
+    """Render non-focus-stealing physical-click Confirm/Deny HUD card."""
+    from PIL import Image, ImageDraw
+
+    w = max(240, int(width))
+    h = max(84, int(height))
+    s = max(0.75, float(scale))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    radius = max(10, int(round(14 * s)))
+    draw.rounded_rectangle(
+        (1, 1, w - 2, h - 2),
+        radius=radius,
+        fill=(15, 23, 42, 238),
+        outline=(245, 158, 11, 240),
+        width=2,
+    )
+    f_title = _load_ui_font(int(round(14 * s)))
+    f_sub = _load_ui_font(int(round(11 * s)))
+    f_btn = _load_ui_font(int(round(12 * s)))
+    pad = int(round(12 * s))
+    head = (title or "Confirm Action").strip()[:42]
+    sub = (detail or (f"Request {request_id}" if request_id else "")).strip()[:56]
+    draw.text((pad, int(round(11 * s))), head, fill=(248, 250, 252, 255), font=f_title)
+    if sub:
+        draw.text((pad, int(round(32 * s))), sub, fill=(148, 163, 184, 255), font=f_sub)
+
+    rects = gate_button_rects(w, h, scale=s)
+    cx1, cy1, cx2, cy2 = rects["confirm"]
+    dx1, dy1, dx2, dy2 = rects["deny"]
+    draw.rounded_rectangle((cx1, cy1, cx2, cy2), radius=8, fill=(16, 185, 129, 235), outline=(52, 211, 153, 255), width=1)
+    draw.text(((cx1 + cx2) // 2, (cy1 + cy2) // 2), "Confirm", fill=(6, 78, 59, 255), font=f_btn, anchor="mm")
+    draw.rounded_rectangle((dx1, dy1, dx2, dy2), radius=8, fill=(51, 65, 85, 235), outline=(248, 113, 113, 240), width=1)
+    draw.text(((dx1 + dx2) // 2, (dy1 + dy2) // 2), "Deny", fill=(254, 226, 226, 255), font=f_btn, anchor="mm")
+    return img
+
+
+def resolve_gate_decision(policy: Any, request_id: str, decision: str) -> dict[str, Any]:
+    """Resolve a local human HUD Confirm/Deny click through CentralPolicyEngine."""
+    dec = str(decision or "").strip().lower()
+    req_id = str(request_id or "").strip()
+    if dec == "confirm":
+        ok_tok, raw_tok, why = policy.mint_approval_token(req_id, local_actor="local_quick_bar")
+        return {
+            "ok": bool(ok_tok),
+            "decision": "confirm",
+            "request_id": req_id,
+            "token": raw_tok,
+            "status": "approved" if ok_tok else "rejected",
+            "reason": why,
+        }
+    if dec == "deny":
+        ok_deny = bool(policy.deny_approval(req_id))
+        return {"ok": ok_deny, "decision": "deny", "request_id": req_id, "status": "denied" if ok_deny else "unchanged"}
+    return {"ok": False, "decision": dec, "request_id": req_id}
 
 
 def _serve_stdin() -> int:
@@ -729,9 +1028,41 @@ def _serve_stdin() -> int:
         ]
 
     dpi_dirty = [False]
+    egress_dirty = [False]
+    gate_hwnd_ref = [0]
+    gate_size = [380, 112]
+    gate_scale = [1.0]
+    gate_state = {"request_id": "", "visible": False, "until": 0.0}
 
     @WNDPROC
     def _wndproc(hwnd, msg, wp, lp):
+        if gate_hwnd_ref[0] and int(hwnd or 0) == int(gate_hwnd_ref[0]):
+            if msg == _WM_NCHITTEST:
+                return _HTCLIENT
+            if msg == _WM_LBUTTONUP:
+                lx = ctypes.c_short(int(lp) & 0xFFFF).value
+                ly = ctypes.c_short((int(lp) >> 16) & 0xFFFF).value
+                hit = hit_test_confirm_gate(lx, ly, gate_size[0], gate_size[1], scale=gate_scale[0])
+                if hit in {"confirm", "deny"} and gate_state["request_id"]:
+                    try:
+                        print(
+                            json.dumps(
+                                {
+                                    "kind": "gate_decision",
+                                    "request_id": gate_state["request_id"],
+                                    "decision": hit,
+                                }
+                            ),
+                            flush=True,
+                        )
+                    except Exception:
+                        pass
+                    gate_state["request_id"] = ""
+                    gate_state["visible"] = False
+                    gate_state["until"] = 0.0
+                    egress_dirty[0] = True
+                    u32.ShowWindow(hwnd, _SW_HIDE)
+                return 0
         if msg == _WM_NCHITTEST:
             return _HTTRANSPARENT
         if msg in (_WM_DPICHANGED, _WM_DISPLAYCHANGE):
@@ -749,6 +1080,7 @@ def _serve_stdin() -> int:
     u32.RegisterClassExW(ctypes.byref(wc))
 
     exstyle = _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE
+    gate_exstyle = _WS_EX_LAYERED | _WS_EX_TOOLWINDOW | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE
     sw = max(640, int(u32.GetSystemMetrics(0)))
     sh = max(480, int(u32.GetSystemMetrics(1)))
     pill_w, pill_h = 380, 52
@@ -759,24 +1091,39 @@ def _serve_stdin() -> int:
     hwnd_pill = u32.CreateWindowExW(exstyle, cls_name, "AeroOverlay", _WS_POPUP, pill_x, pill_y, pill_w, pill_h, None, None, hinst, None)
     hwnd_ptr = u32.CreateWindowExW(exstyle, cls_name, "AeroPointer", _WS_POPUP, 0, 0, ptr_w, ptr_h, None, None, hinst, None)
     hwnd_nums = u32.CreateWindowExW(exstyle, cls_name, "AeroNumbers", _WS_POPUP, 0, 0, 64, 64, None, None, hinst, None)
+    hwnd_gate = u32.CreateWindowExW(gate_exstyle, cls_name, "AeroConfirmGate", _WS_POPUP, pill_x, pill_y + 60, 380, 112, None, None, hinst, None)
+    hwnd_egress = u32.CreateWindowExW(exstyle, cls_name, "AeroEgress", _WS_POPUP, pill_x, pill_y + 60, 280, 36, None, None, hinst, None)
+    gate_hwnd_ref[0] = int(hwnd_gate or 0)
 
     dpi_scale = _get_hwnd_dpi_scale(hwnd_pill)
     pill_w = int(round(380 * dpi_scale))
     pill_h = int(round(52 * dpi_scale))
     pill_x = max(12, sw - pill_w - int(round(16 * dpi_scale)))
     pill_y = int(round(14 * dpi_scale))
+    gate_scale[0] = dpi_scale
+    gate_size[0] = int(round(380 * dpi_scale))
+    gate_size[1] = int(round(112 * dpi_scale))
     last_pill = ["Aero Ready", "#38bdf8"]
+    egress_state: dict[str, Any] = {
+        "cloud_sharing": False,
+        "provider": "",
+        "visible": False,
+        "label": "",
+        "rect": (0, 0, 0, 0),
+        "last_polled": None,
+    }
+    env_state_path = os.environ.get("AERO_DESKTOP_STATE_PATH", "").strip()
+    poll_state_path = Path(env_state_path) if env_state_path else None
 
     if os.environ.get("AERO_HUD_VISIBLE_IN_CAPTURE") != "1":
-        for h in (hwnd_pill, hwnd_ptr, hwnd_nums):
+        for h in (hwnd_pill, hwnd_ptr, hwnd_nums, hwnd_gate, hwnd_egress):
             if not h:
                 continue
             try:
                 ok_wda, flag_wda, err_wda = _apply_display_affinity(int(h))
-                if not ok_wda:
-                    print(f"[overlay] SetWindowDisplayAffinity failed hwnd={h} err={err_wda}", file=sys.stderr, flush=True)
-                elif flag_wda != _WDA_EXCLUDEFROMCAPTURE:
-                    print(f"[overlay] SetWindowDisplayAffinity fallback flag={flag_wda} hwnd={h} orig_err={err_wda}", file=sys.stderr, flush=True)
+                warn_wda = format_affinity_warning(ok_wda, flag_wda, err_wda)
+                if warn_wda:
+                    print(f"[overlay] {warn_wda} hwnd={h}", file=sys.stderr, flush=True)
             except Exception as exc:
                 print(f"[overlay] SetWindowDisplayAffinity error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
@@ -833,6 +1180,42 @@ def _serve_stdin() -> int:
     _blit(hwnd_pill, pill_x, pill_y, render_status_pill(last_pill[0], last_pill[1], pill_w, pill_h, scale=dpi_scale))
     u32.ShowWindow(hwnd_pill, _SW_SHOWNA)
 
+    def _sync_egress(*, force_reposition: bool = False) -> None:
+        if not hwnd_egress:
+            return
+        label = format_egress_badge(bool(egress_state["cloud_sharing"]), str(egress_state["provider"]))
+        if not label:
+            if egress_state["visible"]:
+                u32.ShowWindow(hwnd_egress, _SW_HIDE)
+                egress_state["visible"] = False
+            egress_state["label"] = ""
+            egress_state["rect"] = (0, 0, 0, 0)
+            return
+        ex, ey, ew, eh = compute_egress_pill_rect(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            scale=dpi_scale,
+            gate_visible=bool(gate_state["visible"]),
+            gate_h=gate_size[1],
+        )
+        new_rect = (ex, ey, ew, eh)
+        if not force_reposition and egress_state["visible"] and egress_state["label"] == label and egress_state["rect"] == new_rect:
+            return
+        surf_e = render_egress_pill(
+            str(egress_state["provider"]),
+            ew,
+            eh,
+            scale=dpi_scale,
+            cloud_sharing=bool(egress_state["cloud_sharing"]),
+        )
+        if surf_e is not None and _blit(hwnd_egress, ex, ey, surf_e):
+            u32.ShowWindow(hwnd_egress, _SW_SHOWNA)
+            egress_state["visible"] = True
+            egress_state["label"] = label
+            egress_state["rect"] = new_rect
+
     cmd_q: queue.Queue[dict] = queue.Queue()
 
     def _reader() -> None:
@@ -856,6 +1239,7 @@ def _serve_stdin() -> int:
     nums_visible = False
     nums_until = 0.0
     ptr_state = {"wx": 0, "wy": 0, "cx": ptr_cx, "flip": False, "pulse": False, "label": "", "state": "", "angle": 0.0, "ripple": 0.0}
+    next_egress_poll = 0.0
 
     try:
         while True:
@@ -871,8 +1255,16 @@ def _serve_stdin() -> int:
                 pill_h = int(round(52 * dpi_scale))
                 pill_x = max(12, sw - pill_w - int(round(16 * dpi_scale)))
                 pill_y = int(round(14 * dpi_scale))
+                gate_scale[0] = dpi_scale
+                gate_size[0] = int(round(380 * dpi_scale))
+                gate_size[1] = int(round(112 * dpi_scale))
                 _blit(hwnd_pill, pill_x, pill_y, render_status_pill(last_pill[0], last_pill[1], pill_w, pill_h, scale=dpi_scale))
                 u32.ShowWindow(hwnd_pill, _SW_SHOWNA)
+                _sync_egress(force_reposition=True)
+
+            if egress_dirty[0]:
+                egress_dirty[0] = False
+                _sync_egress(force_reposition=True)
 
             dirty_ptr = False
             while not cmd_q.empty():
@@ -886,6 +1278,14 @@ def _serve_stdin() -> int:
                     last_pill[0], last_pill[1] = txt, col
                     _blit(hwnd_pill, pill_x, pill_y, render_status_pill(txt, col, pill_w, pill_h, scale=dpi_scale))
                     u32.ShowWindow(hwnd_pill, _SW_SHOWNA)
+                    if "cloud_sharing" in item or "egress_provider" in item:
+                        egress_state["cloud_sharing"] = bool(item.get("cloud_sharing", False))
+                        egress_state["provider"] = str(item.get("egress_provider") or "")
+                        _sync_egress()
+                elif kind == "egress":
+                    egress_state["cloud_sharing"] = bool(item.get("cloud_sharing", False))
+                    egress_state["provider"] = str(item.get("egress_provider") or "")
+                    _sync_egress()
                 elif kind == "pointer":
                     px = int(item.get("x", 0))
                     py = int(item.get("y", 0))
@@ -936,6 +1336,57 @@ def _serve_stdin() -> int:
                         u32.ShowWindow(hwnd_nums, _SW_HIDE)
                         nums_visible = False
                     nums_until = 0.0
+                elif kind == "confirm_gate" and hwnd_gate:
+                    req_id = str(item.get("request_id") or "").strip()
+                    g_title = str(item.get("title") or "Confirm Action")
+                    g_detail = str(item.get("detail") or "")
+                    g_ttl = float(item.get("ttl_s") or 45.0)
+                    gw = int(round(380 * dpi_scale))
+                    gh = int(round(112 * dpi_scale))
+                    gx = max(12, sw - gw - int(round(16 * dpi_scale)))
+                    gy = pill_y + pill_h + int(round(8 * dpi_scale))
+                    gate_scale[0] = dpi_scale
+                    gate_size[0], gate_size[1] = gw, gh
+                    surf_g = render_confirm_gate(g_title, g_detail, request_id=req_id, width=gw, height=gh, scale=dpi_scale)
+                    if _blit(hwnd_gate, gx, gy, surf_g):
+                        u32.ShowWindow(hwnd_gate, _SW_SHOWNA)
+                        gate_state["request_id"] = req_id
+                        gate_state["visible"] = True
+                        gate_state["until"] = time.monotonic() + max(5.0, min(300.0, g_ttl))
+                        _sync_egress(force_reposition=True)
+                elif kind == "hide_confirm_gate" and hwnd_gate:
+                    req_filter = str(item.get("request_id") or "").strip()
+                    if not req_filter or req_filter == gate_state["request_id"]:
+                        if gate_state["visible"]:
+                            u32.ShowWindow(hwnd_gate, _SW_HIDE)
+                        gate_state["request_id"] = ""
+                        gate_state["visible"] = False
+                        gate_state["until"] = 0.0
+                        _sync_egress(force_reposition=True)
+
+            if gate_state["until"] and time.monotonic() > gate_state["until"]:
+                if gate_state["visible"] and hwnd_gate:
+                    u32.ShowWindow(hwnd_gate, _SW_HIDE)
+                gate_state["request_id"] = ""
+                gate_state["visible"] = False
+                gate_state["until"] = 0.0
+                _sync_egress(force_reposition=True)
+
+            now_mono = time.monotonic()
+            if now_mono >= next_egress_poll:
+                next_egress_poll = now_mono + 0.75
+                try:
+                    from .desktop_state import read_desktop_state
+
+                    snap = read_desktop_state(path=poll_state_path)
+                    sig = (bool(snap.get("cloud_sharing", False)), str(snap.get("egress_provider") or ""))
+                    if sig != egress_state["last_polled"]:
+                        egress_state["last_polled"] = sig
+                        egress_state["cloud_sharing"] = sig[0]
+                        egress_state["provider"] = sig[1]
+                        _sync_egress()
+                except Exception:
+                    pass
 
             if nums_until and time.monotonic() > nums_until:
                 if nums_visible:
@@ -976,7 +1427,7 @@ def _serve_stdin() -> int:
 
             time.sleep(0.033)
     finally:
-        for h in (hwnd_ptr, hwnd_pill, hwnd_nums):
+        for h in (hwnd_ptr, hwnd_pill, hwnd_nums, hwnd_gate, hwnd_egress):
             try:
                 u32.DestroyWindow(h)
             except Exception:

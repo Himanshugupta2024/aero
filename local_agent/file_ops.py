@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
+import tempfile
 import time
+import zipfile
 from ctypes import wintypes
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .brain import DEFAULT_HOME_DIR
@@ -20,6 +24,34 @@ _MAX_UNDO_ENTRIES = 25
 
 _SKIP_SUFFIXES = frozenset({".tmp", ".crdownload", ".part", ".partial", ".ini", ".lnk"})
 _SKIP_NAMES = frozenset({"desktop.ini", "thumbs.db", ".ds_store"})
+_PROTECTED_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".docker", ".aero", ".gemini"})
+_EXTRA_SECRET_NAMES = frozenset(
+    {
+        "brain.json",
+        "mcp.json",
+        "mcp_allowlist.json",
+        "contacts.json",
+        "mic.json",
+        "credentials.json",
+        "google_credentials.json",
+        "google_token.json",
+        "desktop_state.json",
+        "utterances.jsonl",
+        "memory.sqlite",
+        "clipboard.sqlite",
+        "autoapply_policy.json",
+        "candidate_profile.json",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        ".git-credentials",
+    }
+)
+_IO_CHUNK_BYTES = 64 * 1024
+_DEFAULT_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+_DEFAULT_MAX_ARCHIVE_ENTRIES = 5000
+_DEFAULT_MAX_ZIP_RATIO = 100.0
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 CATEGORY_MAP: dict[str, tuple[str, ...]] = {
     "Images": (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".ico"),
@@ -515,3 +547,641 @@ def execute_file_op(
         return {"ok": not errs or undone > 0, "op": "undo", "message": msg, "undone": undone, "errors": errs}
 
     return {"ok": False, "op": act, "message": f"Unsupported file op: '{op}'."}
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True for symlinks and NTFS junctions without following them."""
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _is_secret_name(name: str) -> bool:
+    return bool(is_secret_filename(name) or name.lower() in _EXTRA_SECRET_NAMES)
+
+
+def _has_protected_segment(parts: tuple[str, ...] | list[str]) -> bool:
+    for part in parts:
+        if part.lower() in _PROTECTED_DIR_NAMES:
+            return True
+    return False
+
+
+def _is_protected_path(path: Path, *, explicit_roots: bool) -> bool:
+    if _is_secret_name(path.name):
+        return True
+    if _has_protected_segment(path.parts):
+        return True
+    norm = _norm_path(path)
+    for blk in _hard_blocked_dirs(include_appdata=not explicit_roots):
+        if _is_inside(norm, blk):
+            return True
+    return False
+
+
+def _has_link_ancestor(path: Path, stop_at: Path) -> bool:
+    """Return True if any directory component strictly below stop_at up to path is a link/junction."""
+    stop_norm = _norm_path(stop_at)
+    cur = path
+    while True:
+        cur_norm = _norm_path(cur)
+        if cur_norm == stop_norm:
+            return False
+        if _is_link_or_junction(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _safe_zip_member_parts(member_name: str) -> tuple[list[str] | None, str]:
+    """Validate a zip entry name against zip-slip, absolute paths, and ADS colons."""
+    if "\x00" in member_name:
+        return None, f"Unsafe archive member containing NUL byte: {member_name!r}"
+    if member_name.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(member_name):
+        return None, f"Unsafe absolute archive member path: {member_name}"
+    if PurePosixPath(member_name).is_absolute() or PureWindowsPath(member_name).is_absolute():
+        return None, f"Unsafe absolute archive member path: {member_name}"
+    norm_name = member_name.replace("\\", "/")
+    raw_segments = norm_name.split("/")
+    if ".." in raw_segments or ".." in Path(member_name).parts:
+        return None, f"Unsafe archive member path traversal: {member_name}"
+    parts: list[str] = []
+    for seg in raw_segments:
+        if seg in ("", "."):
+            continue
+        if ":" in seg:
+            return None, f"Unsafe archive member containing colon: {member_name}"
+        parts.append(seg)
+    return parts, ""
+
+
+def zip_folder_or_file(
+    src: Path,
+    dst_zip: Path,
+    *,
+    allowed_roots: list[Path] | None = None,
+    max_bytes: int = _DEFAULT_MAX_ARCHIVE_BYTES,
+    max_entries: int = _DEFAULT_MAX_ARCHIVE_ENTRIES,
+) -> dict[str, Any]:
+    """Safely archive a file or folder to a CRC-checked zip using atomic temp->replace.
+
+    Skips secret/protected files and symlinks/junctions. Reports uncompressed bytes archived.
+    `undo_id` is None because `_record_undo` stores un-ID'd history in ~/.aero/file_undo.json.
+    """
+    dst_str = str(dst_zip) if dst_zip is not None else ""
+    src_str = str(src) if src is not None else ""
+
+    def _fail(msg: str, path_out: str = dst_str, skipped_out: int = 0) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "path": path_out,
+            "entries": 0,
+            "bytes": 0,
+            "skipped": skipped_out,
+            "undo_id": None,
+            "error": msg,
+        }
+
+    if max_bytes <= 0 or max_entries <= 0:
+        return _fail("max_bytes and max_entries must be positive integers.")
+    if not src_str.strip() or "\x00" in src_str:
+        return _fail("Invalid source path.")
+    if not dst_str.strip() or "\x00" in dst_str:
+        return _fail("Invalid destination zip path.")
+
+    src_raw = Path(src_str).expanduser()
+    dst_raw = Path(dst_str).expanduser()
+    if _is_link_or_junction(src_raw):
+        return _fail(f"Refused symlink or junction source: '{src_raw}'.")
+    if _is_link_or_junction(dst_raw):
+        return _fail(f"Refused symlink or junction destination: '{dst_raw}'.")
+
+    explicit_roots = allowed_roots is not None
+    src_resolved, err = _validate_path(src_raw, allowed_roots=allowed_roots, allow_root_itself=True)
+    if err or src_resolved is None:
+        return _fail(err)
+    if _is_protected_path(src_resolved, explicit_roots=explicit_roots):
+        return _fail(f"Refused protected source path: '{src_resolved}'.")
+    if not src_resolved.exists():
+        return _fail(f"Source path not found: '{src_resolved}'.")
+    if not (src_resolved.is_file() or src_resolved.is_dir()):
+        return _fail(f"Source path is neither a regular file nor directory: '{src_resolved}'.")
+
+    dst_resolved, derr = _validate_path(dst_raw, allowed_roots=allowed_roots, allow_root_itself=False)
+    if derr or dst_resolved is None:
+        return _fail(derr)
+    if _is_protected_path(dst_resolved, explicit_roots=explicit_roots):
+        return _fail(f"Refused protected destination path: '{dst_resolved}'.", path_out=str(dst_resolved))
+    if dst_resolved.exists() and dst_resolved.is_dir():
+        return _fail(f"Destination zip path is a directory: '{dst_resolved}'.", path_out=str(dst_resolved))
+    if _norm_path(dst_resolved) == _norm_path(src_resolved):
+        return _fail("Source and destination zip path are identical.", path_out=str(dst_resolved))
+
+    blocked_dirs = _hard_blocked_dirs(include_appdata=not explicit_roots)
+    dst_norm = _norm_path(dst_resolved)
+    src_norm = _norm_path(src_resolved)
+
+    targets: list[tuple[Path, str, os.stat_result]] = []
+    skipped = 0
+    declared_total = 0
+
+    if src_resolved.is_file():
+        try:
+            st = os.lstat(src_resolved)
+        except OSError as exc:
+            return _fail(f"Cannot stat source file: {exc}", path_out=str(dst_resolved))
+        if not stat.S_ISREG(st.st_mode):
+            return _fail("Source is not a regular file.", path_out=str(dst_resolved))
+        if st.st_size > max_bytes:
+            return _fail(f"Source file exceeds max_bytes limit ({st.st_size} > {max_bytes}).", path_out=str(dst_resolved))
+        targets.append((src_resolved, src_resolved.name, st))
+        declared_total = st.st_size
+    else:
+        for dirpath, dirnames, filenames in os.walk(src_resolved, topdown=True, followlinks=False):
+            dp_root = Path(dirpath)
+            dirnames.sort(key=str.lower)
+            filenames.sort(key=str.lower)
+            keep_dirs: list[str] = []
+            for dname in dirnames:
+                dp = dp_root / dname
+                if _is_link_or_junction(dp) or dname.lower() in _PROTECTED_DIR_NAMES:
+                    skipped += 1
+                    continue
+                if any(_is_inside(_norm_path(dp), blk) for blk in blocked_dirs):
+                    skipped += 1
+                    continue
+                keep_dirs.append(dname)
+            dirnames[:] = keep_dirs
+
+            for fname in filenames:
+                fp = dp_root / fname
+                if _is_link_or_junction(fp):
+                    skipped += 1
+                    continue
+                if _norm_path(fp) == dst_norm:
+                    skipped += 1
+                    continue
+                if _is_secret_name(fname) or any(_is_inside(_norm_path(fp), blk) for blk in blocked_dirs):
+                    skipped += 1
+                    continue
+                try:
+                    fp_resolved = fp.resolve()
+                except OSError:
+                    skipped += 1
+                    continue
+                if not _is_inside(_norm_path(fp_resolved), src_norm):
+                    skipped += 1
+                    continue
+                if _is_protected_path(fp_resolved, explicit_roots=explicit_roots):
+                    skipped += 1
+                    continue
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    skipped += 1
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped += 1
+                    continue
+                if len(targets) + 1 > max_entries:
+                    return _fail(
+                        f"Archive exceeds max_entries limit ({len(targets) + 1} > {max_entries}).",
+                        path_out=str(dst_resolved),
+                        skipped_out=skipped,
+                    )
+                if declared_total + st.st_size > max_bytes:
+                    return _fail(
+                        f"Archive exceeds max_bytes limit ({declared_total + st.st_size} > {max_bytes}).",
+                        path_out=str(dst_resolved),
+                        skipped_out=skipped,
+                    )
+                arcname = fp.relative_to(src_resolved).as_posix()
+                _, arc_err = _safe_zip_member_parts(arcname)
+                if arc_err:
+                    skipped += 1
+                    continue
+                targets.append((fp, arcname, st))
+                declared_total += st.st_size
+
+    tmp_path: Path | None = None
+    bytes_written = 0
+    try:
+        dst_resolved.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(prefix=".aero_zip_", suffix=".tmp", dir=str(dst_resolved.parent))
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            for fp, arcname, st in targets:
+                mtime = time.localtime(st.st_mtime)
+                date_tuple = mtime[:6] if mtime.tm_year >= 1980 else (1980, 1, 1, 0, 0, 0)
+                zinfo = zipfile.ZipInfo(arcname, date_time=date_tuple)
+                zinfo.compress_type = zipfile.ZIP_DEFLATED
+                zinfo.external_attr = (stat.S_IFREG | (stat.S_IMODE(st.st_mode) & 0o777)) << 16
+                with fp.open("rb") as rf, zf.open(zinfo, "w") as wf:
+                    while True:
+                        chunk = rf.read(_IO_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        bytes_written += len(chunk)
+                        if bytes_written > max_bytes:
+                            raise ValueError(f"Archive exceeded max_bytes limit while reading ({bytes_written} > {max_bytes}).")
+                        wf.write(chunk)
+
+        with zipfile.ZipFile(tmp_path, mode="r") as zf_check:
+            bad_member = zf_check.testzip()
+            if bad_member is not None:
+                raise ValueError(f"CRC check failed for archive member '{bad_member}'.")
+
+        os.replace(tmp_path, dst_resolved)
+        tmp_path = None
+    except Exception as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return _fail(str(exc), path_out=str(dst_resolved), skipped_out=skipped)
+
+    return {
+        "ok": True,
+        "path": str(dst_resolved),
+        "entries": len(targets),
+        "bytes": bytes_written,
+        "skipped": skipped,
+        "undo_id": None,
+        "error": "",
+    }
+
+
+def unzip_archive(
+    src_zip: Path,
+    dst_dir: Path,
+    *,
+    allowed_roots: list[Path] | None = None,
+    max_bytes: int = _DEFAULT_MAX_ARCHIVE_BYTES,
+    max_entries: int = _DEFAULT_MAX_ARCHIVE_ENTRIES,
+    max_ratio: float = _DEFAULT_MAX_ZIP_RATIO,
+) -> dict[str, Any]:
+    """Safely extract a zip archive with zip-slip, symlink, and zip-bomb guards.
+
+    All entries are pre-flight validated before any file is written. Secret/protected
+    member names are skipped. `undo_id` is None (see zip_folder_or_file).
+    """
+    dst_str = str(dst_dir) if dst_dir is not None else ""
+    src_str = str(src_zip) if src_zip is not None else ""
+
+    def _fail(msg: str, dst_out: str = dst_str, skipped_out: int = 0) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "dst": dst_out,
+            "extracted": 0,
+            "bytes": 0,
+            "skipped": skipped_out,
+            "undo_id": None,
+            "error": msg,
+        }
+
+    if max_bytes <= 0 or max_entries <= 0 or max_ratio <= 0:
+        return _fail("max_bytes, max_entries, and max_ratio must be positive.")
+    if not src_str.strip() or "\x00" in src_str:
+        return _fail("Invalid archive path.")
+    if not dst_str.strip() or "\x00" in dst_str:
+        return _fail("Invalid destination directory path.")
+
+    src_raw = Path(src_str).expanduser()
+    dst_raw = Path(dst_str).expanduser()
+    if _is_link_or_junction(src_raw):
+        return _fail(f"Refused symlink or junction archive: '{src_raw}'.")
+    if _is_link_or_junction(dst_raw):
+        return _fail(f"Refused symlink or junction destination: '{dst_raw}'.")
+
+    explicit_roots = allowed_roots is not None
+    src_resolved, err = _validate_path(src_raw, allowed_roots=allowed_roots, allow_root_itself=False)
+    if err or src_resolved is None:
+        return _fail(err)
+    if _is_protected_path(src_resolved, explicit_roots=explicit_roots):
+        return _fail(f"Refused protected archive path: '{src_resolved}'.")
+    if not src_resolved.is_file():
+        return _fail(f"Archive file not found: '{src_resolved}'.")
+
+    dst_resolved, derr = _validate_path(dst_raw, allowed_roots=allowed_roots, allow_root_itself=True)
+    if derr or dst_resolved is None:
+        return _fail(derr)
+    if _is_protected_path(dst_resolved, explicit_roots=explicit_roots):
+        return _fail(f"Refused protected destination directory: '{dst_resolved}'.", dst_out=str(dst_resolved))
+    if dst_resolved.exists() and not dst_resolved.is_dir():
+        return _fail(f"Destination path is not a directory: '{dst_resolved}'.", dst_out=str(dst_resolved))
+
+    try:
+        zip_disk_size = max(1, os.lstat(src_resolved).st_size)
+    except OSError as exc:
+        return _fail(f"Cannot stat archive: {exc}", dst_out=str(dst_resolved))
+
+    skipped = 0
+    extracted = 0
+    extracted_bytes = 0
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
+    tmp_path: Path | None = None
+
+    try:
+        with zipfile.ZipFile(src_resolved, mode="r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                return _fail(
+                    f"Archive contains too many entries ({len(infos)} > {max_entries}).",
+                    dst_out=str(dst_resolved),
+                )
+
+            plan: list[tuple[zipfile.ZipInfo, Path, bool]] = []
+            total_declared = 0
+            total_compressed = 0
+
+            for info in infos:
+                mode_type = (info.external_attr >> 16) & 0o170000
+                if mode_type == 0o120000:
+                    return _fail(f"Rejected symlink entry in archive: {info.filename}", dst_out=str(dst_resolved))
+                if mode_type not in (0, 0o100000, 0o040000):
+                    return _fail(f"Rejected special file entry in archive: {info.filename}", dst_out=str(dst_resolved))
+
+                parts, perr = _safe_zip_member_parts(info.filename)
+                if perr or parts is None:
+                    return _fail(perr, dst_out=str(dst_resolved))
+
+                if info.file_size < 0 or info.compress_size < 0:
+                    return _fail(f"Invalid negative size in archive member: {info.filename}", dst_out=str(dst_resolved))
+                if info.file_size > max_bytes:
+                    return _fail(
+                        f"Archive member '{info.filename}' exceeds max_bytes limit ({info.file_size} > {max_bytes}).",
+                        dst_out=str(dst_resolved),
+                    )
+                total_declared += int(info.file_size)
+                total_compressed += int(info.compress_size)
+                if total_declared > max_bytes:
+                    return _fail(
+                        f"Archive exceeds max_bytes uncompressed limit ({total_declared} > {max_bytes}).",
+                        dst_out=str(dst_resolved),
+                    )
+                if info.file_size > 0:
+                    if info.compress_size == 0 or (info.file_size / info.compress_size) > max_ratio:
+                        return _fail(
+                            f"Rejected zip-bomb compression ratio on member '{info.filename}'.",
+                            dst_out=str(dst_resolved),
+                        )
+
+                if not parts:
+                    continue
+
+                target = dst_resolved.joinpath(*parts)
+                target_resolved = target.resolve(strict=False)
+                if not target_resolved.is_relative_to(dst_resolved):
+                    return _fail(
+                        f"Rejected zip-slip path escaping destination: {info.filename}",
+                        dst_out=str(dst_resolved),
+                    )
+                if _has_link_ancestor(target, dst_resolved):
+                    return _fail(
+                        f"Rejected extraction through symlink/junction path: {info.filename}",
+                        dst_out=str(dst_resolved),
+                    )
+
+                is_dir_entry = info.is_dir() or mode_type == 0o040000
+                if _has_protected_segment(parts) or (not is_dir_entry and _is_secret_name(parts[-1])):
+                    skipped += 1
+                    continue
+                plan.append((info, target, is_dir_entry))
+
+            if total_declared > 0:
+                if total_compressed == 0 or (total_declared / total_compressed) > max_ratio:
+                    return _fail("Rejected archive exceeding max compression ratio.", dst_out=str(dst_resolved))
+
+            def _ensure_dir(dpath: Path) -> None:
+                missing: list[Path] = []
+                cur = dpath
+                while not cur.exists():
+                    missing.append(cur)
+                    if _norm_path(cur) == _norm_path(dst_resolved) or cur.parent == cur:
+                        break
+                    cur = cur.parent
+                dpath.mkdir(parents=True, exist_ok=True)
+                created_dirs.extend(missing)
+
+            _ensure_dir(dst_resolved)
+
+            for info, target, is_dir_entry in plan:
+                if is_dir_entry:
+                    if target.exists() and not target.is_dir():
+                        raise ValueError(f"Cannot create directory over existing file: '{target.name}'.")
+                    _ensure_dir(target)
+                    continue
+
+                if _is_link_or_junction(target) or _has_link_ancestor(target.parent, dst_resolved):
+                    raise ValueError(f"Refused writing through symlink/junction: '{info.filename}'.")
+                if target.exists() and target.is_dir():
+                    raise ValueError(f"Cannot overwrite directory with file: '{info.filename}'.")
+
+                _ensure_dir(target.parent)
+                existed_before = target.exists()
+                fd, raw_tmp = tempfile.mkstemp(prefix=".aero_unzip_", suffix=".tmp", dir=str(target.parent))
+                os.close(fd)
+                tmp_path = Path(raw_tmp)
+
+                entry_bytes = 0
+                entry_cap_ratio = max(1, int(info.compress_size)) * max_ratio
+                with zf.open(info, mode="r") as rf, tmp_path.open("wb") as wf:
+                    while True:
+                        chunk = rf.read(_IO_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        extracted_bytes += len(chunk)
+                        if extracted_bytes > max_bytes:
+                            raise ValueError(f"Archive exceeded max_bytes limit during extraction ({extracted_bytes} > {max_bytes}).")
+                        if entry_bytes > 0 and (
+                            info.compress_size == 0
+                            or entry_bytes > entry_cap_ratio
+                            or extracted_bytes > zip_disk_size * max_ratio
+                        ):
+                            raise ValueError(f"Rejected zip-bomb stream ratio on member '{info.filename}'.")
+                        wf.write(chunk)
+
+                os.replace(tmp_path, target)
+                tmp_path = None
+                if not existed_before:
+                    created_files.append(target)
+                extracted += 1
+    except Exception as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for cf in reversed(created_files):
+            try:
+                cf.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for cd in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
+            try:
+                cd.rmdir()
+            except OSError:
+                pass
+        return _fail(str(exc), dst_out=str(dst_resolved), skipped_out=skipped)
+
+    return {
+        "ok": True,
+        "dst": str(dst_resolved),
+        "extracted": extracted,
+        "bytes": extracted_bytes,
+        "skipped": skipped,
+        "undo_id": None,
+        "error": "",
+    }
+
+
+def _sha256_file(path: Path, max_bytes: int) -> str | None:
+    h = hashlib.sha256()
+    seen = 0
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_IO_CHUNK_BYTES)
+                if not chunk:
+                    break
+                seen += len(chunk)
+                if seen > max_bytes:
+                    return None
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def find_duplicate_files(
+    root: Path,
+    *,
+    allowed_roots: list[Path] | None = None,
+    recursive: bool = True,
+    max_files: int = _DEFAULT_MAX_ARCHIVE_ENTRIES,
+    max_bytes_per_file: int = _DEFAULT_MAX_ARCHIVE_BYTES,
+) -> dict[str, Any]:
+    """Find duplicate regular files under root using size buckets then streaming SHA-256.
+
+    Strictly read-only (never deletes or modifies files). Skips secret/protected files and symlinks.
+    """
+    root_str = str(root) if root is not None else ""
+
+    def _fail(msg: str, out_root: str = root_str) -> dict[str, Any]:
+        return {"ok": False, "root": out_root, "scanned": 0, "groups": [], "error": msg}
+
+    if max_files <= 0 or max_bytes_per_file <= 0:
+        return _fail("max_files and max_bytes_per_file must be positive integers.")
+    if not root_str.strip() or "\x00" in root_str:
+        return _fail("Invalid root path.")
+
+    root_raw = Path(root_str).expanduser()
+    if _is_link_or_junction(root_raw):
+        return _fail(f"Refused symlink or junction root: '{root_raw}'.")
+
+    explicit_roots = allowed_roots is not None
+    root_resolved, err = _validate_path(root_raw, allowed_roots=allowed_roots, allow_root_itself=True)
+    if err or root_resolved is None:
+        return _fail(err)
+    if _is_protected_path(root_resolved, explicit_roots=explicit_roots):
+        return _fail(f"Refused protected root path: '{root_resolved}'.", out_root=str(root_resolved))
+    if not root_resolved.is_dir():
+        return _fail(f"Root directory not found: '{root_resolved}'.", out_root=str(root_resolved))
+
+    blocked_dirs = _hard_blocked_dirs(include_appdata=not explicit_roots)
+    root_norm = _norm_path(root_resolved)
+    size_buckets: dict[int, list[Path]] = {}
+    scanned = 0
+
+    def _consider_file(fp: Path) -> bool:
+        nonlocal scanned
+        if scanned >= max_files:
+            return False
+        if _is_link_or_junction(fp):
+            return True
+        if _is_secret_name(fp.name) or any(_is_inside(_norm_path(fp), blk) for blk in blocked_dirs):
+            return True
+        try:
+            fp_resolved = fp.resolve()
+        except OSError:
+            return True
+        if not _is_inside(_norm_path(fp_resolved), root_norm):
+            return True
+        if _is_protected_path(fp_resolved, explicit_roots=explicit_roots):
+            return True
+        try:
+            st = os.lstat(fp)
+        except OSError:
+            return True
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        if st.st_size > max_bytes_per_file:
+            return True
+        size_buckets.setdefault(st.st_size, []).append(fp)
+        scanned += 1
+        return scanned < max_files
+
+    try:
+        if recursive:
+            stop = False
+            for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
+                dp_root = Path(dirpath)
+                dirnames.sort(key=str.lower)
+                filenames.sort(key=str.lower)
+                keep_dirs: list[str] = []
+                for dname in dirnames:
+                    dp = dp_root / dname
+                    if _is_link_or_junction(dp) or dname.lower() in _PROTECTED_DIR_NAMES:
+                        continue
+                    if any(_is_inside(_norm_path(dp), blk) for blk in blocked_dirs):
+                        continue
+                    keep_dirs.append(dname)
+                dirnames[:] = keep_dirs
+
+                for fname in filenames:
+                    if not _consider_file(dp_root / fname):
+                        stop = True
+                        break
+                if stop:
+                    break
+        else:
+            for item in sorted(root_resolved.iterdir(), key=lambda p: p.name.lower()):
+                if not _consider_file(item):
+                    break
+    except OSError as exc:
+        return _fail(str(exc), out_root=str(root_resolved))
+
+    groups: list[dict[str, Any]] = []
+    for size_bytes, paths in size_buckets.items():
+        if len(paths) < 2:
+            continue
+        by_hash: dict[str, list[str]] = {}
+        for p in paths:
+            digest = _sha256_file(p, max_bytes_per_file)
+            if digest is None:
+                continue
+            by_hash.setdefault(digest, []).append(str(p))
+        for digest, dup_paths in by_hash.items():
+            if len(dup_paths) >= 2:
+                groups.append({"sha256": digest, "size_bytes": size_bytes, "paths": sorted(dup_paths)})
+
+    groups.sort(key=lambda g: (-g["size_bytes"], g["sha256"]))
+    return {
+        "ok": True,
+        "root": str(root_resolved),
+        "scanned": scanned,
+        "groups": groups,
+        "error": "",
+    }

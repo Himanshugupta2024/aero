@@ -22,6 +22,17 @@ DEFAULT_STOP_SIGNAL_PATH = DEFAULT_HOME_DIR / "stop.signal"
 DEFAULT_UTTERANCE_LOG_PATH = DEFAULT_HOME_DIR / "utterances.jsonl"
 
 _ATOMIC_MAX_BYTES = 16_384
+_CAPTURE_PRESERVE_MAX_AGE_S = 20.0
+_CAPTURE_KEYS = ("capture_state", "capture_fps", "dropped_frames", "cloud_sharing", "egress_provider")
+
+
+def _clean_egress_provider(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    raw = " ".join(value.split()).strip()
+    if not raw:
+        return ""
+    return scrub_secrets(raw)[:48]
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> bool:
@@ -104,11 +115,12 @@ def publish_desktop_state(
     clean_color = (color or "#38bdf8").strip()
     if not (clean_color.startswith("#") and len(clean_color) == 7):
         clean_color = "#38bdf8"
+    cur_ts = time.time()
     payload: dict[str, Any] = {
         "state": (state or classify_status_state(clean_label)).strip().lower()[:24],
         "label": clean_label or "Idle",
         "color": clean_color,
-        "ts": round(time.time(), 3),
+        "ts": round(cur_ts, 3),
         "pid": os.getpid(),
     }
     if isinstance(capture, dict):
@@ -116,6 +128,27 @@ def publish_desktop_state(
         payload["capture_fps"] = round(float(capture.get("fps") or 0.0), 1)
         payload["dropped_frames"] = int(capture.get("dropped_frames") or 0)
         payload["cloud_sharing"] = bool(capture.get("cloud_sharing", False))
+        payload["egress_provider"] = _clean_egress_provider(capture.get("egress_provider"))
+    else:
+        payload["egress_provider"] = ""
+        if dst.is_file():
+            try:
+                if dst.stat().st_size <= _ATOMIC_MAX_BYTES:
+                    prev = json.loads(dst.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict) and any(k in prev for k in _CAPTURE_KEYS):
+                        prev_ts = float(prev.get("ts") or 0.0)
+                        if prev_ts > 0 and (cur_ts - prev_ts) <= _CAPTURE_PRESERVE_MAX_AGE_S:
+                            if "capture_state" in prev:
+                                payload["capture_state"] = str(prev.get("capture_state") or "off")[:24]
+                            if "capture_fps" in prev:
+                                payload["capture_fps"] = round(float(prev.get("capture_fps") or 0.0), 1)
+                            if "dropped_frames" in prev:
+                                payload["dropped_frames"] = int(prev.get("dropped_frames") or 0)
+                            if "cloud_sharing" in prev:
+                                payload["cloud_sharing"] = bool(prev.get("cloud_sharing", False))
+                            payload["egress_provider"] = _clean_egress_provider(prev.get("egress_provider"))
+            except Exception:
+                pass
     return _atomic_write_json(dst, payload)
 
 
@@ -136,6 +169,7 @@ def read_desktop_state(
         "color": "#22c55e" if alive else "#64748b",
         "age_s": None,
         "standby_running": alive,
+        "egress_provider": "",
     }
     if not src.is_file():
         return fallback
@@ -155,6 +189,7 @@ def read_desktop_state(
                 "color": "#64748b",
                 "age_s": round(age, 1),
                 "standby_running": False,
+                "egress_provider": "",
             }
         label = str(raw.get("label") or "").strip()[:96] or fallback["label"]
         state = str(raw.get("state") or classify_status_state(label)).strip()[:24]
@@ -167,11 +202,14 @@ def read_desktop_state(
             "color": color,
             "age_s": round(age, 1),
             "standby_running": alive,
+            "egress_provider": _clean_egress_provider(raw.get("egress_provider")),
         }
         if "capture_state" in raw:
             out["capture_state"] = str(raw.get("capture_state") or "off")[:24]
             out["capture_fps"] = round(float(raw.get("capture_fps") or 0.0), 1)
             out["dropped_frames"] = int(raw.get("dropped_frames") or 0)
+            out["cloud_sharing"] = bool(raw.get("cloud_sharing", False))
+        elif "cloud_sharing" in raw:
             out["cloud_sharing"] = bool(raw.get("cloud_sharing", False))
         return out
     except Exception:

@@ -61,11 +61,12 @@ def _apply_exclude_from_capture(root) -> bool:
         u32.GetParent.restype = wintypes.HWND
         wid = int(root.winfo_id())
         hwnd = int(u32.GetParent(wid) or wid)
-        from .overlay import _apply_display_affinity
+        from .overlay import _apply_display_affinity, format_affinity_warning
 
-        ok, _flag, err = _apply_display_affinity(hwnd)
-        if not ok:
-            print(f"[quick_bar] SetWindowDisplayAffinity failed hwnd={hwnd} err={err}", file=sys.stderr, flush=True)
+        ok, flag, err = _apply_display_affinity(hwnd)
+        warn = format_affinity_warning(ok, flag, err)
+        if warn:
+            print(f"[quick_bar] {warn} hwnd={hwnd}", file=sys.stderr, flush=True)
         return ok
     except Exception:
         return False
@@ -359,6 +360,7 @@ def run_quick_bar(
         "last_full_text": "",
         "last_lang": "hinglish",
         "speaker": None,
+        "egress_shown": False,
     }
 
     def _schedule(ms: int, fn: Callable[[], None]) -> None:
@@ -373,14 +375,14 @@ def run_quick_bar(
             pass
 
     def _reset_ks() -> None:
-        ks._stopped.clear()
-        ks.reason = None
-        ks._last_esc = None
+        ks.reset()
 
     def _dispatch_default(cmd: str) -> dict[str, Any]:
         return execute_bar_command(cmd, killswitch=ks, dry_run=dry_run, use_llm=use_llm)
 
     dispatch = on_submit or _dispatch_default
+
+    CRIMSON = "#e11d48"
 
     # ---- Row 1: Compact Draggable Control Header ----
     top = tk.Frame(root, bg=BG, cursor="fleur")
@@ -388,23 +390,6 @@ def run_quick_bar(
 
     grip = tk.Label(top, text="⋮⋮", bg=BG, fg=MUTED, font=("Segoe UI", 9, "bold"), cursor="fleur")
     grip.pack(side="left", padx=(0, 4))
-
-    state_dot = tk.Label(top, text="●", bg=BG, fg="#64748b", font=("Segoe UI", 9), cursor="fleur")
-    state_dot.pack(side="left")
-
-    state_lbl = tk.Label(
-        top,
-        text="Standby OFF" + (" [DRY]" if dry_run else ""),
-        bg=BG,
-        fg=MUTED,
-        font=("Segoe UI", 8, "bold"),
-        anchor="w",
-        cursor="fleur",
-    )
-    state_lbl.pack(side="left", padx=(3, 8))
-
-    res_lbl = tk.Label(top, text="RAM …", bg=BG, fg=MUTED, font=("Segoe UI", 8), cursor="fleur")
-    res_lbl.pack(side="left", padx=(0, 8))
 
     toggle_btn = tk.Button(
         top,
@@ -453,6 +438,34 @@ def run_quick_bar(
         cursor="hand2",
     )
     approvals_btn.pack(side="right")
+
+    egress_lbl = tk.Label(
+        top,
+        text="",
+        bg=CRIMSON,
+        fg="#fff1f2",
+        font=("Segoe UI", 8, "bold"),
+        padx=5,
+        pady=0,
+        cursor="fleur",
+    )
+
+    state_dot = tk.Label(top, text="●", bg=BG, fg="#64748b", font=("Segoe UI", 9), cursor="fleur")
+    state_dot.pack(side="left")
+
+    state_lbl = tk.Label(
+        top,
+        text="Standby OFF" + (" [DRY]" if dry_run else ""),
+        bg=BG,
+        fg=MUTED,
+        font=("Segoe UI", 8, "bold"),
+        anchor="w",
+        cursor="fleur",
+    )
+    state_lbl.pack(side="left", padx=(3, 8))
+
+    res_lbl = tk.Label(top, text="RAM …", bg=BG, fg=MUTED, font=("Segoe UI", 8), cursor="fleur")
+    res_lbl.pack(side="left", padx=(0, 8))
 
     # ---- Row 2: Command Entry ----
     entry = tk.Entry(
@@ -993,11 +1006,27 @@ def run_quick_bar(
     def _poll_status() -> None:
         if not state["alive"]:
             return
+        from .overlay import format_egress_badge
+
         snap = read_desktop_state()
+        egress_txt = format_egress_badge(
+            bool(snap.get("cloud_sharing", False)),
+            str(snap.get("egress_provider") or ""),
+            max_provider_len=16,
+        )
+        if egress_txt:
+            egress_lbl.configure(text=egress_txt)
+            if not state["egress_shown"]:
+                egress_lbl.pack(side="right", padx=(0, 6), after=approvals_btn)
+                state["egress_shown"] = True
+        elif state["egress_shown"]:
+            egress_lbl.pack_forget()
+            state["egress_shown"] = False
         lbl = str(snap.get("label") or "Standby OFF")
         col = str(snap.get("color") or MUTED)
+        lbl_cap = 18 if egress_txt else 32
         state_dot.configure(fg=col)
-        state_lbl.configure(text=(lbl[:32] + (" [DRY]" if dry_run else "")), fg=col if snap.get("standby_running") else MUTED)
+        state_lbl.configure(text=(lbl[:lbl_cap] + (" [DRY]" if dry_run else "")), fg=col if snap.get("standby_running") else MUTED)
         _refresh_inbox_badge()
         _schedule(750, _poll_status)
 
@@ -1038,7 +1067,7 @@ def run_quick_bar(
     stop_btn.configure(command=_on_stop)
     approvals_btn.configure(command=lambda: _set_tab("approvals"))
 
-    for drag_widget in (top, grip, state_dot, state_lbl, res_lbl):
+    for drag_widget in (top, grip, state_dot, state_lbl, res_lbl, egress_lbl):
         drag_widget.bind("<ButtonPress-1>", _on_drag_start)
         drag_widget.bind("<B1-Motion>", _on_drag_motion)
         drag_widget.bind("<ButtonRelease-1>", _on_drag_end)

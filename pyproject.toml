@@ -45,7 +45,7 @@ dependencies = [
     "pydantic>=2.10.0",
     "anyio>=4.6.0",
     "websockets>=14.0",
-    "pywin32>=308",
+    "pywin32>=308; sys_platform == 'win32'",
     "certifi>=2024.12.14",
     "psutil>=5.9.0",
     "send2trash>=1.8.3",
@@ -66,6 +66,11 @@ ocr = [
 ]
 dev = [
     "pytest>=8.0",
+]
+integrations = [
+    "watchdog>=4.0",
+    "google-auth>=2.35",
+    "google-auth-oauthlib>=1.2",
 ]
 
 [project.scripts]

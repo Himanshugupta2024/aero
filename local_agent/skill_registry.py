@@ -1419,6 +1419,43 @@ def build_default_registry() -> SkillRegistry:
             },
         ),
         SkillSpec(
+            "files.zip", "files", "Create a CRC-checked zip archive from a source path or directory (skips secrets and symlinks)",
+            {"src": "path", "dst": "path", "max_bytes": "int", "max_entries": "int"},
+            {"path": "str", "entries": "int", "bytes": "int", "skipped": "int"}, "reversible_local", False, "light", 30.0, False, "zip_archive",
+            pc_skills.skill_files_zip, ("src", "dst"),
+            param_descriptions={
+                "src": "Existing file or folder path to compress (alias like 'documents', '~/Documents/Reports', or full Windows path).",
+                "dst": "Output .zip file path (e.g. '~/Documents/reports.zip').",
+                "max_bytes": "Optional uncompressed byte limit for the archive.",
+                "max_entries": "Optional maximum number of archived file entries.",
+            },
+        ),
+        SkillSpec(
+            "files.unzip", "files", "Extract a zip archive to a target directory safely (zip-slip, symlink, and zip-bomb guarded)",
+            {"src": "path", "dst": "path", "max_bytes": "int", "max_entries": "int", "max_ratio": "float"},
+            {"dst": "str", "extracted": "int", "bytes": "int", "skipped": "int"}, "reversible_local", False, "light", 30.0, False, "unzip_output",
+            pc_skills.skill_files_unzip, ("src", "dst"),
+            param_descriptions={
+                "src": "Existing .zip archive file path (e.g. '~/Downloads/archive.zip').",
+                "dst": "Destination directory path for extracted contents (e.g. '~/Downloads/extracted').",
+                "max_bytes": "Optional total uncompressed extraction byte limit.",
+                "max_entries": "Optional maximum number of archive entries allowed.",
+                "max_ratio": "Optional maximum uncompressed-to-compressed ratio guard.",
+            },
+        ),
+        SkillSpec(
+            "files.find_duplicates", "files", "Find duplicate files using size and SHA-256 content hash (read-only, never deletes)",
+            {"path": "path", "recursive": "bool", "max_files": "int", "max_bytes_per_file": "int"},
+            {"root": "str", "scanned": "int", "groups": "list"}, "readonly", False, "light", 30.0, True, "duplicate_report",
+            pc_skills.skill_files_find_duplicates, ("path",),
+            param_descriptions={
+                "path": "Directory path to scan for identical content (alias like 'downloads' or full Windows path).",
+                "recursive": "True to scan nested folders, False for top-level only (default True).",
+                "max_files": "Optional cap on total regular files inspected (default 5000).",
+                "max_bytes_per_file": "Optional maximum per-file byte limit for hashing.",
+            },
+        ),
+        SkillSpec(
             "desktop.open_app", "desktop", "Launch or focus an installed application",
             {"app": "str"}, {"window_title": "str", "matched": "bool"}, "reversible_local", False, "light", 10.0, True, "window_present",
             pc_skills.skill_desktop_open_app, ("app",),
@@ -1643,12 +1680,13 @@ def probe_skill_adapters(
             from .doc_edit_skills import pdf_capabilities
 
             pcap = pdf_capabilities()
+            caps = pcap.get("capabilities") if isinstance(pcap.get("capabilities"), dict) else pcap
             if name == "office.capabilities":
                 configured = True
                 reachable = True
                 note = f"ocr_ready={bool(pcap.get('ocr_ready'))}"
             elif name == "office.pptx_edit":
-                configured = bool(pcap.get("python_pptx"))
+                configured = bool(caps.get("python_pptx"))
                 reachable = configured
                 note = "python-pptx available" if configured else "Missing python-pptx"
             elif name == "pdf.ocr":
@@ -1656,7 +1694,7 @@ def probe_skill_adapters(
                 reachable = configured
                 note = "Local Tesseract OCR ready" if configured else "Missing pytesseract/tesseract/pymupdf/PIL"
             else:
-                configured = bool(pcap.get("pypdf"))
+                configured = bool(caps.get("pypdf"))
                 reachable = configured
                 note = "pypdf available" if configured else "Missing pypdf"
         elif name == "mcp.allowlist_status":

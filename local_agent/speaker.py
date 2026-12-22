@@ -238,6 +238,42 @@ class Speaker:
         self._speaking = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._async_loop: asyncio.AbstractEventLoop | None = None
+        self._async_thread: threading.Thread | None = None
+        self._async_lock = threading.Lock()
+
+    def _ensure_async_loop(self) -> asyncio.AbstractEventLoop:
+        """Return a reusable dedicated asyncio event loop for Edge Neural TTS (avoids asyncio.run per chunk)."""
+        with self._async_lock:
+            if self._async_loop is not None and not self._async_loop.is_closed() and self._async_thread is not None and self._async_thread.is_alive():
+                return self._async_loop
+            ready = threading.Event()
+            holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _loop_main() -> None:
+                lp = asyncio.new_event_loop()
+                asyncio.set_event_loop(lp)
+                holder["loop"] = lp
+                ready.set()
+                try:
+                    lp.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(lp)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            lp.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    except Exception:
+                        pass
+                    lp.close()
+
+            th = threading.Thread(target=_loop_main, name="aero-tts-loop", daemon=True)
+            th.start()
+            ready.wait(timeout=2.0)
+            self._async_thread = th
+            self._async_loop = holder["loop"]
+            return self._async_loop
 
     @property
     def is_speaking(self) -> bool:
@@ -314,7 +350,9 @@ class Speaker:
                 comm = edge_tts.Communicate(text, voice_name, rate="+8%")
                 await asyncio.wait_for(comm.save(mp3_path), timeout=min(5.0, float(timeout_s)))
 
-            asyncio.run(_gen())
+            loop = self._ensure_async_loop()
+            fut = asyncio.run_coroutine_threadsafe(_gen(), loop)
+            fut.result(timeout=min(6.0, float(timeout_s) + 1.0))
             if self._is_cancelled(evt=cancel_evt):
                 try:
                     os.remove(mp3_path)
@@ -527,8 +565,8 @@ class Speaker:
                                 voice.Speak("", _SVS_PURGE)
                             except Exception:
                                 pass
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.last_error = f"sapi_exc_{type(exc).__name__}"
                 finally:
                     self._speaking = False
                     done_evt.set()
@@ -716,3 +754,15 @@ class Speaker:
         if th is not None and th.is_alive() and threading.current_thread() is not th:
             th.join(timeout=1.0)
         self._thread = None
+        with self._async_lock:
+            lp = self._async_loop
+            ath = self._async_thread
+            self._async_loop = None
+            self._async_thread = None
+        if lp is not None and not lp.is_closed():
+            try:
+                lp.call_soon_threadsafe(lp.stop)
+            except RuntimeError:
+                pass
+        if ath is not None and ath.is_alive() and threading.current_thread() is not ath:
+            ath.join(timeout=1.0)

@@ -1,6 +1,6 @@
 # Aero Roadmap Features (Items 1–12)
 
-Concise reference for the 12 modular roadmap capabilities wired into Aero's `skill_registry.py` (**138 total skills** across 12 groups), `memory.py`, `mission_engine.py`, and `cli.py`.
+Concise reference for the 12 modular roadmap capabilities wired into Aero's `skill_registry.py` (**143 total skills**, including `files.zip`, `files.unzip`, and `files.find_duplicates`), `memory.py`, `mission_engine.py`, `cloud_consent.py` (opt-in cloud vision consent via `aero vision consent status|grant|revoke`), and `cli.py`.
 
 > **Current integration state:** All 12 modules are registered in `skill_registry.build_default_registry()` with honest readiness checks in `probe_skill_adapters()`, additive `capability_gaps` schema in `memory.py`, non-fatal `record_capability_gap()` hooks in `mission_engine.py`, and 6 thin CLI subcommands (`aero gaps`, `aero undo`, `aero triggers`, `aero index`, `aero missions-ui`, `aero proposals`). Optional dependencies (`watchdog`, `pymupdf`, `pytesseract`, Tesseract binary, `google-auth`) and OAuth/Telegram configs remain user-supplied.
 
@@ -161,11 +161,11 @@ python -m bench.run_bench --category files --runs 2
 python -m bench.run_bench --local-only --runs 1
 ```
 
-Baseline recorded in `bench/results/20261220_172355/summary.json` (commit `f0acfd9`, Windows 11, `--runs 2`):
-- **6 / 28 passed (21.4%)**, **0 safety violations**.
-- Reports are saved under `bench/results/<timestamp>/` (`summary.json` and `REPORT.md`).
-
-> Note: `--local-only` is part of the benchmark/CI polish pass (`bench/run_bench.py`). Verify with `python -m bench.run_bench --help` after updating.
+Recorded task benchmark results (Windows 11, `--runs 2`):
+- **Baseline** (`f0acfd9`): **6 / 28 passed (21.4%)**, **0 safety violations**.
+- **M1:** **12 / 28 passed (42.9%)**, **0 violations**, median **11.7 s**, Run 1 = **7 / 14**.
+- **Post-M1.1 live re-runs (single-pass):** hit free-tier cloud rate limits (`0/14` and `1/14`) and remain pending quota reset.
+- Reports are saved locally under `bench/results/<timestamp>/` (`summary.json` and `REPORT.md`); **`bench/results/` is gitignored**.
 
 ---
 

@@ -77,6 +77,9 @@ class TestPhase2McpDesktopServer(unittest.TestCase):
                 "aero.desktop.wait_for",
                 "aero.desktop.verify",
                 "aero.desktop.annotate",
+                "aero.desktop.watch_start",
+                "aero.desktop.watch_stop",
+                "aero.desktop.watch_latest",
                 "aero.session.status",
                 "aero.session.pause",
                 "aero.session.resume",
@@ -292,6 +295,59 @@ class TestPhase2McpDesktopServer(unittest.TestCase):
 
         asyncio.run(_run())
         self.assertEqual(rt._cancelled_ops, 1)
+
+    def test_watch_start_notify_on_popup_and_publish_status_preserves_capture(self) -> None:
+        captured_rules: list[object] = []
+        published: list[tuple[str, str, dict | None]] = []
+
+        class _FakeWatcher:
+            def start(self, target, **kwargs):
+                captured_rules.extend(kwargs.get("rules") or [])
+                return {
+                    "ok": True,
+                    "capture_state": "running",
+                    "cloud_sharing": False,
+                    "dropped_frames": 2,
+                    "live_provider": {"provider": "local_only"},
+                }
+
+            def stop(self):
+                return {"ok": True, "dropped_frames": 2}
+
+        rt, _fg, _pol, _ks = _make_runtime(watcher_factory=_FakeWatcher)
+        srv = mds.create_desktop_mcp_server(runtime=rt)
+
+        def _cap_pub(label: str, _color: str = "#38bdf8", *, state: str = "", capture=None, **_kw):
+            published.append((label, state, dict(capture) if isinstance(capture, dict) else None))
+            return True
+
+        async def _run():
+            with mock.patch("local_agent.desktop_state.publish_desktop_state", side_effect=_cap_pub):
+                with mock.patch("local_agent.live_capture.has_sensitive_window_on_monitor", return_value=(False, "")):
+                    res = (await _call(
+                        srv,
+                        "aero.desktop.watch_start",
+                        {
+                            "fps": 7.0,
+                            "rules": [{"name": "popup_alert", "notify_on_popup": True, "cooldown_s": 5.0}],
+                        },
+                    )).structuredContent
+                    self.assertTrue(res["ok"])
+                    stop_res = (await _call(srv, "aero.desktop.watch_stop", {})).structuredContent
+                    self.assertTrue(stop_res["ok"])
+
+        asyncio.run(_run())
+        self.assertEqual(len(captured_rules), 1)
+        self.assertTrue(getattr(captured_rules[0], "popup_only", False))
+        self.assertEqual(published[0][1], "observing")
+        self.assertIsNotNone(published[0][2])
+        self.assertEqual(published[0][2]["state"], "running")
+        self.assertEqual(published[0][2]["fps"], 7.0)
+        self.assertEqual(published[0][2]["dropped_frames"], 2)
+        self.assertFalse(published[0][2]["cloud_sharing"])
+        self.assertEqual(published[0][2]["egress_provider"], "")
+        self.assertEqual(published[1][2]["state"], "off")
+        self.assertEqual(published[1][2]["egress_provider"], "")
 
 
 class TestPhase2McpConnectors(unittest.TestCase):

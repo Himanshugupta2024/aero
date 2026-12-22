@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -114,10 +116,39 @@ def launch_debug_chrome(
         return False, f"Could not launch debug Chrome: {exc}", None
 
 
+def _is_loopback_cdp_ws_url(ws_url: str) -> bool:
+    """Strictly validate ws://127.0.0.1:<port>/... (blocks userinfo/subdomain confusion)."""
+    try:
+        parsed = urllib.parse.urlparse(str(ws_url or ""))
+        port = parsed.port
+    except ValueError:
+        return False
+    except Exception:
+        return False
+    return (
+        parsed.scheme == "ws"
+        and parsed.hostname == DEFAULT_CDP_HOST
+        and parsed.username is None
+        and parsed.password is None
+        and port is not None
+        and 1 <= port <= 65535
+    )
+
+
+def _run_coro_sync(coro: Any, *, timeout_s: float = 10.0) -> Any:
+    """Run an async coroutine safely from sync code even when an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="aero-cdp") as pool:
+        return pool.submit(asyncio.run, coro).result(timeout=max(1.0, float(timeout_s) + 2.0))
+
+
 async def _ws_eval_async(ws_url: str, expression: str, *, timeout_s: float = 3.0) -> tuple[bool, Any, str]:
     import websockets
 
-    if not ws_url.startswith(f"ws://{DEFAULT_CDP_HOST}:"):
+    if not _is_loopback_cdp_ws_url(ws_url):
         return False, None, "Refused non-loopback CDP websocket URL."
     try:
         async with websockets.connect(ws_url, open_timeout=timeout_s, close_timeout=1.0) as ws:
@@ -142,7 +173,7 @@ async def _ws_eval_async(ws_url: str, expression: str, *, timeout_s: float = 3.0
 
 
 def _cdp_eval(ws_url: str, expression: str, *, timeout_s: float = 3.0) -> tuple[bool, Any, str]:
-    return asyncio.run(_ws_eval_async(ws_url, expression, timeout_s=timeout_s))
+    return _run_coro_sync(_ws_eval_async(ws_url, expression, timeout_s=timeout_s), timeout_s=timeout_s)
 
 
 def read_page(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
@@ -684,7 +715,7 @@ def fill_web_ai_prompt(
 async def _ws_set_file_async(ws_url: str, css_selector: str, file_path: str, *, timeout_s: float = 3.0) -> tuple[bool, str]:
     import websockets
 
-    if not ws_url.startswith(f"ws://{DEFAULT_CDP_HOST}:"):
+    if not _is_loopback_cdp_ws_url(ws_url):
         return False, "Refused non-loopback CDP websocket URL."
     try:
         async with websockets.connect(ws_url, open_timeout=timeout_s, close_timeout=1.0) as ws:
@@ -723,7 +754,7 @@ def set_file_input(css_selector: str, file_path: Path | str, *, url_hint: str = 
     target = _pick_target(targets, url_hint)
     if target is None:
         return {"ok": False, "error": "No open page tab found."}
-    ok, err = asyncio.run(_ws_set_file_async(str(target["webSocketDebuggerUrl"]), css_selector, str(p)))
+    ok, err = _run_coro_sync(_ws_set_file_async(str(target["webSocketDebuggerUrl"]), css_selector, str(p)), timeout_s=5.0)
     return {"ok": ok, "file": str(p), "error": err}
 
 

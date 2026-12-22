@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import difflib
 import math
 import os
 import re
@@ -14,7 +13,6 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
 
 from aero_core.act.events import OSEvent
 from aero_core.act.keys import parse_combo
@@ -116,179 +114,30 @@ def _write_clipboard_text(text: str) -> bool:
         return False
 
 
-def _default_file_roots(folder_hint: str) -> list[Path]:
-    from .user_config import extra_media_dirs
-
-    home = Path.home()
-    onedrive = home / "OneDrive"
-    extra = extra_media_dirs()
-    if folder_hint == "screenshots":
-        cands = [home / "Pictures" / "Screenshots", onedrive / "Pictures" / "Screenshots", home / "Desktop"]
-    elif folder_hint == "downloads":
-        cands = [home / "Downloads", onedrive / "Downloads", *extra]
-    else:
-        cands = [
-            home / "Downloads",
-            home / "Desktop",
-            home / "Documents",
-            onedrive / "Desktop",
-            onedrive / "Documents",
-            home / "Pictures" / "Screenshots",
-            *extra,
-            home / "Videos",
-        ]
-    seen: set[str] = set()
-    out: list[Path] = []
-    for p in cands:
-        key = str(p).lower()
-        if p.exists() and key not in seen:
-            seen.add(key)
-            out.append(p)
-    return out
-
-
-_EXT_ALIASES: dict[str, set[str]] = {
-    "pdf": {".pdf"},
-    "doc": {".doc", ".docx"},
-    "docx": {".doc", ".docx"},
-    "xls": {".xls", ".xlsx", ".csv"},
-    "xlsx": {".xls", ".xlsx", ".csv"},
-    "csv": {".csv"},
-    "ppt": {".ppt", ".pptx"},
-    "pptx": {".ppt", ".pptx"},
-    "txt": {".txt", ".md", ".log"},
-    "image": {".png", ".jpg", ".jpeg", ".webp", ".bmp"},
-}
-_TEMP_FILE_SUFFIXES = frozenset({".tmp", ".crdownload", ".part", ".partial", ".ini", ".lnk"})
-_SECRET_FILE_RE = re.compile(
-    r"(?:^\.env(?:\..*)?$|\.pem$|\.key$|\.p12$|\.pfx$|^id_rsa|^id_ed25519|^credentials(?:\.json)?$|^secrets?\.)",
-    re.I,
+from . import executor_fs as _exec_fs
+from . import executor_goal as _exec_goal
+from . import executor_ide as _exec_ide
+from . import executor_whatsapp as _exec_whatsapp
+from .executor_fs import (
+    _EXT_ALIASES,
+    _SECRET_FILE_RE,
+    _TEMP_FILE_SUFFIXES,
+    _default_file_roots,
+    _readonly_file_roots,
+    find_files_readonly,
 )
+from .executor_goal import (
+    _GOAL_IRREVERSIBLE_RE,
+    _GOAL_SAFE_HOTKEYS,
+    _goal_system_prompt,
+)
+from .executor_ide import _window_title_for_hwnd
+from .executor_whatsapp import _WHATSAPP_LOCK_RE
+
 _PASSWORD_FIELD_RE = re.compile(
     r"\b(?:password|passwd|passcode|passphrase|master\s*key|pwd|credential|card\s*number|aadhaar|recovery|seed|pin|otp|cvv|secret|api[\s_-]*key|token)\b",
     re.I,
 )
-
-
-def _readonly_file_roots(folder_hint: str) -> list[Path]:
-    home = Path.home()
-    onedrive = home / "OneDrive"
-    hint = (folder_hint or "all").lower()
-    if hint == "screenshots":
-        cands = [home / "Pictures" / "Screenshots", onedrive / "Pictures" / "Screenshots", home / "Desktop"]
-    elif hint == "downloads":
-        cands = [home / "Downloads", onedrive / "Downloads"]
-    elif hint == "desktop":
-        cands = [home / "Desktop", onedrive / "Desktop"]
-    elif hint == "documents":
-        cands = [home / "Documents", onedrive / "Documents"]
-    else:
-        cands = [home / "Downloads", home / "Desktop", home / "Documents", onedrive / "Desktop", onedrive / "Documents"]
-    seen: set[str] = set()
-    out: list[Path] = []
-    for p in cands:
-        key = str(p).lower()
-        if p.exists() and key not in seen:
-            seen.add(key)
-            out.append(p)
-    return out
-
-
-def find_files_readonly(
-    query: str = "",
-    folder: str = "all",
-    ext: str = "",
-    limit: int = 10,
-    *,
-    search_roots: list[Path] | None = None,
-) -> list[dict[str, Any]]:
-    """List matching recent files under Downloads/Desktop/Documents (skips dotfiles/secrets, never opens)."""
-    roots = search_roots if search_roots is not None else _readonly_file_roots(folder)
-    ext_hint = (ext or "").lower().lstrip(".")
-    allowed_exts = _EXT_ALIASES.get(ext_hint, {f".{ext_hint}"} if ext_hint else set())
-    if (folder or "").lower() == "screenshots" and not allowed_exts:
-        allowed_exts = _EXT_ALIASES["image"]
-    kw = (query or "").lower().strip()
-    kw_tokens = [t for t in re.split(r"[\s_\-.]+", kw) if len(t) >= 2]
-    cap = max(1, min(50, int(limit)))
-
-    candidates: list[tuple[int, float, Path, int]] = []
-    scanned = 0
-    for root in roots:
-        if not root.exists():
-            continue
-        stack: list[tuple[Path, int]] = [(root, 0)]
-        while stack and scanned < 1500:
-            cur, depth = stack.pop()
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        scanned += 1
-                        name = entry.name
-                        if name.startswith(".") or _SECRET_FILE_RE.search(name):
-                            continue
-                        p = Path(entry.path)
-                        if entry.is_dir(follow_symlinks=False):
-                            if depth < 2 and name.lower() not in {"node_modules", ".git", "__pycache__"}:
-                                stack.append((p, depth + 1))
-                            continue
-                        if p.suffix.lower() in _TEMP_FILE_SUFFIXES:
-                            continue
-                        if allowed_exts and p.suffix.lower() not in allowed_exts:
-                            continue
-                        low_name = name.lower()
-                        if kw_tokens and not all(tok in low_name for tok in kw_tokens):
-                            continue
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        exact_bonus = 1 if (kw and kw in low_name) else 0
-                        candidates.append((exact_bonus, st.st_mtime, p, int(st.st_size)))
-            except OSError:
-                continue
-
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [
-        {"name": p.name, "path": str(p), "size": sz, "mtime": round(mt, 2)}
-        for _, mt, p, sz in candidates[:cap]
-    ]
-
-_GOAL_SAFE_HOTKEYS = frozenset({
-    "control+t",
-    "control+w",
-    "control+l",
-    "control+a",
-    "control+c",
-    "control+v",
-    "control+z",
-    "control+s",
-    "control+f",
-    "control+r",
-    "control+k",
-    "cmd+d",
-    "cmd+down",
-    "cmd+up",
-    "cmd+left",
-    "cmd+right",
-    "cmd+shift+s",
-    "control+shift+n",
-    "option+tab",
-    "f11",
-    "return",
-    "escape",
-    "space",
-    "tab",
-    "f",
-    "pagedown",
-    "pageup",
-    "home",
-    "end",
-    "up",
-    "down",
-    "left",
-    "right",
-})
 
 def _coreaudio_endpoint_volume(scalar: float | None = None) -> tuple[bool, float]:
     """Get or set Windows default render endpoint master volume via ctypes CoreAudio COM."""
@@ -370,51 +219,6 @@ def _coreaudio_endpoint_volume(scalar: float | None = None) -> tuple[bool, float
 def _set_master_volume_scalar(level_0_100: int) -> bool:
     ok, _ = _coreaudio_endpoint_volume(max(0.0, min(1.0, float(level_0_100) / 100.0)))
     return ok
-
-
-_GOAL_IRREVERSIBLE_RE = re.compile(
-    r"\b(?:send(?:\s+(?:email|message|mail|whatsapp|now))?|pay(?:\s+now)?|payment|buy|purchase|"
-    r"place\s+order|checkout|confirm(?:\s+purchase)?|submit|publish|transfer|"
-    r"delete(?:\s+(?:account|file|forever))?|permanent\s+delete|remove|erase|uninstall|"
-    r"shutdown|restart\s+pc|format(?:\s+drive)?|"
-    r"bhejo|bhej\s+do|hatao|hata\s+do|mita\s+do|khareedo|kharido)\b",
-    re.I,
-)
-
-
-def _goal_system_prompt(reply_lang: str = "en") -> str:
-    lang_note = (
-        " Write final done/ask_user/fail text in Hindi (Devanagari)."
-        if reply_lang == "hi"
-        else (" Write final done/ask_user/fail text in natural Hinglish." if reply_lang == "hinglish" else "")
-    )
-    return (
-        "You are Aero's closed-loop Windows UI autonomous agent. Each turn you observe the active window, "
-        "UIA elements, visible screen OCR text, and recent turn history, then choose ONE single next step toward Goal. "
-        "Output strict JSON ONLY with keys: "
-        '{"thought":"short reason","action":"<action>","target":"","text":"","profile":"","direction":"down","ms":900,"requires_confirmation":false}. '
-        "Allowed actions: "
-        "open_app (target=app name, optional profile=Chrome profile name); "
-        "open_url (target=full URL, optional profile=Chrome profile name); "
-        "cdp_click (target=numeric CDP element ID from 'CDP DOM elements' when active on Chrome); "
-        "cdp_fill (target=numeric CDP element ID, text=string to fill; never passwords/OTPs); "
-        "cdp_navigate (target=http(s) URL in active CDP Chrome tab); "
-        "click_target (target=exact visible button/link/tab/video title copied verbatim from UIA elements or OCR); "
-        "fill_field (target=visible input box label, text=string to type); "
-        "type_text (text=string to type into focused input); "
-        "hotkey (target=return|control+l|space|tab|pagedown|escape|f11|control+f|control+t|control+w|control+r|down|up); "
-        "scroll (direction=down|up|left|right); "
-        "wait_ms (ms=300..2500); "
-        "clipboard_ai (target=summarize|grammar|translate|reply, text=language); "
-        "screen_qa (text=question about current screen); "
-        "remember (target=short key, text=value to save to persistent memory); "
-        "done (text=concise 1-sentence verified outcome once goal is visibly complete); "
-        "ask_user (text=question when login/OTP/payment/send/delete approval is required); "
-        "fail (text=concise reason if impossible after alternatives). "
-        "Never repeat the exact same failed or no-op action twice; instead scroll, pick a different visible label, or use open_url. "
-        "Set requires_confirmation=true (or use ask_user) before any irreversible send, delete, purchase, or payment."
-        f"{lang_note}"
-    )
 
 
 _OPEN_FILLER_RE = re.compile(
@@ -2014,306 +1818,25 @@ class WindowsExecutor:
         self._status(f"Saved contact: {saved_key}", "#22c55e")
         return ExecutionResult(True, f"Saved contact '{saved_key}' -> {val} ({store.path})", verified=True, action_taken="add_contact")
 
+    _WHATSAPP_LOCK_RE = _WHATSAPP_LOCK_RE
+
     def _send_message(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        channel = str(intent.args.get("channel") or "whatsapp")
-        text = str(intent.args.get("text") or "").strip()
-        store = ContactStore()
-        match = store.resolve(intent.target)
-
-        if channel == "email":
-            from .email_drafter import open_email_draft
-
-            res = open_email_draft(
-                intent.target,
-                text,
-                subject=str(intent.args.get("subject") or ""),
-                mode=str(intent.args.get("mode") or "mailto"),
-                brain=self.brain,
-                reply_lang=reply_lang,
-                contact_store=store,
-            )
-            ok = bool(res.get("ok"))
-            self._status(f"Email draft {'ready' if ok else 'failed'}", "#22c55e" if ok else "#f59e0b")
-            if ok:
-                self._pulse_here(f"Email -> {intent.target[:16]}", pulse=True)
-            return ExecutionResult(ok, str(res.get("message") or res.get("error") or ""), verified=True, action_taken="email_draft")
-
-        def _confirm_prompt(recipient: str) -> str:
-            snippet = (text[:45] + "...") if len(text) > 45 else text
-            if reply_lang == "hi":
-                return f"क्या '{recipient}' को '{snippet}' भेज दूँ? हाँ या नहीं बोलें।"
-            if reply_lang == "hinglish":
-                return f"'{recipient}' ko '{snippet}' bhejoon? Haan ya naa bolein."
-            return f"Send '{snippet}' to '{recipient}'? Say yes to send or no to cancel."
-
-        if match:
-            contact_name, raw_num = match
-            digits = re.sub(r"\D", "", raw_num)
-            if len(digits) == 10:
-                digits = "91" + digits
-            if len(digits) >= 10:
-                uri = f"whatsapp://send?phone={digits}&text={quote(text)}"
-                before_hwnd, before_title = _foreground_info()
-                os.startfile(uri)  # noqa: S606
-                self._wait_foreground_change(before_hwnd, before_title, timeout_s=3.5)
-                ready_ok, ready_state = self._wait_whatsapp_unlocked_and_ready(reply_lang=reply_lang, timeout_s=30.0)
-                if not ready_ok:
-                    return self._whatsapp_wait_failure_result(ready_state, reply_lang=reply_lang)
-                ax, ay = _foreground_anchor()
-                self._glide_overlay(ax, ay, label=f"WhatsApp -> {contact_name.title()[:14]}")
-                self._status(f"Confirm send -> {contact_name.title()}", "#f59e0b")
-                return ExecutionResult(
-                    True,
-                    _confirm_prompt(contact_name),
-                    verified=True,
-                    action_taken="await_send_confirm",
-                )
-
-        # Contact missing from local book: open/focus WhatsApp Desktop, wait for unlock/UI, search by name, and draft text safely.
-        before_hwnd, before_title = _foreground_info()
-        if "whatsapp" not in before_title.lower():
-            os.startfile("whatsapp:")  # noqa: S606
-            changed, new_title = self._wait_foreground_change(before_hwnd, before_title, timeout_s=4.5)
-        else:
-            changed, new_title = True, before_title
-
-        fg_hwnd, fg_title = _foreground_info()
-        if "whatsapp" in (fg_title or new_title).lower():
-            ready_ok, ready_state = self._wait_whatsapp_unlocked_and_ready(reply_lang=reply_lang, timeout_s=30.0)
-            if not ready_ok:
-                return self._whatsapp_wait_failure_result(ready_state, reply_lang=reply_lang)
-            ax, ay = _foreground_anchor()
-            self._glide_overlay(ax, ay, label=f"Search WhatsApp: {intent.target[:14]}")
-            # Prefer native UIA search box ("Search or start a new chat") before blind Ctrl+F fallback.
-            u_search = uia_act("Search or start a new chat", action="value", value=intent.target, timeout_s=1.5)
-            if u_search is not None:
-                ok_pat, sx, sy, _s_detail = u_search
-                self._glide_overlay(sx, sy, label=f"Search: {intent.target[:14]}")
-                if not ok_pat:
-                    self.smooth_move_to(sx, sy, label=f"Search: {intent.target[:14]}")
-                    clk = self._click_at(sx, sy, "left", 1, detail="WhatsApp search")
-                    if not clk.ok:
-                        return clk
-                    time.sleep(0.08)
-                    if self._press_combo("control+a").ok:
-                        time.sleep(0.08)
-                    err = self._post_safe(OSEvent("unicode", text=intent.target))
-                    if err:
-                        return ExecutionResult(False, err, verified=True)
-            else:
-                for combo_or_step in ("control+f", "control+a"):
-                    if self._press_combo(combo_or_step).ok:
-                        time.sleep(0.18)
-                err = self._post_safe(OSEvent("unicode", text=intent.target))
-                if err:
-                    return ExecutionResult(False, err, verified=True)
-            time.sleep(0.95)
-            self._press_combo("return")
-            time.sleep(0.45)
-            if not self._whatsapp_header_matches(intent.target):
-                self._status(f"Chat mismatch: {intent.target[:16]}", "#ef4444")
-                if reply_lang == "hi":
-                    ab_msg = f"व्हाट्सएप में '{intent.target}' की चैट कन्फर्म नहीं हुई, इसलिए मैसेज टाइप या भेजा नहीं गया।"
-                elif reply_lang == "hinglish":
-                    ab_msg = f"WhatsApp me '{intent.target}' ki chat verify nahi hui, isliye message type ya send nahi kiya."
-                else:
-                    ab_msg = f"Could not verify WhatsApp chat header for '{intent.target}' — did not type or send message."
-                return ExecutionResult(False, ab_msg, verified=True, action_taken="send_abort")
-            if text:
-                err = self._post_safe(OSEvent("unicode", text=text))
-                if err:
-                    return ExecutionResult(False, err, verified=True)
-            self._glide_overlay(ax, ay, label=f"Confirm -> {intent.target[:14]}")
-            self._status(f"Confirm send -> {intent.target[:16]}", "#f59e0b")
-            return ExecutionResult(
-                True,
-                _confirm_prompt(intent.target),
-                verified=True,
-                action_taken="await_send_confirm",
-            )
-
-        self._pulse_here(f"WhatsApp ({intent.target[:14]})", pulse=True)
-        self._status(f"Add number for {intent.target}", "#f59e0b")
-        return ExecutionResult(
-            True,
-            f"Opened WhatsApp Desktop. Save number once via 'add contact {intent.target} 91XXXXXXXXXX' for direct chat draft.",
-            verified=False,
-            action_taken="send_message",
-        )
-
-    _WHATSAPP_LOCK_RE = re.compile(
-        r"(?:enter\s+(?:your\s+)?(?:password|passcode|pin)|unlock\s+whatsapp|whatsapp\s+is\s+locked|locked\s+whatsapp)",
-        re.I,
-    )
+        return _exec_whatsapp.send_message(self, intent, reply_lang=reply_lang)
 
     def _whatsapp_screen_state(self) -> str:
-        """Classify active WhatsApp view locally (0 VRAM) -> 'locked' | 'ready' | 'loading'."""
-        labels: list[str] = []
-        try:
-            _, ui_labels = get_screen_context(max_labels=40, timeout_s=1.2)
-            labels = [str(x) for x in (ui_labels or [])]
-        except Exception:
-            labels = []
-        joined = " ".join(labels).lower()
-        if any(tok in joined for tok in ("search or start a new chat", "type a message", "new chat", "archived")):
-            return "ready"
-        m_ui = self._WHATSAPP_LOCK_RE.search(joined)
-        if m_ui:
-            self._last_wa_lock_hint = m_ui.group(0)[:40]
-            return "locked"
-        try:
-            _, ocr_text = read_screen_text(max_chars=550)
-            ocr_low = (ocr_text or "").lower()
-            if any(tok in ocr_low for tok in ("search or start", "type a message", "new chat")):
-                return "ready"
-            m_ocr = self._WHATSAPP_LOCK_RE.search(ocr_low)
-            if m_ocr:
-                self._last_wa_lock_hint = m_ocr.group(0)[:40]
-                return "locked"
-        except Exception:
-            pass
-        return "loading"
+        return _exec_whatsapp.whatsapp_screen_state(self)
 
     def _wait_whatsapp_unlocked_and_ready(self, *, reply_lang: str = "en", timeout_s: float = 30.0) -> tuple[bool, str]:
-        """Pause cleanly if WhatsApp App Lock is shown, waiting for manual unlock (never handles passwords)."""
-        t0 = time.monotonic()
-        deadline = t0 + max(3.0, float(timeout_s))
-        load_deadline = t0 + 6.0
-        announced_lock = False
-        while True:
-            if self.killswitch.stopped:
-                return False, "stopped"
-            state = self._whatsapp_screen_state()
-            if state == "ready":
-                return True, "ready"
-            if state == "locked":
-                if not announced_lock:
-                    announced_lock = True
-                    msg = (
-                        "व्हाट्सएप लॉक है — कृपया अनलॉक करें, मैं मैसेज ड्राफ्ट करने के लिए इंतज़ार कर रहा हूँ।"
-                        if reply_lang == "hi"
-                        else (
-                            "WhatsApp locked hai — please unlock karo, main message draft karne ke liye wait kar raha hoon."
-                            if reply_lang == "hinglish"
-                            else "WhatsApp is locked — please unlock it and I'll continue drafting your message."
-                        )
-                    )
-                    hint_lbl = getattr(self, "_last_wa_lock_hint", "")
-                    tag = f" ({hint_lbl})" if hint_lbl else ""
-                    print(f"[WhatsApp]{tag} {msg}", flush=True)
-                    self._status("WhatsApp locked — unlock to continue", "#f59e0b")
-                    if self.notify_fn is not None:
-                        try:
-                            self.notify_fn(msg, reply_lang)
-                        except Exception:
-                            pass
-                if time.monotonic() >= deadline:
-                    return False, "locked_timeout"
-            else:
-                # Unlocked or still initializing WebView2; cap loading wait so search fallback still runs cleanly.
-                if (not announced_lock) and time.monotonic() >= load_deadline:
-                    return True, "ready"
-                if announced_lock and time.monotonic() >= deadline:
-                    return False, "locked_timeout"
-            time.sleep(0.8)
+        return _exec_whatsapp.wait_whatsapp_unlocked_and_ready(self, reply_lang=reply_lang, timeout_s=timeout_s)
 
     def _whatsapp_wait_failure_result(self, state: str, *, reply_lang: str = "en") -> ExecutionResult:
-        if state == "stopped":
-            return ExecutionResult(False, "Stopped while waiting for WhatsApp unlock (Esc x2).", verified=True, action_taken="send_abort")
-        if reply_lang == "hi":
-            msg = "व्हाट्सएप अभी भी लॉक है — अनलॉक करने के बाद दोबारा बोलें।"
-        elif reply_lang == "hinglish":
-            msg = "WhatsApp abhi bhi locked hai — unlock karne ke baad dobara bolein."
-        else:
-            msg = "WhatsApp is still locked — unlock it and ask again when ready."
-        self._status("WhatsApp still locked", "#f59e0b")
-        return ExecutionResult(False, msg, verified=True, action_taken="whatsapp_locked")
+        return _exec_whatsapp.whatsapp_wait_failure_result(self, state, reply_lang=reply_lang)
 
     def _whatsapp_header_matches(self, target: str) -> bool:
-        """Verify the opened WhatsApp chat header (UIA labels, then OCR top lines) contains target before drafting."""
-        tokens = [t for t in re.findall(r"[a-z0-9]+", (target or "").lower()) if len(t) >= 2]
-        if not tokens:
-            return False
-
-        def _text_matches(candidate: str) -> bool:
-            c_low = candidate.lower()
-            if any(skip in c_low for skip in ("search or start", "start a new chat", "type a message", "message box")):
-                return False
-            c_words = re.findall(r"[a-z0-9]+", c_low)
-            for tok in tokens:
-                if tok in c_low:
-                    continue
-                if not any(difflib.SequenceMatcher(None, tok, w).ratio() >= 0.78 for w in c_words):
-                    return False
-            return True
-
-        try:
-            _, ui_labels = get_screen_context(max_labels=24, timeout_s=1.4)
-            for lbl in ui_labels:
-                if "(edit)" in lbl.lower():
-                    continue
-                if _text_matches(lbl):
-                    return True
-        except Exception:
-            pass
-        try:
-            _, ocr_text = read_screen_text(max_chars=650)
-            for line in (ocr_text or "").splitlines()[:10]:
-                if _text_matches(line):
-                    return True
-        except Exception:
-            pass
-        return False
+        return _exec_whatsapp.whatsapp_header_matches(target)
 
     def confirm_whatsapp_send(self, recipient: str = "", *, reply_lang: str = "en") -> ExecutionResult:
-        """Press Enter ONLY after confirming real WhatsApp Desktop process is foreground (never title-only)."""
-        from .screen_find import _hwnd_title_and_proc
-
-        _WA_PROCS = frozenset({"whatsapp.exe", "whatsapp.root.exe"})
-
-        def _is_real_wa_fg() -> tuple[bool, str]:
-            fg_h, fg_t = _foreground_info()
-            if not fg_h or "whatsapp" not in fg_t.lower():
-                return False, fg_t
-            _lt, live_proc = _hwnd_title_and_proc(int(fg_h))
-            return live_proc.strip().lower() in _WA_PROCS, fg_t
-
-        is_wa, fg_title = _is_real_wa_fg()
-        if not is_wa:
-            focus_it = Intent(
-                "focus_app",
-                target="WhatsApp",
-                args={"process_names": ["WhatsApp.exe", "WhatsApp.Root.exe"]},
-                raw_text="focus WhatsApp",
-            )
-            self._focus_app(focus_it)
-            time.sleep(0.25)
-            is_wa, fg_title = _is_real_wa_fg()
-        if not is_wa:
-            self._overlay_state("blocked", "WhatsApp not verified", app="WhatsApp")
-            self._status("WhatsApp not focused — kept draft", "#f59e0b")
-            if reply_lang == "hi":
-                msg = "व्हाट्सएप सामने नहीं है, इसलिए मैसेज नहीं भेजा।"
-            elif reply_lang == "hinglish":
-                msg = "WhatsApp samne nahi hai, isliye message nahi bheja."
-            else:
-                msg = "WhatsApp is not active — kept draft safely without sending."
-            return ExecutionResult(False, msg, verified=True, action_taken="send_cancelled")
-
-        res = self._press_combo("return")
-        if not res.ok:
-            return res
-        who = recipient or "contact"
-        self._overlay_state("completed", f"Sent -> {who[:18]}", app="WhatsApp")
-        self._status(f"Sent -> {who[:20]}", "#22c55e")
-        self._pulse_here(f"Sent -> {who[:14]}", pulse=True)
-        if reply_lang == "hi":
-            msg = f"'{who}' को मैसेज भेज दिया है।"
-        elif reply_lang == "hinglish":
-            msg = f"'{who}' ko message bhej diya hai."
-        else:
-            msg = f"Sent message to '{who}'."
-        return ExecutionResult(True, msg, verified=True, action_taken="send_confirmed")
+        return _exec_whatsapp.confirm_whatsapp_send(self, recipient=recipient, reply_lang=reply_lang)
 
     def _control(self, action: str) -> ExecutionResult:
         from .user_config import listening_reply, sleep_reply, standby_status
@@ -2449,7 +1972,22 @@ class WindowsExecutor:
         mode = str(intent.target or "read").strip().lower()
         self._status("Reading screen (OCR)...", "#38bdf8")
         self._pulse_here("Reading screen", pulse=False)
-        fg_title, ocr_text = read_screen_text(max_chars=3600)
+        fg_title = ""
+        ocr_text = ""
+        try:
+            from .live_watcher import get_shared_watcher
+
+            sw = get_shared_watcher()
+            if sw is not None and sw.is_running and not sw.is_paused:
+                snap = sw.get_latest_context(max_age_s=2.5)
+                ev = snap.get("event") if snap.get("ok") else None
+                if isinstance(ev, dict) and str(ev.get("plain_text") or "").strip():
+                    fg_title = str(ev.get("title") or "")
+                    ocr_text = str(ev.get("plain_text") or "")
+        except Exception:
+            fg_title, ocr_text = "", ""
+        if not ocr_text:
+            fg_title, ocr_text = read_screen_text(max_chars=3600)
         win_info = screen_context.identify_active_window(title_override=fg_title)
 
         # Mandatory safeguard: check sensitive window BEFORE capturing PNG or sending OCR text to cloud!
@@ -2673,70 +2211,7 @@ class WindowsExecutor:
         return ExecutionResult(True, f"{rep.text}{copied_note}", verified=True, action_taken="clipboard_ai")
 
     def _find_file(self, intent: Intent, *, search_roots: list[Path] | None = None) -> ExecutionResult:
-        folder_hint = str(intent.args.get("folder") or "all").lower()
-        ext_hint = str(intent.args.get("ext") or "").lower().lstrip(".")
-        kw = str(intent.args.get("keywords") or "").lower().strip()
-        roots = search_roots if search_roots is not None else _default_file_roots(folder_hint)
-        if not roots:
-            return ExecutionResult(False, "No Downloads, Desktop, or Documents folders found.", verified=True)
-
-        allowed_exts = _EXT_ALIASES.get(ext_hint, {f".{ext_hint}"} if ext_hint else set())
-        if folder_hint == "screenshots" and not allowed_exts:
-            allowed_exts = _EXT_ALIASES["image"]
-        kw_tokens = [t for t in re.split(r"[\s_\-.]+", kw) if len(t) >= 2]
-
-        candidates: list[tuple[int, float, Path]] = []
-        scanned = 0
-        for root in roots:
-            if not root.exists():
-                continue
-            stack: list[tuple[Path, int]] = [(root, 0)]
-            while stack and scanned < 1500:
-                cur, depth = stack.pop()
-                try:
-                    with os.scandir(cur) as it:
-                        for entry in it:
-                            scanned += 1
-                            name = entry.name
-                            if name.startswith("."):
-                                continue
-                            p = Path(entry.path)
-                            if entry.is_dir(follow_symlinks=False):
-                                if depth < 2 and name.lower() not in {"node_modules", ".git", "__pycache__"}:
-                                    stack.append((p, depth + 1))
-                                continue
-                            if p.suffix.lower() in _TEMP_FILE_SUFFIXES:
-                                continue
-                            if allowed_exts and p.suffix.lower() not in allowed_exts:
-                                continue
-                            low_name = name.lower()
-                            if kw_tokens and not all(tok in low_name for tok in kw_tokens):
-                                continue
-                            try:
-                                mtime = entry.stat().st_mtime
-                            except OSError:
-                                continue
-                            exact_bonus = 1 if (kw and kw in low_name) else 0
-                            candidates.append((exact_bonus, mtime, p))
-                except OSError:
-                    continue
-
-        if not candidates:
-            label = kw or ext_hint or folder_hint
-            self._status(f"File not found: {label[:24]}", "#f59e0b")
-            return ExecutionResult(False, f"No matching recent file found for '{label}'.", verified=True)
-
-        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        best = candidates[0][2]
-        self._status(f"Opening {best.name[:32]}", "#38bdf8")
-        try:
-            os.startfile(str(best))  # type: ignore[attr-defined]
-        except Exception as exc:
-            self._status("File open failed", "#ef4444")
-            return ExecutionResult(False, f"Found '{best.name}' but failed to open: {exc}", verified=False)
-        self._pulse_here(best.name[:20], pulse=True)
-        self._status(f"Opened {best.name[:32]}", "#22c55e")
-        return ExecutionResult(True, f"Opened {best.name}", verified=True, action_taken="find_file")
+        return _exec_fs.find_file(self, intent, search_roots=search_roots)
 
     def _brain_config(self, intent: Intent) -> ExecutionResult:
         act = intent.target
@@ -2889,47 +2364,10 @@ class WindowsExecutor:
         return ExecutionResult(False, f"Unknown memory action: {act}", verified=True)
 
     def _goal_resolve_app(self, app_name: str, profile_hint: str = "") -> Intent | None:
-        if self._app_index is None:
-            self._app_index = AppIndex()
-        entry = self._app_index.resolve_app(app_name)
-        if entry is None:
-            return None
-        target_label = entry.name or app_name
-        args: dict[str, Any] = {
-            "launch_target": entry.launch_target,
-            "source": entry.source,
-            "process_names": self._app_index.resolve_process_names(entry),
-        }
-        if profile_hint and ("chrome" in app_name.lower() or "chrome" in target_label.lower()):
-            prof = self._app_index.resolve_chrome_profile(profile_hint)
-            if prof is not None:
-                p_dir, p_name = prof
-                args["profile_dir"] = p_dir
-                args["profile_name"] = p_name
-                if entry.launch_target.lower().endswith(".exe"):
-                    args["browser_exe"] = entry.launch_target
-        return Intent("open_app", target=target_label, args=args, raw_text=f"open {app_name}")
+        return _exec_goal.goal_resolve_app(self, app_name, profile_hint=profile_hint)
 
     def _goal_cdp_snapshot(self, fg_title: str) -> dict[str, Any] | None:
-        """Return compact DOM snapshot when foreground is Chrome and loopback CDP (127.0.0.1:9222) is alive."""
-        if "chrome" not in (fg_title or "").lower():
-            return None
-        try:
-            from . import cdp_client
-
-            targets = cdp_client.probe_cdp(timeout_s=0.2)
-            if not targets:
-                return None
-            listed = cdp_client.list_elements(max_items=24)
-            if not listed.get("ok"):
-                return None
-            return {
-                "url": str(listed.get("url") or ""),
-                "title": str(listed.get("title") or ""),
-                "elements": list(listed.get("elements") or []),
-            }
-        except Exception:
-            return None
+        return _exec_goal.goal_cdp_snapshot(fg_title)
 
     def _goal_exec_step(
         self,
@@ -2939,481 +2377,10 @@ class WindowsExecutor:
         reply_lang: str = "en",
         cdp_active: bool = False,
     ) -> tuple[str, ExecutionResult]:
-        act = str(step.get("action") or "").strip().lower()
-        target = str(step.get("target") or "").strip()
-        text = str(step.get("text") or "").strip()
-        profile = str(step.get("profile") or "").strip()
-        if step.get("requires_confirmation") or (
-            act not in {"ask_user", "done", "fail"}
-            and _GOAL_IRREVERSIBLE_RE.search(f"{act} {target} {text}")
-        ):
-            return (
-                "ask_user",
-                ExecutionResult(
-                    False,
-                    f"Paused before risky step ({act}): {target or text}. Please review and do it manually.",
-                    verified=True,
-                    action_taken="goal_confirm",
-                ),
-            )
-
-        if act == "done":
-            return ("done", ExecutionResult(True, text or target or f"Completed: {parent_intent.target}", verified=True, action_taken="goal_done"))
-        if act == "ask_user":
-            return ("ask_user", ExecutionResult(False, text or target or "Need your input to continue.", verified=True, action_taken="goal_ask"))
-        if act == "fail":
-            return ("fail", ExecutionResult(False, text or target or "Could not complete goal.", verified=True, action_taken="goal_fail"))
-
-        if act == "open_app" and target:
-            app_intent = self._goal_resolve_app(target, profile_hint=profile)
-            if app_intent is None:
-                return ("step", ExecutionResult(False, f"Could not resolve app '{target}'", verified=True))
-            return ("step", self.run_one(app_intent, reply_lang=reply_lang))
-
-        if act == "cdp_click" and target:
-            from . import cdp_client
-
-            try:
-                eid = int(target.lstrip("#"))
-            except ValueError:
-                match = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"button", "a"}))
-                if match is None:
-                    return ("step", ExecutionResult(False, f"No CDP element matched '{target}'", verified=True, action_taken="cdp_click_miss"))
-                eid = int(match["id"])
-            res = cdp_client.click_element(eid)
-            if res.get("confirm_required"):
-                return (
-                    "ask_user",
-                    ExecutionResult(False, str(res.get("error") or "Blocked irreversible CDP click."), verified=True, action_taken="goal_confirm"),
-                )
-            ok = bool(res.get("ok"))
-            lbl = str(res.get("label") or f"#{eid}")
-            return ("step", ExecutionResult(ok, f"Clicked DOM element #{eid} '{lbl}'" if ok else str(res.get("error") or "CDP click failed"), verified=True, action_taken="cdp_click"))
-
-        if act == "cdp_fill" and target:
-            from . import cdp_client
-
-            try:
-                eid = int(target.lstrip("#"))
-            except ValueError:
-                match = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"input", "textarea"}))
-                if match is None:
-                    return ("step", ExecutionResult(False, f"No CDP input matched '{target}'", verified=True, action_taken="cdp_fill_miss"))
-                eid = int(match["id"])
-            res = cdp_client.fill_element(eid, text)
-            if not res.get("ok") and "password/secret" in str(res.get("error") or "").lower():
-                return (
-                    "ask_user",
-                    ExecutionResult(False, str(res.get("error")), verified=True, action_taken="goal_confirm"),
-                )
-            ok = bool(res.get("ok"))
-            lbl = str(res.get("label") or f"#{eid}")
-            return ("step", ExecutionResult(ok, f"Filled DOM element #{eid} '{lbl}'" if ok else str(res.get("error") or "CDP fill failed"), verified=True, action_taken="cdp_fill"))
-
-        if act == "cdp_navigate" and target:
-            from . import cdp_client
-
-            res = cdp_client.navigate(target)
-            ok = bool(res.get("ok"))
-            return ("step", ExecutionResult(ok, f"Navigated CDP tab to {target}" if ok else str(res.get("error") or "CDP navigate failed"), verified=True, action_taken="cdp_navigate"))
-
-        if act == "open_url" and target:
-            url = target
-            if re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
-                if not re.match(r"^https?://", url, re.I):
-                    return ("step", ExecutionResult(False, f"Blocked non-http(s) URL scheme in goal mode: '{url}'", verified=True))
-            else:
-                if " " in url or "." not in url:
-                    return ("step", ExecutionResult(False, f"Invalid URL target '{url}'", verified=True))
-                url = f"https://{url}"
-            # When CDP is active and no explicit normal Chrome profile is requested, navigate directly in-tab.
-            if cdp_active and not profile:
-                from . import cdp_client
-
-                nav = cdp_client.navigate(url)
-                if nav.get("ok"):
-                    return ("step", ExecutionResult(True, f"Navigated CDP tab to {url}", verified=True, action_taken="cdp_navigate"))
-            u_args: dict[str, Any] = {"label": url[:40]}
-            if profile:
-                if self._app_index is None:
-                    self._app_index = AppIndex()
-                prof = self._app_index.resolve_chrome_profile(profile)
-                if prof is not None:
-                    chrome_entry = self._app_index.resolve_app("chrome")
-                    u_args["profile_dir"], u_args["profile_name"] = prof
-                    u_args["browser"] = "Chrome"
-                    if chrome_entry is not None and chrome_entry.launch_target.lower().endswith(".exe"):
-                        u_args["browser_exe"] = chrome_entry.launch_target
-            return ("step", self.run_one(Intent("open_url", target=url, args=u_args, raw_text=url), reply_lang=reply_lang))
-
-        if act == "click_target" and target:
-            if cdp_active:
-                from . import cdp_client
-
-                dom_hit = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"button", "a"}))
-                if dom_hit is not None:
-                    c_res = cdp_client.click_element(int(dom_hit["id"]))
-                    if c_res.get("confirm_required"):
-                        return (
-                            "ask_user",
-                            ExecutionResult(False, str(c_res.get("error") or "Blocked irreversible CDP click."), verified=True, action_taken="goal_confirm"),
-                        )
-                    if c_res.get("ok"):
-                        return ("step", ExecutionResult(True, f"Clicked DOM element #{dom_hit['id']} '{c_res.get('label', target)}'", verified=True, action_taken="cdp_click"))
-            res = self._click_target(Intent("click_target", target=target, raw_text=target), allow_vision_fallback=False)
-            return ("step", res)
-
-        if act == "fill_field" and target:
-            if cdp_active:
-                from . import cdp_client
-
-                dom_hit = cdp_client.find_element_by_label(target, prefer_tags=frozenset({"input", "textarea"}))
-                if dom_hit is not None:
-                    f_res = cdp_client.fill_element(int(dom_hit["id"]), text)
-                    if not f_res.get("ok") and "password/secret" in str(f_res.get("error") or "").lower():
-                        return (
-                            "ask_user",
-                            ExecutionResult(False, str(f_res.get("error")), verified=True, action_taken="goal_confirm"),
-                        )
-                    if f_res.get("ok"):
-                        return ("step", ExecutionResult(True, f"Filled DOM element #{dom_hit['id']} '{f_res.get('label', target)}'", verified=True, action_taken="cdp_fill"))
-            return ("step", self._fill_field(Intent("fill_field", target=target, args={"text": text}, raw_text=target)))
-
-        if act == "type_text" and text:
-            return ("step", self.run_one(Intent("type_text", target=text, raw_text=text), reply_lang=reply_lang))
-
-        if act == "hotkey" and target:
-            combo = target.lower().replace(" ", "")
-            if combo not in _GOAL_SAFE_HOTKEYS:
-                return ("step", ExecutionResult(False, f"Hotkey '{target}' is not allowed in autonomous goal mode", verified=True))
-            return ("step", self.run_one(Intent("hotkey", target=combo, raw_text=combo), reply_lang=reply_lang))
-
-        if act == "scroll":
-            direction = str(step.get("direction") or target or "down").strip().lower()
-            if direction not in {"up", "down", "left", "right"}:
-                direction = "down"
-            dy_val = 5 if direction == "up" else (-5 if direction == "down" else 0)
-            return ("step", self.run_one(Intent("scroll", target=direction, args={"dy": dy_val, "amount": 5}, raw_text=f"scroll {direction}"), reply_lang=reply_lang))
-
-        if act == "wait_ms":
-            try:
-                ms = max(250, min(2500, int(step.get("ms") or 900)))
-            except (TypeError, ValueError):
-                ms = 900
-            return ("step", self.run_one(Intent("wait_ms", target=str(ms), args={"ms": ms}), reply_lang=reply_lang))
-
-        if act == "clipboard_ai":
-            sub = target.lower() if target.lower() in {"summarize", "grammar", "translate", "reply"} else "summarize"
-            return ("step", self.run_one(Intent("clipboard_ai", target=sub, args={"lang": text or "english", "paste": False}), reply_lang=reply_lang))
-
-        if act == "screen_qa":
-            return ("step", self.run_one(Intent("screen_qa", target="question", args={"prompt": text or target or parent_intent.target}), reply_lang=reply_lang))
-
-        if act == "remember" and target and text:
-            return ("step", self._memory_op(Intent("memory", target="set", args={"key": target, "value": text}), reply_lang=reply_lang))
-
-        return ("step", ExecutionResult(False, f"Unsupported or incomplete goal action: {act}", verified=True))
+        return _exec_goal.goal_exec_step(self, step, parent_intent, reply_lang=reply_lang, cdp_active=cdp_active)
 
     def _run_goal(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        """Closed-loop Observe -> Plan -> Safety Check -> Act -> Verify execution with bounded time/call budget."""
-        from .resources import DEFAULT_UTTERANCE_MAX_LLM_CALLS, ExecutionBudget
-
-        goal = (intent.target or intent.raw_text or "").strip()
-        if not goal:
-            return ExecutionResult(False, "Empty goal task", verified=True)
-        app_idx = self._app_index if self._app_index is not None else AppIndex()
-        self._app_index = app_idx
-        fast_open = fast_open_app_intent(goal, app_idx, raw_text=intent.raw_text or goal)
-        if fast_open is None and _is_open_filler_only(goal) and intent.raw_text:
-            fast_open = fast_open_app_intent(intent.raw_text, app_idx, raw_text=intent.raw_text)
-        if fast_open is not None:
-            return self._open_app(fast_open)
-        try:
-            max_turns = max(3, min(15, int(intent.args.get("max_turns") or 12)))
-        except (TypeError, ValueError):
-            max_turns = 12
-        try:
-            max_seconds = max(10.0, min(300.0, float(intent.args.get("max_seconds") or 90.0)))
-        except (TypeError, ValueError):
-            max_seconds = 90.0
-        try:
-            explicit_llm_cap = intent.args.get("max_llm_calls")
-            max_llm_calls = (
-                max(1, min(25, int(explicit_llm_cap)))
-                if explicit_llm_cap is not None
-                else DEFAULT_UTTERANCE_MAX_LLM_CALLS
-            )
-        except (TypeError, ValueError):
-            max_llm_calls = DEFAULT_UTTERANCE_MAX_LLM_CALLS
-        ub = getattr(self, "_utterance_budget", None)
-        if ub is not None and intent.args.get("max_llm_calls") is None:
-            rem_u = max(0, int(ub.max_llm_calls) - int(ub.llm_calls_used))
-            max_llm_calls = min(max_llm_calls, rem_u)
-        budget = ExecutionBudget(max_steps=max_turns, max_seconds=max_seconds, max_llm_calls=max_llm_calls)
-        context_hint = str(intent.args.get("context") or "").strip()[:240]
-        mem_ctx = self.memory.format_context(query=goal, fact_limit=5, ep_limit=2)
-
-        history: list[str] = []
-        last_sig = ""
-        prev_obs_sig = ""
-        repeat_count = 0
-        stuck_count = 0
-        actions_taken = 0
-        last_step_ok = False
-        last_step_verified = False
-
-        for turn in range(1, max_turns + 1):
-            ok_b, b_why = budget.check(killswitch=self.killswitch)
-            if not ok_b:
-                if b_why == "stopped":
-                    self._status("Goal stopped (Esc x2)", "#ef4444")
-                    return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
-                self._status(f"Goal budget hit: {b_why}", "#f59e0b")
-                return ExecutionResult(
-                    False,
-                    f"Stopped goal '{goal}' after hitting budget limit ({b_why}). Actions taken: {actions_taken}.",
-                    verified=True,
-                    action_taken="goal_budget_exceeded",
-                )
-
-            self._status(f"Goal {turn}/{max_turns}: observing...", "#38bdf8")
-            fg_uia, ui_labels = get_screen_context(max_labels=14)
-            from . import screen_context as _sc
-            from .visual_target import is_sensitive_window as _is_sens
-
-            if _is_sens(fg_uia) and not _sc._allow_local_only_brain(self.brain):
-                self._status("Sensitive window protected", "#f59e0b")
-                return ExecutionResult(
-                    False,
-                    f"Paused goal '{goal}': active window looks sensitive (auth/password/OTP/banking) — screenshot and OCR blocked from cloud AI.",
-                    verified=True,
-                    action_taken="goal_blocked_sensitive",
-                )
-            roi_rect = get_foreground_rect()
-            snap = capture_screen_frame()
-            if snap is not None:
-                snap_img, snap_ox, snap_oy = snap
-                fg_ocr = fg_uia
-                ocr_text = read_text_from_image(snap_img, off_x=snap_ox, off_y=snap_oy, max_chars=2200)
-                mad_before = crop_gray_roi(snap_img, roi_rect, off_x=snap_ox, off_y=snap_oy)
-                need_png = (not _is_sens(fg_uia)) and (stuck_count >= 1 or (fg_uia in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20))
-                img_png = encode_png_from_image(snap_img, max_width=960) if need_png else None
-            else:
-                fg_ocr, ocr_text = read_screen_text(max_chars=2200)
-                if _is_sens(fg_ocr) and not _sc._allow_local_only_brain(self.brain):
-                    self._status("Sensitive window protected", "#f59e0b")
-                    return ExecutionResult(
-                        False,
-                        f"Paused goal '{goal}': active window looks sensitive (auth/password/OTP/banking) — OCR blocked from cloud AI.",
-                        verified=True,
-                        action_taken="goal_blocked_sensitive",
-                    )
-                mad_before = frame_mad(roi_rect)
-                need_png = (not _is_sens(fg_uia or fg_ocr)) and (stuck_count >= 1 or ((fg_uia or fg_ocr or "Desktop") in {"", "Desktop"} and not ui_labels and len(ocr_text) < 20))
-                img_png = capture_screen_png(max_width=960) if need_png else None
-            fg = fg_uia or fg_ocr or "Desktop"
-            cdp_snap = self._goal_cdp_snapshot(fg)
-            cdp_active = cdp_snap is not None
-            cdp_sig = f"|{cdp_snap['url']}|{cdp_snap['title']}" if cdp_snap is not None else ""
-            obs_sig = f"{fg}{cdp_sig}|{'/'.join(ui_labels[:6])}|{ocr_text[:140]}"
-            if prev_obs_sig and obs_sig != prev_obs_sig:
-                stuck_count = 0
-            prev_obs_sig = obs_sig
-
-            parts = [f"Goal: {goal}", f"Turn: {turn}/{max_turns}"]
-            if context_hint and turn == 1:
-                parts.append(f"Prior steps context: {context_hint}")
-            if mem_ctx:
-                parts.append(mem_ctx)
-            parts.append(f"Foreground window: {fg}")
-            if cdp_snap is not None:
-                from .audit import fence_untrusted_text
-
-                el_lines = [
-                    f"#{e['id']} [{e.get('tag', '')}] {str(e.get('label') or '').strip()}"
-                    for e in cdp_snap["elements"][:24]
-                    if str(e.get("label") or "").strip()
-                ]
-                dom_block = f"URL: {cdp_snap['url']}\nTitle: {cdp_snap['title']}\n" + "\n".join(el_lines)
-                parts.append("CDP active — prefer cdp_click/cdp_fill/cdp_navigate with element #ID:")
-                parts.append(fence_untrusted_text("CDP DOM", dom_block, max_chars=1800))
-            parts.append("UIA elements: " + (", ".join(ui_labels) if ui_labels else "(none)"))
-            from .audit import fence_untrusted_text
-            from .brain import scrub_secrets as _scrub_goal
-
-            parts.append("Visible screen text:\n" + (fence_untrusted_text("SCREEN_OCR", _scrub_goal(ocr_text), max_chars=2200) if ocr_text else "(no OCR text)"))
-            if history:
-                parts.append("Recent turns:\n" + "\n".join(history[-5:]))
-            if repeat_count >= 1 or stuck_count >= 2:
-                if "click" in last_sig:
-                    parts.append(
-                        f"Recovery hint: No visible change near the click ({last_sig}). "
-                        "Inspect the new screen for effects elsewhere. Do not repeat this click or assume it worked — try scrolling, another label, or cdp_click/open_url."
-                    )
-                else:
-                    parts.append(
-                        f"Recovery hint: Previous action '{last_sig}' made no visible change. "
-                        "Do NOT repeat it — try scrolling, picking a different visible UIA/OCR label, or using open_url."
-                    )
-            prompt = "\n".join(parts)
-
-            self._status(f"Goal {turn}/{max_turns}: thinking...", "#a855f7")
-            ok_llm, llm_why = budget.check(killswitch=self.killswitch)
-            if not ok_llm:
-                return ExecutionResult(
-                    False,
-                    "Goal stopped by user (Esc x2)" if llm_why == "stopped" else f"Stopped goal '{goal}' before LLM call ({llm_why}).",
-                    verified=True,
-                    action_taken="goal_budget_exceeded" if llm_why != "stopped" else "goal_stopped",
-                )
-            budget.llm_calls_used += 1
-            if ub is not None:
-                ub.llm_calls_used += 1
-            parsed, provider_used = self.brain.ask_json(
-                prompt,
-                system=_goal_system_prompt(reply_lang),
-                image_png=img_png,
-                max_tokens=500,
-                timeout_s=min(30.0 if img_png else 16.0, max(3.0, budget.remaining_s())),
-            )
-            if (not isinstance(parsed, dict) or not parsed.get("action")) and img_png is not None:
-                ok_r, r_why = budget.check(killswitch=self.killswitch)
-                if not ok_r:
-                    return ExecutionResult(
-                        False,
-                        "Goal stopped by user (Esc x2)" if r_why == "stopped" else f"Stopped goal '{goal}' before fallback call ({r_why}).",
-                        verified=True,
-                        action_taken="goal_budget_exceeded" if r_why != "stopped" else "goal_stopped",
-                    )
-                budget.llm_calls_used += 1
-                if ub is not None:
-                    ub.llm_calls_used += 1
-                # If vision fallback (Ollama/Gemini) timed out or failed, retry text-only via Groq using UIA/OCR + window title.
-                parsed, provider_used = self.brain.ask_json(
-                    prompt + "\nNote: screenshot vision unavailable; choose next action using Foreground window, UIA elements, OCR, open_url, or hotkey.",
-                    system=_goal_system_prompt(reply_lang),
-                    image_png=None,
-                    max_tokens=500,
-                    timeout_s=min(16.0, max(3.0, budget.remaining_s())),
-                )
-            if not isinstance(parsed, dict) or not parsed.get("action"):
-                self._status("Goal planner unavailable", "#ef4444")
-                if getattr(self.brain, "last_all_failed", False) and hasattr(self.brain, "format_unavailable_reason"):
-                    reason = str(self.brain.format_unavailable_reason(reply_lang))
-                    return ExecutionResult(
-                        False,
-                        f"Goal planner failed: {reason}",
-                        verified=True,
-                        action_taken="goal_ai_unavailable",
-                    )
-                return ExecutionResult(
-                    False,
-                    f"Goal planner failed ({provider_used}). Make sure Groq, OpenRouter, Gemini, or Ollama is running.",
-                    verified=True,
-                )
-
-            act = str(parsed.get("action") or "").strip().lower()
-            sig = f"{act}:{parsed.get('target', '')}:{str(parsed.get('text', ''))[:32]}:{parsed.get('direction', '')}".lower()
-            if sig == last_sig:
-                repeat_count += 1
-                if repeat_count >= 3:
-                    self._status("Goal stuck (repeating)", "#f59e0b")
-                    return ExecutionResult(
-                        False,
-                        f"Stopped after repeating '{act}' {repeat_count} times without progress.",
-                        verified=True,
-                        action_taken="goal_stuck",
-                    )
-            else:
-                last_sig = sig
-                repeat_count = 0
-
-            if self.killswitch.stopped:
-                self._status("Goal stopped (Esc x2)", "#ef4444")
-                return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
-
-            self._status(f"Goal {turn}/{max_turns}: {act}...", "#38bdf8")
-            budget.steps_used += 1
-            status_kind, step_res = self._goal_exec_step(parsed, intent, reply_lang=reply_lang, cdp_active=cdp_active)
-            if status_kind == "done":
-                self._pulse_here("Goal done", pulse=True)
-                has_evidence = (
-                    (actions_taken > 0 and last_step_verified)
-                    or bool(parsed.get("evidence"))
-                    or (actions_taken > 0 and last_step_ok and mad_before is None)
-                )
-                if has_evidence:
-                    self._overlay_state("completed", step_res.message[:36])
-                    self._status(step_res.message[:36], "#22c55e")
-                    return step_res
-                self._overlay_state("waiting", "Goal unverified")
-                self._status("Goal done (unverified)", "#f59e0b")
-                note = (
-                    f"{step_res.message} (unverified — no independent post-action evidence confirmed)"
-                    if actions_taken > 0
-                    else f"{step_res.message} (unverified — 0 actions executed; inspect screen before assuming done)"
-                )
-                return ExecutionResult(
-                    False,
-                    note,
-                    verified=False,
-                    action_taken="goal_done_unverified",
-                )
-            if status_kind == "ask_user":
-                self._status("Needs confirmation", "#f59e0b")
-                return step_res
-            if status_kind == "fail":
-                self._status("Goal could not finish", "#ef4444")
-                return step_res
-
-            actions_taken += 1
-            if step_res.ok and act not in {"wait_ms", "remember"} and not self.killswitch.stopped:
-                time.sleep(0.35)
-            _, fg_after = _foreground_info()
-            mad_after = frame_mad(roi_rect)
-            diff_val = mean_abs_diff(mad_before, mad_after) if (mad_before is not None and mad_after is not None) else 0.0
-            screen_changed = (
-                (fg_after and fg_after != fg)
-                or diff_val >= 1.5
-                or act in {"cdp_navigate", "cdp_click", "cdp_fill"}
-                and step_res.ok
-            )
-            if not step_res.ok or (
-                mad_before is not None
-                and mad_after is not None
-                and not screen_changed
-                and act in {"click_target", "hotkey", "scroll", "fill_field", "type_text"}
-            ):
-                stuck_count += 1
-            elif screen_changed:
-                stuck_count = max(0, stuck_count - 1)
-            last_step_ok = bool(step_res.ok)
-            last_step_verified = bool(step_res.ok and step_res.verified and screen_changed)
-
-            outcome_tag = "ok" if step_res.ok else "fail"
-            no_change_note = ""
-            if (
-                step_res.ok
-                and mad_before is not None
-                and mad_after is not None
-                and not screen_changed
-                and act in {"click_target", "hotkey", "scroll", "fill_field", "type_text"}
-            ):
-                no_change_note = " — no visible change; do not repeat blindly"
-            elif step_res.ok and fg_after and fg_after != fg and act not in {"open_app", "open_url", "cdp_navigate"}:
-                no_change_note = " — foreground window changed; check the new screen"
-            history.append(
-                f"Turn {turn}: {act}({parsed.get('target') or parsed.get('text') or parsed.get('direction') or ''}) "
-                f"-> {outcome_tag}: {step_res.message[:90]} (changed={screen_changed}{no_change_note})"
-            )
-
-        self._status("Goal turn limit reached", "#f59e0b")
-        return ExecutionResult(
-            False,
-            f"Reached max {max_turns} turns after {actions_taken} step(s) on '{goal}'. Last step: {history[-1] if history else 'none'}",
-            verified=True,
-            action_taken="goal_max_turns",
-        )
+        return _exec_goal.run_goal(self, intent, reply_lang=reply_lang)
 
     def _email_draft(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         from .email_drafter import open_email_draft
@@ -3664,23 +2631,7 @@ class WindowsExecutor:
         return ExecutionResult(bool(res.get("ok")), msg, verified=True, action_taken="news")
 
     def _file_ops(self, intent: Intent) -> ExecutionResult:
-        """Execute safe local file/folder organization via file_ops worker."""
-        from .file_ops import execute_file_op
-
-        act = (intent.target or "").strip().lower()
-        res = execute_file_op(
-            act,
-            src=str(intent.args.get("src") or ""),
-            dst=str(intent.args.get("dst") or ""),
-            name=str(intent.args.get("name") or ""),
-            folder=str(intent.args.get("folder") or ""),
-            dry_run=bool(intent.args.get("dry_run", False)),
-            stop_check=lambda: self.killswitch.stopped,
-        )
-        ok = bool(res.get("ok"))
-        msg = str(res.get("message") or f"file_ops:{act}")
-        self._status(msg[:38], "#22c55e" if ok else "#f59e0b")
-        return ExecutionResult(ok, msg, verified=True, action_taken="file_ops")
+        return _exec_fs.file_ops(self, intent)
 
     def _resume_media(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         """Resume yesterday's or last watched video/file using watch_history + Chrome History fallback."""
@@ -3743,88 +2694,17 @@ class WindowsExecutor:
         return ExecutionResult(ok, str(res.get("message") or res.get("error") or "Job prefill finished."), verified=ok, action_taken="job_prefill")
 
     def _dev_project(self, intent: Intent) -> ExecutionResult:
-        """Switch or inspect active coding project."""
-        from .dev_copilot import get_active_project, list_projects, set_active_project
-
-        if self.memory is None:
-            return ExecutionResult(False, "Project tracking requires memory store.", verified=True)
-        name = str(intent.target or "").strip().lower()
-        path = str(intent.args.get("path") or "").strip()
-        if name and path:
-            res = set_active_project(self.memory, name, path)
-            return ExecutionResult(bool(res.get("ok")), f"Active project set to {res.get('name')} ({res.get('path')})." if res.get("ok") else str(res.get("error")), verified=bool(res.get("ok")), action_taken="dev_project")
-        projs = list_projects(self.memory)
-        if name:
-            hit = next((p for p in projs if name in p["name"].lower() or name in p["path"].lower()), None)
-            if hit:
-                res = set_active_project(self.memory, hit["name"], hit["path"])
-                return ExecutionResult(bool(res.get("ok")), f"Switched active project to {hit['name']} ({hit['path']})." if res.get("ok") else str(res.get("error")), verified=bool(res.get("ok")), action_taken="dev_project")
-            return ExecutionResult(False, f"No saved project matching '{name}'. Use `aero dev project use <name> <path>`.", verified=True)
-        active = get_active_project(self.memory)
-        if not active:
-            return ExecutionResult(False, "No active project saved. Use `aero dev project use <name> <path>`.", verified=True)
-        return ExecutionResult(True, f"Active project: {active['name']} ({active['path']}).", verified=True, action_taken="dev_project")
+        return _exec_ide.dev_project(self, intent)
 
     def _dev_status(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        """Read-only git status, diff --stat, and recent commits summary for active/hinted project."""
-        from .dev_copilot import get_active_project, list_projects, summarize_recent_changes
-
-        hint = str(intent.args.get("project_hint") or "").strip().lower()
-        repo_path: str | None = None
-        if self.memory is not None:
-            if hint:
-                projs = list_projects(self.memory)
-                hit = next((p for p in projs if hint in p["name"].lower() or hint in p["path"].lower()), None)
-                if hit:
-                    repo_path = hit["path"]
-            if repo_path is None:
-                active = get_active_project(self.memory)
-                if active:
-                    repo_path = active["path"]
-        res = summarize_recent_changes(repo_path, lang=reply_lang)
-        if not res.get("ok"):
-            err = str(res.get("error") or "No safe git repository available.")
-            if reply_lang == "hi":
-                msg = f"कोड बदलाव पढ़ने के लिए सुरक्षित git प्रोजेक्ट सेट करें (`aero dev project use <name> <path>`) — {err}"
-            elif reply_lang == "hinglish":
-                msg = f"Code changes dekhne ke liye safe git project set karein (`aero dev project use <name> <path>`) — {err}"
-            else:
-                msg = f"Set a safe git project first (`aero dev project use <name> <path>`) — {err}"
-            return ExecutionResult(False, msg, verified=True, action_taken="dev_status")
-        return ExecutionResult(True, str(res.get("summary") or "Git summary ready."), verified=True, action_taken="dev_status")
+        return _exec_ide.dev_status(self, intent, reply_lang=reply_lang)
 
     def _ide_inspect(self, intent: Intent, *, reply_lang: str = "hinglish") -> ExecutionResult:
-        """Strictly read-only Antigravity IDE inspection (local-only by default, zero mutations)."""
-        from .ide_inspector import inspect_antigravity_ide
-
-        mode = str(intent.args.get("mode") or intent.target or "activity").strip().lower()
-        allow_cloud = bool(intent.args.get("allow_cloud", False))
-        self._status("Inspecting Antigravity IDE...", "#38bdf8")
-        rep = inspect_antigravity_ide(
-            mode=mode,
-            brain=self.brain,
-            allow_cloud=allow_cloud,
-            reply_lang=reply_lang,
-        )
-        ok = bool(rep.get("ok"))
-        status_lbl = str(rep.get("execution_status") or "Unknown")
-        self._status(f"Antigravity: {status_lbl}", "#22c55e" if ok else "#f59e0b")
-        return ExecutionResult(
-            ok,
-            str(rep.get("message") or "Antigravity IDE inspection finished."),
-            verified=bool(ok or rep.get("blocked_sensitive")),
-            action_taken="ide_inspect",
-            data=rep,
-        )
+        return _exec_ide.ide_inspect(self, intent, reply_lang=reply_lang)
 
     @staticmethod
     def _window_title_for_hwnd(hwnd: int) -> str:
-        try:
-            buf = ctypes.create_unicode_buffer(256)
-            ctypes.windll.user32.GetWindowTextW(int(hwnd), buf, 256)
-            return buf.value.strip()
-        except Exception:
-            return ""
+        return _exec_ide._window_title_for_hwnd(hwnd)
 
     def _format_ide_send_result(
         self,
@@ -3833,383 +2713,16 @@ class WindowsExecutor:
         conv_title: str = "",
         reply_lang: str = "en",
     ) -> ExecutionResult:
-        state = str(send_res.get("state") or ("sent_verified" if send_res.get("verified") else "failed")).strip().lower()
-        err = str(send_res.get("error") or "").strip()
-        target_lbl = str(send_res.get("conversation_title") or conv_title or "Antigravity").strip()[:60]
-        if state == "sent_verified":
-            msg = (
-                f"Antigravity ({target_lbl}) में जवाब भेज दिया और वेरिफाई हो गया।"
-                if reply_lang == "hi"
-                else (
-                    f"Antigravity ({target_lbl}) mein reply bhej diya aur verify ho gaya."
-                    if reply_lang == "hinglish"
-                    else f"Sent and verified reply in Antigravity ({target_lbl})."
-                )
-            )
-            self._overlay_state("completed", "IDE reply verified", app="Antigravity IDE")
-            self._status("IDE reply sent & verified", "#22c55e")
-            return ExecutionResult(True, msg, verified=True, action_taken="ide_relay_sent_verified", data=send_res)
-        if state == "sent_unverified":
-            msg = (
-                f"Reply Antigravity ({target_lbl}) mein submit kiya gaya, lekin confirm nahi ho saka — chat check kar lo."
-                if reply_lang == "hinglish"
-                else f"Submitted reply in Antigravity ({target_lbl}), but could not verify it appeared — please check the chat."
-            )
-            self._overlay_state("failed", "IDE reply unverified", app="Antigravity IDE")
-            self._status("IDE reply sent (unverified)", "#f59e0b")
-            return ExecutionResult(False, msg, verified=False, action_taken="ide_relay_sent_unverified", data=send_res)
-        if state == "typed_only":
-            msg = f"Typed draft into Antigravity ({target_lbl}) but did not submit{f': {err}' if err else '.'}"
-            self._status("IDE draft typed only", "#f59e0b")
-            return ExecutionResult(False, msg, verified=False, action_taken="ide_relay_typed_only", data=send_res)
-        if state == "cancelled":
-            self._status("IDE send cancelled", "#f59e0b")
-            return ExecutionResult(False, err or "IDE reply cancelled before sending.", verified=True, action_taken="ide_relay_cancelled", data=send_res)
-        if state == "blocked":
-            self._status("IDE send blocked", "#ef4444")
-            return ExecutionResult(False, f"Blocked sending to Antigravity: {err or 'safety check failed'}", verified=True, action_taken="ide_relay_blocked", data=send_res)
-        self._status("IDE send failed", "#ef4444")
-        return ExecutionResult(False, f"Failed to send reply to Antigravity ({state}){f': {err}' if err else '.'}", verified=True, action_taken=f"ide_relay_{state}", data=send_res)
+        return _exec_ide.format_ide_send_result(self, send_res, conv_title=conv_title, reply_lang=reply_lang)
 
     def _ide_relay(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        """Antigravity IDE-only relay: open/focus -> verify foreground -> pin -> read -> guard -> draft -> gated send/verify."""
-        from . import ide_relay, ide_relay_review
-        from .screen_context import is_sensitive_window
-        from .screen_find import probe_ide_chat_uia
-        from .window_reuse import focus_and_restore
-
-        if self.killswitch.stopped:
-            return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
-
-        from .ide_inspector import _ANTIGRAVITY_PROCS
-
-        ide_procs = set(_ANTIGRAVITY_PROCS)
-        open_if_needed = bool(intent.args.get("open_if_needed", False))
-        explicit_send = bool(intent.args.get("explicit_send", False))
-        project_hint = str(intent.args.get("project_hint") or "").strip()
-        reply_instruction = str(intent.args.get("reply_instruction") or intent.raw_text or "").strip()
-
-        # 1) Open/focus Antigravity if requested, then wait (bounded, killswitch-checked) for window + chat UIA readiness.
-        hwnds = self._find_app_hwnds(ide_procs)
-        if not hwnds and open_if_needed:
-            self._status("Opening Antigravity...", "#38bdf8")
-            idx = self._app_index if self._app_index is not None else AppIndex()
-            self._app_index = idx
-            entry = idx.resolve_app("antigravity ide") or idx.resolve_app("antigravity")
-            if entry is None:
-                return ExecutionResult(
-                    False,
-                    "Antigravity IDE is not open and could not be resolved for launch.",
-                    verified=True,
-                    action_taken="ide_relay_not_found",
-                )
-            open_res = self._open_app(
-                Intent(
-                    "open_app",
-                    target=entry.name,
-                    args={"launch_target": entry.launch_target, "source": entry.source},
-                    raw_text=intent.raw_text,
-                )
-            )
-            if not open_res.ok:
-                return ExecutionResult(False, open_res.message, verified=True, action_taken="ide_relay_open_failed")
-            ready_timeout_s = max(1.0, min(30.0, float(intent.args.get("ready_timeout_s", 15.0))))
-            deadline = time.monotonic() + ready_timeout_s
-            while time.monotonic() < deadline:
-                if self.killswitch.stopped:
-                    return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
-                ide_only_hwnds = self._find_app_hwnds({"antigravity ide.exe"})
-                hwnds = ide_only_hwnds or self._find_app_hwnds(ide_procs)
-                if hwnds:
-                    boot_title = self._window_title_for_hwnd(int(hwnds[0]))
-                    if is_sensitive_window(boot_title):
-                        self._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
-                        self._status("Sensitive window blocked", "#f59e0b")
-                        return ExecutionResult(
-                            False,
-                            "Blocked Antigravity relay because the active window looks sensitive.",
-                            verified=True,
-                            action_taken="ide_relay_sensitive_blocked",
-                        )
-                    try:
-                        pr = probe_ide_chat_uia(hwnds[0])
-                    except Exception:
-                        pr = {}
-                    if pr.get("ok") and pr.get("has_input_box"):
-                        break
-                time.sleep(0.35)
-
-        if not hwnds:
-            return ExecutionResult(
-                False,
-                "Antigravity IDE is not open (say 'Antigravity kholo' or open it first).",
-                verified=True,
-                action_taken="ide_relay_not_found",
-            )
-
-        # 2-3) Pin project/chat session; strictly prefer Antigravity IDE.exe when both exes run side-by-side.
-        ide_only = self._find_app_hwnds({"antigravity ide.exe"})
-        if ide_only and len(hwnds) > len(ide_only) and "antigravity.exe" not in project_hint.lower():
-            hwnds = ide_only
-        ambiguous_target = False
-        ambiguity_reason = ""
-        fg_hwnd, _ = _foreground_info()
-        hwnd_titles = {int(h): self._window_title_for_hwnd(int(h)) for h in hwnds}
-        chosen_hwnd = int(fg_hwnd) if int(fg_hwnd) in hwnd_titles else int(hwnds[0])
-        if len(hwnds) > 1:
-            if project_hint:
-                ph_low = project_hint.lower()
-                matches = [int(h) for h in hwnds if ph_low in hwnd_titles.get(int(h), "").lower()]
-                if len(matches) == 1:
-                    chosen_hwnd = matches[0]
-                else:
-                    ambiguous_target = True
-                    ambiguity_reason = f"Multiple Antigravity windows are open ({len(hwnds)}); project '{project_hint}' matched {len(matches)}."
-            else:
-                ambiguous_target = True
-                ambiguity_reason = f"Multiple Antigravity windows are open ({len(hwnds)}); please confirm target before sending."
-        elif project_hint and project_hint.lower() not in hwnd_titles.get(chosen_hwnd, "").lower():
-            ambiguous_target = True
-            ambiguity_reason = f"Active Antigravity window does not match project '{project_hint}'."
-
-        if ambiguous_target:
-            self._overlay_state("blocked", "Ambiguous IDE window", app="Antigravity IDE")
-            self._status("Ambiguous Antigravity window", "#f59e0b")
-            return ExecutionResult(
-                False,
-                f"Stopped Antigravity relay (ambiguous): {ambiguity_reason}",
-                verified=True,
-                action_taken="ide_relay_ambiguous",
-            )
-
-        win_title = hwnd_titles.get(chosen_hwnd, "")
-        if is_sensitive_window(win_title):
-            self._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
-            self._status("Sensitive window blocked", "#f59e0b")
-            return ExecutionResult(
-                False,
-                "Blocked Antigravity relay because the active window looks sensitive.",
-                verified=True,
-                action_taken="ide_relay_sensitive_blocked",
-            )
-
-        # Ensure pinned Antigravity hwnd is foreground (never read/type into terminal/browser/other app or another IDE window).
-        self._overlay_state("acting", "Focusing Antigravity IDE", app="Antigravity IDE")
-        if int(_foreground_info()[0]) != chosen_hwnd:
-            focus_and_restore(chosen_hwnd)
-            deadline_fg = time.monotonic() + 1.0
-            while time.monotonic() < deadline_fg:
-                if int(_foreground_info()[0]) == chosen_hwnd:
-                    break
-                if self.killswitch.stopped:
-                    return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
-                time.sleep(0.08)
-        fg_now, fg_title = _foreground_info()
-        if int(fg_now) != chosen_hwnd:
-            self._overlay_state("blocked", "IDE focus failed", app="Antigravity IDE")
-            return ExecutionResult(
-                False,
-                f"Could not bring pinned Antigravity IDE window (hwnd={chosen_hwnd}) to the foreground (active: '{fg_title[:50]}'). Refusing to read another window.",
-                verified=True,
-                action_taken="ide_relay_focus_failed",
-            )
-        win_title = hwnd_titles.get(chosen_hwnd, fg_title)
-        if is_sensitive_window(win_title):
-            self._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
-            return ExecutionResult(
-                False,
-                "Blocked Antigravity relay because the active window looks sensitive.",
-                verified=True,
-                action_taken="ide_relay_sensitive_blocked",
-            )
-
-        # 4) Read latest response from pinned Antigravity hwnd.
-        self._status("Reading Antigravity output...", "#38bdf8")
-        read_res = ide_relay.read_last_response(
-            pinned_hwnd=chosen_hwnd,
-            idle_timeout_s=float(intent.args.get("idle_timeout_s", 8.0)),
-            ensure_foreground=True,
-            killswitch=self.killswitch,
-        )
-        r_state = str(read_res.get("state") or ("idle" if read_res.get("ok") else "error")).strip().lower()
-        r_proc = str(read_res.get("process") or "").strip().lower()
-        if r_proc and r_proc not in ide_procs:
-            self._overlay_state("blocked", "Wrong process", app="Antigravity IDE")
-            return ExecutionResult(
-                False,
-                f"Refusing to relay output from non-Antigravity process '{r_proc}'.",
-                verified=True,
-                action_taken="ide_relay_wrong_process",
-                data=read_res,
-            )
-
-        # 5) Fail closed on terminal/stale/empty/sensitive/cancelled/ambiguous/hard_needs_human states.
-        fail_states = {"terminal_detected", "stale", "empty", "sensitive_blocked", "cancelled", "busy", "timeout", "not_found", "ambiguous", "error"}
-        resp_text = str(read_res.get("text") or "").strip()
-        if (
-            not read_res.get("ok")
-            or r_state in fail_states
-            or bool(read_res.get("hard_needs_human"))
-            or bool(read_res.get("is_stale"))
-            or (bool(read_res.get("terminal_like")) and not bool(read_res.get("chat_panel_verified")))
-            or not resp_text
-        ):
-            why = str(read_res.get("summary") or "").strip()
-            if not why:
-                flags = list(read_res.get("hard_flags") or [])
-                why = f"hard flags: {', '.join(str(f) for f in flags)}" if flags else f"state={r_state}"
-            self._overlay_state("blocked", f"IDE read: {r_state}", app="Antigravity IDE")
-            self._status(f"Antigravity read: {r_state}", "#f59e0b")
-            return ExecutionResult(
-                False,
-                f"Stopped Antigravity relay ({r_state}): {why}. No reply drafted or sent.",
-                verified=True,
-                action_taken=f"ide_relay_{r_state}",
-                data=read_res,
-            )
-
-        raw_conv_title = str(read_res.get("conversation_title") or "").strip()
-        conv_fp = str(read_res.get("conversation_fingerprint") or "").strip()
-        conv_title = raw_conv_title or (
-            f"{win_title} (fingerprint-locked)" if (win_title and conv_fp) else win_title
-        )
-
-        # 6) Draft contextual reply addressing actual latest output.
-        self._overlay_state("thinking", "Drafting IDE reply", app="Antigravity IDE")
-        self._status("Drafting contextual reply...", "#a855f7")
-        draft_res = ide_relay_review.draft_next_prompt(
-            read_res,
-            project_name=project_hint or win_title,
-            user_instruction=reply_instruction,
-            memory=self.memory,
-            brain=self.brain,
-            use_llm=True,
-            reply_mode="contextual",
-        )
-        draft_text = str(draft_res.get("draft_prompt") or "").strip()
-        draft_hash = str(draft_res.get("draft_hash") or "").strip()
-        if not draft_res.get("ok") or not draft_text:
-            llm_err = str(draft_res.get("llm_error") or draft_res.get("error") or "").strip()
-            if not llm_err and getattr(self.brain, "last_all_failed", False) and hasattr(self.brain, "format_unavailable_reason"):
-                llm_err = str(self.brain.format_unavailable_reason(reply_lang))
-            self._overlay_state("failed", "IDE draft failed", app="Antigravity IDE")
-            self._status("IDE reply draft failed", "#ef4444")
-            return ExecutionResult(
-                False,
-                f"Could not draft contextual reply for Antigravity: {llm_err or 'no draft produced'}",
-                verified=True,
-                action_taken="ide_relay_draft_failed",
-                data=draft_res,
-            )
-
-        # 7) Mandatory 10-step confirm-before-send: NEVER auto-submit from initial utterance.
-        pending_reasons: list[str] = ["confirmation required before sending"]
-        if not explicit_send:
-            pending_reasons.append("explicit send not requested")
-        if draft_res.get("needs_human"):
-            r_list = [str(x) for x in (draft_res.get("reasons") or []) if str(x).strip()]
-            pending_reasons.append("; ".join(r_list) if r_list else "review requires human confirmation")
-        soft_flags = [str(x) for x in (draft_res.get("soft_flags") or []) if str(x).strip()]
-        if soft_flags:
-            pending_reasons.append(f"soft flags: {', '.join(soft_flags)}")
-        if read_res.get("terminal_like") and not read_res.get("chat_panel_verified"):
-            pending_reasons.append("output contains terminal-like cues")
-        if read_res.get("used_fallback"):
-            pending_reasons.append("used fallback read (chat panel not strictly verified)")
-        if not draft_hash:
-            pending_reasons.append("missing draft_hash")
-
-        resp_summary = str(draft_res.get("done_summary") or read_res.get("summary") or "").strip()[:240]
-        # 8) Always show summary + draft and await explicit confirmation before typing/submitting.
-        reason_note = "; ".join(pending_reasons)
-        preview = draft_text if len(draft_text) <= 260 else f"{draft_text[:260]}..."
-        sum_part = f"Summary: {resp_summary} | " if resp_summary else ""
-        msg = (
-            f"Antigravity ({conv_title or 'chat'}) — {sum_part}Draft ready ({reason_note}): \"{preview}\" — send karun?"
-            if reply_lang == "hinglish"
-            else (
-                f"Antigravity ({conv_title or 'chat'}) — {sum_part}ड्राफ्ट तैयार है ({reason_note}): \"{preview}\" — भेज दूँ?"
-                if reply_lang == "hi"
-                else f"Antigravity ({conv_title or 'chat'}) — {sum_part}Draft ready ({reason_note}): \"{preview}\" — send it?"
-            )
-        )
-        self._overlay_state("confirmation_required", "Confirm IDE reply", app="Antigravity IDE")
-        self._status("Awaiting IDE send confirm", "#f59e0b")
-        return ExecutionResult(
-            True,
-            msg,
-            verified=True,
-            action_taken="await_ide_send_confirm",
-            data={
-                "pinned_hwnd": int(chosen_hwnd),
-                "conversation_title": raw_conv_title,
-                "expected_win_title": win_title,
-                "conversation_fingerprint": conv_fp,
-                "response_summary": resp_summary,
-                "draft_text": draft_text,
-                "draft_hash": draft_hash,
-                "origin_text": str(intent.raw_text or ""),
-                "reasons": pending_reasons,
-                "source": str(read_res.get("source") or ""),
-                "explicit_send_requested": explicit_send,
-            },
-        )
+        return _exec_ide.ide_relay(self, intent, reply_lang=reply_lang)
 
     def confirm_ide_send(self, pending: dict[str, Any], *, reply_lang: str = "en") -> ExecutionResult:
-        """Send a previously drafted Antigravity IDE reply after re-verifying exact hwnd, title, and draft_hash."""
-        from . import ide_relay
-
-        if self.killswitch.stopped:
-            return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="ide_relay_cancelled")
-        if not isinstance(pending, dict):
-            return ExecutionResult(False, "No pending Antigravity draft to send.", verified=True, action_taken="ide_relay_blocked")
-        try:
-            hwnd = int(pending.get("pinned_hwnd") or 0)
-        except (TypeError, ValueError):
-            hwnd = 0
-        draft_text = str(pending.get("draft_text") or "").strip()
-        draft_hash = str(pending.get("draft_hash") or "").strip()
-        expected_title = str(pending.get("conversation_title") or "").strip()
-        expected_win_title = str(pending.get("expected_win_title") or "").strip()
-        expected_fp = str(pending.get("conversation_fingerprint") or "").strip()
-        if hwnd <= 0 or not draft_text or not draft_hash:
-            return ExecutionResult(
-                False,
-                "Pending Antigravity draft is missing pinned_hwnd, draft_text, or draft_hash.",
-                verified=True,
-                action_taken="ide_relay_blocked",
-            )
-        send_res = ide_relay.send_ide_reply(
-            hwnd,
-            draft_text,
-            draft_hash=draft_hash,
-            explicit_send=True,
-            expected_title=expected_title,
-            expected_win_title=expected_win_title,
-            expected_conversation_fingerprint=expected_fp,
-            killswitch=self.killswitch,
-        )
-        return self._format_ide_send_result(send_res, conv_title=expected_title or expected_win_title, reply_lang=reply_lang)
+        return _exec_ide.confirm_ide_send(self, pending, reply_lang=reply_lang)
 
     def _dev_open_error(self, intent: Intent) -> ExecutionResult:
-        """Jump VS Code to the file:line from clipboard/provided error text."""
-        from .dev_copilot import extract_error_location, get_active_project, open_in_vscode
-
-        err_txt = str(intent.args.get("error_text") or intent.target or "").strip()
-        if not err_txt:
-            err_txt = _read_clipboard_text() if "_read_clipboard_text" in globals() else ""
-        repo_p = None
-        if self.memory is not None:
-            act = get_active_project(self.memory)
-            if act:
-                repo_p = act["path"]
-        loc = extract_error_location(err_txt, repo_p)
-        if not loc:
-            return ExecutionResult(False, "Could not find a file:line location in the error text.", verified=True)
-        res = open_in_vscode(loc["path"], int(loc["line"]))
-        if not res.get("ok"):
-            return ExecutionResult(False, str(res.get("error") or "Could not open VS Code."), verified=True)
-        return ExecutionResult(True, f"Opened {res['path']}:{res['line']} in VS Code.", verified=True, action_taken="dev_open_error")
+        return _exec_ide.dev_open_error(self, intent)
 
     def _calendar_op(self, intent: Intent) -> ExecutionResult:
         """Smart local SQLite calendar actions (today, conflicts, add)."""

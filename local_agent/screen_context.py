@@ -8,6 +8,7 @@ Enforces mandatory privacy/safety boundaries:
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -49,17 +50,47 @@ def classify_app_category(title: str) -> str:
     return "desktop"
 
 
-def identify_active_window(*, title_override: str | None = None) -> dict[str, Any]:
+def _get_foreground_process_name() -> str:
+    """Return lowercased basename of the foreground window's executable, or ''."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from .screen_find import _hwnd_title_and_proc
+
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if not fg:
+            return ""
+        _t, proc = _hwnd_title_and_proc(fg)
+        return proc
+    except Exception:
+        return ""
+
+
+def identify_active_window(
+    *,
+    title_override: str | None = None,
+    process_name_override: str | None = None,
+) -> dict[str, Any]:
     """Identify foreground window title, app category, and sensitive-window privacy flag."""
     title = get_foreground_title() if title_override is None else str(title_override or "")
+    if process_name_override is not None:
+        proc = str(process_name_override or "")
+    elif title_override is None:
+        proc = _get_foreground_process_name()
+    else:
+        proc = ""
     cat = classify_app_category(title)
-    sensitive = bool(is_sensitive_window(title))
-    return {
+    sensitive = bool(is_sensitive_window(title, process_name=proc))
+    out: dict[str, Any] = {
         "ok": True,
         "title": title or "Desktop",
         "app_category": cat,
         "sensitive": sensitive,
     }
+    if proc:
+        out["process_name"] = proc
+    return out
 
 
 def extract_screen_text(*, max_chars: int = 3600, timeout_s: float = 4.5, allow_sensitive: bool = False) -> dict[str, Any]:
@@ -68,24 +99,28 @@ def extract_screen_text(*, max_chars: int = 3600, timeout_s: float = 4.5, allow_
     Checks is_sensitive_window() BEFORE capturing any screenshot, writing temp PNG, or running OCR.
     """
     fg_title = get_foreground_title()
-    win = identify_active_window(title_override=fg_title)
+    fg_proc = _get_foreground_process_name()
+    win = identify_active_window(title_override=fg_title, process_name_override=fg_proc)
     if win["sensitive"] and not allow_sensitive:
         return {
             "ok": False,
             "blocked_sensitive": True,
             "active_window": win["title"],
+            "process_name": fg_proc,
             "app_category": win["app_category"],
             "sensitive": True,
             "text": "",
             "char_count": 0,
         }
     fg_after, ocr_raw = read_screen_text(max_chars=max_chars, timeout_s=timeout_s)
-    win = identify_active_window(title_override=fg_after or fg_title)
+    fg_proc_after = _get_foreground_process_name()
+    win = identify_active_window(title_override=fg_after or fg_title, process_name_override=fg_proc_after or fg_proc)
     if win["sensitive"] and not allow_sensitive:
         return {
             "ok": False,
             "blocked_sensitive": True,
             "active_window": win["title"],
+            "process_name": win.get("process_name", ""),
             "app_category": win["app_category"],
             "sensitive": True,
             "text": "",
@@ -95,6 +130,7 @@ def extract_screen_text(*, max_chars: int = 3600, timeout_s: float = 4.5, allow_
     return {
         "ok": bool(clean_text.strip()),
         "active_window": win["title"],
+        "process_name": win.get("process_name", ""),
         "app_category": win["app_category"],
         "sensitive": win["sensitive"],
         "text": clean_text,
@@ -234,11 +270,12 @@ def _run_screen_llm(
     app_category: str,
     ocr_text: str,
     brain: Any,
+    process_name: str = "",
     reply_lang: str = "en",
     image_png: bytes | None = None,
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
-    sensitive = bool(is_sensitive_window(active_window))
+    sensitive = bool(is_sensitive_window(active_window, process_name=process_name))
     if sensitive and not _allow_local_only_brain(brain):
         return _sensitive_block_result(op, active_window, reply_lang)
 
@@ -381,6 +418,7 @@ def read_visible_message(
     reply_lang: str = "en",
 ) -> dict[str, Any]:
     """Read and isolate the visible message block (pure local OCR, zero cloud upload)."""
+    proc_name: str | None = None
     if ocr_text is None or active_window is None:
         pre_win = identify_active_window(title_override=active_window)
         if pre_win["sensitive"]:
@@ -390,7 +428,8 @@ def read_visible_message(
             return _sensitive_block_result("read_message", ext["active_window"], reply_lang)
         active_window = ext["active_window"] if active_window is None else active_window
         ocr_text = ext["text"] if ocr_text is None else ocr_text
-    win = identify_active_window(title_override=active_window)
+        proc_name = ext.get("process_name", "")
+    win = identify_active_window(title_override=active_window, process_name_override=proc_name)
     return _run_screen_llm(
         op="read_message",
         user_request="Read the visible message.",
@@ -398,6 +437,7 @@ def read_visible_message(
         app_category=win["app_category"],
         ocr_text=ocr_text or "",
         brain=None,
+        process_name=win.get("process_name", ""),
         reply_lang=reply_lang,
     )
 
@@ -414,6 +454,7 @@ def explain_visible_message(
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Explain the visible screen message safely (sensitive-window check runs before ANY capture or cloud call)."""
+    proc_name: str | None = None
     if ocr_text is None or active_window is None:
         pre_win = identify_active_window(title_override=active_window)
         local_only = _allow_local_only_brain(brain)
@@ -424,7 +465,8 @@ def explain_visible_message(
             return _sensitive_block_result(op, ext["active_window"], reply_lang)
         active_window = ext["active_window"] if active_window is None else active_window
         ocr_text = ext["text"] if ocr_text is None else ocr_text
-    win = identify_active_window(title_override=active_window)
+        proc_name = ext.get("process_name", "")
+    win = identify_active_window(title_override=active_window, process_name_override=proc_name)
     return _run_screen_llm(
         op=op,
         user_request=question or "Explain the visible response on screen.",
@@ -432,6 +474,7 @@ def explain_visible_message(
         app_category=win["app_category"],
         ocr_text=ocr_text or "",
         brain=brain,
+        process_name=win.get("process_name", ""),
         reply_lang=reply_lang,
         image_png=image_png,
         max_tokens=max_tokens,
@@ -449,6 +492,7 @@ def draft_contextual_reply(
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Draft a reply to the visible message WITHOUT copying, pasting, or sending automatically."""
+    proc_name: str | None = None
     if ocr_text is None or active_window is None:
         pre_win = identify_active_window(title_override=active_window)
         local_only = _allow_local_only_brain(brain)
@@ -459,7 +503,8 @@ def draft_contextual_reply(
             return _sensitive_block_result("draft_reply", ext["active_window"], reply_lang)
         active_window = ext["active_window"] if active_window is None else active_window
         ocr_text = ext["text"] if ocr_text is None else ocr_text
-    win = identify_active_window(title_override=active_window)
+        proc_name = ext.get("process_name", "")
+    win = identify_active_window(title_override=active_window, process_name_override=proc_name)
     return _run_screen_llm(
         op="draft_reply",
         user_request=request_text or "Suggest a clear reply to the latest visible message.",
@@ -467,6 +512,7 @@ def draft_contextual_reply(
         app_category=win["app_category"],
         ocr_text=ocr_text or "",
         brain=brain,
+        process_name=win.get("process_name", ""),
         reply_lang=reply_lang,
         image_png=image_png,
         max_tokens=max_tokens,
@@ -490,6 +536,7 @@ def prepare_paste(
     draft_text: str,
     *,
     active_window: str = "",
+    process_name: str = "",
     confirmed: bool = False,
     paste_fn: Any = None,
 ) -> dict[str, Any]:
@@ -497,7 +544,7 @@ def prepare_paste(
     clean = scrub_secrets(str(draft_text or "").strip())
     if not clean:
         return {"ok": False, "pasted": False, "error": "Empty draft text."}
-    if active_window and is_sensitive_window(active_window):
+    if (active_window or process_name) and is_sensitive_window(active_window, process_name=process_name):
         return {"ok": False, "pasted": False, "blocked_sensitive": True, "error": "Refused paste into sensitive window."}
     if not confirmed:
         return {

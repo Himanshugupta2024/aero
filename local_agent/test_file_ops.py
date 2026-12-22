@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import stat
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -214,6 +216,268 @@ class TestFileOps(unittest.TestCase):
                 self.assertIn("Refused over MCP (-32001)", refused_mk)
             finally:
                 mcp_server._ROUTER = old_router
+
+    def test_tmp_kept_in_skip_suffixes(self) -> None:
+        self.assertIn(".tmp", file_ops._SKIP_SUFFIXES)
+        self.assertIn(".crdownload", file_ops._SKIP_SUFFIXES)
+
+    def test_zip_roundtrip_and_skips_secrets_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "project"
+            sub = src / "sub"
+            ssh_dir = src / ".ssh"
+            sub.mkdir(parents=True)
+            ssh_dir.mkdir()
+            (src / "hello.txt").write_text("hello world", encoding="utf-8")
+            (sub / "data.bin").write_bytes(b"\x00\x01\x02\x03" * 20)
+            (src / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+            (src / "id_rsa").write_text("private\n", encoding="utf-8")
+            (sub / "server.pem").write_text("cert\n", encoding="utf-8")
+            (src / "credentials.json").write_text("{}\n", encoding="utf-8")
+            (ssh_dir / "config").write_text("Host *\n", encoding="utf-8")
+            fake_link = src / "linked.txt"
+            fake_link.write_text("should-be-skipped", encoding="utf-8")
+
+            dst_zip = src / "archive.zip"
+            real_is_link = file_ops._is_link_or_junction
+
+            def _mock_link(p: Path) -> bool:
+                return p.name == "linked.txt" or real_is_link(p)
+
+            with mock.patch("local_agent.file_ops._is_link_or_junction", side_effect=_mock_link):
+                zres = file_ops.zip_folder_or_file(src, dst_zip, allowed_roots=[base])
+
+            self.assertTrue(zres["ok"], zres)
+            self.assertEqual(zres["entries"], 2)
+            self.assertEqual(zres["skipped"], 6)
+            self.assertIsNone(zres["undo_id"])
+            self.assertTrue(dst_zip.is_file())
+            with zipfile.ZipFile(dst_zip, "r") as zf:
+                self.assertIsNone(zf.testzip())
+                self.assertEqual(sorted(zf.namelist()), ["hello.txt", "sub/data.bin"])
+
+            # Single-file zip roundtrip
+            single_zip = base / "single.zip"
+            sres = file_ops.zip_folder_or_file(src / "hello.txt", single_zip, allowed_roots=[base])
+            self.assertTrue(sres["ok"], sres)
+            self.assertEqual(sres["entries"], 1)
+            self.assertEqual(sres["bytes"], len(b"hello world"))
+
+            # Unzip roundtrip
+            extract_dir = base / "extracted"
+            ures = file_ops.unzip_archive(dst_zip, extract_dir, allowed_roots=[base])
+            self.assertTrue(ures["ok"], ures)
+            self.assertEqual(ures["extracted"], 2)
+            self.assertEqual(ures["skipped"], 0)
+            self.assertIsNone(ures["undo_id"])
+            self.assertEqual((extract_dir / "hello.txt").read_text(encoding="utf-8"), "hello world")
+            self.assertEqual((extract_dir / "sub" / "data.bin").read_bytes(), b"\x00\x01\x02\x03" * 20)
+
+            # Allowed roots enforced & secret src refused
+            outside = base / "other"
+            outside.mkdir()
+            self.assertFalse(file_ops.zip_folder_or_file(src, outside / "x.zip", allowed_roots=[src])["ok"])
+            self.assertFalse(file_ops.zip_folder_or_file(src / ".env", base / "env.zip", allowed_roots=[base])["ok"])
+
+    def test_zip_caps_and_no_leftover_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "data"
+            src.mkdir()
+            (src / "a.bin").write_bytes(b"a" * 60)
+            (src / "b.bin").write_bytes(b"b" * 60)
+            dst_zip = base / "out.zip"
+
+            r_bytes = file_ops.zip_folder_or_file(src, dst_zip, allowed_roots=[base], max_bytes=100)
+            self.assertFalse(r_bytes["ok"])
+            self.assertFalse(dst_zip.exists())
+
+            r_entries = file_ops.zip_folder_or_file(src, dst_zip, allowed_roots=[base], max_entries=1)
+            self.assertFalse(r_entries["ok"])
+            self.assertFalse(dst_zip.exists())
+            self.assertEqual([p.name for p in base.iterdir() if p.suffix == ".tmp"], [])
+
+    def test_unzip_rejects_zip_slip_and_symlink_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dst = base / "out"
+            dst.mkdir()
+
+            for idx, bad_name in enumerate(
+                (
+                    "../evil.txt",
+                    "sub/../../evil.txt",
+                    r"sub\..\..\evil.txt",
+                    "/etc/passwd",
+                    r"\Windows\System32\evil.dll",
+                    r"C:\evil.txt",
+                    "../evil_dir/",
+                )
+            ):
+                zpath = base / f"slip_{idx}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr(bad_name, "pwned")
+                res = file_ops.unzip_archive(zpath, dst, allowed_roots=[base])
+                self.assertFalse(res["ok"], f"{bad_name}: {res}")
+                self.assertFalse((base / "evil.txt").exists())
+                self.assertFalse((base / "evil_dir").exists())
+                self.assertEqual(list(dst.iterdir()), [])
+
+            # Symlink member rejected by Unix mode bits
+            sym_zip = base / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                info = zipfile.ZipInfo("link.txt")
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(info, "/etc/passwd")
+            sym_res = file_ops.unzip_archive(sym_zip, dst, allowed_roots=[base])
+            self.assertFalse(sym_res["ok"])
+            self.assertIn("symlink", sym_res["error"].lower())
+            self.assertEqual(list(dst.iterdir()), [])
+
+            # Pre-existing symlink ancestor inside dst_dir rejected
+            link_dir = dst / "linked_sub"
+            link_dir.mkdir()
+            anc_zip = base / "anc.zip"
+            with zipfile.ZipFile(anc_zip, "w") as zf:
+                zf.writestr("linked_sub/payload.txt", "x")
+            real_is_link = file_ops._is_link_or_junction
+            with mock.patch(
+                "local_agent.file_ops._is_link_or_junction",
+                side_effect=lambda p: p.name == "linked_sub" or real_is_link(p),
+            ):
+                anc_res = file_ops.unzip_archive(anc_zip, dst, allowed_roots=[base])
+            self.assertFalse(anc_res["ok"])
+            self.assertFalse((link_dir / "payload.txt").exists())
+
+            # Secret file member inside zip is skipped, harmless file extracted
+            sec_zip = base / "sec.zip"
+            with zipfile.ZipFile(sec_zip, "w") as zf:
+                zf.writestr(".env", "SECRET=1")
+                zf.writestr(".ssh/authorized_keys", "ssh-rsa ...")
+                zf.writestr("ok.txt", "safe")
+            sec_dst = base / "sec_out"
+            sec_res = file_ops.unzip_archive(sec_zip, sec_dst, allowed_roots=[base])
+            self.assertTrue(sec_res["ok"], sec_res)
+            self.assertEqual(sec_res["extracted"], 1)
+            self.assertEqual(sec_res["skipped"], 2)
+            self.assertFalse((sec_dst / ".env").exists())
+            self.assertFalse((sec_dst / ".ssh").exists())
+            self.assertEqual((sec_dst / "ok.txt").read_text(encoding="utf-8"), "safe")
+
+    def test_unzip_rejects_zip_bombs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dst = base / "out"
+
+            # High compression ratio bomb
+            ratio_zip = base / "ratio.zip"
+            with zipfile.ZipFile(ratio_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("bomb.txt", b"A" * 250_000)
+            r_ratio = file_ops.unzip_archive(ratio_zip, dst, allowed_roots=[base], max_ratio=100.0)
+            self.assertFalse(r_ratio["ok"])
+            self.assertIn("ratio", r_ratio["error"].lower())
+            self.assertFalse(dst.exists())
+
+            # Total uncompressed bytes cap
+            bytes_zip = base / "bytes.zip"
+            with zipfile.ZipFile(bytes_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("a.bin", b"1" * 60)
+                zf.writestr("b.bin", b"2" * 60)
+            r_bytes = file_ops.unzip_archive(bytes_zip, dst, allowed_roots=[base], max_bytes=100)
+            self.assertFalse(r_bytes["ok"])
+            self.assertFalse(dst.exists())
+
+            # Entry count cap
+            ent_zip = base / "entries.zip"
+            with zipfile.ZipFile(ent_zip, "w") as zf:
+                for i in range(4):
+                    zf.writestr(f"f{i}.txt", f"data-{i}")
+            r_ent = file_ops.unzip_archive(ent_zip, dst, allowed_roots=[base], max_entries=3)
+            self.assertFalse(r_ent["ok"])
+            self.assertFalse(dst.exists())
+
+            # Spoofed header lying about file_size (stream exceeds max_bytes / ratio)
+            spoof_zip = base / "spoof.zip"
+            with zipfile.ZipFile(spoof_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("s.txt", b"Z" * 1000)
+            real_infolist = zipfile.ZipFile.infolist
+
+            def _tampered_infolist(self_zf):
+                infos = real_infolist(self_zf)
+                for inf in infos:
+                    inf.file_size = 10
+                    inf.compress_size = 10
+                return infos
+
+            with mock.patch.object(zipfile.ZipFile, "infolist", _tampered_infolist):
+                r_spoof = file_ops.unzip_archive(spoof_zip, dst, allowed_roots=[base], max_bytes=500, max_ratio=10.0)
+            self.assertFalse(r_spoof["ok"])
+            self.assertEqual(list(dst.rglob("*")) if dst.exists() else [], [])
+
+    def test_find_duplicate_files_sha256_grouping_and_zero_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Downloads"
+            sub = root / "nested"
+            ssh_dir = root / ".ssh"
+            sub.mkdir(parents=True)
+            ssh_dir.mkdir()
+
+            dup_a = root / "dup1.txt"
+            dup_b = sub / "dup2.txt"
+            same_sz_1 = root / "same1.txt"
+            same_sz_2 = root / "same2.txt"
+            uniq = root / "uniq.txt"
+            env_1 = root / ".env"
+            env_2 = sub / ".env"
+            ssh_key = ssh_dir / "id_rsa"
+            fake_link = root / "link_dup.txt"
+
+            dup_a.write_bytes(b"identical-content")
+            dup_b.write_bytes(b"identical-content")
+            same_sz_1.write_bytes(b"12345")
+            same_sz_2.write_bytes(b"67890")
+            uniq.write_bytes(b"unique")
+            env_1.write_bytes(b"SECRET=123")
+            env_2.write_bytes(b"SECRET=123")
+            ssh_key.write_bytes(b"identical-content")
+            fake_link.write_bytes(b"identical-content")
+
+            before = {str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            real_is_link = file_ops._is_link_or_junction
+            with mock.patch(
+                "local_agent.file_ops._is_link_or_junction",
+                side_effect=lambda p: p.name == "link_dup.txt" or real_is_link(p),
+            ):
+                res = file_ops.find_duplicate_files(root, allowed_roots=[root])
+                non_rec = file_ops.find_duplicate_files(root, allowed_roots=[root], recursive=False)
+
+            after = {str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            self.assertEqual(before, after)
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["scanned"], 5)
+            self.assertEqual(len(res["groups"]), 1)
+            grp = res["groups"][0]
+            self.assertEqual(grp["size_bytes"], len(b"identical-content"))
+            self.assertEqual(len(grp["sha256"]), 64)
+            self.assertEqual(grp["paths"], sorted([str(dup_a), str(dup_b)]))
+
+            # Non-recursive only sees top-level regular non-secret non-symlink files (4 files, 0 dups)
+            self.assertTrue(non_rec["ok"], non_rec)
+            self.assertEqual(non_rec["scanned"], 4)
+            self.assertEqual(non_rec["groups"], [])
+
+            # Respects max_bytes_per_file and max_files and allowed_roots
+            tiny = file_ops.find_duplicate_files(root, allowed_roots=[root], max_bytes_per_file=6)
+            self.assertTrue(tiny["ok"])
+            self.assertEqual(tiny["groups"], [])
+            capped = file_ops.find_duplicate_files(root, allowed_roots=[root], max_files=2)
+            self.assertTrue(capped["ok"])
+            self.assertEqual(capped["scanned"], 2)
+            outside = Path(tmp) / "other"
+            outside.mkdir()
+            self.assertFalse(file_ops.find_duplicate_files(root, allowed_roots=[outside])["ok"])
 
 
 if __name__ == "__main__":

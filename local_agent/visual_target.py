@@ -15,7 +15,10 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 _SENSITIVE_WINDOW_RE = re.compile(
     r"(?:\bpassword\b|\bpasswd\b|\bpasscode\b|\bpassphrase\b|\b1password\b|\bbitwarden\b|\bkeepass\b|\blastpass\b|"
@@ -236,11 +239,74 @@ def scale_normalized_point(
     return px, py
 
 
+def mask_password_rects(
+    img: Image.Image,
+    rects: list[dict[str, int]],
+    *,
+    origin: tuple[int, int] = (0, 0),
+    scale: float = 1.0,
+    pad: int = 4,
+) -> Image.Image:
+    """Draw solid #000000 over translated/scaled password rects on a copy of img (never mutates img)."""
+    from PIL import Image as _Image, ImageDraw
+
+    out = img.copy()
+    if not rects:
+        return out
+    w_img, h_img = out.size
+    if w_img <= 0 or h_img <= 0:
+        return out
+    try:
+        ox = int(origin[0])
+        oy = int(origin[1])
+        s = float(scale)
+        p = max(0, int(pad))
+    except (IndexError, TypeError, ValueError):
+        s = -1.0
+        ox = oy = p = 0
+    if not math.isfinite(s) or s <= 0.0:
+        # Fail closed on invalid scale rather than risking misaligned password masking.
+        if out.mode == "RGBA":
+            return _Image.new("RGBA", out.size, (0, 0, 0, 255))
+        if out.mode in {"1", "L", "I", "F", "P"}:
+            return _Image.new(out.mode, out.size, 0)
+        return _Image.new("RGB", out.size, (0, 0, 0))
+
+    fill: Any = 0 if out.mode in {"1", "L", "I", "F", "P"} else "#000000"
+    draw = ImageDraw.Draw(out)
+    for rect in rects:
+        if not isinstance(rect, dict):
+            continue
+        try:
+            rx = int(rect["x"])
+            ry = int(rect["y"])
+            rw = int(rect["w"])
+            rh = int(rect["h"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if rw <= 0 or rh <= 0:
+            continue
+        raw_x0 = int(math.floor((rx - ox) * s)) - p
+        raw_y0 = int(math.floor((ry - oy) * s)) - p
+        raw_x1 = int(math.ceil((rx - ox + rw) * s)) + p
+        raw_y1 = int(math.ceil((ry - oy + rh) * s)) + p
+        if raw_x1 < 0 or raw_y1 < 0 or raw_x0 >= w_img or raw_y0 >= h_img:
+            continue
+        x0 = max(0, raw_x0)
+        y0 = max(0, raw_y0)
+        x1 = min(w_img - 1, raw_x1)
+        y1 = min(h_img - 1, raw_y1)
+        if x1 >= x0 and y1 >= y0:
+            draw.rectangle((x0, y0, x1, y1), fill=fill)
+    return out
+
+
 def locate_icon_via_vision(
     query: str,
     *,
     brain: Any,
     fg_title: str,
+    process_name: str = "",
     roi_rect: tuple[int, int, int, int] | None = None,
     capture_fn: Any = None,
     min_confidence: float = 0.65,
@@ -250,7 +316,7 @@ def locate_icon_via_vision(
     q = " ".join((query or "").split()).strip()
     if not q or brain is None:
         return None
-    if is_sensitive_window(fg_title):
+    if is_sensitive_window(fg_title, process_name=process_name):
         return None
     if capture_fn is None:
         from .screen_find import capture_roi_png

@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +183,7 @@ def get_env_context() -> dict[str, Any]:
     return {
         "os": f"{os_label} {rel}".strip(),
         "user_profile": str(Path.home()),
+        "cwd": os.getcwd(),
         "known_folders": get_known_folders(),
         "drives": get_available_drives(),
     }
@@ -194,9 +196,13 @@ def format_env_context_block(*, env_ctx: dict[str, Any] | None = None) -> str:
     kf_str = ", ".join(f"{k}={v}" for k, v in kf.items())
     drives = ctx.get("drives") or []
     drv_str = ", ".join(drives) if drives else "(POSIX root /)"
+    cwd = str(ctx.get("cwd") or "").strip()
+    cwd_part = f" | Cwd={cwd}" if cwd else ""
+    today_part = f" | Date={time.strftime('%Y-%m-%d')}"
     return (
-        f"Environment: OS={ctx.get('os')} | Profile={ctx.get('user_profile')} | Drives={drv_str}\n"
+        f"Environment: OS={ctx.get('os')} | Profile={ctx.get('user_profile')} | Drives={drv_str}{cwd_part}{today_part}\n"
         f"Known folders: {kf_str}\n"
         "Path rule: NEVER invent paths (e.g. /home/user/... or /Users/...). "
-        "Use listed folder aliases ('downloads', 'documents', 'desktop', 'pictures', 'videos'), '~/Downloads', or exact paths above."
+        "Use listed folder aliases ('downloads', 'documents', 'desktop', 'pictures', 'videos'), '~/Downloads', or exact paths above; "
+        "bare relative paths (e.g. 'archive.zip', 'counts.csv', 'Projects/Alpha/src') resolve from Cwd."
     )

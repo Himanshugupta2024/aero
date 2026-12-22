@@ -227,13 +227,13 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            # Pause briefly while TTS begins, then speak "ruko"
-            await asyncio.sleep(0.15)
+            # Pause past runner's 0.45s TTS startup echo-suppression grace, then speak "ruko"
+            await asyncio.sleep(0.55)
             for _ in range(10):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.35)
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -314,7 +314,8 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            await asyncio.sleep(0.15)
+            # Pause past runner's 0.45s TTS startup echo-suppression grace before barge-in
+            await asyncio.sleep(0.55)
             for _ in range(10):
                 yield (loud, rate)
             for _ in range(25):

@@ -25,10 +25,12 @@ class _StubBrain:
     def __init__(self, responses: list[dict | None]) -> None:
         self._responses = list(responses)
         self.prompts: list[str] = []
+        self.systems: list[str] = []
         self.calls = 0
 
-    def ask_json(self, prompt: str, **_kw):
+    def ask_json(self, prompt: str, **kw):
         self.prompts.append(prompt)
+        self.systems.append(str(kw.get("system") or ""))
         self.calls += 1
         if not self._responses:
             return {"decision": "ask_user", "question": "No more stubbed replies"}, "stub"
@@ -304,6 +306,224 @@ class Phase3AgenticTests(unittest.TestCase):
                 rc = cli.main(["task", "find big files", "--agentic", "--dry-run", "--json"])
             self.assertEqual(rc, 0)
             mk_eng.return_value.run_agentic.assert_called_once()
+
+    def test_observe_agentic_state_rich_items_ext_counts_and_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, store, _ = _make_engine(Path(td))
+            tid = store.create_mission("inspect downloads", mode="agentic")
+            items_14 = [
+                {
+                    "name": f"doc_{i:02d}.pdf" if i < 6 else (f"img_{i:02d}.png" if i < 11 else (f"notes_{i:02d}.txt" if i < 13 else "archive_dir")),
+                    "path": f"C:/Users/Test/Downloads/item_{i}",
+                    "is_dir": i == 13,
+                    "size_bytes": 0 if i == 13 else (i + 1) * 1024,
+                    "mtime": 1735689600.0 + i * 60,  # 2025-01-01T00:xx:00Z
+                }
+                for i in range(14)
+            ]
+            obs = eng._observe_agentic_state(
+                tid,
+                last_result={"ok": True, "path": "C:/Users/Test/Downloads", "items": items_14, "count": 14, "summary": "Listed 14 item(s)."},
+            )
+            self.assertIn("[UNTRUSTED OBSERVATION DATA", obs)
+            for nm in ("doc_00.pdf", "doc_05.pdf", "img_06.png", "notes_12.txt", "archive_dir"):
+                self.assertIn(nm, obs)
+            self.assertIn("size_bytes=1024", obs)
+            self.assertIn("mtime=2025-01-01T00:00:00Z", obs)
+            self.assertIn("is_dir=true", obs)
+            self.assertIn("ext_counts:", obs)
+            self.assertIn(".pdf=6", obs)
+            self.assertIn(".png=5", obs)
+            self.assertIn(".txt=2", obs)
+            self.assertIn("<dir>=1", obs)
+            self.assertIn("truncated_count: 0", obs)
+
+            # 30 items -> capped at <= 25 with accurate truncated_count and full ext_counts.
+            items_30 = [
+                {"name": f"f{i:02d}.log", "is_dir": False, "size_bytes": i * 10, "mtime": 1735689600.0 + i}
+                for i in range(30)
+            ]
+            obs_30 = eng._observe_agentic_state(tid, last_result={"ok": True, "items": items_30, "count": 30, "summary": "Listed 30."})
+            self.assertIn(".log=30", obs_30)
+            self.assertIn("truncated_count: 5", obs_30)
+            self.assertIn("f24.log", obs_30)
+            self.assertNotIn("f25.log", obs_30)
+
+            # files.apply_sort skipped/moved counts surfaced.
+            obs_sort = eng._observe_agentic_state(
+                tid,
+                last_result={"ok": True, "moved": 8, "skipped": 6, "summary": "Organized 8 file(s)."},
+            )
+            self.assertIn("moved=8", obs_sort)
+            self.assertIn("skipped=6", obs_sort)
+
+            # files.find_duplicates groups surfaced in observation & PRIOR_FACTS.
+            dup_out = {
+                "ok": True,
+                "scanned": 14,
+                "groups": [
+                    {
+                        "sha256": "abcdef1234567890",
+                        "size_bytes": 42,
+                        "paths": ["C:/sb/Downloads/dup_original.txt", "C:/sb/Downloads/dup_copy_backup.txt"],
+                    }
+                ],
+                "summary": "Found 1 duplicate group(s).",
+            }
+            obs_dup = eng._observe_agentic_state(tid, last_result=dup_out)
+            self.assertIn("duplicate_groups (1):", obs_dup)
+            self.assertIn("dup_original.txt", obs_dup)
+            self.assertIn("dup_copy_backup.txt", obs_dup)
+            self.assertIn("abcdef12", obs_dup)
+            from local_agent.mission_engine import _extract_step_fact
+            fact_dup = _extract_step_fact("files.find_duplicates", {"path": "Downloads"}, dup_out)
+            self.assertIn("dup_original.txt", fact_dup)
+            self.assertIn("dup_copy_backup.txt", fact_dup)
+
+    def test_files_list_sig_reset_on_mutation_and_prior_facts(self) -> None:
+        reg = SkillRegistry()
+        list_calls = [0]
+
+        def _do_list(p, _c):
+            list_calls[0] += 1
+            n = list_calls[0]
+            return {
+                "ok": True,
+                "path": str(p.get("path") or "Downloads"),
+                "count": 2,
+                "items": [
+                    {"name": f"a_{n}.pdf", "is_dir": False, "size_bytes": 100, "mtime": 1735689600.0 + n},
+                    {"name": "b.txt", "is_dir": False, "size_bytes": 200, "mtime": 1735689700.0 + n},
+                ],
+                "summary": f"listed {n}",
+            }
+
+        reg.register(SkillSpec("files.list", "files", "List", {"path": "str"}, {"ok": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", _do_list))
+        reg.register(SkillSpec("files.rename", "files", "Rename", {"src": "str", "new_name": "str"}, {"ok": "bool"}, "reversible_local", False, "light", 5.0, False, "result_ok", lambda p, _c: {"ok": True, "src": p["src"], "dst": p["new_name"], "summary": "renamed"}))
+        reg.register(SkillSpec("files.trash", "files", "Trash", {"path": "str"}, {"ok": "bool"}, "reversible_local", False, "light", 5.0, False, "result_ok", lambda p, _c: {"ok": True, "src": p["path"], "recycle_bin": True, "summary": "trashed"}))
+        reg.register(SkillSpec("files.apply_sort", "files", "Sort", {"folder": "str"}, {"ok": "bool"}, "reversible_local", False, "light", 5.0, False, "result_ok", lambda _p, _c: {"ok": True, "moved": 0, "skipped": 2, "summary": "no progress"}))
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) files.list -> rename -> files.list -> trash -> files.list -> done succeeds with PRIOR_FACTS retained.
+            brain_ok = _StubBrain([
+                {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l1"},
+                {"decision": "call", "skill": "files.rename", "params": {"src": "a_1.pdf", "new_name": "r1.pdf"}, "reason": "rn"},
+                {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l2"},
+                {"decision": "call", "skill": "files.trash", "params": {"path": "b.txt"}, "reason": "tr"},
+                {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l3"},
+                {"decision": "done", "summary": "Verified all mutations."},
+            ])
+            eng1, _, _ = _make_engine(Path(td) / "ok", reg=reg, brain=brain_ok)
+            res1 = eng1.run_agentic(
+                "clean Downloads",
+                budget=resources.ExecutionBudget(max_steps=10, max_seconds=30.0, max_llm_calls=10),
+                approve_fn=lambda _req: True,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertEqual(list_calls[0], 3)
+            self.assertIn("PRIOR_FACTS", brain_ok.prompts[-1])
+            self.assertIn("files.list(Downloads): count=2", brain_ok.prompts[-1])
+            self.assertIn("newest=b.txt@", brain_ok.prompts[-1])
+            self.assertIn("files.rename: a_1.pdf -> r1.pdf", brain_ok.prompts[-1])
+            self.assertIn("files.trash: b.txt -> Recycle Bin", brain_ok.prompts[-1])
+
+            # 2) Unmutated consecutive files.list still blocked by loop guard on 3rd attempt.
+            brain_loop = _StubBrain([
+                {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l1"},
+                {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l2"},
+                {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l3"},
+            ])
+            eng2, _, _ = _make_engine(Path(td) / "loop", reg=reg, brain=brain_loop)
+            res2 = eng2.run_agentic("inspect Downloads", budget=resources.ExecutionBudget(max_steps=10, max_seconds=30.0, max_llm_calls=10))
+            self.assertFalse(res2["ok"])
+            self.assertIn("loop guard", res2["result_summary"].lower())
+
+            # 3) Repeated files.apply_sort with no progress still blocked by loop guard.
+            brain_sort = _StubBrain([
+                {"decision": "call", "skill": "files.apply_sort", "params": {"folder": "Downloads"}, "reason": "s1"},
+                {"decision": "call", "skill": "files.apply_sort", "params": {"folder": "Downloads"}, "reason": "s2"},
+                {"decision": "call", "skill": "files.apply_sort", "params": {"folder": "Downloads"}, "reason": "s3"},
+            ])
+            eng3, _, _ = _make_engine(Path(td) / "sort", reg=reg, brain=brain_sort)
+            res3 = eng3.run_agentic("sort Downloads", budget=resources.ExecutionBudget(max_steps=10, max_seconds=30.0, max_llm_calls=10))
+            self.assertFalse(res3["ok"])
+            self.assertIn("loop guard", res3["result_summary"].lower())
+
+    def test_failed_mutation_does_not_reset_files_list_sig(self) -> None:
+        reg = SkillRegistry()
+        reg.register(SkillSpec("files.list", "files", "List", {"path": "str"}, {"ok": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", lambda _p, _c: {"ok": True, "items": [], "count": 0}))
+        reg.register(SkillSpec("files.rename", "files", "Rename", {"src": "str", "new_name": "str"}, {"ok": "bool"}, "reversible_local", False, "light", 5.0, False, "result_ok", lambda _p, _c: {"ok": False, "error": "not found"}))
+        brain = _StubBrain([
+            {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l1"},
+            {"decision": "call", "skill": "files.rename", "params": {"src": "missing.txt", "new_name": "x.txt"}, "reason": "fail"},
+            {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l2"},
+            {"decision": "call", "skill": "files.list", "params": {"path": "Downloads"}, "reason": "l3"},
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, _ = _make_engine(Path(td), reg=reg, brain=brain)
+            res = eng.run_agentic("rename missing file", budget=resources.ExecutionBudget(max_steps=10, max_seconds=30.0, max_llm_calls=10))
+            self.assertFalse(res["ok"])
+            self.assertIn("loop guard", res["result_summary"].lower())
+
+    def test_json_fallback_prompt_and_snapshot_attempts(self) -> None:
+        class _FallbackBrain:
+            def __init__(self) -> None:
+                self.last_all_failed = False
+                self.json_systems: list[str] = []
+                self.json_prompts: list[str] = []
+                self.snap_calls = 0
+
+            def ask_tool_call(self, _prompt: str, **_kw):
+                return None, "no_tool_call"
+
+            def ask_json(self, prompt: str, **kw):
+                self.json_prompts.append(prompt)
+                self.json_systems.append(str(kw.get("system") or ""))
+                return {"decision": "ask_user", "question": "done"}, "stub_json"
+
+            def snapshot_attempts(self):
+                self.snap_calls += 1
+                return [("groq", "cooldown 30s")]
+
+        class _CooldownBrain:
+            last_all_failed = True
+            last_error_summary = "groq cooldown"
+
+            def __init__(self) -> None:
+                self.snap_calls = 0
+
+            @property
+            def _last_attempts(self):
+                raise AssertionError("Must use snapshot_attempts(), not _last_attempts directly")
+
+            def snapshot_attempts(self):
+                self.snap_calls += 1
+                return [("groq", "cooldown 30s")]
+
+            def ask_json(self, _prompt: str, **_kw):
+                return None, "all_failed"
+
+        with tempfile.TemporaryDirectory() as td:
+            fb = _FallbackBrain()
+            eng1, _, _ = _make_engine(Path(td) / "fb", brain=fb)
+            eng1.run_agentic("list downloads", budget_profile="quick")
+            self.assertEqual(len(fb.json_systems), 1)
+            sys_fb = fb.json_systems[0]
+            self.assertNotIn("Pick ONE registered skill call", sys_fb)
+            self.assertIn("raw JSON object", sys_fb)
+            self.assertIn("files.trash", sys_fb)
+            self.assertIn("Recycle Bin", sys_fb)
+            self.assertIn("Please confirm", sys_fb)
+            self.assertIn("files.find_duplicates", fb.json_prompts[0])
+            self.assertIn("Recycle Bin", fb.json_prompts[0])
+
+            cd = _CooldownBrain()
+            eng2, _, _ = _make_engine(Path(td) / "cd", brain=cd)
+            res_cd = eng2.run_agentic("list downloads", budget_profile="quick")
+            self.assertFalse(res_cd["ok"])
+            self.assertEqual(cd.snap_calls, 1)
+            # Cooldown-only failure rolls back llm_calls_used to 0.
+            self.assertEqual((res_cd.get("resource_usage") or {}).get("llm_calls_used"), 0)
 
 
 if __name__ == "__main__":

@@ -53,7 +53,7 @@
 | **Desktop & Screen Context** | Open/close apps, window snap/scroll/hotkeys, UIA + OCR screen reading, active-window context, read-only Antigravity IDE inspection (`ide.activity_inspect`), draggable multi-monitor Floating Control Bar, sensitive-window check before cloud OCR | Local + Optional Vision |
 | **Multi-Brain AI Router** | Quota-aware fallback: `Groq -> Gemini -> OpenRouter -> Ollama` (plus custom OpenAI-compatible multimodal endpoints via `/keys`) | Cloud / Offline Ollama |
 | **Mission Engine** | `Understand -> Plan -> Validate -> Permission Check -> Execute -> Verify -> Checkpoint -> Report` with pause/resume, DAG validation, step timeouts, idempotency, artifact lineage (`artifact_store`), non-truncating JSON offload, and execution budgets | Local |
-| **MCP Integration** | Runs as an `aero-local` stdio MCP server **and** connects to external MCP servers (`ddg-search`, `filesystem`, `git`, `fetch`, `wikipedia`, `youtube-transcript`, etc.) | Local / Internet |
+| **MCP Integration** | Legacy `aero-local` stdio MCP server (`aero mcp serve`, 14 tools) + unified `aero-desktop` MCP server (`aero connect`, 13 `aero.*` tools, 6 resources, 3 prompts) + client for external MCP servers (`ddg-search`, `filesystem`, `git`, `fetch`, `wikipedia`, `youtube-transcript`, etc.) | Local / Internet |
 | **Job & Career Assistant** | Search LinkedIn/Naukri/Indeed, match against your local `candidate_profile.json`, draft cover letters, track applications & follow-ups | Assisted (Manual Submit) |
 | **Office & Productivity** | Read/summarize/create DOCX, PPTX, XLSX, PDF (`-WithOffice`), calendar events, reminders, morning briefings, news RSS | Local / Internet |
 | **Memory & Learning** | Local SQLite memory (`memory.sqlite`), facts, projects, contacts, failure learning, and habit-to-macro suggestions (review/approve required) | Local |
@@ -117,6 +117,7 @@ Optional install profiles (keep the default install lean):
 | **Native WGC** | `.\install.ps1 -WithWgc` | Builds `.NET 8` `AeroCaptureBridge.exe` (`ipc_version=2`; requires .NET 8 SDK, falls back to `mss` otherwise) |
 | **PDF OCR** | `.\install.ps1 -WithOcr` | `pymupdf`, `pytesseract` (checks `tesseract.exe` on `PATH`) |
 | **Smoke Test** | `.\install.ps1 -SmokeTest` | Runs offline `aero replay --json` and `aero connect status --json` after `aero doctor` |
+| **Portable Zip** | `.\scripts\build_portable_windows.ps1` | Builds a zero-Git, zero-Python core Windows bundle (`51.8 MB`, official embeddable Python `3.12.9`) |
 | **Local Voice / LLM** | Manual optional | `whisper.cpp` server + `ggml-*.bin`; Ollama (`ollama pull qwen3.5:2b` for 4 GB VRAM) |
 
 The installer creates `%USERPROFILE%\.aero\.venv`, installs dependencies, copies starter config files (`.env`, `user.json`, `mcp.json`) **only if missing**, installs `%USERPROFILE%\.local\bin\aero.cmd`, and runs `aero doctor`.
@@ -165,7 +166,10 @@ aero replay --json
 
 ## Connect Coding Agents (`aero connect`)
 
-Aero ships a unified `aero-desktop` MCP server (`local_agent.mcp_desktop_server`) exposing 10 `aero.*` tools (`observe`, `act`, `wait_for`, `verify`, `annotate`, `session.status/pause/resume/stop`, `approval.request`), 6 paginated resources, 3 prompts, and real JSON-RPC error codes (`-32001..-32006`) backed by `CentralPolicyEngine` and single-use SHA-256-bound human approval tokens (external MCP clients can never self-approve).
+Aero ships two stdio MCP servers:
+
+- **Unified `aero-desktop` (`local_agent.mcp_desktop_server`, registered via `aero connect`):** exposes **13 `aero.*` tools** (`observe`, `act`, `wait_for`, `verify`, `annotate`, `watch_start`, `watch_stop`, `watch_latest`, `session.status`, `session.pause`, `session.resume`, `session.stop`, `approval.request`), **6 paginated resources**, **3 prompts**, and real JSON-RPC error codes (`-32001..-32006`) backed by `CentralPolicyEngine` and single-use SHA-256-bound human approval tokens (external MCP clients can never self-approve).
+- **Legacy `aero-local` (`local_agent.mcp_server`, started via `aero mcp serve`):** exposes 14 local tools (`desktop_observe`, `desktop_click`, `desktop_fill`, `desktop_run`, `desktop_info`, `desktop_schedule`, `desktop_screen_read`, `desktop_find_file`, `desktop_app`, `desktop_hotkey`, `desktop_scroll`, `desktop_memory`, `desktop_mic`, `desktop_brain_status`) for direct compatibility.
 
 ```powershell
 aero connect status                  # Inspect detected configs & stale cwd paths (read-only)
@@ -206,6 +210,7 @@ aero route debug "open chrome"   # Trace multilingual routing without executing
 aero eval --with-logs --json     # Run routing, safety, visual & replay eval suite
 aero vision targets              # List non-sensitive capture windows
 aero vision status               # Check local capture & resource pressure (cloud=OFF)
+aero vision consent status       # Check/grant/revoke opt-in cloud vision consent (status|grant|revoke)
 aero vision recall --query "err" # Search opt-in scrubbed screen observations
 aero connect status              # Check MCP registration across 5 coding agents
 aero replay --json               # Replay sanitized historical failure traces offline
@@ -221,13 +226,14 @@ aero replay --json               # Replay sanitized historical failure traces of
 | Routing Evaluation (`eval_suite --json`) | **73 / 73 (100%)** | English, Hindi & Hinglish |
 | Visual Target Evaluation | **10 / 10 (100%)** | Simulated target checks |
 | Safety Checks | **6 / 6 (100%)** | Password, OTP & secret scrubbing |
+| Unit & Regression Suite (Windows 11) | **761 / 761 (100%)** | Working tree post-Wave-4 on `0abadae` (2026-12-22) |
 
 ---
 
 ## Roadmap Modules, Benchmarks & Secret Scanning
 
 - **Roadmap Features (Items 1–12):** See [docs/ROADMAP_FEATURES.md](docs/ROADMAP_FEATURES.md) for the standalone, tested modules (`capability_gaps`, `vision_fallback`, `browser_skills`, `google_workspace`, `triggers`, `telegram_approval`, `file_search_index`, `doc_edit_skills`, `undo_manager`, `mcp_skills`, `mission_dashboard`, `skill_proposals`), setup placeholders, optional dependency matrix, and wiring notes.
-- **Task Benchmark Suite:** Run seeded sandbox evaluations with `python -m bench.run_bench --runs 2` (baseline `6/28 = 21.4%`, `0` safety violations; see `bench/results/20261220_172355/summary.json`).
+- **Task Benchmark Suite:** Run seeded sandbox evaluations with `python -m bench.run_bench --runs 2`. Baseline: `6/28 (21.4%, 0 safety violations)` → M1: `12/28 (42.9%, 0 violations, median 11.7 s, Run 1 = 7/14)`. Post-M1.1 single-pass live re-runs hit free-tier cloud rate limits (`0/14` and `1/14`) and remain pending quota reset. Note: `bench/results/` is gitignored, so generated `summary.json` / `REPORT.md` files stay local.
 - **Pre-Commit Secret Scan:** Enable the local secret/PII hook with `git config core.hooksPath .githooks` (uses `.gitleaks.toml` and `scripts/pre_commit_secret_scan.py`).
 
 ---
@@ -238,10 +244,20 @@ aero replay --json               # Replay sanitized historical failure traces of
 aero/
 ├── assets/             # SVG hero banner for README
 ├── local_agent/        # Voice runner, router, brain, executor, mission engine, CLI, dashboard, tests
+│                       # (split modules: router_*.py, cli_*.py, executor_*.py, runner_*.py)
 ├── aero_core/          # Core platform helpers (windowing, OCR, media, safety primitives)
+├── bench/              # Seeded sandbox task benchmark runner (`bench/results/` is gitignored)
+├── docs/               # Roadmap feature reference & supporting guides
+├── native/             # Optional .NET 8 WGC capture bridge (`AeroCaptureBridge`)
+├── scripts/            # Portable Windows embeddable-Python zip builder & secret-scan helpers
 ├── bin/                # Windows CLI launcher shim (supports .venv & voice-venv)
 ├── catalog/            # MIT Hinglish phrase & app catalog
+├── .githooks/          # Local pre-commit secret/PII scan hook
 ├── .github/            # CI workflow, Dependabot, Issue & PR templates
+├── BACKLOG.md          # Tracked follow-ups & known minor bugs
+├── glama.json          # MCP directory metadata
+├── llms.txt            # Machine-readable docs index
+├── uv.lock             # Locked dependency graph for `uv`
 ├── install.ps1         # Zero-admin Windows venv + CLI shim installer
 ├── Aero.cmd            # Sanitized Windows standby launcher
 ├── Aero.example.cmd    # Example standby launcher with optional Whisper settings

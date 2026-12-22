@@ -528,30 +528,225 @@ class TestTerminalUI(unittest.TestCase):
         import ctypes
         from local_agent import overlay
 
-        calls: list[tuple[int, int]] = []
-        last_err = {"v": 0}
+        def _run_case(*, set_map: dict[int, tuple[int, int]], get_seq: list[tuple[int, int, int]]):
+            set_calls: list[tuple[int, int]] = []
+            get_calls: list[int] = []
+            last_err = {"v": 0}
+            get_iter = iter(get_seq)
 
-        def _fake_set_wda(hwnd: int, flag: int) -> int:
-            calls.append((int(hwnd), int(flag)))
-            if flag == overlay._WDA_EXCLUDEFROMCAPTURE:
-                last_err["v"] = 8
-                return 0
-            return 1
+            def _fake_set_wda(hwnd: int, flag: int) -> int:
+                set_calls.append((int(hwnd), int(flag)))
+                rc, err = set_map.get(int(flag), (1, 0))
+                last_err["v"] = int(err)
+                return rc
 
-        fake_u32 = mock.Mock()
-        fake_u32.SetWindowDisplayAffinity = mock.Mock(side_effect=_fake_set_wda)
-        with (
-            mock.patch.object(overlay.os, "name", "nt"),
-            mock.patch.object(ctypes, "WinDLL", return_value=fake_u32),
-            mock.patch.object(ctypes, "set_last_error", side_effect=lambda v: last_err.__setitem__("v", v)),
-            mock.patch.object(ctypes, "get_last_error", side_effect=lambda: last_err["v"]),
-        ):
-            ok, flag, err = overlay._apply_display_affinity(4242)
+            def _fake_get_wda(hwnd: int, out_ptr) -> int:
+                get_calls.append(int(hwnd))
+                rc, val, err = next(get_iter)
+                out_ptr._obj.value = int(val)
+                last_err["v"] = int(err)
+                return rc
+
+            fake_u32 = mock.Mock()
+            fake_u32.SetWindowDisplayAffinity = mock.Mock(side_effect=_fake_set_wda)
+            fake_u32.GetWindowDisplayAffinity = mock.Mock(side_effect=_fake_get_wda)
+            with (
+                mock.patch.object(overlay.os, "name", "nt"),
+                mock.patch.object(ctypes, "WinDLL", return_value=fake_u32),
+                mock.patch.object(ctypes, "set_last_error", side_effect=lambda v: last_err.__setitem__("v", v)),
+                mock.patch.object(ctypes, "get_last_error", side_effect=lambda: last_err["v"]),
+            ):
+                res = overlay._apply_display_affinity(4242)
+            return res, set_calls, get_calls, fake_u32
+
+        # 1. Exact readback match on WDA_EXCLUDEFROMCAPTURE -> ok=True, no warning.
+        res, set_c, get_c, u32 = _run_case(
+            set_map={overlay._WDA_EXCLUDEFROMCAPTURE: (1, 0)},
+            get_seq=[(1, overlay._WDA_EXCLUDEFROMCAPTURE, 0)],
+        )
+        self.assertEqual(res, (True, overlay._WDA_EXCLUDEFROMCAPTURE, 0))
+        self.assertEqual(set_c, [(4242, overlay._WDA_EXCLUDEFROMCAPTURE)])
+        self.assertEqual(get_c, [4242])
+        self.assertEqual(len(u32.SetWindowDisplayAffinity.argtypes), 2)
+        self.assertEqual(len(u32.GetWindowDisplayAffinity.argtypes), 2)
+        self.assertEqual(overlay.format_affinity_warning(*res), "")
+
+        # 2. Fallback to WDA_MONITOR verified by readback -> ok=True, downgrade warning.
+        res, set_c, get_c, _ = _run_case(
+            set_map={
+                overlay._WDA_EXCLUDEFROMCAPTURE: (0, 8),
+                overlay._WDA_MONITOR: (1, 0),
+            },
+            get_seq=[(1, overlay._WDA_MONITOR, 0)],
+        )
+        self.assertEqual(res, (True, overlay._WDA_MONITOR, 8))
+        self.assertEqual(set_c, [(4242, overlay._WDA_EXCLUDEFROMCAPTURE), (4242, overlay._WDA_MONITOR)])
+        self.assertEqual(get_c, [4242])
+        warn_fb = overlay.format_affinity_warning(*res)
+        self.assertIn("WDA_MONITOR", warn_fb)
+        self.assertIn("err=8", warn_fb)
+
+        # 3. Silent downgrade: Set(WDA_EXCLUDEFROMCAPTURE) succeeds, readback reports WDA_MONITOR.
+        res, set_c, get_c, _ = _run_case(
+            set_map={
+                overlay._WDA_EXCLUDEFROMCAPTURE: (1, 0),
+                overlay._WDA_MONITOR: (1, 0),
+            },
+            get_seq=[(1, overlay._WDA_MONITOR, 0), (1, overlay._WDA_MONITOR, 0)],
+        )
+        self.assertEqual(res, (True, overlay._WDA_MONITOR, 0))
+        self.assertEqual(set_c, [(4242, overlay._WDA_EXCLUDEFROMCAPTURE), (4242, overlay._WDA_MONITOR)])
+        self.assertEqual(get_c, [4242, 4242])
+        self.assertIn("downgraded", overlay.format_affinity_warning(*res).lower())
+
+        # 4. Readback mismatch: Set succeeds, GetWindowDisplayAffinity reports WDA_NONE (0).
+        res, set_c, get_c, _ = _run_case(
+            set_map={
+                overlay._WDA_EXCLUDEFROMCAPTURE: (1, 0),
+                overlay._WDA_MONITOR: (1, 0),
+            },
+            get_seq=[(1, 0, 0), (1, 0, 0)],
+        )
+        self.assertEqual(res, (False, 0, 0))
+        self.assertEqual(set_c, [(4242, overlay._WDA_EXCLUDEFROMCAPTURE), (4242, overlay._WDA_MONITOR)])
+        self.assertEqual(get_c, [4242, 4242])
+        warn_fail = overlay.format_affinity_warning(*res)
+        self.assertIn("failed", warn_fail.lower())
+        self.assertIn("0x0", warn_fail)
+
+    def test_desktop_state_preserves_capture_and_egress_across_status_updates(self) -> None:
+        import json
+        import time
+        from local_agent import desktop_state
+
+        sp = self.root / "desktop_state.json"
+
+        # Default read on missing file includes egress_provider == "" (never None).
+        missing = desktop_state.read_desktop_state(path=sp, standby_alive=False)
+        self.assertEqual(missing["egress_provider"], "")
+
+        # Active cloud capture writes egress_provider as str.
+        ok = desktop_state.publish_desktop_state(
+            "SHARING SCREEN",
+            "#e11d48",
+            path=sp,
+            state="cloud_sharing",
+            capture={
+                "state": "running",
+                "fps": 4.5,
+                "dropped_frames": 2,
+                "cloud_sharing": True,
+                "egress_provider": "gemini_live",
+            },
+        )
         self.assertTrue(ok)
-        self.assertEqual(flag, overlay._WDA_MONITOR)
-        self.assertEqual(err, 8)
-        self.assertEqual(calls, [(4242, overlay._WDA_EXCLUDEFROMCAPTURE), (4242, overlay._WDA_MONITOR)])
-        self.assertEqual(len(fake_u32.SetWindowDisplayAffinity.argtypes), 2)
+
+        # Unrelated status update (capture=None, e.g. overlay.show_status) preserves all 5 fields.
+        ok2 = desktop_state.publish_desktop_state(
+            "Listening...",
+            "#22c55e",
+            path=sp,
+            state="listening",
+            capture=None,
+        )
+        self.assertTrue(ok2)
+        snap = desktop_state.read_desktop_state(path=sp, standby_alive=True, stale_after_s=20.0)
+        self.assertEqual(snap["label"], "Listening...")
+        self.assertEqual(snap["capture_state"], "running")
+        self.assertEqual(snap["capture_fps"], 4.5)
+        self.assertEqual(snap["dropped_frames"], 2)
+        self.assertTrue(snap["cloud_sharing"])
+        self.assertEqual(snap["egress_provider"], "gemini_live")
+
+        # Passing None for egress_provider normalizes to "" (never None).
+        desktop_state.publish_desktop_state(
+            "LIVE LOCAL",
+            "#06b6d4",
+            path=sp,
+            state="capturing",
+            capture={"state": "running", "fps": 2.0, "dropped_frames": 0, "cloud_sharing": False, "egress_provider": None},
+        )
+        raw_local = json.loads(sp.read_text(encoding="utf-8"))
+        self.assertEqual(raw_local["egress_provider"], "")
+
+        # Stale previous state is NOT preserved across capture=None.
+        sp.write_text(
+            json.dumps({
+                "state": "cloud_sharing",
+                "label": "SHARING SCREEN",
+                "color": "#e11d48",
+                "ts": time.time() - 60.0,
+                "capture_state": "running",
+                "capture_fps": 4.0,
+                "dropped_frames": 1,
+                "cloud_sharing": True,
+                "egress_provider": "gemini_live",
+            }),
+            encoding="utf-8",
+        )
+        stale_read = desktop_state.read_desktop_state(path=sp, standby_alive=False, stale_after_s=20.0)
+        self.assertEqual(stale_read["egress_provider"], "")
+        desktop_state.publish_desktop_state("Aero Ready", "#38bdf8", path=sp, state="idle", capture=None)
+        raw_after_stale = json.loads(sp.read_text(encoding="utf-8"))
+        self.assertNotIn("capture_state", raw_after_stale)
+        self.assertNotIn("cloud_sharing", raw_after_stale)
+        self.assertEqual(raw_after_stale["egress_provider"], "")
+
+    def test_egress_badge_formatting_layout_and_quick_bar_warning(self) -> None:
+        import contextlib
+        import io
+        from local_agent import overlay, quick_bar
+
+        self.assertEqual(overlay.format_egress_badge(False, ""), "")
+        self.assertEqual(overlay.format_egress_badge(False, "   "), "")
+        self.assertEqual(overlay.format_egress_badge(True, ""), "Screen → cloud")
+        self.assertEqual(overlay.format_egress_badge(True, "gemini_live"), "Screen → gemini_live")
+        self.assertEqual(overlay.format_egress_badge(False, "openai_gpt_live"), "Screen → openai_gpt_live")
+        self.assertEqual(
+            overlay.format_egress_badge(True, "very_long_provider_name_exceeding_limit", max_provider_len=16),
+            "Screen → very_long_provid",
+        )
+        self.assertIsNone(overlay.render_egress_pill("", cloud_sharing=False))
+        img = overlay.render_egress_pill("gemini_live", width=280, height=36, scale=1.0, cloud_sharing=True)
+        self.assertIsNotNone(img)
+        self.assertEqual(img.size, (280, 36))
+
+        # Verify zero overlap with hwnd_pill and hwnd_gate (gy = pill_y + pill_h + 8).
+        pill_x, pill_y, pill_w, pill_h = 884, 14, 380, 52
+        gy = pill_y + pill_h + 8
+        gh = 112
+        ex_no_gate, ey_no_gate, ew, eh = overlay.compute_egress_pill_rect(
+            pill_x, pill_y, pill_w, pill_h, scale=1.0, gate_visible=False, gate_h=gh
+        )
+        self.assertGreaterEqual(ey_no_gate, pill_y + pill_h)
+        self.assertEqual(ex_no_gate + ew, pill_x + pill_w)
+        ex_gate, ey_gate, _, _ = overlay.compute_egress_pill_rect(
+            pill_x, pill_y, pill_w, pill_h, scale=1.0, gate_visible=True, gate_h=gh
+        )
+        self.assertGreaterEqual(ey_gate, gy + gh)
+        self.assertGreaterEqual(ex_gate, pill_x)
+        self.assertGreater(eh, 0)
+
+        # Compact bar max width stays 580 px.
+        self.assertLessEqual(quick_bar.compute_bar_bounds(1920, 1080)[2], 580)
+
+        # quick_bar._apply_exclude_from_capture logs format_affinity_warning on downgrade.
+        fake_root = mock.Mock()
+        fake_root.winfo_id.return_value = 100
+        fake_u32 = mock.Mock()
+        fake_u32.GetParent.return_value = 200
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(quick_bar.os, "name", "nt"),
+            mock.patch.dict(os.environ, {"AERO_HUD_VISIBLE_IN_CAPTURE": "0"}, clear=False),
+            mock.patch("ctypes.WinDLL", return_value=fake_u32),
+            mock.patch.object(overlay, "_apply_display_affinity", return_value=(True, overlay._WDA_MONITOR, 8)),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            ok = quick_bar._apply_exclude_from_capture(fake_root)
+        self.assertTrue(ok)
+        self.assertIn("WDA_MONITOR", stderr_buf.getvalue())
+        self.assertIn("hwnd=200", stderr_buf.getvalue())
 
     def test_runner_quick_edit_lifecycle_and_offline_mic_notice(self) -> None:
         import contextlib

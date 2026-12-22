@@ -41,6 +41,7 @@ class TestStabilizationAudit(unittest.TestCase):
         with (
             mock.patch("local_agent.mcp_server._foreground_info", return_value=(123, "Sign in - Bank Password Manager")),
             mock.patch("mss.mss", side_effect=AssertionError("mss must NOT be called on sensitive window")),
+            mock.patch("mss.MSS", side_effect=AssertionError("mss.MSS must NOT be called on sensitive window"), create=True),
         ):
             obs = mcp_server.desktop_observe(max_edge=640)
         payload = json.loads(obs[0])
@@ -49,6 +50,7 @@ class TestStabilizationAudit(unittest.TestCase):
         self.assertEqual(len(obs), 1)
 
         with (
+            mock.patch("local_agent.mcp_server._foreground_info", return_value=(123, "1Password Vault - OTP")),
             mock.patch("local_agent.mcp_server.get_foreground_title", return_value="1Password Vault - OTP"),
             mock.patch("local_agent.mcp_server.get_screen_context", side_effect=AssertionError("UIA must NOT run")),
             mock.patch("local_agent.mcp_server.read_screen_text", side_effect=AssertionError("OCR must NOT run")),
@@ -371,6 +373,129 @@ class TestStabilizationAudit(unittest.TestCase):
         self.assertEqual(len(r_q), 2)
         self.assertIn("Qualitative", r_q[0][2])
         self.assertFalse(any(isinstance(c, (int, float)) for row in r_q for c in row))
+
+    def test_create_mss_avoids_eager_mss_fallback(self) -> None:
+        import sys
+        from local_agent import screen_find
+
+        class _FakeMSS:
+            pass
+
+        class _ModernMssMod:
+            MSS = _FakeMSS
+
+            @property
+            def mss(self):
+                raise AssertionError("mss.mss must NOT be accessed when MSS exists")
+
+        with mock.patch.dict(sys.modules, {"mss": _ModernMssMod()}):
+            inst = screen_find.create_mss()
+        self.assertIsInstance(inst, _FakeMSS)
+
+        class _LegacyMssMod:
+            def mss(self):
+                return "legacy-sct"
+
+        with mock.patch.dict(sys.modules, {"mss": _LegacyMssMod()}):
+            self.assertEqual(screen_find.create_mss(), "legacy-sct")
+
+        class _NoneMssMod:
+            MSS = None
+
+            def mss(self):
+                return "none-fallback-sct"
+
+        with mock.patch.dict(sys.modules, {"mss": _NoneMssMod()}):
+            self.assertEqual(screen_find.create_mss(), "none-fallback-sct")
+
+    def test_uia_password_rects_shape_and_no_value_leak(self) -> None:
+        from local_agent import screen_find
+
+        # Static safety check: PS branch only reads IsPassword, IsOffscreen, and BoundingRectangle.
+        preamble = screen_find._PS_WARM_PREAMBLE
+        start = preamble.index('$req.op -eq "uia_password_rects"')
+        end = preamble.index('$req.op -eq "ocr"', start)
+        ps_branch = preamble[start:end]
+        for forbidden in (".Name", ".Value", "ValuePattern", "TextPattern", ".Length", "HelpText"):
+            self.assertNotIn(forbidden, ps_branch)
+
+        mock_lines = [
+            "10|20|200|30",
+            "10|20|200|30",
+            "50|60|180|28|secret123",
+            "ERR|boom",
+            "0|0|1|1",
+            "bad|row|x|y",
+            "100|120|240|32",
+        ]
+        with (
+            mock.patch.object(screen_find.os, "name", "nt"),
+            mock.patch.object(screen_find._PS_BRIDGE, "request", return_value=mock_lines) as req_m,
+        ):
+            rects = screen_find.uia_password_rects(hwnd=42, timeout_s=1.2, max_rects=10)
+        req_m.assert_called_once_with(
+            {"op": "uia_password_rects", "hwnd": 42, "fg": 0, "max_rects": 10},
+            timeout_s=1.2,
+        )
+        self.assertEqual(
+            rects,
+            [{"x": 10, "y": 20, "w": 200, "h": 30}, {"x": 100, "y": 120, "w": 240, "h": 32}],
+        )
+        for r in rects:
+            self.assertEqual(set(r.keys()), {"x", "y", "w", "h"})
+            self.assertTrue(all(type(v) is int for v in r.values()))
+        self.assertNotIn("secret123", json.dumps(rects))
+
+        with (
+            mock.patch.object(screen_find.os, "name", "nt"),
+            mock.patch.object(screen_find._PS_BRIDGE, "request", return_value=mock_lines),
+        ):
+            self.assertEqual(len(screen_find.uia_password_rects(hwnd=42, max_rects=1)), 1)
+
+        with (
+            mock.patch.object(screen_find.os, "name", "posix"),
+            mock.patch.object(screen_find._PS_BRIDGE, "request", side_effect=AssertionError("must not invoke PS on non-Windows")),
+        ):
+            self.assertEqual(screen_find.uia_password_rects(hwnd=42), [])
+
+        with (
+            mock.patch.object(screen_find.os, "name", "nt"),
+            mock.patch.object(screen_find._PS_BRIDGE, "request", side_effect=TimeoutError("timeout")),
+        ):
+            self.assertEqual(screen_find.uia_password_rects(hwnd=42), [])
+
+        with (
+            mock.patch.object(screen_find.os, "name", "nt"),
+            mock.patch.object(screen_find.ctypes, "windll") as mock_windll,
+            mock.patch.object(screen_find._PS_BRIDGE, "request", side_effect=AssertionError("must not invoke PS when fg=0")),
+        ):
+            mock_windll.user32.GetForegroundWindow.return_value = 0
+            self.assertEqual(screen_find.uia_password_rects(hwnd=0), [])
+
+    def test_frame_mad_blocks_sensitive_window(self) -> None:
+        from local_agent import screen_find
+
+        with (
+            mock.patch.object(screen_find, "_is_capture_blocked", return_value=True),
+            mock.patch.object(screen_find, "create_mss", side_effect=AssertionError("frame_mad must NOT capture sensitive window")),
+        ):
+            self.assertIsNone(screen_find.frame_mad((0, 0, 100, 100)))
+
+    def test_write_ide_chat_input_passes_process_name_to_sensitive_check(self) -> None:
+        from local_agent import screen_find
+
+        with (
+            mock.patch.object(screen_find.os, "name", "nt"),
+            mock.patch.object(screen_find.ctypes, "windll") as mock_windll,
+            mock.patch.object(screen_find, "_hwnd_title_and_proc", return_value=("Workspace", "antigravity.exe")),
+            mock.patch("local_agent.ide_inspector._ANTIGRAVITY_PROCS", frozenset({"antigravity.exe"})),
+            mock.patch("local_agent.visual_target.is_sensitive_window", return_value=True) as sens_m,
+        ):
+            mock_windll.user32.IsIconic.return_value = 0
+            res = screen_find.write_ide_chat_input(99, "hello")
+        sens_m.assert_called_once_with("Workspace", process_name="antigravity.exe")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "sensitive_blocked")
 
 
 if __name__ == "__main__":

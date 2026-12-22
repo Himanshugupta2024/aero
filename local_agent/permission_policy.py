@@ -298,8 +298,10 @@ def classify_skill_permission(
         auth_tier = _max_tier(auth_tier, "financial_destructive")
     elif s_name in {"auth.revoke"}:
         auth_tier = _max_tier(auth_tier, "reversible_local")
-    elif s_name in {"auth.status", "auth.list"}:
+    elif s_name in {"auth.status", "auth.list", "files.find_duplicates"}:
         auth_tier = _normalize_tier(declared_tier) if _normalize_tier(declared_tier) == "readonly" else auth_tier
+    elif s_name in {"files.zip", "files.unzip"}:
+        auth_tier = _max_tier(auth_tier, "reversible_local")
     else:
         # Check audit.py strictly for known sensitive/destructive actions; never let unknown
         # registered skill suffixes (e.g. "system_status", "read_inbox") fail-escalate a readonly SkillSpec.

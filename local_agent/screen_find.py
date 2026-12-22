@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from typing import Any
 
 _UI_NOUN_SUFFIX_RE = re.compile(
     r"\s+(?:button|btn|icon|tab|link|box|field|menu|option|checkbox|switch|toggle)$",
@@ -868,6 +869,37 @@ while ($true) {
                     }
                 }
             }
+        } elseif ($req.op -eq "uia_password_rects") {
+            $maxRects = if ($req.max_rects) { [Math]::Max(1, [Math]::Min(128, [int]$req.max_rects)) } else { 32 }
+            $reqHwnd = [Int64]$req.hwnd
+            $roots = @()
+            if ($reqHwnd -gt 0) {
+                $rEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($reqHwnd))
+                if ($null -ne $rEl) { $roots += $rEl }
+            } else {
+                $roots = FfGetRoots ([Int64]$req.fg)
+            }
+            $pwCond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::IsPasswordProperty,
+                $true
+            )
+            $emitted = 0
+            for ($ri = 0; $ri -lt $roots.Count -and $emitted -lt $maxRects; $ri++) {
+                $root = $roots[$ri]
+                if ($null -eq $root) { continue }
+                try {
+                    $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $pwCond)
+                    $lim = [Math]::Min(512, $els.Count)
+                    for ($i = 0; $i -lt $lim -and $emitted -lt $maxRects; $i++) {
+                        $c = $els.Item($i).Current
+                        if (-not $c.IsPassword -or $c.IsOffscreen) { continue }
+                        $r = $c.BoundingRectangle
+                        if ($r.Width -lt 2 -or $r.Height -lt 2 -or [double]::IsNaN($r.Width) -or [double]::IsNaN($r.Height) -or [double]::IsNaN($r.X) -or [double]::IsNaN($r.Y) -or [double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height) -or [double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y)) { continue }
+                        Write-Output ("" + [int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height)
+                        $emitted++
+                    }
+                } catch {}
+            }
         } elseif ($req.op -eq "ocr") {
             if ($null -ne $script:FfOcrEngine -and (Test-Path $req.path)) {
                 $file = FfAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
@@ -1207,19 +1239,30 @@ _FRAME_CACHE_LOCK = threading.Lock()
 _FRAME_CACHE: dict[str, Any] = {"ts": 0.0, "rect": None, "img": None, "off_x": 0, "off_y": 0, "gray": None}
 
 
+def create_mss() -> Any:
+    """Instantiate mss.MSS when available, lazily falling back to mss.mss only if MSS is missing."""
+    import mss
+
+    try:
+        mss_cls = mss.MSS
+    except AttributeError:
+        return mss.mss()
+    if mss_cls is None:
+        return mss.mss()
+    return mss_cls()
+
+
 def capture_screen_frame(*, allow_sensitive: bool = False):
     """Capture one RGB PIL.Image of the monitor containing the foreground window (returns (img, off_x, off_y) or None)."""
     if not allow_sensitive and _is_capture_blocked():
         return None
     try:
-        import mss
         from PIL import Image
     except Exception:
         return None
     try:
         rect = get_foreground_rect() if os.name == "nt" else None
-        mss_cls = getattr(mss, "MSS", mss.mss)
-        with mss_cls() as sct:
+        with create_mss() as sct:
             mon = _select_monitor_for_rect(sct, rect)
             raw = sct.grab(mon)
             img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
@@ -1344,14 +1387,14 @@ def read_text_from_image(img, *, off_x: int = 0, off_y: int = 0, max_chars: int 
 
 def frame_mad(rect: tuple[int, int, int, int] | None = None):
     """Capture a lightweight grayscale frame for 0-VRAM visual diff verification (monitor-aware)."""
+    if _is_capture_blocked():
+        return None
     try:
-        import mss
         from PIL import Image
     except Exception:
         return None
     try:
-        mss_cls = getattr(mss, "MSS", mss.mss)
-        with mss_cls() as sct:
+        with create_mss() as sct:
             mon = _select_monitor_for_rect(sct, rect)
             if rect is None:
                 region = mon
@@ -1531,6 +1574,64 @@ def uia_dump_hwnd(hwnd: int, *, timeout_s: float = 4.0) -> list[dict[str, Any]]:
             continue
         out.append({"x": x, "y": y, "w": w, "h": h, "control_type": parts[4].strip(), "text": name})
     return out
+
+
+def uia_password_rects(
+    hwnd: int = 0,
+    *,
+    timeout_s: float = 1.5,
+    max_rects: int = 32,
+) -> list[dict[str, int]]:
+    """Return physical screen rects for visible UIA IsPassword elements ONLY (never reads text, value, or length)."""
+    if os.name != "nt":
+        return []
+    cap = max(0, min(128, int(max_rects)))
+    if cap <= 0:
+        return []
+    target_hwnd = int(hwnd or 0)
+    fg = 0
+    if target_hwnd <= 0:
+        try:
+            fg = int(ctypes.windll.user32.GetForegroundWindow())
+        except Exception:
+            return []
+        if not fg:
+            return []
+    try:
+        lines = _PS_BRIDGE.request(
+            {
+                "op": "uia_password_rects",
+                "hwnd": target_hwnd if target_hwnd > 0 else 0,
+                "fg": fg,
+                "max_rects": cap,
+            },
+            timeout_s=max(0.1, float(timeout_s)),
+        )
+    except Exception:
+        return []
+    rects: list[dict[str, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for ln in lines:
+        s = (ln or "").strip()
+        if not s or s.startswith("ERR|"):
+            continue
+        parts = s.split("|")
+        if len(parts) != 4:
+            continue
+        try:
+            x, y, w, h = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            continue
+        if w < 2 or h < 2:
+            continue
+        key = (x, y, w, h)
+        if key in seen:
+            continue
+        seen.add(key)
+        rects.append({"x": x, "y": y, "w": w, "h": h})
+        if len(rects) >= cap:
+            break
+    return rects
 
 
 def probe_ide_chat_uia(
@@ -1734,7 +1835,7 @@ def write_ide_chat_input(
     title, proc = _hwnd_title_and_proc(target_hwnd)
     if proc not in _ANTIGRAVITY_PROCS:
         return {"ok": False, "typed": False, "submitted": False, "method": "none", "error": "process_mismatch", "input_value_len": 0}
-    if is_sensitive_window(title):
+    if is_sensitive_window(title, process_name=proc):
         return {"ok": False, "typed": False, "submitted": False, "method": "none", "error": "sensitive_blocked", "input_value_len": 0}
     if int(u32.GetForegroundWindow()) != target_hwnd:
         return {"ok": False, "typed": False, "submitted": False, "method": "none", "error": "not_foreground", "input_value_len": 0}
@@ -1860,14 +1961,12 @@ def capture_window_ocr_text(
     if rect is None:
         return ""
     try:
-        import mss  # type: ignore
         from PIL import Image
     except Exception:
         return ""
     left, top, w, h = rect
     try:
-        _mss_cls = getattr(mss, "MSS", None) or mss.mss
-        with _mss_cls() as sct:
+        with create_mss() as sct:
             shot = sct.grab({"left": left, "top": top, "width": w, "height": h})
             img = Image.frombytes("RGB", shot.size, shot.rgb)
     except Exception:
@@ -2032,13 +2131,11 @@ def capture_roi_png(
     import io
 
     try:
-        import mss
         from PIL import Image
     except Exception:
         return None, None
     try:
-        mss_cls = getattr(mss, "MSS", mss.mss)
-        with mss_cls() as sct:
+        with create_mss() as sct:
             if rect and rect[2] >= 64 and rect[3] >= 64:
                 mon = {
                     "left": int(rect[0]),

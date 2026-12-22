@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Aero logo mark">
+  <defs>
+    <linearGradient id="badgeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070c14"/>
+      <stop offset="55%" stop-color="#0d1628"/>
+      <stop offset="100%" stop-color="#09101f"/>
+    </linearGradient>
+    <radialGradient id="auraCyan" cx="30%" cy="35%" r="58%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auraViolet" cx="72%" cy="62%" r="55%">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="leftWing" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="32%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="rightWing" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#ddd6fe"/>
+      <stop offset="38%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+    <linearGradient id="barGlow" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#f0f9ff"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.45"/>
+    </linearGradient>
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="256" height="256" rx="56" fill="url(#badgeBg)"/>
+  <rect width="256" height="256" rx="56" fill="url(#auraCyan)"/>
+  <rect width="256" height="256" rx="56" fill="url(#auraViolet)"/>
+  <rect x="2" y="2" width="252" height="252" rx="54" fill="none" stroke="url(#ringGrad)" stroke-width="2.5"/>
+
+  <!-- Subtle orbital arcs echoing aero_orb.png -->
+  <ellipse cx="128" cy="132" rx="88" ry="38" transform="rotate(-22 128 132)" fill="none" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.5"/>
+  <ellipse cx="128" cy="132" rx="84" ry="34" transform="rotate(24 128 132)" fill="none" stroke="#a78bfa" stroke-opacity="0.16" stroke-width="1.5"/>
+
+  <!-- Glacial Aurora Prism Delta-A -->
+  <g filter="url(#softGlow)">
+    <!-- Left wing -->
+    <path d="M128 40 L128 96 L88 192 C84 202 74 208 63 208 L54 208 C47 208 43 201 46 195 L114 48 C117 42 122 40 128 40 Z" fill="url(#leftWing)"/>
+    <!-- Right wing -->
+    <path d="M128 40 C134 40 139 42 142 48 L210 195 C213 201 209 208 202 208 L193 208 C182 208 172 202 168 192 L128 96 Z" fill="url(#rightWing)"/>
+    <!-- Floating luminous energy crossbar -->
+    <rect x="82" y="142" width="92" height="16" rx="8" fill="url(#barGlow)"/>
+    <!-- Apex glass glint -->
+    <path d="M128 44 L144 82 L128 73 L112 82 Z" fill="#f0f9ff" fill-opacity="0.88"/>
+  </g>
+</svg>

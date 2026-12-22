@@ -31,7 +31,15 @@ _SCHEMA_TYPE_MAP: dict[str, dict[str, Any]] = {
 }
 
 _GROUP_KEYWORDS: dict[str, frozenset[str]] = {
-    "files": frozenset({"file", "files", "folder", "dir", "directory", "download", "downloads", "document", "documents", "organize", "sort", "largest", "big", "move", "copy", "rename", "trash", "delete", "read", "write", "save", "list", "stat", "disk"}),
+    "files": frozenset({
+        "file", "files", "folder", "folders", "dir", "directory",
+        "download", "downloads", "document", "documents", "organize", "sort",
+        "largest", "big", "move", "copy", "rename", "trash", "delete",
+        "read", "write", "save", "list", "stat", "disk",
+        "zip", "unzip", "extract", "archive", "duplicate", "duplicates",
+        "modified", "newest", "oldest", "recent", "count", "extension",
+        "screenshot", "screenshots", "pdf", "csv", "invoice",
+    }),
     "desktop": frozenset({"open", "app", "close", "focus", "window", "windows", "notepad", "chrome", "vscode", "type", "click", "scroll", "hotkey", "shortcut", "volume", "mute", "unmute", "brightness", "clipboard", "screen"}),
     "coding": frozenset({"code", "coding", "bug", "fix", "test", "tests", "repo", "project", "branch", "worktree", "diff", "commit", "ide", "antigravity", "lint", "python"}),
     "git": frozenset({"git", "repo", "commit", "branch", "diff", "status", "log"}),
@@ -161,6 +169,9 @@ def retrieve_top_k_skills(
         score = float(len(q_toks & bag)) * 2.0
         if grp in boosted_groups:
             score += 2.5
+            # Prefer native '<group>.*' skills over helper namespaces parked in the same group.
+            if name.startswith(f"{grp}."):
+                score += 0.2
         if name in always_include:
             score += 0.6
         if sp.get("permission_tier") == "readonly":
@@ -195,7 +206,7 @@ def normalize_tool_call_to_decision(
         return {"decision": "ask_user", "question": str(args_d.get("question") or "Clarification needed.")}
     skill_name = decode_tool_name(fn_name, allowed_names=allowed_names)
     if skill_name not in allowed_names:
-        return {"decision": "call", "skill": skill_name, "params": args_d, "reason": f"tool_call:{skill_name}"}
+        return None
     return {"decision": "call", "skill": skill_name, "params": args_d, "reason": f"tool_call:{skill_name}"}
 
 

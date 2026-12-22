@@ -37,7 +37,7 @@ from mcp.shared.exceptions import McpError
 from aero_core.safety import acting as _acting_lock
 from aero_core.safety.killswitch import KillSwitch
 
-from . import desktop_state, live_capture, live_vision, resources
+from . import desktop_state, live_capture, live_vision, live_watcher, resources
 from .audit import fence_untrusted_text
 from .desktop_action import (
     DesktopAction,
@@ -222,6 +222,27 @@ class DesktopRuntime:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _last_annotations: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _cancelled_ops: int = 0
+    watcher: Any = None
+    watcher_factory: Callable[[], Any] | None = None
+
+    def get_watcher(self) -> Any:
+        with self._lock:
+            if self.watcher is not None:
+                return self.watcher
+            if self.watcher_factory is not None:
+                self.watcher = self.watcher_factory()
+                return self.watcher
+            self.watcher = live_watcher.LiveVisionDaemon(killswitch=self.policy.killswitch)
+            return self.watcher
+
+    def stop_watcher(self) -> dict[str, Any]:
+        with self._lock:
+            w = self.watcher
+            self.capture_state = "off"
+        if w is None:
+            return {"stopped": True, "running": False}
+        res = w.stop()
+        return dict(res) if isinstance(res, dict) else {"stopped": True}
 
     def scrub(self, obj: Any) -> Any:
         return redact_obj(obj, self.extra_secrets)
@@ -310,9 +331,9 @@ class DesktopRuntime:
         except Exception:
             return []
 
-    def publish_status(self, label: str, *, state: str) -> None:
+    def publish_status(self, label: str, *, state: str, capture: dict[str, Any] | None = None) -> None:
         with contextlib.suppress(Exception):
-            desktop_state.publish_desktop_state(label, "#38bdf8", state=state)
+            desktop_state.publish_desktop_state(label, "#38bdf8", state=state, capture=capture)
 
 
 def _tool_definitions() -> list[types.Tool]:
@@ -508,6 +529,79 @@ def _tool_definitions() -> list[types.Tool]:
                 },
             },
             annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False),
+        ),
+        types.Tool(
+            name="aero.desktop.watch_start",
+            description="Start continuous background screen watching (pixel diff + UIA/OCR deltas + optional local Ollama or opt-in Gemini Live).",
+            inputSchema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "hwnd": {"type": "integer", "minimum": 0},
+                    "monitor_index": {"type": "integer", "minimum": 0, "default": 0},
+                    "title_hint": {"type": "string", "maxLength": 160},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["local_diff", "ollama_filter", "gemini_live"],
+                        "default": "local_diff",
+                    },
+                    "fps": {"type": "number", "minimum": 1.0, "maximum": 30.0, "default": 6.0},
+                    "backend": {"type": "string", "enum": ["auto", "wgc", "mss"], "default": "auto"},
+                    "ollama_filter": {"type": "boolean", "default": False},
+                    "cloud_sharing": {"type": "boolean", "default": False},
+                    "consent_token": {"type": "string", "maxLength": 200},
+                    "remember": {"type": "boolean", "default": False},
+                    "keywords": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                    },
+                    "rules": {
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["name"],
+                            "properties": {
+                                "name": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "keywords": {
+                                    "type": "array",
+                                    "maxItems": 20,
+                                    "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                                },
+                                "cooldown_s": {"type": "number", "minimum": 1.0, "maximum": 300.0},
+                                "notify_on_popup": {"type": "boolean"},
+                            },
+                        },
+                    },
+                },
+            },
+            annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False),
+        ),
+        types.Tool(
+            name="aero.desktop.watch_stop",
+            description="Stop continuous background screen watching and release capture resources.",
+            inputSchema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {},
+            },
+            annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False),
+        ),
+        types.Tool(
+            name="aero.desktop.watch_latest",
+            description="Read the latest scrubbed live-watch perception snapshot, recent change events, and triggered alerts.",
+            inputSchema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "max_age_s": {"type": "number", "minimum": 0.5, "maximum": 120.0, "default": 10.0},
+                    "event_limit": {"type": "integer", "minimum": 0, "maximum": 20, "default": 5},
+                    "alert_limit": {"type": "integer", "minimum": 0, "maximum": 20, "default": 5},
+                },
+            },
+            annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False),
         ),
     ]
 
@@ -762,6 +856,21 @@ def _build_session_status(rt: DesktopRuntime) -> dict[str, Any]:
         p_lvl = str(pressure.get("level") or "unknown")
     except Exception:
         p_lvl = "unknown"
+    capture_state = rt.capture_state
+    cloud_sharing = False
+    watch_events_seen = 0
+    watch_target_proc = ""
+    watcher = rt.watcher
+    if watcher is not None:
+        try:
+            w_st = watcher.status() or {}
+            if w_st.get("running"):
+                capture_state = "paused" if w_st.get("paused") else "watching"
+            cloud_sharing = bool(w_st.get("cloud_sharing", False))
+            watch_events_seen = int(w_st.get("events_seen", 0) or 0)
+            watch_target_proc = redact_text(str(w_st.get("target_process", "") or ""), max_chars=80)
+        except Exception:
+            pass
     return {
         "server": SERVER_NAME,
         "version": SERVER_VERSION,
@@ -770,12 +879,14 @@ def _build_session_status(rt: DesktopRuntime) -> dict[str, Any]:
         "pause_reason": redact_text(rt.pause_reason, max_chars=120),
         "killswitch_stopped": rt.policy.killswitch.stopped,
         "killswitch_reason": redact_text(str(rt.policy.killswitch.reason or ""), max_chars=120),
-        "capture_state": rt.capture_state,
+        "capture_state": capture_state,
         "pressure_level": p_lvl,
         "active_mission_id": rt.active_mission_id,
         "pending_approvals_count": len(rt.policy.pending_requests()),
         "cancelled_ops": rt._cancelled_ops,
-        "cloud_sharing": False,
+        "cloud_sharing": cloud_sharing,
+        "watch_events_seen": watch_events_seen,
+        "watch_target_proc": watch_target_proc,
     }
 
 
@@ -1022,6 +1133,155 @@ async def _dispatch_tool(
         rt.publish_status(f"Annotating ({len(marks)})", state="acting")
         return {"overlay_id": ov_id, "hwnd": hwnd, "shown": True, "mark_count": len(marks), "ttl_s": ttl_s}
 
+    if tool_name == "aero.desktop.watch_start":
+        if rt.policy.killswitch.stopped:
+            raise _err(ERR_KILLSWITCH_ACTIVE, "Cannot start screen watch while Esc x2 KillSwitch is active.")
+        if rt.paused:
+            raise _err(ERR_POLICY_BLOCKED, "Session is paused. Resume before starting screen watch.")
+        hwnd_req = int(args.get("hwnd") or 0)
+        mon_req = int(args.get("monitor_index") or 0)
+        title_hint = str(args.get("title_hint") or "").strip()
+        if title_hint and is_sensitive_window(title=title_hint):
+            raise _err(ERR_SENSITIVE_WINDOW, f"Target window is sensitive: {title_hint}")
+        target = None
+        if hwnd_req or mon_req or title_hint:
+            ok_t, target, target_err = live_watcher.resolve_capture_target(
+                hwnd=hwnd_req,
+                monitor_index=mon_req,
+                title_hint=title_hint,
+            )
+            if not ok_t or target is None:
+                if "sensitive" in str(target_err).lower():
+                    raise _err(ERR_SENSITIVE_WINDOW, f"Target window is sensitive: {target_err}")
+                raise _err(types.INVALID_PARAMS, f"Could not resolve capture target: {target_err}")
+            if is_sensitive_window(title=str(target.expected_title_substr or ""), process_name=str(target.expected_proc or "")):
+                raise _err(ERR_SENSITIVE_WINDOW, "Resolved capture target is sensitive; watch blocked.")
+        else:
+            fg = rt.get_foreground()
+            fg_title = str(fg.get("title") or "")
+            fg_exe = str(fg.get("process_exe") or "")
+            if is_sensitive_window(title=fg_title, process_name=fg_exe):
+                raise _err(ERR_SENSITIVE_WINDOW, "Foreground window is sensitive; watch blocked.")
+
+        rules: list[live_watcher.WatchRule] = []
+        raw_kw = [str(k).strip() for k in (args.get("keywords") or []) if str(k).strip()]
+        if raw_kw:
+            rules.append(live_watcher.WatchRule(name="keywords", keywords=tuple(raw_kw)))
+        for raw_r in args.get("rules") or []:
+            if not isinstance(raw_r, dict):
+                continue
+            r_name = str(raw_r.get("name") or "").strip()
+            if not r_name:
+                continue
+            rules.append(
+                live_watcher.WatchRule(
+                    name=r_name,
+                    keywords=tuple(str(k).strip() for k in (raw_r.get("keywords") or []) if str(k).strip()),
+                    cooldown_s=float(raw_r.get("cooldown_s") or 12.0),
+                    popup_only=bool(raw_r.get("notify_on_popup", False)),
+                )
+            )
+        w = rt.get_watcher()
+        res = await asyncio.to_thread(
+            w.start,
+            target,
+            mode=str(args.get("mode") or "local_diff"),
+            fps=float(args.get("fps") or 6.0),
+            backend=str(args.get("backend") or "auto"),
+            perceive=True,
+            remember=bool(args.get("remember", False)),
+            ollama_filter=bool(args.get("ollama_filter", False)),
+            cloud_sharing=bool(args.get("cloud_sharing", False)),
+            consent_token=str(args.get("consent_token") or ""),
+            rules=rules or None,
+        )
+        if not res.get("ok"):
+            err_msg = str(res.get("error") or res.get("blocked_reason") or "Failed to start watch")
+            if "sensitive" in err_msg.lower():
+                raise _err(ERR_SENSITIVE_WINDOW, err_msg)
+            raise _err(ERR_POLICY_BLOCKED, err_msg)
+        with rt._lock:
+            rt.capture_state = "watching"
+        cloud_on = bool(res.get("cloud_sharing", False))
+        lp_info = res.get("live_provider") if isinstance(res.get("live_provider"), dict) else {}
+        rt.publish_status(
+            "Watching Screen",
+            state="observing",
+            capture={
+                "state": "cloud_sharing" if cloud_on else str(res.get("capture_state") or "running"),
+                "fps": float(args.get("fps") or 6.0),
+                "dropped_frames": int(res.get("dropped_frames") or 0),
+                "cloud_sharing": cloud_on,
+                "egress_provider": str(lp_info.get("provider") or "") if cloud_on else "",
+            },
+        )
+        return rt.scrub(res)
+
+    if tool_name == "aero.desktop.watch_stop":
+        res = await asyncio.to_thread(rt.stop_watcher)
+        rt.publish_status(
+            "Aero Ready",
+            state="idle",
+            capture={
+                "state": "off",
+                "fps": 0.0,
+                "dropped_frames": int(res.get("dropped_frames") or 0),
+                "cloud_sharing": False,
+                "egress_provider": "",
+            },
+        )
+        return rt.scrub(res)
+
+    if tool_name == "aero.desktop.watch_latest":
+        watcher = rt.watcher
+        if watcher is None:
+            return {
+                "watching": False,
+                "stale": True,
+                "events": [],
+                "alerts": [],
+                "status": {"running": False},
+            }
+        max_age_s = float(args.get("max_age_s") or 10.0)
+        ev_limit = int(args.get("event_limit") if args.get("event_limit") is not None else 5)
+        al_limit = int(args.get("alert_limit") if args.get("alert_limit") is not None else 5)
+        ctx = watcher.get_latest_context(max_age_s=max_age_s)
+        ev_ctx = dict(ctx.get("event") or {}) if isinstance(ctx.get("event"), dict) else {}
+        ev_title = str(ev_ctx.get("title") or ctx.get("title") or "")
+        ev_proc = str(ev_ctx.get("proc") or ctx.get("process_exe") or "")
+        if (
+            ctx.get("sensitive")
+            or ev_ctx.get("source") == "blocked_sensitive"
+            or is_sensitive_window(title=ev_title, process_name=ev_proc)
+        ):
+            raise _err(ERR_SENSITIVE_WINDOW, "Live watch context blocked because target is a sensitive window.")
+        events = watcher.recent_events(limit=ev_limit) if ev_limit > 0 else []
+        alerts = watcher.recent_alerts(limit=al_limit) if al_limit > 0 else []
+        for ev in events:
+            if isinstance(ev, dict) and ev.get("summary"):
+                ev["summary"] = fence_untrusted_text("live_watch", redact_text(str(ev["summary"]), rt.extra_secrets, max_chars=400))
+            if isinstance(ev, dict) and ev.get("plain_text"):
+                ev["plain_text"] = fence_untrusted_text("live_watch", redact_text(str(ev["plain_text"]), rt.extra_secrets, max_chars=600))
+        if ev_ctx.get("plain_text"):
+            ev_ctx["plain_text"] = fence_untrusted_text("live_watch", redact_text(str(ev_ctx["plain_text"]), rt.extra_secrets, max_chars=1800))
+            ctx["event"] = ev_ctx
+        if ctx.get("ocr_text"):
+            ctx["ocr_text"] = fence_untrusted_text("ocr", redact_text(str(ctx["ocr_text"]), rt.extra_secrets, max_chars=1800))
+        if ctx.get("uia_labels"):
+            ctx["uia_labels"] = [
+                fence_untrusted_text("uia", redact_text(str(lbl), rt.extra_secrets, max_chars=120))
+                for lbl in list(ctx.get("uia_labels") or [])[:25]
+            ]
+        return rt.scrub(
+            {
+                "watching": bool((watcher.status() or {}).get("running", False)),
+                "latest": ctx,
+                "events": events,
+                "alerts": alerts,
+                "status": watcher.status(),
+            }
+        )
+
     raise _err(types.INVALID_PARAMS, f"Unhandled tool: {tool_name}")
 
 
@@ -1029,8 +1289,12 @@ async def _serve_stdio(*, name_style: str = "dotted") -> int:
     rt = attach_live_executor(DesktopRuntime())
     server = create_desktop_mcp_server(runtime=rt, name_style=name_style)
     init_opts = server.create_initialization_options()
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, init_opts)
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(read_stream, write_stream, init_opts)
+    finally:
+        with contextlib.suppress(Exception):
+            rt.stop_watcher()
     return 0
 
 

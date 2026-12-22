@@ -151,7 +151,22 @@ class TestPhase8LiveVision(unittest.TestCase):
 
         cloud_on = live_vision_provider.OpenAiGptLiveProvider(cloud_sharing_enabled=True, api_key="")
         self.assertEqual(cloud_on.connect(consent_token="")["reason"], "explicit_consent_required")
-        self.assertEqual(cloud_on.connect(consent_token="tok")["reason"], "openai_api_key_missing")
+        self.assertEqual(cloud_on.connect(consent_token="tok")["reason"], "invalid_or_expired_consent_token")
+        import os
+        import tempfile
+        from pathlib import Path
+        from local_agent import cloud_consent
+        with tempfile.TemporaryDirectory() as td:
+            old_home = os.environ.get("AERO_HOME")
+            os.environ["AERO_HOME"] = td
+            try:
+                tok = cloud_consent.grant_consent(cloud_on.PROVIDER_NAME, path=Path(td) / "cloud_consent.json")["token"]
+                self.assertEqual(cloud_on.connect(consent_token=tok)["reason"], "openai_api_key_missing")
+            finally:
+                if old_home is None:
+                    os.environ.pop("AERO_HOME", None)
+                else:
+                    os.environ["AERO_HOME"] = old_home
         self.assertFalse(cloud_on.send_frame(b"jpg", window_title="Notepad")["ok"])
 
     def test_08_overlay_states_and_desktop_state_capture_fields(self) -> None:
@@ -317,6 +332,336 @@ class TestPhase8LiveVision(unittest.TestCase):
             self.assertEqual(_invoke(["vision", "pause", "--json"])[0], 0)
             self.assertEqual(_invoke(["vision", "resume", "--json"])[0], 0)
             self.assertEqual(_invoke(["vision", "stop", "--json"])[0], 0)
+
+    def test_13_mask_password_rects_non_mutating_offset_scale_pad(self) -> None:
+        import math
+        from local_agent import visual_target
+
+        src = _solid((200, 120, 40), size=(120, 80))
+
+        # Empty rects returns a separate copy without mutating caller image.
+        empty_out = visual_target.mask_password_rects(src, [])
+        self.assertIsNot(empty_out, src)
+        self.assertEqual(empty_out.getpixel((10, 10)), (200, 120, 40))
+
+        # Translate negative virtual-screen origin, scale by 0.5, and pad by 4 px.
+        # Rect (-1880, 120, 40, 20) with origin=(-1920, 100) -> local (40, 20, 40, 20)
+        # Scaled 0.5 -> (20, 10, 40, 20) -> padded 4 -> x: 16..44, y: 6..24 inclusive.
+        rects = [
+            {"x": -1880, "y": 120, "w": 40, "h": 20},
+            {"x": 5000, "y": 5000, "w": 40, "h": 20},  # completely out of bounds
+        ]
+        masked = visual_target.mask_password_rects(src, rects, origin=(-1920, 100), scale=0.5, pad=4)
+        # Original image is untouched.
+        self.assertEqual(src.getpixel((30, 15)), (200, 120, 40))
+        # Inside rect and padding border are solid #000000.
+        self.assertEqual(masked.getpixel((30, 15)), (0, 0, 0))
+        self.assertEqual(masked.getpixel((16, 6)), (0, 0, 0))
+        self.assertEqual(masked.getpixel((44, 24)), (0, 0, 0))
+        # Just outside padded rect and far edge remain unmasked.
+        self.assertEqual(masked.getpixel((15, 15)), (200, 120, 40))
+        self.assertEqual(masked.getpixel((45, 15)), (200, 120, 40))
+        self.assertEqual(masked.getpixel((119, 79)), (200, 120, 40))
+
+        # Grayscale and RGBA modes work cleanly.
+        rgba_src = Image.new("RGBA", (40, 40), (10, 20, 30, 255))
+        rgba_out = visual_target.mask_password_rects(rgba_src, [{"x": 10, "y": 10, "w": 10, "h": 10}], pad=0)
+        self.assertEqual(rgba_out.getpixel((15, 15)), (0, 0, 0, 255))
+        self.assertEqual(rgba_src.getpixel((15, 15)), (10, 20, 30, 255))
+
+        gray_src = Image.new("L", (40, 40), 180)
+        gray_out = visual_target.mask_password_rects(gray_src, [{"x": 10, "y": 10, "w": 10, "h": 10}], pad=0)
+        self.assertEqual(gray_out.getpixel((15, 15)), 0)
+        self.assertEqual(gray_src.getpixel((15, 15)), 180)
+
+        # Invalid scale fails closed to all-black frame.
+        bad_scale = visual_target.mask_password_rects(src, rects, scale=math.nan)
+        self.assertEqual(bad_scale.getextrema(), ((0, 0), (0, 0), (0, 0)))
+
+    def test_14_private_mode_masking_and_frame_guard_fail_closed(self) -> None:
+        from aero_core.privacy import FrameGuard
+
+        # A) Missing password rects in Private mode -> fail closed (blacked_out, UIA skipped).
+        buf = live_capture.LatestFrameBuffer(max_frames=2)
+        uia_calls = {"n": 0}
+        pipe_missing = live_vision.LiveVisionPipeline(
+            buf,
+            live_capture.CaptureTarget(kind="window", hwnd=1001, expected_proc="notepad.exe", private_mode=True),
+            pressure_fn=lambda: {"level": "normal"},
+            uia_probe_fn=lambda _h: (uia_calls.__setitem__("n", uia_calls["n"] + 1) or {"ok": True, "text": "ok"}),
+            password_rects_fn=lambda _h: None,
+            measurement_mode="simulated",
+        )
+        buf.push(_frame(1, _solid((200, 200, 200)), ts_mono=10.0))
+        ev_missing = pipe_missing.step(force_perceive=True, now_mono=10.0)
+        self.assertIsNotNone(ev_missing)
+        assert ev_missing is not None
+        self.assertEqual(ev_missing.source, "blocked_sensitive")
+        self.assertTrue(ev_missing.blacked_out)
+        self.assertEqual(ev_missing.privacy_reason, "password_rects_missing_or_stale")
+        self.assertEqual(uia_calls["n"], 0)
+
+        # B) Stale password rects fail closed once past rect_max_age_s.
+        rect_state = {"val": [{"x": 100, "y": 200, "w": 20, "h": 10}]}
+        pipe_stale = live_vision.LiveVisionPipeline(
+            buf,
+            live_capture.CaptureTarget(kind="window", hwnd=1001, expected_proc="notepad.exe", private_mode=True),
+            pressure_fn=lambda: {"level": "normal"},
+            uia_probe_fn=lambda _h: (uia_calls.__setitem__("n", uia_calls["n"] + 1) or {"ok": True, "text": "visible"}),
+            password_rects_fn=lambda _h: rect_state["val"],
+            rect_refresh_s=0.5,
+            rect_max_age_s=2.0,
+            measurement_mode="simulated",
+        )
+        f1 = _frame(2, _solid((180, 180, 180)), ts_mono=10.0)
+        f1.origin_x, f1.origin_y = 100, 200
+        buf.push(f1)
+        ev1 = pipe_stale.step(force_perceive=True, now_mono=10.0)
+        self.assertIsNotNone(ev1)
+        assert ev1 is not None
+        self.assertEqual(ev1.source, "uia")
+        self.assertFalse(ev1.blacked_out)
+
+        rect_state["val"] = None  # Probe starts failing.
+        f2 = _frame(3, _solid((180, 180, 180)), ts_mono=10.8)
+        f2.origin_x, f2.origin_y = 100, 200
+        buf.push(f2)
+        ev2 = pipe_stale.step(force_perceive=True, now_mono=10.8)
+        assert ev2 is not None
+        self.assertFalse(ev2.blacked_out)  # Still within max_age_s=2.0
+
+        f3 = _frame(4, _solid((180, 180, 180)), ts_mono=13.0)
+        f3.origin_x, f3.origin_y = 100, 200
+        buf.push(f3)
+        ev3 = pipe_stale.step(force_perceive=True, now_mono=13.0)
+        assert ev3 is not None
+        self.assertTrue(ev3.blacked_out)
+        self.assertEqual(ev3.source, "blocked_sensitive")
+        self.assertEqual(ev3.privacy_reason, "password_rects_missing_or_stale")
+
+        # C) Unmodified aero_core.privacy.FrameGuard: unlearned -> blacked out; tripped -> stays blacked out; clean -> passes.
+        guard_empty = FrameGuard()
+        uia_g = {"n": 0}
+        pipe_g_empty = live_vision.LiveVisionPipeline(
+            buf,
+            pressure_fn=lambda: {"level": "normal"},
+            uia_probe_fn=lambda _h: (uia_g.__setitem__("n", uia_g["n"] + 1) or {"ok": True, "text": "x"}),
+            frame_guard=guard_empty,
+            measurement_mode="simulated",
+        )
+        buf.push(_frame(5, _solid((200, 200, 200)), ts_mono=20.0))
+        ev_ge = pipe_g_empty.step(force_perceive=True, now_mono=20.0)
+        assert ev_ge is not None
+        self.assertTrue(ev_ge.blacked_out)
+        self.assertEqual(ev_ge.privacy_reason, "frame_guard_blocked")
+        self.assertEqual(uia_g["n"], 0)
+
+        guard_trip = FrameGuard(rects=[[0, 0, 40, 40]], size=(128, 72))
+        pipe_g_trip = live_vision.LiveVisionPipeline(
+            buf,
+            pressure_fn=lambda: {"level": "normal"},
+            uia_probe_fn=lambda _h: (uia_g.__setitem__("n", uia_g["n"] + 1) or {"ok": True, "text": "x"}),
+            frame_guard=guard_trip,
+            measurement_mode="simulated",
+        )
+        buf.push(_frame(6, _solid((200, 200, 200), size=(128, 72)), ts_mono=21.0))
+        ev_gt = pipe_g_trip.step(force_perceive=True, now_mono=21.0)
+        assert ev_gt is not None
+        self.assertTrue(ev_gt.blacked_out)
+        self.assertIsNotNone(guard_trip.tripped)
+        self.assertEqual(uia_g["n"], 0)
+        # Subsequent all-black frame stays blocked because guard is tripped.
+        buf.push(_frame(7, _solid((0, 0, 0), size=(128, 72)), ts_mono=21.5))
+        ev_gt2 = pipe_g_trip.step(force_perceive=True, now_mono=21.5)
+        assert ev_gt2 is not None
+        self.assertTrue(ev_gt2.blacked_out)
+
+        guard_ok = FrameGuard(rects=[[0, 0, 128, 72]], size=(128, 72))
+        pipe_g_ok = live_vision.LiveVisionPipeline(
+            buf,
+            pressure_fn=lambda: {"level": "normal"},
+            uia_probe_fn=lambda _h: {"ok": True, "text": "safe"},
+            private_mode=True,
+            password_rects_fn=lambda _h: [{"x": 10, "y": 10, "w": 20, "h": 12}],
+            frame_guard=guard_ok,
+            measurement_mode="simulated",
+        )
+        buf.push(_frame(8, _solid((150, 150, 150), size=(128, 72)), ts_mono=22.0))
+        ev_ok = pipe_g_ok.step(force_perceive=True, now_mono=22.0)
+        assert ev_ok is not None
+        self.assertFalse(ev_ok.blacked_out)
+        self.assertEqual(ev_ok.source, "uia")
+
+        # D) MssCaptureBackend uses screen_find.create_mss() and subtracts window origin for masking.
+        class _FakeRaw:
+            size = (100, 80)
+            bgra = bytes([50, 100, 200, 255]) * (100 * 80)
+
+        class _FakeSct:
+            def __init__(self) -> None:
+                self.monitors = [{"left": 0, "top": 0, "width": 100, "height": 80}]
+                self.closed = False
+
+            def grab(self, _rect):
+                return _FakeRaw()
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_sct = _FakeSct()
+        backend = live_capture.MssCaptureBackend(
+            private_mode=True,
+            password_rects_fn=lambda _h: [{"x": 120, "y": 210, "w": 20, "h": 10}],
+        )
+        with (
+            mock.patch("local_agent.screen_find.create_mss", return_value=fake_sct) as m_mss,
+            mock.patch("local_agent.live_capture._inspect_hwnd_meta", return_value=(True, "Editor", "notepad.exe", (100, 200, 100, 80), False)),
+        ):
+            backend.start(live_capture.CaptureTarget(kind="window", hwnd=555), fps=10.0)
+            got = None
+            for _ in range(30):
+                got = backend.buffer.pop_latest(max_age_ms=5000.0)
+                if got is not None:
+                    break
+                time.sleep(0.02)
+            backend.stop()
+        m_mss.assert_called_once()
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertFalse(got.blacked_out)
+        self.assertEqual(got.masked_count, 1)
+        self.assertEqual((got.origin_x, got.origin_y), (100, 200))
+        assert got.image is not None
+        self.assertEqual(got.image.getpixel((25, 15)), (0, 0, 0))
+        self.assertEqual(got.image.getpixel((80, 70)), (200, 100, 50))
+        got.release()
+
+        # E) MssCaptureBackend fails closed to all-black frame when Private-mode rects are missing.
+        fake_sct2 = _FakeSct()
+        backend_blk = live_capture.MssCaptureBackend(
+            private_mode=True,
+            password_rects_fn=lambda _h: None,
+        )
+        with (
+            mock.patch("local_agent.screen_find.create_mss", return_value=fake_sct2),
+            mock.patch("local_agent.live_capture._inspect_hwnd_meta", return_value=(True, "Editor", "notepad.exe", (100, 200, 100, 80), False)),
+        ):
+            backend_blk.start(live_capture.CaptureTarget(kind="window", hwnd=556), fps=10.0)
+            got_blk = None
+            for _ in range(30):
+                got_blk = backend_blk.buffer.pop_latest(max_age_ms=5000.0)
+                if got_blk is not None:
+                    break
+                time.sleep(0.02)
+            st_blk = backend_blk.stats()
+            backend_blk.stop()
+        self.assertIsNotNone(got_blk)
+        assert got_blk is not None
+        self.assertTrue(got_blk.blacked_out)
+        self.assertGreaterEqual(st_blk["privacy_blackouts"], 1)
+        assert got_blk.image is not None
+        self.assertEqual(got_blk.image.getextrema(), ((0, 0), (0, 0), (0, 0)))
+        got_blk.release()
+
+    def test_15_process_name_forwarded_to_is_sensitive_window(self) -> None:
+        from local_agent import screen_context, visual_target
+
+        # visual_target.locate_icon_via_vision
+        brain = mock.Mock()
+        hit = visual_target.locate_icon_via_vision(
+            "unlock",
+            brain=brain,
+            fg_title="Main",
+            process_name="keepass.exe",
+            capture_fn=mock.Mock(return_value=(b"png", (0, 0, 800, 600))),
+        )
+        self.assertIsNone(hit)
+        brain.ask_json.assert_not_called()
+
+        # live_capture.LiveCaptureSession.start with empty title and sensitive expected_proc
+        sess = live_capture.LiveCaptureSession(backend=live_capture.MssCaptureBackend())
+        res = sess.start(live_capture.CaptureTarget(kind="window", hwnd=10, expected_proc="keepass.exe"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["state"], "blocked_sensitive")
+
+        # live_capture.list_capture_targets skips sensitive process with neutral title
+        with mock.patch(
+            "local_agent.live_capture.list_visible_windows",
+            return_value=[
+                {"hwnd": 1, "proc": "bitwarden.exe", "title": "Vault", "minimized": False},
+                {"hwnd": 2, "proc": "notepad.exe", "title": "Notes", "minimized": False},
+            ],
+        ):
+            tgts = live_capture.list_capture_targets()
+        self.assertEqual([t["hwnd"] for t in tgts], [2])
+
+        # live_capture.MssCaptureBackend._loop blocks sensitive process even with neutral title
+        grab_called = {"n": 0}
+
+        class _NoGrabSct:
+            def grab(self, _rect):
+                grab_called["n"] += 1
+                raise AssertionError("grab must not run for sensitive process")
+
+            def close(self) -> None:
+                pass
+
+        backend = live_capture.MssCaptureBackend()
+        with (
+            mock.patch("local_agent.screen_find.create_mss", return_value=_NoGrabSct()),
+            mock.patch("local_agent.live_capture._inspect_hwnd_meta", return_value=(True, "Main", "1password.exe", (0, 0, 100, 100), False)),
+        ):
+            backend.start(live_capture.CaptureTarget(kind="window", hwnd=777), fps=10.0)
+            time.sleep(0.12)
+            st = backend.stats()
+            backend.stop()
+        self.assertEqual(grab_called["n"], 0)
+        self.assertEqual(st["state"], "blocked_sensitive")
+        self.assertGreaterEqual(st["sensitive_blocks"], 1)
+
+        # live_vision.LiveVisionPipeline.step blocks neutral title with sensitive proc
+        buf = live_capture.LatestFrameBuffer(max_frames=2)
+        uia_calls = {"n": 0}
+        pipe = live_vision.LiveVisionPipeline(
+            buf,
+            pressure_fn=lambda: {"level": "normal"},
+            uia_probe_fn=lambda _h: (uia_calls.__setitem__("n", uia_calls["n"] + 1) or {"ok": True, "text": "secret"}),
+            measurement_mode="simulated",
+        )
+        buf.push(_frame(1, _solid((255, 255, 255)), title="Main", proc="keepass.exe"))
+        ev = pipe.step(force_perceive=True)
+        assert ev is not None
+        self.assertEqual(ev.source, "blocked_sensitive")
+        self.assertEqual(uia_calls["n"], 0)
+
+        # live_vision.record_vision_observation blocks sensitive proc and blacked_out events
+        mem = mock.Mock()
+        ev_proc = live_vision.ChangeEvent(
+            seq=1, ts_mono=1.0, hwnd=1, proc="dashlane.exe", title="Main",
+            change_score=0.5, roi_box=None, source="ocr", plain_text="normal looking text",
+        )
+        self.assertEqual(live_vision.record_vision_observation(mem, ev_proc)[:2], (False, "blocked_sensitive"))
+        ev_blk = live_vision.ChangeEvent(
+            seq=2, ts_mono=2.0, hwnd=1, proc="notepad.exe", title="Notes",
+            change_score=0.5, roi_box=None, source="ocr", plain_text="normal", blacked_out=True,
+        )
+        self.assertEqual(live_vision.record_vision_observation(mem, ev_blk)[:2], (False, "blocked_sensitive"))
+
+        # screen_context.identify_active_window forwards process_name (override & live)
+        w_ov = screen_context.identify_active_window(title_override="Untitled", process_name_override="keepass.exe")
+        self.assertTrue(w_ov["sensitive"])
+        self.assertEqual(w_ov["process_name"], "keepass.exe")
+        with (
+            mock.patch("local_agent.screen_context.get_foreground_title", return_value="Untitled"),
+            mock.patch("local_agent.screen_context._get_foreground_process_name", return_value="bitwarden.exe"),
+        ):
+            w_live = screen_context.identify_active_window()
+        self.assertTrue(w_live["sensitive"])
+        self.assertEqual(w_live["process_name"], "bitwarden.exe")
+
+        pp_blk = screen_context.prepare_paste("draft", active_window="", process_name="authy.exe", confirmed=True, paste_fn=lambda _t: None)
+        self.assertFalse(pp_blk["ok"])
+        self.assertTrue(pp_blk["blocked_sensitive"])
 
 
 if __name__ == "__main__":

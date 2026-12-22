@@ -1,11 +1,15 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-title Aero
-set "AERO_HOME=%USERPROFILE%\.aero"
+chcp 65001 >nul
+title Aero v1.0.0
+if not defined AERO_HOME set "AERO_HOME=%USERPROFILE%\.aero"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
-set "PYTHONPATH=%~dp0;%PYTHONPATH%"
-set "VOICE_PY=%AERO_HOME%\.venv\Scripts\python.exe"
+set "AERO_APP_DIR=%~dp0"
+if exist "%~dp0app\local_agent\runner.py" set "AERO_APP_DIR=%~dp0app\"
+set "PYTHONPATH=%AERO_APP_DIR%;%PYTHONPATH%"
+set "VOICE_PY=%~dp0runtime\python\python.exe"
+if not exist "%VOICE_PY%" set "VOICE_PY=%AERO_HOME%\.venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=%AERO_HOME%\voice-venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=python"
@@ -13,7 +17,7 @@ if not defined AERO_WAKE_ENGINE set "AERO_WAKE_ENGINE=legacy"
 if not defined AERO_WHISPER_MODEL set "AERO_WHISPER_MODEL=base"
 set "WHISPER_PROMPT=Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open WhatsApp, Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, message bhejo."
 
-pushd "%~dp0"
+pushd "%AERO_APP_DIR%"
 set "AERO_ARGS=%*"
 if "%~1"=="" set "AERO_ARGS=--standby"
 if /I "%~1"=="--startup" set "AERO_ARGS=--standby --startup"

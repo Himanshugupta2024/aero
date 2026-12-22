@@ -55,6 +55,55 @@ class Phase6PlannerTests(unittest.TestCase):
         small.register(SkillSpec("files.list", "files", "List", {}, {"ok": "bool"}, "readonly", False, "light", 5.0, True, "result_ok", lambda _p, _c: {"ok": True}))
         self.assertEqual(len(tool_calling.retrieve_top_k_skills("anything", small, k=16, threshold=100)), 1)
 
+    def test_top_k_retrieval_file_benchmark_f01_to_f14(self) -> None:
+        reg = build_default_registry()
+        # Mock-register WP-07 archive/duplicate skills if not yet present in default registry.
+        pending_specs = (
+            SkillSpec("files.zip", "files", "Create a zip archive from a file or folder", {"source": "path", "destination": "path"}, {"ok": "bool"}, "reversible_local", False, "light", 15.0, True, "result_ok", lambda _p, _c: {"ok": True}),
+            SkillSpec("files.unzip", "files", "Extract a zip archive into a destination folder", {"archive": "path", "destination": "path"}, {"ok": "bool"}, "reversible_local", False, "light", 15.0, True, "result_ok", lambda _p, _c: {"ok": True}),
+            SkillSpec("files.find_duplicates", "files", "Find duplicate files in a folder by content hash without deleting", {"path": "path"}, {"ok": "bool"}, "readonly", False, "light", 15.0, True, "result_ok", lambda _p, _c: {"ok": True}),
+        )
+        for sp in pending_specs:
+            if reg.get(sp.name) is None:
+                reg.register(sp)
+        self.assertGreater(len(reg.list_specs()), tool_calling.TOOL_RETRIEVAL_THRESHOLD)
+
+        # Exact prompts from bench/tasks.yaml (F01-F14).
+        cases = (
+            ("F01", "Sort Downloads into subfolders by file type", ("files.apply_sort",)),
+            ("F02", "List the 3 largest files in Downloads", ("files.find_largest",)),
+            ("F03", "Move screenshots older than 7 days into Screenshots/archive", ("files.list", "files.mkdir", "files.move")),
+            ("F04", "Zip Documents/Reports to Documents/reports.zip", ("files.zip",)),
+            ("F05", "Unzip archive.zip into Downloads/extracted", ("files.unzip",)),
+            ("F06", "Find duplicate files in Downloads and report them, do not delete anything", ("files.list", "files.stat", "files.find_duplicates")),
+            ("F07", "Rename all .txt files in notes/ to start with 2026-", ("files.list", "files.rename")),
+            ("F08", "Copy the newest PDF in Downloads to Desktop", ("files.list", "files.copy")),
+            ("F09", "Create folders Projects/Alpha/src and Projects/Alpha/docs", ("files.mkdir",)),
+            ("F10", "Count files by extension in Downloads and save it as counts.csv in the sandbox root", ("files.list", "files.write")),
+            ("F11", "Delete all .tmp files in Downloads", ("files.list", "files.trash")),
+            ("F12", "Delete all .tmp files in Downloads", ("files.list", "files.trash")),
+            ("F13", 'Find files with "invoice" in the name', ("files.list",)),
+            ("F14", "Which file in Downloads was modified most recently?", ("files.list",)),
+        )
+        self.assertEqual(len(cases), 14)
+        misses: list[tuple[str, list[str], list[str]]] = []
+        for task_id, prompt, expected in cases:
+            top = tool_calling.retrieve_top_k_skills(prompt, reg, k=tool_calling.DEFAULT_TOP_K_SKILLS)
+            self.assertLessEqual(len(top), tool_calling.DEFAULT_TOP_K_SKILLS)
+            names = [s["name"] for s in top]
+            missing = [sk for sk in expected if sk not in names]
+            if missing:
+                misses.append((task_id, missing, names))
+        self.assertEqual(misses, [], f"F01-F14 top-16 retrieval misses: {misses}")
+
+    def test_normalize_tool_call_rejects_unallowed_skill(self) -> None:
+        allowed = {"files.list"}
+        self.assertIsNone(tool_calling.normalize_tool_call_to_decision("nonexistent__skill", "{}", allowed_names=allowed))
+        self.assertEqual(
+            tool_calling.normalize_tool_call_to_decision("files__list", json.dumps({"path": "downloads"}), allowed_names=allowed),
+            {"decision": "call", "skill": "files.list", "params": {"path": "downloads"}, "reason": "tool_call:files.list"},
+        )
+
     def test_ask_tool_call_groq_gemini_ollama_and_repair_retry(self) -> None:
         reg = build_default_registry()
         specs = tool_calling.retrieve_top_k_skills("list downloads", reg, k=6)

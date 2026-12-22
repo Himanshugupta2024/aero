@@ -9,7 +9,7 @@ jsonschema>=4.20.0
 pydantic>=2.10.0
 anyio>=4.6.0
 websockets>=14.0
-pywin32>=308
+pywin32>=308; sys_platform == "win32"
 certifi>=2024.12.14
 psutil>=5.9.0
 send2trash>=1.8.3

@@ -118,27 +118,32 @@ def _spawn_edge_fake_ide(title: str, *, show_approval: bool = False, disable_inp
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    hwnd = 0
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        for w in list_visible_windows():
-            if title.lower() in str(w.get("title") or "").lower():
-                hwnd = int(w["hwnd"])
+    try:
+        hwnd = 0
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            for w in list_visible_windows():
+                if title.lower() in str(w.get("title") or "").lower():
+                    hwnd = int(w["hwnd"])
+                    break
+            if hwnd:
                 break
+            time.sleep(0.15)
+        # Bounded readiness check: wait for the fake IDE HTML accessibility tree (not Edge modal chrome).
         if hwnd:
-            break
-        time.sleep(0.15)
-    # Bounded readiness check: wait for the fake IDE HTML accessibility tree (not Edge modal chrome).
-    if hwnd:
-        from .screen_find import probe_ide_chat_uia
+            from local_agent.screen_find import probe_ide_chat_uia
 
-        ready_deadline = time.monotonic() + 8.0
-        while time.monotonic() < ready_deadline:
-            pr = probe_ide_chat_uia(hwnd, max_chars=2000)
-            if pr.get("ok") and pr.get("has_input_box") and int(pr.get("response_actions_count") or 0) >= 2:
-                break
-            time.sleep(0.35)
-    return proc, hwnd, td
+            ready_deadline = time.monotonic() + 8.0
+            while time.monotonic() < ready_deadline:
+                pr = probe_ide_chat_uia(hwnd, max_chars=2000)
+                if pr.get("ok") and pr.get("has_input_box") and int(pr.get("response_actions_count") or 0) >= 2:
+                    break
+                time.sleep(0.35)
+        return proc, hwnd, td
+    except Exception:
+        _kill_edge_tree(proc)
+        td.cleanup()
+        raise
 
 
 def _kill_edge_tree(proc: subprocess.Popen | None) -> None:

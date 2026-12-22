@@ -239,7 +239,133 @@ def verify_folder_sorted(output: dict[str, Any], _expect: dict[str, Any]) -> tup
     missing = [d for d in dests if not Path(d).exists()]
     if missing:
         return False, f"Sorted destination missing: {missing[0]}", {"missing": missing[:5]}
-    return True, f"Verified {output['moved']} sorted file(s).", {"moved": output["moved"]}
+    skipped = output.get("skipped")
+    skipped_int = skipped if (isinstance(skipped, int) and not isinstance(skipped, bool) and skipped > 0) else 0
+    msg = f"Verified {output['moved']} sorted file(s)" + (f" ({skipped_int} skipped)." if skipped_int > 0 else ".")
+    evidence: dict[str, Any] = {"moved": output["moved"]}
+    if skipped_int > 0:
+        evidence["skipped"] = skipped_int
+    return True, msg, evidence
+
+
+def verify_zip_archive(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify zip output exists, passes CRC testzip(), and matches entry count when provided."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Zip archive creation failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run zip archive simulated.", {"dry_run": True}
+    raw_p = str(output.get("path") or "").strip()
+    if not raw_p:
+        return False, "Missing zip archive path evidence.", {}
+    p = Path(raw_p)
+    if not p.is_file():
+        return False, f"Expected zip archive does not exist: {p}", {"path": str(p)}
+    size = int(p.stat().st_size)
+    if size <= 0:
+        return False, f"Zip archive is empty (0 bytes): {p.name}", {"path": str(p), "size": 0}
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                return False, f"CRC check failed for archive member '{bad_member}'.", {"path": str(p), "bad_member": bad_member}
+            entry_count = len(zf.namelist())
+    except Exception as exc:
+        return False, f"Invalid or unreadable zip archive ({type(exc).__name__}): {p.name}", {"path": str(p)}
+    reported_entries = output.get("entries")
+    if reported_entries is not None:
+        if isinstance(reported_entries, bool) or not isinstance(reported_entries, int) or reported_entries < 0:
+            return False, "Invalid 'entries' count in zip archive output.", {"path": str(p)}
+        if reported_entries != entry_count:
+            return (
+                False,
+                f"Zip entry count mismatch: reported {reported_entries}, archive contains {entry_count}.",
+                {"path": str(p), "reported_entries": reported_entries, "actual_entries": entry_count},
+            )
+    skipped = output.get("skipped")
+    skipped_int = skipped if (isinstance(skipped, int) and not isinstance(skipped, bool) and skipped > 0) else 0
+    msg = (
+        f"Verified zip archive {p.name} ({entry_count} entry(s), {size} bytes"
+        + (f", {skipped_int} skipped)." if skipped_int > 0 else ").")
+    )
+    ev: dict[str, Any] = {"path": str(p), "entries": entry_count, "size": size}
+    if skipped_int > 0:
+        ev["skipped"] = skipped_int
+    return True, msg, ev
+
+
+def verify_unzip_output(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify extracted destination directory exists and contains at least 'extracted' files."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Zip extraction failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run unzip simulated.", {"dry_run": True}
+    raw_dst = str(output.get("dst") or output.get("path") or "").strip()
+    if not raw_dst:
+        return False, "Missing extraction destination path evidence.", {}
+    dst = Path(raw_dst)
+    if not dst.is_dir():
+        return False, f"Extraction directory does not exist: {dst}", {"dst": str(dst)}
+    extracted = output.get("extracted")
+    if isinstance(extracted, bool) or not isinstance(extracted, int) or extracted < 0:
+        return False, "Missing non-negative integer 'extracted' count.", {"dst": str(dst)}
+    if extracted > 0:
+        import os
+
+        found_files = 0
+        for _dp, _dn, fns in os.walk(dst, followlinks=False):
+            found_files += len(fns)
+            if found_files >= extracted:
+                break
+        if found_files < extracted:
+            return (
+                False,
+                f"Extraction directory has fewer files ({found_files}) than reported extracted count ({extracted}).",
+                {"dst": str(dst), "extracted": extracted, "found_files": found_files},
+            )
+    skipped = output.get("skipped")
+    skipped_int = skipped if (isinstance(skipped, int) and not isinstance(skipped, bool) and skipped > 0) else 0
+    msg = (
+        f"Verified {extracted} extracted file(s) in {dst}"
+        + (f" ({skipped_int} skipped)." if skipped_int > 0 else ".")
+    )
+    ev: dict[str, Any] = {"dst": str(dst), "extracted": extracted, "bytes": int(output.get("bytes") or 0)}
+    if skipped_int > 0:
+        ev["skipped"] = skipped_int
+    return True, msg, ev
+
+
+def verify_duplicate_report(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify duplicate scan output structure, root directory, scanned count, and group entries."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Duplicate scan failed."), {}
+    if output.get("dry_run"):
+        return True, "Dry-run duplicate scan simulated.", {"dry_run": True}
+    raw_root = str(output.get("root") or "").strip()
+    if not raw_root or not Path(raw_root).is_dir():
+        return False, f"Duplicate scan root directory missing or invalid: '{raw_root}'.", {}
+    scanned = output.get("scanned")
+    if isinstance(scanned, bool) or not isinstance(scanned, int) or scanned < 0:
+        return False, "Missing non-negative integer 'scanned' count in duplicate report.", {"root": raw_root}
+    groups = output.get("groups")
+    if not isinstance(groups, list):
+        return False, "Missing 'groups' list in duplicate report.", {"root": raw_root, "scanned": scanned}
+    for idx, grp in enumerate(groups):
+        if not isinstance(grp, dict):
+            return False, f"Duplicate group[{idx}] must be a dict.", {"root": raw_root}
+        sha = grp.get("sha256")
+        sz = grp.get("size_bytes")
+        paths = grp.get("paths")
+        if not isinstance(sha, str) or not sha.strip():
+            return False, f"Duplicate group[{idx}] missing non-empty 'sha256'.", {"root": raw_root}
+        if isinstance(sz, bool) or not isinstance(sz, int) or sz < 0:
+            return False, f"Duplicate group[{idx}] has invalid 'size_bytes'.", {"root": raw_root}
+        if not isinstance(paths, list) or len(paths) < 2 or not all(isinstance(x, str) and x.strip() for x in paths):
+            return False, f"Duplicate group[{idx}] must list at least 2 non-empty file paths.", {"root": raw_root}
+    return (
+        True,
+        f"Verified duplicate report: {len(groups)} group(s) across {scanned} scanned file(s).",
+        {"root": raw_root, "scanned": scanned, "group_count": len(groups)},
+    )
 
 
 def verify_largest_files_result(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -307,6 +433,9 @@ VERIFIERS: dict[str, VerifierFn] = {
     "window_present": verify_window_present,
     "volume_changed": verify_volume_changed,
     "folder_sorted": verify_folder_sorted,
+    "zip_archive": verify_zip_archive,
+    "unzip_output": verify_unzip_output,
+    "duplicate_report": verify_duplicate_report,
     "git_diff_and_tests": verify_git_diff_and_tests,
     "browser_url": verify_browser_url,
     "job_shortlist": verify_job_shortlist,

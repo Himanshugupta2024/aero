@@ -26,6 +26,12 @@ class KillSwitch:
             self.reason = reason
             self._stopped.set()
 
+    def reset(self) -> None:
+        """Clear kill-switch stop state and double-Esc tracking cleanly."""
+        self._stopped.clear()
+        self.reason = None
+        self._last_esc = None
+
     @property
     def stopped(self) -> bool:
         return self._stopped.is_set()

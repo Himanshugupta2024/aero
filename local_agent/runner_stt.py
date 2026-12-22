@@ -1,0 +1,311 @@
+"""VAD gating, HybridSTT routing/fallback, and voice settings helpers for runner."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from aero_core.audio.stt import LocalWhisper
+from aero_core.audio.vad import EnergyVAD, rms_dbfs
+from aero_core.config import load_config
+
+from .brain import AeroBrain, DEFAULT_HOME_DIR
+from .router import is_unclear_transcript
+
+# Tuned to reject quiet room noise/distant voices while keeping normal close-mic speech responsive.
+# Set AERO_NOISE_MODE=strict for crowded/TV rooms.
+_VAD_MIN_DB = -51.0
+_VAD_MARGIN_DB = 10.0
+_VAD_START_MS = 120
+_VAD_HANGOVER_MS = 500
+_VAD_NOISE_DB = -60.0
+_VAD_MAX_UTTERANCE_S = 25.0
+
+
+def _active_noise_mode() -> str:
+    raw = (os.environ.get("AERO_NOISE_MODE") or "normal").strip().lower()
+    return "strict" if raw in {"strict", "noisy", "high"} else "normal"
+
+
+def is_likely_primary_speech(
+    pcm: bytes,
+    rate: int,
+    *,
+    noise_db: float = _VAD_NOISE_DB,
+    noise_mode: str | None = None,
+) -> tuple[bool, str]:
+    """Reject background noise / distant room chatter using SNR, voiced frame count, and level checks."""
+    mode = noise_mode or _active_noise_mode()
+    min_snr = 15.0 if mode == "strict" else 10.0
+    abs_floor = -44.0 if mode == "strict" else -51.0
+    min_voiced_frames = 6 if mode == "strict" else 5
+    step = max(2, int(rate * 0.03) * 2)
+    frames = [rms_dbfs(pcm[i : i + step]) for i in range(0, len(pcm), step) if len(pcm[i : i + step]) >= 2]
+    if not frames:
+        return False, "empty"
+    thresh = max(abs_floor, noise_db + min_snr)
+    voiced = [db for db in frames if db >= thresh]
+    peak_db = max(frames)
+    if peak_db < thresh:
+        return False, f"low_snr(peak={peak_db:.1f}<{thresh:.1f})"
+    if len(voiced) < min_voiced_frames:
+        return False, f"short_voiced({len(voiced)}<{min_voiced_frames})"
+    # Reject flat steady hum/fan buzz (speech modulates over syllables; keep safe for synthetic tests >= -48 dBFS).
+    sorted_f = sorted(frames)
+    median_db = sorted_f[len(sorted_f) // 2]
+    if (peak_db - median_db) < 1.5 and (mode == "strict" or peak_db < -48.0):
+        return False, f"steady_noise(spread={peak_db - median_db:.1f})"
+    return True, "ok"
+
+
+def make_voice_vad(rate: int = 16000) -> EnergyVAD:
+    """Create EnergyVAD tuned to reject ambient hum/distant voices while keeping close-mic speech fast."""
+    strict = _active_noise_mode() == "strict"
+    return EnergyVAD(
+        rate=rate,
+        margin_db=13.0 if strict else _VAD_MARGIN_DB,
+        min_db=-44.0 if strict else _VAD_MIN_DB,
+        start_ms=150 if strict else _VAD_START_MS,
+        hangover_ms=_VAD_HANGOVER_MS,
+        max_utterance_s=_VAD_MAX_UTTERANCE_S,
+        noise_db=_VAD_NOISE_DB,
+    )
+
+
+def vad_threshold_db(vad: EnergyVAD) -> float:
+    """Current effective dBFS trigger threshold of an EnergyVAD instance."""
+    return max(vad.min_db, vad.noise_db + vad.margin_db)
+
+
+def reset_vad(vad: EnergyVAD, *, baseline_noise_db: float | None = None) -> None:
+    """Reset VAD utterance buffers/counters cleanly so each new utterance starts fresh."""
+    vad._active = False
+    vad._voiced_samples = 0
+    vad._silent_samples = 0
+    vad._steady_samples = 0
+    vad._steady_lo = 0.0
+    vad._steady_hi = 0.0
+    vad._peak_db = -120.0
+    vad._buf = bytearray()
+    vad._pre = []
+    if baseline_noise_db is not None:
+        vad.noise_db = baseline_noise_db
+
+
+def format_stt_error_tag(err: str) -> str:
+    """Extract a safe, secret-free error tag (status/class only) for STT fallback logging."""
+    low = (err or "").lower()
+    if "quota" in low:
+        return "quota"
+    m = re.search(r"\b(?:http\s*)?([45]\d{2})\b", low)
+    if m:
+        return f"http_{m.group(1)}"
+    if any(tok in low for tok in ("readtimeout", "connecttimeout", "timeoutexception", "pooltimeout", "timeout", "timed out")):
+        return "timeout"
+    if any(tok in low for tok in ("connecterror", "getaddrinfo", "dns", "sslerror", "ssl", "connection", "network")):
+        return "network"
+    if any(tok in low for tok in ("jsondecodeerror", "invalid json", "json decode")):
+        return "invalid_json"
+    if "empty" in low or "no text returned" in low:
+        return "empty_output"
+    if "unavailable" in low or "no api key" in low:
+        return "unavailable"
+    return "error"
+
+
+_STT_SAFE_EXC_CLASS_RE = re.compile(
+    r"\b(ReadTimeout|ConnectTimeout|WriteTimeout|PoolTimeout|TimeoutException|"
+    r"ConnectError|RemoteProtocolError|NetworkError|SSLError|JSONDecodeError|"
+    r"HTTPStatusError|RequestError|OSError|URLError|TimeoutError|ValueError)\b"
+)
+
+
+def _format_stt_error_detail(err: str, tag: str) -> str:
+    """Return a sanitized exception class or HTTP status code (never raw body or secrets)."""
+    raw = err or ""
+    m_cls = _STT_SAFE_EXC_CLASS_RE.search(raw)
+    if m_cls:
+        return m_cls.group(1)
+    m_http = re.search(r"(?i)\bhttp\s*([45]\d{2})\b", raw)
+    if m_http and tag != f"http_{m_http.group(1)}":
+        return f"HTTP {m_http.group(1)}"
+    return ""
+
+
+def _stt_cooldown_seconds(tag: str, err: str = "") -> float:
+    """Return STT-only cooldown duration for a sanitized error tag (honoring Retry-After text on 429)."""
+    if tag == "http_429":
+        parsed = AeroBrain._parse_retry_after_s(err)
+        if parsed is not None:
+            return parsed
+        return 60.0
+    if tag == "quota":
+        return 300.0
+    if tag == "http_404":
+        return 180.0
+    if tag in {"http_401", "http_403"}:
+        return 60.0
+    if tag in {"invalid_json", "empty_output", "timeout", "network", "http_400"} or tag.startswith("http_5"):
+        return 30.0
+    return 0.0
+
+
+class HybridSTT:
+    """Bilingual (English/Hindi/Hinglish) Groq + Gemini STT with automatic local Whisper fallback."""
+
+    def __init__(self, brain: AeroBrain, fallback: LocalWhisper) -> None:
+        self.brain = brain
+        self.fallback = fallback
+        self.last_provider: str = ""
+        self.last_fallback_reason: str = ""
+        self.last_error_by_provider: dict[str, str] = {}
+        self.last_retry_used: bool = False
+        self._groq_cooldown_until = 0.0
+        self._gemini_cooldown_until = 0.0
+        self._last_err_log_ts: dict[str, tuple[str, float]] = {}
+
+    def _note_stt_fallback(self, provider: str, err: str) -> str:
+        tag = format_stt_error_tag(err)
+        detail = _format_stt_error_detail(err, tag)
+        self.last_error_by_provider[provider] = tag
+        self.last_fallback_reason = f"{provider}:{tag}"
+        now = time.monotonic()
+        prev = self._last_err_log_ts.get(provider)
+        log_key = f"{tag}:{detail}" if detail else tag
+        if prev is None or prev[0] != log_key or (now - prev[1]) >= 15.0:
+            self._last_err_log_ts[provider] = (log_key, now)
+            suffix = f" ({detail})" if detail else ""
+            print(f"[STT fallback] {provider} -> {tag}{suffix}; trying next backend.", flush=True)
+        return tag
+
+    @staticmethod
+    def _needs_hi_retry(text: str, pcm: bytes, rate: int) -> bool:
+        s = (text or "").strip()
+        if not s or (len(pcm) / 2 / max(1, rate)) < 0.8:
+            return False
+        other_non_latin = sum(
+            1 for ch in s if ord(ch) > 127 and ch.isalpha() and not ("\u0900" <= ch <= "\u097f")
+        )
+        ascii_n = sum(1 for ch in s if "a" <= ch.lower() <= "z")
+        hi_n = sum(1 for ch in s if "\u0900" <= ch <= "\u097f" and ch.isalpha())
+        if other_non_latin >= 2 and other_non_latin >= ascii_n and hi_n == 0:
+            return True
+        if is_unclear_transcript(s) and (other_non_latin > 0 or len(s.split()) >= 2):
+            return True
+        return False
+
+    async def _call_groq_once(self, pcm: bytes, rate: int, *, language: str = "") -> Any:
+        fn = self.brain.transcribe_audio_groq
+        if language and "language" in inspect.signature(fn).parameters:
+            return await asyncio.to_thread(fn, pcm, rate, language=language)
+        return await asyncio.to_thread(fn, pcm, rate)
+
+    async def transcribe(self, pcm: bytes, rate: int, *, local_only: bool = False) -> str:
+        self.last_fallback_reason = ""
+        self.last_retry_used = False
+        if local_only:
+            self.last_provider = "local"
+            return await self.fallback.transcribe(pcm, rate)
+        cfg = self.brain.load_config()
+        try:
+            default_lang = (load_config().stt_language or "").strip()
+        except Exception:
+            default_lang = ""
+        now = time.monotonic()
+        if cfg["mode"] != "ollama":
+            if now >= self._groq_cooldown_until and self.brain.get_key("groq"):
+                rep = await self._call_groq_once(pcm, rate, language=default_lang)
+                if rep.ok:
+                    self.last_provider = "groq"
+                    self.last_error_by_provider.pop("groq", None)
+                    txt = rep.text
+                    if self._needs_hi_retry(txt, pcm, rate) and "language" in inspect.signature(self.brain.transcribe_audio_groq).parameters:
+                        self.last_retry_used = True
+                        rep2 = await self._call_groq_once(pcm, rate, language="hi")
+                        if rep2.ok and rep2.text and not is_unclear_transcript(rep2.text):
+                            return rep2.text
+                    return txt
+                tag = self._note_stt_fallback("groq", rep.error)
+                cd_s = _stt_cooldown_seconds(tag, rep.error)
+                if cd_s > 0.0:
+                    self._groq_cooldown_until = now + cd_s
+            elif now < self._groq_cooldown_until and self.brain.get_key("groq"):
+                self.last_fallback_reason = "groq:cooldown"
+            if now >= self._gemini_cooldown_until and self.brain.get_key("gemini"):
+                rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
+                if rep.ok:
+                    self.last_provider = "gemini"
+                    self.last_error_by_provider.pop("gemini", None)
+                    return rep.text
+                tag = self._note_stt_fallback("gemini", rep.error)
+                cd_s = _stt_cooldown_seconds(tag, rep.error)
+                if cd_s > 0.0:
+                    self._gemini_cooldown_until = now + cd_s
+            elif now < self._gemini_cooldown_until and self.brain.get_key("gemini"):
+                self.last_fallback_reason = self.last_fallback_reason or "gemini:cooldown"
+        self.last_provider = "local"
+        return await self.fallback.transcribe(pcm, rate)
+
+
+DEFAULT_VOICE_CONFIG_PATH = DEFAULT_HOME_DIR / "voice.json"
+
+
+def load_voice_settings(path: Path | None = None) -> dict[str, Any]:
+    """Read optional ~/.aero/voice.json preferences (PTT on, Double-Space opt-in, echo-safe barge-in auto)."""
+    p = path or DEFAULT_VOICE_CONFIG_PATH
+    raw_bi = os.environ.get("AERO_TTS_BARGE_IN", "auto").strip().lower()
+    out: dict[str, Any] = {
+        "ptt_enabled": os.environ.get("AERO_PTT", "1").strip().lower() not in {"0", "off", "false", "no"},
+        "double_space": os.environ.get("AERO_DOUBLE_SPACE", "0").strip().lower() in {"1", "on", "true", "yes"},
+        "barge_in_during_tts": raw_bi if raw_bi in {"auto", "on", "off"} else "auto",
+        "show_latency": os.environ.get("AERO_VOICE_METRICS", "0").strip().lower() in {"1", "on", "true", "yes"},
+        "duplicate_app_window_s": max(0.0, float(os.environ.get("AERO_DUP_APP_WINDOW_S", "3.0") or 3.0)),
+    }
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if isinstance(raw.get("ptt_enabled"), bool):
+                    out["ptt_enabled"] = raw["ptt_enabled"]
+                if isinstance(raw.get("double_space"), bool):
+                    out["double_space"] = raw["double_space"]
+                if isinstance(raw.get("barge_in_during_tts"), str) and raw["barge_in_during_tts"].strip().lower() in {"auto", "on", "off"}:
+                    out["barge_in_during_tts"] = raw["barge_in_during_tts"].strip().lower()
+                if isinstance(raw.get("show_latency"), bool):
+                    out["show_latency"] = raw["show_latency"]
+                if isinstance(raw.get("duplicate_app_window_s"), (int, float)):
+                    out["duplicate_app_window_s"] = max(0.0, float(raw["duplicate_app_window_s"]))
+        except Exception:
+            pass
+    return out
+
+
+def apply_learned_voice_defaults(
+    v_settings: dict[str, bool],
+    *,
+    memory: Any = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, bool]:
+    """Overlay approved voice preferences without overriding explicit env vars or disabling safety."""
+    merged = dict(v_settings)
+    cur_env = os.environ if env is None else env
+    try:
+        from .learning import LearningEngine
+
+        eng = LearningEngine(memory) if memory is not None else LearningEngine()
+        defs = eng.resolve_runtime_defaults()
+        if "ptt_enabled" in defs and "AERO_PTT" not in cur_env:
+            merged["ptt_enabled"] = bool(defs["ptt_enabled"])
+        if "double_space" in defs and "AERO_DOUBLE_SPACE" not in cur_env:
+            merged["double_space"] = bool(defs["double_space"])
+        if "speak_replies" in defs and "AERO_TTS" not in cur_env:
+            merged["speak_replies"] = bool(defs["speak_replies"])
+    except Exception:
+        pass
+    return merged

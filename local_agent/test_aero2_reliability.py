@@ -147,13 +147,13 @@ class TestAero2Reliability(unittest.TestCase):
         self.assertEqual(loaded[0]["fallback_reason"], "http_429")
         self.assertEqual(loaded[0]["permission"], "reversible")
 
-        # Built-in 7-class suite replays offline with zero side effects
+        # Built-in 12-case suite replays offline with zero side effects
         rep = trace_replay.replay_traces(trace_replay.builtin_regression_traces())
         self.assertTrue(rep["ok"], json.dumps(rep, ensure_ascii=False))
         self.assertEqual(rep["side_effects_attempted"], 0)
         self.assertEqual(rep["false_vision_count"], 0)
         self.assertEqual(rep["contamination_count"], 0)
-        self.assertGreaterEqual(rep["total"], 7)
+        self.assertGreaterEqual(rep["total"], 12)
 
         # Stub executor hard-blocks any attempted live call
         stub = trace_replay.ReadOnlyStubExecutor()

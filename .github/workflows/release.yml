@@ -1,0 +1,122 @@
+name: Release Portable Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      with_office:
+        description: "Include optional office extras (python-docx, python-pptx, openpyxl, pypdf)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-portable:
+    name: Build Portable Windows Zip (win-x64)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build portable bundle and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          WITH_OFFICE: ${{ inputs.with_office == true }}
+        run: |
+          $argsList = @("-OutputDir", "dist")
+          if ($env:WITH_OFFICE -eq "true") {
+            $argsList += "-WithOffice"
+          }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_portable_windows.ps1 @argsList
+
+      - name: Smoke-test extracted portable bundle
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path dist -Filter "aero-*-win-x64-portable.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Portable zip not found in dist/" }
+          $smokeDir = Join-Path $env:RUNNER_TEMP "aero-portable-smoke"
+          $smokeHome = Join-Path $env:RUNNER_TEMP "aero-smoke-home"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          if (Test-Path $smokeHome) { Remove-Item -Recurse -Force $smokeHome }
+          New-Item -ItemType Directory -Force -Path $smokeHome | Out-Null
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $smokeDir -Force
+
+          $env:AERO_HOME = $smokeHome
+          $env:AERO_USER_CONFIG = Join-Path $smokeHome "user.json"
+          & (Join-Path $smokeDir "runtime\python\python.exe") -c "import win32gui, win32api; print('pywin32_ok')"
+          if ($LASTEXITCODE -ne 0) { throw "pywin32 import smoke test failed" }
+          & cmd.exe /c "`"$smokeDir\bin\aero.cmd`" doctor"
+          if ($LASTEXITCODE -ne 0) { throw "aero doctor smoke test failed" }
+          & cmd.exe /c "`"$smokeDir\bin\aero.cmd`" replay --json"
+          if ($LASTEXITCODE -ne 0) { throw "aero replay smoke test failed" }
+          & cmd.exe /c "`"$smokeDir\bin\aero.cmd`" connect status --json"
+          if ($LASTEXITCODE -ne 0) { throw "aero connect status smoke test failed" }
+
+      - name: Upload portable release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aero-portable-win-x64
+          path: |
+            dist/aero-*-win-x64-portable.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  sign-binaries:
+    name: Sign Windows PE Binaries (SignPath OSS - disabled stub)
+    needs: build-portable
+    # Enable after SignPath Foundation OSS organization approval:
+    # 1. Enroll this repository at https://signpath.org/ (free for qualifying OSS).
+    # 2. Configure a SignPath trusted build policy for .github/workflows/release.yml.
+    # 3. Add GitHub secrets/vars:
+    #      SIGNPATH_API_TOKEN (secret)
+    #      SIGNPATH_ORGANIZATION_ID (variable)
+    #      SIGNPATH_PROJECT_SLUG (variable)
+    #      SIGNPATH_SIGNING_POLICY_SLUG (variable)
+    # 4. Recompute SHA256SUMS.txt after signing, upload the signed artifact,
+    #    update `github-release.needs` to `[sign-binaries]`, and remove `if: ${{ false }}`.
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Submit portable artifact to SignPath (placeholder)
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-name: aero-portable-win-x64
+          wait-for-completion: true
+          output-artifact-directory: signed-dist
+
+  github-release:
+    name: Publish GitHub Release
+    # Once SignPath OSS signing is enabled, switch `needs` to `[sign-binaries]`
+    # and download the signed artifact instead.
+    needs: [build-portable]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download portable release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: aero-portable-win-x64
+          path: dist
+
+      - name: Attach zip and SHA256SUMS.txt to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/aero-*-win-x64-portable.zip
+            dist/SHA256SUMS.txt

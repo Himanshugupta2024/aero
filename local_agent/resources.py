@@ -325,14 +325,42 @@ def probe_ollama_models_info(ollama_url: str = DEFAULT_OLLAMA_GENERATE_URL, time
         return {"ok": False, "loaded": [], "installed": [], "reason": type(exc).__name__}
 
 
+_VLM_PROJECTOR_HEADROOM_MB = 512
+_VLM_MODEL_TAG_RE = re.compile(
+    r"(?:^|[/:_-])("
+    r"qwen3\.5"
+    r"|vl\d*"
+    r"|vision"
+    r"|llava"
+    r"|gemma3"
+    r"|mm(?:proj)?"
+    r"|projector"
+    r")(?:$|[/:_.-])",
+    re.IGNORECASE,
+)
+
+
+def _vlm_projector_headroom_mb(model_name: str) -> int:
+    """Return extra multimodal projector headroom (MB) for VLM-capable model tags."""
+    tag = _normalize_ollama_model_tag(model_name)
+    if not tag:
+        return 0
+    return _VLM_PROJECTOR_HEADROOM_MB if _VLM_MODEL_TAG_RE.search(tag) else 0
+
+
 def estimate_local_model_mb(
     model_name: str,
     *,
     ollama_info: dict[str, Any] | None = None,
     model_path: Path | None = None,
 ) -> dict[str, int]:
-    """Estimate RAM/VRAM MB needed from /api/ps size_vram, /api/tags size, or file size * 1.25."""
+    """Estimate RAM/VRAM MB needed from /api/ps size_vram, /api/tags size, or file size * 1.25.
+
+    Cold-load estimates include +512 MB projector headroom for VLM-capable model tags;
+    already-loaded /api/ps entries retain their live measured footprint.
+    """
     want = _normalize_ollama_model_tag(model_name)
+    proj_mb = _vlm_projector_headroom_mb(want)
     if ollama_info and want:
         for entry in ollama_info.get("loaded") or []:
             if _normalize_ollama_model_tag(str(entry.get("name") or "")) == want:
@@ -342,15 +370,19 @@ def estimate_local_model_mb(
         for entry in ollama_info.get("installed") or []:
             if _normalize_ollama_model_tag(str(entry.get("name") or "")) == want:
                 sz = int(round(float(entry.get("size_mb") or 0) * 1.25))
-                return {"ram_mb": max(1200, min(sz + 512, 8192)), "vram_mb": max(1024, sz), "already_loaded": 0}
+                return {
+                    "ram_mb": max(1200, min(sz + 512, 8192)) + proj_mb,
+                    "vram_mb": max(1024, sz) + proj_mb,
+                    "already_loaded": 0,
+                }
     if model_path is not None:
         try:
             if model_path.is_file():
                 f_mb = int(round((model_path.stat().st_size / (1024.0 * 1024.0)) * 1.25))
-                return {"ram_mb": max(512, f_mb + 256), "vram_mb": 0, "already_loaded": 0}
+                return {"ram_mb": max(512, f_mb + 256) + proj_mb, "vram_mb": 0, "already_loaded": 0}
         except OSError:
             pass
-    return {"ram_mb": 1800, "vram_mb": 1200, "already_loaded": 0}
+    return {"ram_mb": 1800 + proj_mb, "vram_mb": 1200 + proj_mb, "already_loaded": 0}
 
 
 def preflight_local_server(
@@ -500,16 +532,38 @@ def can_run_local_llm(
     ollama_url: str = "",
     target_model: str = "",
 ) -> tuple[bool, str]:
-    """Check host RAM, commit headroom, and VRAM using model-size estimates (waiving VRAM floor ONLY when target_model is already loaded)."""
+    """Check host RAM, pressure, commit headroom, and VRAM using model-size estimates.
+
+    Blocks when assess_resource_pressure reports 'critical' unless target_model is already
+    loaded in /api/ps AND the hard RAM floor still passes (commit floor is also kept).
+    Avoids the slow PDH PowerShell probe on the hot path.
+    """
     snap = get_resource_snapshot()
     # Hard RAM floor is never waived even when a model is already resident.
     if snap.ram_total_mb > 0 and snap.ram_avail_mb < min_ram_mb:
         return False, f"Low RAM: {snap.ram_avail_mb} MB free < {min_ram_mb} MB required"
 
+    pressure = assess_resource_pressure(snap)
+    pressure_level = str(pressure.get("level") or "normal").strip().lower()
+    pressure_reasons = [str(r) for r in (pressure.get("reasons") or []) if r]
+
     already_loaded = False
     loaded_why = ""
-    if ollama_url and target_model and snap.vram_free_mb is not None and snap.vram_free_mb < min_vram_mb:
+    need_loaded_probe = bool(
+        ollama_url
+        and target_model
+        and (
+            pressure_level == "critical"
+            or (snap.vram_free_mb is not None and snap.vram_free_mb < min_vram_mb)
+        )
+    )
+    if need_loaded_probe:
         already_loaded, loaded_why = probe_ollama_loaded_model(ollama_url, target_model)
+
+    if pressure_level == "critical" and not already_loaded:
+        why_txt = ", ".join(pressure_reasons) if pressure_reasons else "critical"
+        extra = f" ({loaded_why})" if (ollama_url and target_model and loaded_why) else ""
+        return False, f"Critical resource pressure: {why_txt}{extra}"
 
     eff_min_ram = min_ram_mb
     eff_min_vram = min_vram_mb

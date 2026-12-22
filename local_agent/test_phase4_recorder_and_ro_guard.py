@@ -25,6 +25,38 @@ class TestReadOnlyGoalGuard(unittest.TestCase):
         # Read-only skills are never blocked.
         self.assertIsNone(_check_goal_mutation_guard("Which file in Downloads was modified most recently?", "files.list"))
 
+        # Expanded read-only verbs: show, tell, count (without save/write/create/export).
+        for g in (
+            "Show me the newest file in Downloads",
+            "Tell me which file in Downloads is largest",
+            "Count files by extension in Downloads",
+            "Please count PDFs in Downloads",
+        ):
+            for sk in ("files.apply_sort", "files.move", "files.rename", "files.write", "files.trash"):
+                self.assertIsNotNone(_check_goal_mutation_guard(g, sk), f"{g!r} -> {sk}")
+
+        # Count with explicit save/write/create/export target IS allowed for files.write.
+        for g in (
+            "Count files by extension in Downloads and write counts.csv",
+            "Count files by extension in Downloads and create counts.csv",
+            "Count files by extension in Downloads and export counts.csv",
+        ):
+            self.assertIsNone(_check_goal_mutation_guard(g, "files.write"), g)
+
+        # Negation phrases block mutations even when phrased with otherwise active verbs.
+        self.assertIsNotNone(_check_goal_mutation_guard("Check Downloads without moving anything", "files.apply_sort"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Check Downloads without moving anything", "files.move"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Check Downloads without renaming files", "files.rename"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Check Downloads without modifying files", "files.apply_sort"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Inspect Downloads, don't modify anything", "files.write"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Inspect Downloads, do not modify anything", "files.trash"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Which file is newest? Do not move, or rename anything", "files.apply_sort"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Which file is newest? Do not move, or rename anything", "files.rename"))
+        self.assertIsNotNone(_check_goal_mutation_guard("Count files in Downloads without saving", "files.write"))
+        # Negating rename only should still permit explicit move.
+        self.assertIsNotNone(_check_goal_mutation_guard("Move report.pdf to Archive without renaming it", "files.rename"))
+        self.assertIsNone(_check_goal_mutation_guard("Move report.pdf to Archive without renaming it", "files.move"))
+
 
 class TestWorkflowRecorder(unittest.TestCase):
     def test_privacy_blocks_approval_gate_and_save(self) -> None:

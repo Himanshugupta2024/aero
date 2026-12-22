@@ -24,9 +24,12 @@ from .env_context import is_posix_style_path, posix_path_error, resolve_known_fo
 from .file_ops import (
     _record_undo,
     _unique_dest,
+    find_duplicate_files,
     is_secret_filename,
     plan_sort_folder,
     resolve_user_folder,
+    unzip_archive,
+    zip_folder_or_file,
 )
 from .models import Intent
 from .permission_policy import is_protected_path
@@ -450,6 +453,164 @@ def skill_files_apply_sort(params: dict[str, Any], ctx: dict[str, Any]) -> dict[
         "errors": errors,
         "summary": f"Organized {len(moved_rows)} file(s) in {folder}" + (f" ({len(errors)} error(s))." if errors else "."),
     }
+
+
+def _is_link_or_junction_path(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+        if hasattr(os.path, "isjunction") and os.path.isjunction(p):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _check_archive_path(
+    raw: str,
+    *,
+    check_secret_name: bool = True,
+    allow_folder_alias: bool = False,
+) -> tuple[bool, Path | None, str]:
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return False, None, "Empty or invalid path."
+    if is_posix_style_path(s):
+        return False, None, posix_path_error(s)
+    cand_raw: str | Path = s
+    if allow_folder_alias and "/" not in s and "\\" not in s and ":" not in s and not s.startswith("."):
+        named = resolve_user_folder(s)
+        if named is not None:
+            cand_raw = named
+    cand = Path(cand_raw).expanduser() if isinstance(cand_raw, str) else cand_raw
+    if _is_link_or_junction_path(cand):
+        return False, None, f"Refused symlink or junction path: '{cand}'."
+    return _check_path(cand, check_secret_name=check_secret_name)
+
+
+def _dedupe_roots(paths: list[Path]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        key = os.path.normcase(str(p))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def skill_files_zip(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    def _fail(msg: str, path_out: str = "") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "path": path_out,
+            "entries": 0,
+            "bytes": 0,
+            "skipped": 0,
+            "undo_id": None,
+            "error": msg,
+        }
+
+    ok_s, src, err_s = _check_archive_path(str(params.get("src") or ""), check_secret_name=True, allow_folder_alias=True)
+    if not ok_s or src is None:
+        return _fail(err_s)
+    ok_d, dst, err_d = _check_archive_path(str(params.get("dst") or ""), check_secret_name=True, allow_folder_alias=False)
+    if not ok_d or dst is None:
+        return _fail(err_d)
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "path": str(dst),
+            "src": str(src),
+            "entries": 0,
+            "bytes": 0,
+            "skipped": 0,
+            "undo_id": None,
+            "error": "",
+            "summary": f"Dry-run: would zip {src} to {dst}.",
+        }
+    roots = _dedupe_roots([src if src.is_dir() else src.parent, dst.parent])
+    kwargs: dict[str, Any] = {"allowed_roots": roots}
+    if params.get("max_bytes") is not None:
+        kwargs["max_bytes"] = int(params["max_bytes"])
+    if params.get("max_entries") is not None:
+        kwargs["max_entries"] = int(params["max_entries"])
+    res = dict(zip_folder_or_file(src, dst, **kwargs))
+    if res.get("ok"):
+        skipped = int(res.get("skipped") or 0)
+        res["summary"] = (
+            f"Created zip archive {res['path']} ({res['entries']} entry(s), {res['bytes']} bytes"
+            + (f", {skipped} skipped)." if skipped > 0 else ").")
+        )
+    return res
+
+
+def skill_files_unzip(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    def _fail(msg: str, dst_out: str = "") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "dst": dst_out,
+            "extracted": 0,
+            "bytes": 0,
+            "skipped": 0,
+            "undo_id": None,
+            "error": msg,
+        }
+
+    ok_s, src, err_s = _check_archive_path(str(params.get("src") or ""), check_secret_name=True, allow_folder_alias=False)
+    if not ok_s or src is None:
+        return _fail(err_s)
+    ok_d, dst, err_d = _check_archive_path(str(params.get("dst") or ""), check_secret_name=False, allow_folder_alias=True)
+    if not ok_d or dst is None:
+        return _fail(err_d)
+    if ctx.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "dst": str(dst),
+            "src": str(src),
+            "extracted": 0,
+            "bytes": 0,
+            "skipped": 0,
+            "undo_id": None,
+            "error": "",
+            "summary": f"Dry-run: would unzip {src} to {dst}.",
+        }
+    roots = _dedupe_roots([src.parent, dst])
+    kwargs: dict[str, Any] = {"allowed_roots": roots}
+    if params.get("max_bytes") is not None:
+        kwargs["max_bytes"] = int(params["max_bytes"])
+    if params.get("max_entries") is not None:
+        kwargs["max_entries"] = int(params["max_entries"])
+    if params.get("max_ratio") is not None:
+        kwargs["max_ratio"] = float(params["max_ratio"])
+    res = dict(unzip_archive(src, dst, **kwargs))
+    if res.get("ok"):
+        skipped = int(res.get("skipped") or 0)
+        res["summary"] = (
+            f"Extracted {res['extracted']} file(s) ({res['bytes']} bytes) to {res['dst']}"
+            + (f" ({skipped} skipped)." if skipped > 0 else ".")
+        )
+    return res
+
+
+def skill_files_find_duplicates(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    ok_r, root, err_r = _check_archive_path(str(params.get("path") or ""), check_secret_name=False, allow_folder_alias=True)
+    if not ok_r or root is None:
+        return {"ok": False, "root": "", "scanned": 0, "groups": [], "error": err_r}
+    kwargs: dict[str, Any] = {
+        "allowed_roots": [root],
+        "recursive": bool(params.get("recursive", True)),
+    }
+    if params.get("max_files") is not None:
+        kwargs["max_files"] = int(params["max_files"])
+    if params.get("max_bytes_per_file") is not None:
+        kwargs["max_bytes_per_file"] = int(params["max_bytes_per_file"])
+    res = dict(find_duplicate_files(root, **kwargs))
+    if res.get("ok"):
+        res["summary"] = f"Found {len(res['groups'])} duplicate group(s) across {res['scanned']} scanned file(s) under {res['root']}."
+    return res
 
 
 # ---------------------------------------------------------------------------

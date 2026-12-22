@@ -489,6 +489,7 @@ def _run_one_task(
             mock.patch.object(env_context, "get_env_context", return_value={
                 "os": f"{platform.system()} {platform.release()}".strip(),
                 "user_profile": str(sb),
+                "cwd": str(sb),
                 "known_folders": dict(known_folders),
                 "drives": [f"{sb.drive}\\"] if sb.drive else [],
             }),

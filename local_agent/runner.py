@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import array
 import asyncio
 import dataclasses
 import hashlib
 import inspect
 import json
-import math
 import os
 import re
 import signal
@@ -40,7 +38,6 @@ from aero_core.safety.killswitch import KillSwitch
 from .brain import AeroBrain, DEFAULT_HOME_DIR, scrub_secrets
 from .executor import WindowsExecutor
 from .mic_config import (
-    inspect_input_selection,
     list_input_devices,
     load_preferred_mic,
     mic_chunks_for_device,
@@ -70,9 +67,54 @@ from .router import (
 from .scheduler import ScheduleManager
 from .screen_find import get_foreground_title
 from .speaker import Speaker, format_speech_text
+from .runner_diagnostics import (
+    _WHISPER_BASE_URL,
+    _probe_whisper_local_status,
+    _run_mic_check,
+    analyze_pcm_diagnostics,
+    run_voice_diagnose,
+)
+from .runner_servers import (
+    _DEFAULT_WHISPER_PROMPT,
+    _OLLAMA_GENERATE_URL,
+    _VOICE_MUTEX_NAME,
+    _build_whisper_prompt,
+    _ensure_local_servers_impl,
+    _probe_http,
+    acquire_voice_mutex,
+    install_startup_shortcut,
+    release_voice_mutex,
+    remove_startup_shortcut,
+    startup_shortcut_path,
+    warm_ollama_async,
+)
+from .runner_stt import (
+    DEFAULT_VOICE_CONFIG_PATH,
+    HybridSTT,
+    _STT_SAFE_EXC_CLASS_RE,
+    _VAD_HANGOVER_MS,
+    _VAD_MARGIN_DB,
+    _VAD_MAX_UTTERANCE_S,
+    _VAD_MIN_DB,
+    _VAD_NOISE_DB,
+    _VAD_START_MS,
+    _active_noise_mode,
+    _format_stt_error_detail,
+    _stt_cooldown_seconds,
+    apply_learned_voice_defaults,
+    format_stt_error_tag,
+    is_likely_primary_speech,
+    load_voice_settings,
+    make_voice_vad,
+    reset_vad,
+    vad_threshold_db,
+)
+from .user_config import (
+    listening_reply as _listening_reply,
+    sleep_reply as _sleep_reply,
+    wake_phrase as _wake_phrase_hint,
+)
 
-_WHISPER_BASE_URL = "http://127.0.0.1:8178/v1"
-_OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
 DEFAULT_UTTERANCE_LOG = DEFAULT_HOME_DIR / "utterances.jsonl"
 _MIN_AUDIO_S = 0.35
 
@@ -162,156 +204,7 @@ def log_utterance(
     except OSError:
         pass
 
-# Tuned to reject quiet room noise/distant voices while keeping normal close-mic speech responsive.
-# Set AERO_NOISE_MODE=strict for crowded/TV rooms.
-_VAD_MIN_DB = -51.0
-_VAD_MARGIN_DB = 10.0
-_VAD_START_MS = 120
-_VAD_HANGOVER_MS = 500
-_VAD_NOISE_DB = -60.0
-_VAD_MAX_UTTERANCE_S = 25.0
 _DEFAULT_IDLE_SLEEP_S = 120.0
-
-
-def _active_noise_mode() -> str:
-    raw = (os.environ.get("AERO_NOISE_MODE") or "normal").strip().lower()
-    return "strict" if raw in {"strict", "noisy", "high"} else "normal"
-
-
-def is_likely_primary_speech(
-    pcm: bytes,
-    rate: int,
-    *,
-    noise_db: float = _VAD_NOISE_DB,
-    noise_mode: str | None = None,
-) -> tuple[bool, str]:
-    """Reject background noise / distant room chatter using SNR, voiced frame count, and level checks."""
-    mode = noise_mode or _active_noise_mode()
-    min_snr = 15.0 if mode == "strict" else 10.0
-    abs_floor = -44.0 if mode == "strict" else -51.0
-    min_voiced_frames = 6 if mode == "strict" else 5
-    step = max(2, int(rate * 0.03) * 2)
-    frames = [rms_dbfs(pcm[i : i + step]) for i in range(0, len(pcm), step) if len(pcm[i : i + step]) >= 2]
-    if not frames:
-        return False, "empty"
-    thresh = max(abs_floor, noise_db + min_snr)
-    voiced = [db for db in frames if db >= thresh]
-    peak_db = max(frames)
-    if peak_db < thresh:
-        return False, f"low_snr(peak={peak_db:.1f}<{thresh:.1f})"
-    if len(voiced) < min_voiced_frames:
-        return False, f"short_voiced({len(voiced)}<{min_voiced_frames})"
-    # Reject flat steady hum/fan buzz (speech modulates over syllables; keep safe for synthetic tests >= -48 dBFS).
-    sorted_f = sorted(frames)
-    median_db = sorted_f[len(sorted_f) // 2]
-    if (peak_db - median_db) < 1.5 and (mode == "strict" or peak_db < -48.0):
-        return False, f"steady_noise(spread={peak_db - median_db:.1f})"
-    return True, "ok"
-
-
-_VOICE_MUTEX_NAME = "Local\\AeroVoiceStandbyMutex"
-
-
-def acquire_voice_mutex(name: str = _VOICE_MUTEX_NAME) -> int | None:
-    """Acquire a named Win32 single-instance mutex; returns handle or None if already running."""
-    if os.name != "nt":
-        return -1
-    try:
-        import ctypes
-
-        k32 = ctypes.windll.kernel32
-        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-        k32.CreateMutexW.restype = ctypes.c_void_p
-        k32.GetLastError.argtypes = []
-        k32.GetLastError.restype = ctypes.c_uint32
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        k32.SetLastError(0)
-        h = k32.CreateMutexW(None, False, name)
-        if not h:
-            return None
-        if int(k32.GetLastError()) == 183:  # ERROR_ALREADY_EXISTS
-            k32.CloseHandle(h)
-            return None
-        return int(h)
-    except Exception:
-        return -1
-
-
-def release_voice_mutex(handle: int | None) -> None:
-    """Release a handle returned by acquire_voice_mutex."""
-    if os.name != "nt" or handle is None or handle <= 0:
-        return
-    try:
-        import ctypes
-
-        k32 = ctypes.windll.kernel32
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        k32.CloseHandle(ctypes.c_void_p(handle))
-    except Exception:
-        pass
-
-
-def _probe_http(url: str, timeout: float = 0.8) -> bool:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return int(getattr(resp, "status", 200)) < 400
-    except Exception:
-        return False
-
-
-from .user_config import (
-    listening_reply as _listening_reply,
-    sleep_reply as _sleep_reply,
-    wake_phrase as _wake_phrase_hint,
-)
-
-_DEFAULT_WHISPER_PROMPT = (
-    "Hey Aero. Chrome, WhatsApp, Antigravity, VS Code, Brave, Edge, Spotify, "
-    "Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT."
-)
-
-
-def _build_whisper_prompt(
-    base_prompt: str | None = None,
-    *,
-    contacts_path: Path | None = None,
-    max_chars: int = 420,
-) -> str:
-    """Build Whisper Hinglish prompt combining base app vocabulary and saved contact names/aliases."""
-    from .app_index import ContactStore
-    from .user_config import stt_vocab_prompt
-
-    prompt = (base_prompt or os.environ.get("WHISPER_PROMPT") or stt_vocab_prompt() or _DEFAULT_WHISPER_PROMPT).strip()
-    extra: list[str] = []
-    seen = {tok.lower() for tok in re.findall(r"[A-Za-z0-9]+", prompt)}
-    try:
-        entries = ContactStore(contacts_path).load_entries() if contacts_path is not None else ContactStore().load_entries()
-        for name, info in entries.items():
-            for cand in [name, *(info.get("aliases") or [])]:
-                clean = " ".join(str(cand).split()).strip()
-                if not clean:
-                    continue
-                key = clean.lower()
-                if key not in seen:
-                    seen.add(key)
-                    extra.append(clean.title() if clean.islower() else clean)
-    except Exception:
-        pass
-    if extra:
-        joined = prompt.rstrip(". ") + ". Contacts: " + ", ".join(extra) + "."
-        if len(joined) <= max_chars:
-            prompt = joined
-        else:
-            trimmed = prompt.rstrip(". ") + ". Contacts: "
-            kept: list[str] = []
-            for item in extra:
-                cand_s = trimmed + ", ".join(kept + [item]) + "."
-                if len(cand_s) > max_chars:
-                    break
-                kept.append(item)
-            if kept:
-                prompt = trimmed + ", ".join(kept) + "."
-    return prompt[:max_chars]
 
 
 def ensure_local_servers(
@@ -322,233 +215,14 @@ def ensure_local_servers(
     include_ollama: bool = True,
 ) -> tuple[bool, bool]:
     """Start detached local Whisper STT and Ollama servers if offline; wait briefly for Whisper."""
-    home = aero_home or Path(os.environ.get("AERO_HOME") or DEFAULT_HOME_DIR)
-    if aero_home is None and not (home / "whisper.cpp").exists():
-        repo_fallback = Path(__file__).resolve().parent.parent
-        if (repo_fallback / "whisper.cpp").exists():
-            home = repo_fallback
-    flags = (
-        getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return _ensure_local_servers_impl(
+        aero_home=aero_home,
+        whisper_prompt=whisper_prompt,
+        wait_s=wait_s,
+        include_ollama=include_ollama,
+        _probe_http_fn=_probe_http,
+        _load_config_fn=load_config,
     )
-    prompt = _build_whisper_prompt(whisper_prompt)
-    try:
-        stt_lang = (load_config().stt_language or "").strip()
-    except Exception:
-        stt_lang = ""
-
-    w_ok = _probe_http("http://127.0.0.1:8178/", timeout=0.8)
-    if not w_ok:
-        w_exe = home / "whisper.cpp" / "Release" / "whisper-server.exe"
-        models_dir = home / "whisper.cpp" / "models"
-        w_mod_en = models_dir / "ggml-small.en.bin"
-        w_mod_multi = models_dir / "ggml-small-q5_1.bin"
-        base_mod = models_dir / "ggml-base.bin"
-        pref_w_mod = (os.environ.get("AERO_WHISPER_MODEL") or "auto").strip().lower()
-        if pref_w_mod in {"base", "fast"} and base_mod.is_file():
-            w_mod = base_mod
-        elif stt_lang.startswith("en") and w_mod_en.is_file():
-            w_mod = w_mod_en
-        elif w_mod_multi.is_file():
-            w_mod = w_mod_multi
-        else:
-            w_mod = base_mod
-        if w_exe.is_file() and w_mod.is_file():
-            from .resources import get_resource_snapshot, preflight_local_server
-
-            # Prefer lighter ggml-base.bin when RAM/commit headroom is tight.
-            snap_w = get_resource_snapshot(cache_ttl_s=2.0)
-            if (
-                base_mod.is_file()
-                and w_mod != base_mod
-                and snap_w.ram_total_mb > 0
-                and (snap_w.ram_avail_mb < 3500 or (0 < snap_w.commit_avail_mb < 1500))
-            ):
-                w_mod = base_mod
-            ok_pf, pf_why, _pf_meta = preflight_local_server("whisper", model_path=w_mod, snap=snap_w)
-            if not ok_pf:
-                print(f"[Preflight] Skipped whisper-server: {pf_why}", flush=True)
-            else:
-                # Measured on i5-11320H: base.bin is fastest at -t 6 (1536ms vs 1943ms), small-q5_1 at -t 4 (9477ms vs 10590ms).
-                w_threads = "6" if w_mod.name == "ggml-base.bin" else "4"
-                with (
-                    open(home / "whisper.log", "w", encoding="utf-8", errors="ignore") as out_f,
-                    open(home / "whisper.err.log", "w", encoding="utf-8", errors="ignore") as err_f,
-                ):
-                    subprocess.Popen(
-                        [
-                            str(w_exe),
-                            "--host", "127.0.0.1",
-                            "--port", "8178",
-                            "--inference-path", "/v1/audio/transcriptions",
-                            "-t", w_threads,
-                            "-l", stt_lang or "auto",
-                            "-sns",
-                            "--prompt", prompt,
-                            "-m", str(w_mod),
-                        ],
-                        cwd=str(w_exe.parent),
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_f,
-                        stderr=err_f,
-                        close_fds=True,
-                        creationflags=flags,
-                    )
-                deadline = time.monotonic() + max(0.0, wait_s)
-                while time.monotonic() < deadline:
-                    if _probe_http("http://127.0.0.1:8178/", timeout=0.6):
-                        w_ok = True
-                        break
-                    time.sleep(0.25)
-
-    if not include_ollama:
-        return w_ok, False
-    o_ok = _probe_http("http://127.0.0.1:11434/api/tags", timeout=0.8)
-    if not o_ok:
-        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        o_exe = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
-        if o_exe.is_file():
-            from .resources import preflight_local_server
-
-            try:
-                _b_cfg = AeroBrain().load_config()
-                _o_model = str(_b_cfg.get("ollama_model") or "qwen3.5:2b")
-                _o_url = str(_b_cfg.get("ollama_url") or "http://127.0.0.1:11434/api/chat")
-            except Exception:
-                _o_model = "qwen3.5:2b"
-                _o_url = "http://127.0.0.1:11434/api/chat"
-            ok_po, po_why, _po_meta = preflight_local_server("ollama", model_name=_o_model, ollama_url=_o_url)
-            if not ok_po:
-                print(f"[Preflight] Skipped ollama serve: {po_why}", flush=True)
-            else:
-                with (
-                    open(home / "ollama.log", "w", encoding="utf-8", errors="ignore") as out_f,
-                    open(home / "ollama.err.log", "w", encoding="utf-8", errors="ignore") as err_f,
-                ):
-                    subprocess.Popen(
-                        [str(o_exe), "serve"],
-                        cwd=str(home),
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_f,
-                        stderr=err_f,
-                        close_fds=True,
-                        creationflags=flags,
-                    )
-                o_ok = True
-    return w_ok, o_ok
-
-
-def startup_shortcut_path() -> Path:
-    """Windows Startup folder shortcut path for minimized Standby auto-launch."""
-    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "Aero Standby.lnk"
-
-
-def install_startup_shortcut(*, aero_home: Path | None = None, lnk_path: Path | None = None) -> tuple[bool, str]:
-    """Create minimized Startup .lnk launching Aero.cmd --startup on Windows login."""
-    home = aero_home or Path(os.environ.get("AERO_HOME") or DEFAULT_HOME_DIR)
-    aero_cmd = home / "Aero.cmd"
-    if not aero_cmd.exists():
-        home = Path(__file__).resolve().parent.parent
-        aero_cmd = home / "Aero.cmd"
-    if not aero_cmd.exists():
-        return False, f"Launcher not found: {aero_cmd}"
-    lnk = lnk_path or startup_shortcut_path()
-    lnk.parent.mkdir(parents=True, exist_ok=True)
-    ps = (
-        f"$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut({json.dumps(str(lnk))}); "
-        f"$sc.TargetPath = {json.dumps(str(aero_cmd))}; "
-        f"$sc.Arguments = '--startup'; "
-        f"$sc.WorkingDirectory = {json.dumps(str(home))}; "
-        f"$sc.WindowStyle = 7; "
-        f"$sc.Description = {json.dumps(f'Aero Local Voice Assistant (Standby: say {_wake_phrase_hint()})')}; "
-        f"$sc.Save()"
-    )
-    from aero_core.safety.procs import run_tracked
-
-    rc, out_s, err_s = run_tracked(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-        timeout=10.0,
-    )
-    if rc != 0:
-        return False, (err_s or out_s or f"exit {rc}").strip()
-    return True, f"Installed minimized startup shortcut: {lnk}"
-
-
-def remove_startup_shortcut(*, lnk_path: Path | None = None) -> tuple[bool, str]:
-    """Remove the Windows Startup shortcut if present."""
-    lnk = lnk_path or startup_shortcut_path()
-    if not lnk.exists():
-        return False, f"No startup shortcut at {lnk}"
-    lnk.unlink()
-    return True, f"Removed startup shortcut: {lnk}"
-
-
-def warm_ollama_async(
-    *,
-    generate_url: str = _OLLAMA_GENERATE_URL,
-    model: str = "qwen3.5:2b",
-    brain: AeroBrain | None = None,
-) -> None:
-    """Preload the local Ollama fallback model non-blocking only when no cloud key is active."""
-    if os.environ.get("AERO_NO_WARMUP") == "1":
-        return
-    if brain is not None and brain.has_active_cloud_key():
-        return
-
-    def _preload() -> None:
-        body = json.dumps(
-            {
-                "model": model,
-                "prompt": "",
-                "keep_alive": "5m",
-                "options": {"num_ctx": 2048},
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(generate_url, data=body, headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=25.0) as resp:
-                resp.read()
-        except Exception:
-            pass
-
-    threading.Thread(target=_preload, name="aero-ollama-warm", daemon=True).start()
-
-
-def make_voice_vad(rate: int = 16000) -> EnergyVAD:
-    """Create EnergyVAD tuned to reject ambient hum/distant voices while keeping close-mic speech fast."""
-    strict = _active_noise_mode() == "strict"
-    return EnergyVAD(
-        rate=rate,
-        margin_db=13.0 if strict else _VAD_MARGIN_DB,
-        min_db=-44.0 if strict else _VAD_MIN_DB,
-        start_ms=150 if strict else _VAD_START_MS,
-        hangover_ms=_VAD_HANGOVER_MS,
-        max_utterance_s=_VAD_MAX_UTTERANCE_S,
-        noise_db=_VAD_NOISE_DB,
-    )
-
-
-def vad_threshold_db(vad: EnergyVAD) -> float:
-    """Current effective dBFS trigger threshold of an EnergyVAD instance."""
-    return max(vad.min_db, vad.noise_db + vad.margin_db)
-
-
-def reset_vad(vad: EnergyVAD, *, baseline_noise_db: float | None = None) -> None:
-    """Reset VAD utterance buffers/counters cleanly so each new utterance starts fresh."""
-    vad._active = False
-    vad._voiced_samples = 0
-    vad._silent_samples = 0
-    vad._steady_samples = 0
-    vad._steady_lo = 0.0
-    vad._steady_hi = 0.0
-    vad._peak_db = -120.0
-    vad._buf = bytearray()
-    vad._pre = []
-    if baseline_noise_db is not None:
-        vad.noise_db = baseline_noise_db
 
 
 _BRIEFING_VOICE_RE = re.compile(
@@ -593,249 +267,6 @@ def _not_understood_hint(text: str) -> str:
         f"[Not understood] '{text}' — try 'open <app/folder>', 'read screen', 'explain this error', "
         "'summarize clipboard', 'open latest download', 'message <name> <text>', or 'which ai'"
     )
-
-
-def _run_mic_check() -> None:
-    """Capture 0.8s PCM on the active/preferred mic and report level vs VAD threshold."""
-    rate = 16000
-    duration_s = 0.8
-    frames = int(rate * duration_s)
-    mic_idx, mic_label = resolve_input_device(load_preferred_mic())
-    thresh_db = vad_threshold_db(make_voice_vad(rate=rate))
-    devs = list_input_devices()
-    if devs:
-        print("[Mic] Available inputs: " + " | ".join(f"[{d['index']}] {d['name']}" for d in devs[:6]), flush=True)
-    print(f"[Mic] Sampling {duration_s:.1f}s on {mic_label}...", flush=True)
-    try:
-        import sounddevice as sd
-
-        with sd.RawInputStream(device=mic_idx, samplerate=rate, channels=1, dtype="int16") as stream:
-            data, _ = stream.read(frames)
-        pcm = bytes(data)
-    except Exception as exc:
-        print(f"[Mic] {mic_label} | Error: {exc}", flush=True)
-        return
-
-    samples = array.array("h")
-    samples.frombytes(pcm[: len(pcm) // 2 * 2])
-    rms_db = rms_dbfs(pcm)
-    peak_amp = max((abs(x) for x in samples), default=0)
-    peak_db = 20 * math.log10(peak_amp / 32768.0) if peak_amp > 0 else -120.0
-    status = "Ready" if peak_db >= thresh_db else "Quiet/Far mic"
-    print(
-        f"[Mic] {mic_label} | rms_dbfs={rms_db:.1f} dBFS | peak_dbfs={peak_db:.1f} dBFS | "
-        f"VAD threshold={thresh_db:.1f} dBFS | Status: {status}",
-        flush=True,
-    )
-
-
-def analyze_pcm_diagnostics(
-    pcm: bytes,
-    *,
-    rate: int = 16000,
-    chunk_ms: int = 20,
-    vad: EnergyVAD | None = None,
-) -> dict[str, Any]:
-    """Compute RMS/peak, noise-floor percentiles, clipping count, and VAD trigger metrics (in-memory only)."""
-    samples = array.array("h")
-    samples.frombytes(pcm[: len(pcm) // 2 * 2])
-    total_samples = len(samples)
-    clip_count = sum(1 for x in samples if abs(x) >= 32760)
-    peak_amp = max((abs(x) for x in samples), default=0)
-    peak_db = 20.0 * math.log10(peak_amp / 32768.0) if peak_amp > 0 else -120.0
-    rms_db = rms_dbfs(pcm) if total_samples else -120.0
-
-    v = vad if vad is not None else make_voice_vad(rate=rate)
-    chunk_bytes = max(2, int(rate * chunk_ms / 1000) * 2)
-    frame_dbs: list[float] = []
-    vad_starts = 0
-    vad_ends = 0
-    max_utt_hits = 0
-    dropped_empty = 0
-    for i in range(0, len(pcm), chunk_bytes):
-        chunk = pcm[i : i + chunk_bytes]
-        if len(chunk) < 2:
-            dropped_empty += 1
-            continue
-        frame_dbs.append(rms_dbfs(chunk))
-        evs = v.feed(chunk, emit_speech=False)
-        for ev in evs:
-            if ev.kind == "start":
-                vad_starts += 1
-            elif ev.kind == "end":
-                vad_ends += 1
-                if (len(ev.pcm) / 2 / max(1, rate)) >= float(v.max_utterance_s):
-                    max_utt_hits += 1
-    frame_dbs.sort()
-
-    def _pct(p: float) -> float:
-        if not frame_dbs:
-            return -120.0
-        idx = min(len(frame_dbs) - 1, max(0, int(round(p * (len(frame_dbs) - 1)))))
-        return round(frame_dbs[idx], 1)
-
-    thresh_db = vad_threshold_db(v)
-    return {
-        "duration_s": round(total_samples / max(1, rate), 2),
-        "sample_rate": rate,
-        "total_frames": len(frame_dbs),
-        "dropped_empty_chunks": dropped_empty,
-        "rms_dbfs": round(rms_db, 1),
-        "peak_dbfs": round(peak_db, 1),
-        "p10_db": _pct(0.10),
-        "p50_db": _pct(0.50),
-        "p90_db": _pct(0.90),
-        "clipping_samples": clip_count,
-        "clipping_pct": round((100.0 * clip_count / max(1, total_samples)), 3),
-        "vad_threshold_db": round(thresh_db, 1),
-        "vad_min_db": float(v.min_db),
-        "vad_margin_db": float(v.margin_db),
-        "vad_start_ms": int(v.start_ms),
-        "vad_hangover_ms": int(v.hangover_ms),
-        "vad_max_utterance_s": float(v.max_utterance_s),
-        "vad_starts": vad_starts,
-        "vad_ends": vad_ends,
-        "max_utterance_hits": max_utt_hits,
-    }
-
-
-def _probe_whisper_local_status(base_url: str, *, timeout_s: float = 0.8) -> bool:
-    """Check local Whisper HTTP reachability without sending audio."""
-    base = (base_url or _WHISPER_BASE_URL).rstrip("/")
-    origin = re.sub(r"/v\d+$", "", base)
-    for url in (f"{base}/models", f"{origin}/"):
-        try:
-            with urllib.request.urlopen(url, timeout=timeout_s) as resp:
-                if int(getattr(resp, "status", 200)) < 500:
-                    return True
-        except Exception:
-            continue
-    return False
-
-
-def run_voice_diagnose(
-    *,
-    duration_s: float = 3.0,
-    rate: int = 16000,
-    brain: AeroBrain | None = None,
-    pcm_override: bytes | None = None,
-    json_mode: bool = False,
-) -> dict[str, Any]:
-    """Read-only hardware, VAD, and STT-readiness diagnosis (never changes thresholds or saves audio)."""
-    dur = max(0.5, min(10.0, float(duration_s)))
-    mic_info = inspect_input_selection(load_preferred_mic(), rate=rate) if pcm_override is None else {
-        "requested": "mock",
-        "resolved_index": None,
-        "resolved_label": "mock",
-        "resolved_host": "mock",
-        "resolved_native_rate": rate,
-        "fallback_to_default": False,
-        "variants": [],
-    }
-    b = brain if brain is not None else AeroBrain()
-    cfg_b = b.load_config()
-    cfg_local = load_config()
-    whisper_url = cfg_local.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
-    stt_status = {
-        "mode": cfg_b.get("mode", "auto"),
-        "stt_language": cfg_local.stt_language or "auto",
-        "groq_key_set": bool(b.get_key("groq")),
-        "gemini_key_set": bool(b.get_key("gemini")),
-        "local_whisper_ready": False if pcm_override is not None else _probe_whisper_local_status(whisper_url),
-        "raw_audio_saved": False,
-    }
-    fallback_warning = ""
-    pcm = b""
-    capture_err = ""
-    if pcm_override is not None:
-        pcm = pcm_override
-    else:
-        frames = int(rate * dur)
-        try:
-            import sounddevice as sd
-
-            try:
-                with sd.RawInputStream(device=mic_info["resolved_index"], samplerate=rate, channels=1, dtype="int16") as stream:
-                    data, _ = stream.read(frames)
-                pcm = bytes(data)
-            except Exception as exc:
-                if mic_info["resolved_index"] is None:
-                    raise
-                fallback_warning = (
-                    f"Failed to open IN[{mic_info['resolved_index']}] ({type(exc).__name__}); "
-                    "fell back to OS default input for this measurement."
-                )
-                with sd.RawInputStream(device=None, samplerate=rate, channels=1, dtype="int16") as stream:
-                    data, _ = stream.read(frames)
-                pcm = bytes(data)
-        except Exception as exc:
-            capture_err = f"{type(exc).__name__}: {exc}"
-
-    audio_stats = analyze_pcm_diagnostics(pcm, rate=rate) if pcm else {}
-    hints: list[str] = []
-    if mic_info.get("fallback_to_default") or fallback_warning:
-        hints.append("Preferred mic fell back to OS default — check Bluetooth connection or run `aero mic list`.")
-    if audio_stats:
-        if audio_stats["clipping_samples"] > 0:
-            hints.append(f"Clipping detected ({audio_stats['clipping_samples']} samples, {audio_stats['clipping_pct']}%) — lower mic gain.")
-        if audio_stats["p50_db"] >= audio_stats["vad_threshold_db"]:
-            hints.append("Median noise floor meets/exceeds VAD threshold — room/headset noise may trigger standby.")
-        if audio_stats["peak_dbfs"] < audio_stats["vad_threshold_db"]:
-            hints.append("Peak stayed below VAD threshold during sample (normal in silence; re-run while speaking to verify trigger).")
-        if mic_info.get("resolved_native_rate") not in {0, rate}:
-            hints.append(
-                f"Active API reports native {mic_info['resolved_native_rate']} Hz (resampled to {rate} Hz). "
-                "Inspect variants for native 16000 Hz host APIs."
-            )
-    if stt_status["mode"] != "ollama" and not stt_status["groq_key_set"] and not stt_status["gemini_key_set"]:
-        hints.append("No cloud STT key active — relying on local Whisper (higher latency).")
-    if not stt_status["local_whisper_ready"] and pcm_override is None:
-        hints.append("Local Whisper server did not respond on loopback.")
-
-    report: dict[str, Any] = {
-        "mic": mic_info,
-        "fallback_warning": fallback_warning,
-        "capture_error": capture_err,
-        "audio": audio_stats,
-        "stt": stt_status,
-        "hints": hints,
-        "thresholds_modified": False,
-    }
-    if not json_mode:
-        lines = [
-            f"[Voice Diagnose] Mic: {mic_info['resolved_label']} (host={mic_info['resolved_host'] or '?'}, native={mic_info['resolved_native_rate']} Hz)",
-            f"  Requested: {mic_info['requested']} | Fallback to default: {mic_info['fallback_to_default']}",
-        ]
-        if fallback_warning:
-            lines.append(f"  WARNING: {fallback_warning}")
-        if capture_err:
-            lines.append(f"  Capture error: {capture_err}")
-        for v in mic_info.get("variants") or []:
-            lines.append(
-                f"  Variant IN[{v['index']}] {v['host']} native={v['native_rate']} Hz 16k_ok={v['supports_target_rate']} ({v['rate_check']})"
-            )
-        if audio_stats:
-            lines.append(
-                f"  Audio ({audio_stats['duration_s']}s): rms={audio_stats['rms_dbfs']} dBFS | peak={audio_stats['peak_dbfs']} dBFS | "
-                f"p10/p50/p90={audio_stats['p10_db']}/{audio_stats['p50_db']}/{audio_stats['p90_db']} dBFS | "
-                f"clip={audio_stats['clipping_samples']} ({audio_stats['clipping_pct']}%)"
-            )
-            lines.append(
-                f"  VAD (read-only): thresh={audio_stats['vad_threshold_db']} dBFS "
-                f"(min={audio_stats['vad_min_db']}, margin={audio_stats['vad_margin_db']}, "
-                f"start={audio_stats['vad_start_ms']}ms, hangover={audio_stats['vad_hangover_ms']}ms, "
-                f"max={audio_stats['vad_max_utterance_s']}s) | starts={audio_stats['vad_starts']} ends={audio_stats['vad_ends']}"
-            )
-        lines.append(
-            f"  STT: mode={stt_status['mode']} | lang={stt_status['stt_language']} | "
-            f"groq={'SET' if stt_status['groq_key_set'] else 'off'} | "
-            f"gemini={'SET' if stt_status['gemini_key_set'] else 'off'} | "
-            f"local_whisper={'up' if stt_status['local_whisper_ready'] else 'down'} | raw_audio_saved=False"
-        )
-        for h in hints:
-            lines.append(f"  Hint: {h}")
-        print("\n".join(lines), flush=True)
-    return report
 
 
 async def _run_text(
@@ -977,219 +408,6 @@ _MID_TTS_STOP_RE = re.compile(
 )
 
 
-def format_stt_error_tag(err: str) -> str:
-    """Extract a safe, secret-free error tag (status/class only) for STT fallback logging."""
-    low = (err or "").lower()
-    if "quota" in low:
-        return "quota"
-    m = re.search(r"\b(?:http\s*)?([45]\d{2})\b", low)
-    if m:
-        return f"http_{m.group(1)}"
-    if any(tok in low for tok in ("readtimeout", "connecttimeout", "timeoutexception", "pooltimeout", "timeout", "timed out")):
-        return "timeout"
-    if any(tok in low for tok in ("connecterror", "getaddrinfo", "dns", "sslerror", "ssl", "connection", "network")):
-        return "network"
-    if any(tok in low for tok in ("jsondecodeerror", "invalid json", "json decode")):
-        return "invalid_json"
-    if "empty" in low or "no text returned" in low:
-        return "empty_output"
-    if "unavailable" in low or "no api key" in low:
-        return "unavailable"
-    return "error"
-
-
-_STT_SAFE_EXC_CLASS_RE = re.compile(
-    r"\b(ReadTimeout|ConnectTimeout|WriteTimeout|PoolTimeout|TimeoutException|"
-    r"ConnectError|RemoteProtocolError|NetworkError|SSLError|JSONDecodeError|"
-    r"HTTPStatusError|RequestError|OSError|URLError|TimeoutError|ValueError)\b"
-)
-
-
-def _format_stt_error_detail(err: str, tag: str) -> str:
-    """Return a sanitized exception class or HTTP status code (never raw body or secrets)."""
-    raw = err or ""
-    m_cls = _STT_SAFE_EXC_CLASS_RE.search(raw)
-    if m_cls:
-        return m_cls.group(1)
-    m_http = re.search(r"(?i)\bhttp\s*([45]\d{2})\b", raw)
-    if m_http and tag != f"http_{m_http.group(1)}":
-        return f"HTTP {m_http.group(1)}"
-    return ""
-
-
-def _stt_cooldown_seconds(tag: str, err: str = "") -> float:
-    """Return STT-only cooldown duration for a sanitized error tag (honoring Retry-After text on 429)."""
-    if tag == "http_429":
-        parsed = AeroBrain._parse_retry_after_s(err)
-        if parsed is not None:
-            return parsed
-        return 60.0
-    if tag == "quota":
-        return 300.0
-    if tag == "http_404":
-        return 180.0
-    if tag in {"http_401", "http_403"}:
-        return 60.0
-    if tag in {"invalid_json", "empty_output", "timeout", "network", "http_400"} or tag.startswith("http_5"):
-        return 30.0
-    return 0.0
-
-
-class HybridSTT:
-    """Bilingual (English/Hindi/Hinglish) Groq + Gemini STT with automatic local Whisper fallback."""
-
-    def __init__(self, brain: AeroBrain, fallback: LocalWhisper) -> None:
-        self.brain = brain
-        self.fallback = fallback
-        self.last_provider: str = ""
-        self.last_fallback_reason: str = ""
-        self.last_error_by_provider: dict[str, str] = {}
-        self.last_retry_used: bool = False
-        self._groq_cooldown_until = 0.0
-        self._gemini_cooldown_until = 0.0
-        self._last_err_log_ts: dict[str, tuple[str, float]] = {}
-
-    def _note_stt_fallback(self, provider: str, err: str) -> str:
-        tag = format_stt_error_tag(err)
-        detail = _format_stt_error_detail(err, tag)
-        self.last_error_by_provider[provider] = tag
-        self.last_fallback_reason = f"{provider}:{tag}"
-        now = time.monotonic()
-        prev = self._last_err_log_ts.get(provider)
-        log_key = f"{tag}:{detail}" if detail else tag
-        if prev is None or prev[0] != log_key or (now - prev[1]) >= 15.0:
-            self._last_err_log_ts[provider] = (log_key, now)
-            suffix = f" ({detail})" if detail else ""
-            print(f"[STT fallback] {provider} -> {tag}{suffix}; trying next backend.", flush=True)
-        return tag
-
-    @staticmethod
-    def _needs_hi_retry(text: str, pcm: bytes, rate: int) -> bool:
-        s = (text or "").strip()
-        if not s or (len(pcm) / 2 / max(1, rate)) < 0.8:
-            return False
-        other_non_latin = sum(
-            1 for ch in s if ord(ch) > 127 and ch.isalpha() and not ("\u0900" <= ch <= "\u097f")
-        )
-        ascii_n = sum(1 for ch in s if "a" <= ch.lower() <= "z")
-        hi_n = sum(1 for ch in s if "\u0900" <= ch <= "\u097f" and ch.isalpha())
-        if other_non_latin >= 2 and other_non_latin >= ascii_n and hi_n == 0:
-            return True
-        if is_unclear_transcript(s) and (other_non_latin > 0 or len(s.split()) >= 2):
-            return True
-        return False
-
-    async def _call_groq_once(self, pcm: bytes, rate: int, *, language: str = "") -> Any:
-        fn = self.brain.transcribe_audio_groq
-        if language and "language" in inspect.signature(fn).parameters:
-            return await asyncio.to_thread(fn, pcm, rate, language=language)
-        return await asyncio.to_thread(fn, pcm, rate)
-
-    async def transcribe(self, pcm: bytes, rate: int, *, local_only: bool = False) -> str:
-        self.last_fallback_reason = ""
-        self.last_retry_used = False
-        if local_only:
-            self.last_provider = "local"
-            return await self.fallback.transcribe(pcm, rate)
-        cfg = self.brain.load_config()
-        try:
-            default_lang = (load_config().stt_language or "").strip()
-        except Exception:
-            default_lang = ""
-        now = time.monotonic()
-        if cfg["mode"] != "ollama":
-            if now >= self._groq_cooldown_until and self.brain.get_key("groq"):
-                rep = await self._call_groq_once(pcm, rate, language=default_lang)
-                if rep.ok:
-                    self.last_provider = "groq"
-                    self.last_error_by_provider.pop("groq", None)
-                    txt = rep.text
-                    if self._needs_hi_retry(txt, pcm, rate) and "language" in inspect.signature(self.brain.transcribe_audio_groq).parameters:
-                        self.last_retry_used = True
-                        rep2 = await self._call_groq_once(pcm, rate, language="hi")
-                        if rep2.ok and rep2.text and not is_unclear_transcript(rep2.text):
-                            return rep2.text
-                    return txt
-                tag = self._note_stt_fallback("groq", rep.error)
-                cd_s = _stt_cooldown_seconds(tag, rep.error)
-                if cd_s > 0.0:
-                    self._groq_cooldown_until = now + cd_s
-            elif now < self._groq_cooldown_until and self.brain.get_key("groq"):
-                self.last_fallback_reason = "groq:cooldown"
-            if now >= self._gemini_cooldown_until and self.brain.get_key("gemini"):
-                rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
-                if rep.ok:
-                    self.last_provider = "gemini"
-                    self.last_error_by_provider.pop("gemini", None)
-                    return rep.text
-                tag = self._note_stt_fallback("gemini", rep.error)
-                cd_s = _stt_cooldown_seconds(tag, rep.error)
-                if cd_s > 0.0:
-                    self._gemini_cooldown_until = now + cd_s
-            elif now < self._gemini_cooldown_until and self.brain.get_key("gemini"):
-                self.last_fallback_reason = self.last_fallback_reason or "gemini:cooldown"
-        self.last_provider = "local"
-        return await self.fallback.transcribe(pcm, rate)
-
-
-DEFAULT_VOICE_CONFIG_PATH = DEFAULT_HOME_DIR / "voice.json"
-
-
-def load_voice_settings(path: Path | None = None) -> dict[str, Any]:
-    """Read optional ~/.aero/voice.json preferences (PTT on, Double-Space opt-in, echo-safe barge-in auto)."""
-    p = path or DEFAULT_VOICE_CONFIG_PATH
-    raw_bi = os.environ.get("AERO_TTS_BARGE_IN", "auto").strip().lower()
-    out: dict[str, Any] = {
-        "ptt_enabled": os.environ.get("AERO_PTT", "1").strip().lower() not in {"0", "off", "false", "no"},
-        "double_space": os.environ.get("AERO_DOUBLE_SPACE", "0").strip().lower() in {"1", "on", "true", "yes"},
-        "barge_in_during_tts": raw_bi if raw_bi in {"auto", "on", "off"} else "auto",
-        "show_latency": os.environ.get("AERO_VOICE_METRICS", "0").strip().lower() in {"1", "on", "true", "yes"},
-        "duplicate_app_window_s": max(0.0, float(os.environ.get("AERO_DUP_APP_WINDOW_S", "3.0") or 3.0)),
-    }
-    if p.is_file():
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                if isinstance(raw.get("ptt_enabled"), bool):
-                    out["ptt_enabled"] = raw["ptt_enabled"]
-                if isinstance(raw.get("double_space"), bool):
-                    out["double_space"] = raw["double_space"]
-                if isinstance(raw.get("barge_in_during_tts"), str) and raw["barge_in_during_tts"].strip().lower() in {"auto", "on", "off"}:
-                    out["barge_in_during_tts"] = raw["barge_in_during_tts"].strip().lower()
-                if isinstance(raw.get("show_latency"), bool):
-                    out["show_latency"] = raw["show_latency"]
-                if isinstance(raw.get("duplicate_app_window_s"), (int, float)):
-                    out["duplicate_app_window_s"] = max(0.0, float(raw["duplicate_app_window_s"]))
-        except Exception:
-            pass
-    return out
-
-
-def apply_learned_voice_defaults(
-    v_settings: dict[str, bool],
-    *,
-    memory: Any = None,
-    env: dict[str, str] | None = None,
-) -> dict[str, bool]:
-    """Overlay approved voice preferences without overriding explicit env vars or disabling safety."""
-    merged = dict(v_settings)
-    cur_env = os.environ if env is None else env
-    try:
-        from .learning import LearningEngine
-
-        eng = LearningEngine(memory) if memory is not None else LearningEngine()
-        defs = eng.resolve_runtime_defaults()
-        if "ptt_enabled" in defs and "AERO_PTT" not in cur_env:
-            merged["ptt_enabled"] = bool(defs["ptt_enabled"])
-        if "double_space" in defs and "AERO_DOUBLE_SPACE" not in cur_env:
-            merged["double_space"] = bool(defs["double_space"])
-        if "speak_replies" in defs and "AERO_TTS" not in cur_env:
-            merged["speak_replies"] = bool(defs["speak_replies"])
-    except Exception:
-        pass
-    return merged
-
-
 def match_tab_choice(text: str) -> str | None:
     """Classify a voice reply to 'play existing tab or open new tab?' -> 'reuse' | 'new_tab' | 'cancel' | None."""
     low = " ".join((text or "").lower().replace("’", "'").split()).strip(" .!?,।")
@@ -1246,6 +464,10 @@ async def _run_voice(
     double_space: bool | None = None,
     whisper_ready: bool | None = None,
     wake_engine: Any = None,
+    watch: bool = False,
+    watch_mode: str = "local_diff",
+    watch_keywords: str = "",
+    watch_ollama: bool = False,
 ) -> int:
     cfg = load_config()
     whisper_url = cfg.base_url_unchecked("whisper-local") or _WHISPER_BASE_URL
@@ -1353,6 +575,45 @@ async def _run_voice(
         if monitor is not None:
             monitor.stop()
             monitor = None
+
+    watch_enabled = bool(watch) or os.environ.get("AERO_LIVE_WATCH", "").strip().lower() in {"1", "true", "yes", "on"}
+    live_watcher_obj = None
+    if watch_enabled and audio_source is None:
+        try:
+            from .live_capture import CaptureTarget
+            from .live_watcher import LiveVisionDaemon, set_shared_watcher
+
+            def _on_watch_alert(alert: dict[str, Any]) -> None:
+                msg = str(alert.get("summary") or "").strip()
+                if msg:
+                    print(f"\n[WatchAlert:{alert.get('rule', 'rule')}] {msg}", flush=True)
+                    overlay.show_status(f"Alert: {msg[:32]}", "#f59e0b")
+
+            live_watcher_obj = LiveVisionDaemon(
+                killswitch=ks,
+                memory_store=getattr(router, "memory", None),
+                publish_state=False,
+                on_alert=_on_watch_alert,
+            )
+            kw_rules = [k.strip() for k in str(watch_keywords or "").split(",") if k.strip()]
+            w_res = live_watcher_obj.start(
+                CaptureTarget(kind="monitor", monitor_index=1),
+                mode=watch_mode,
+                fps=4.0,
+                perceive=True,
+                remember=False,
+                ollama_filter=bool(watch_ollama),
+                rules=kw_rules or None,
+            )
+            if w_res.get("ok"):
+                set_shared_watcher(live_watcher_obj)
+                if not active:
+                    live_watcher_obj.pause()
+            else:
+                live_watcher_obj = None
+        except Exception as w_exc:
+            print(f"[LiveWatch] Disabled: {type(w_exc).__name__}: {w_exc}", file=sys.stderr, flush=True)
+            live_watcher_obj = None
 
     def _reset_killswitch() -> None:
         ks._stopped.clear()
@@ -1812,6 +1073,8 @@ async def _run_voice(
     def _enter_standby_state() -> None:
         nonlocal active, noise_streak, pending_send, pending_ide_send, pending_confirm, pending_followup, pending_clarify, paused_clarify, pending_tab_choice, last_clarify_slot
         _stop_active_monitor()
+        if live_watcher_obj is not None:
+            live_watcher_obj.pause()
         active = False
         noise_streak = 0
         pending_send = None
@@ -2455,6 +1718,8 @@ async def _run_voice(
                 active = True
                 last_active_ts = time.monotonic()
                 _start_active_monitor()
+                if live_watcher_obj is not None:
+                    live_watcher_obj.resume()
                 print(f"\n[Wake] Activated by '{text}'!", flush=True)
                 overlay.show_status("Active — Listening...", "#22c55e")
                 if not trailing:
@@ -2874,6 +2139,8 @@ async def _run_voice(
                             wake_engine_obj.pause()
                         _set_wake_meta("ptt")
                         _start_active_monitor()
+                        if live_watcher_obj is not None:
+                            live_watcher_obj.resume()
                         print(f"\n[PTT] Activated ({ptt_active_label or 'Ctrl+Alt+Space'})", flush=True)
                         overlay.show_status("Active — Push-to-Talk", "#22c55e")
                 continue
@@ -2891,6 +2158,8 @@ async def _run_voice(
                         _set_wake_meta("doublespace")
                         last_active_ts = time.monotonic()
                         _start_active_monitor()
+                        if live_watcher_obj is not None:
+                            live_watcher_obj.resume()
                         print("\n[DoubleSpace] Activated listening.", flush=True)
                         overlay.show_status("Active — Double-Space", "#22c55e")
                 continue
@@ -2955,6 +2224,8 @@ async def _run_voice(
                     wake_engine_obj.pause()
                     _set_wake_meta("sherpa", w_ev.inference_ms, w_ev.detection_latency_ms)
                     _start_active_monitor()
+                    if live_watcher_obj is not None:
+                        live_watcher_obj.resume()
                     reset_vad(vad, baseline_noise_db=baseline_noise_db)
                     mic_meter.clear_line()
                     print(
@@ -3065,6 +2336,14 @@ async def _run_voice(
             except Exception:
                 pass
         _stop_active_monitor()
+        if live_watcher_obj is not None:
+            try:
+                from .live_watcher import set_shared_watcher
+
+                set_shared_watcher(None)
+            except Exception:
+                pass
+            live_watcher_obj.stop()
         if sched_obj is not None:
             if own_sched:
                 sched_obj.clear_timers()
@@ -3222,6 +2501,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-speak", action="store_true", help="Disable spoken agent replies in voice mode")
     parser.add_argument("--mcp", action="store_true", help="Run stdio MCP server (aero-local)")
     parser.add_argument("--print-mcp", action="store_true", help="Print stdio MCP config JSON snippet")
+    parser.add_argument("--watch", action="store_true", help="Enable background real-time LiveVisionDaemon screen watching during voice/standby")
+    parser.add_argument("--watch-mode", default="local_diff", choices=("local_diff", "gemini_live"), help="Screen watch backend mode")
+    parser.add_argument("--watch-keywords", default="", help="Comma-separated watch alert keywords")
+    parser.add_argument("--ollama-filter", action="store_true", help="Run local Ollama semantic delta filter on watch changes")
     args = parser.parse_args(argv)
 
     use_overlay = not args.no_overlay
@@ -3303,7 +2586,7 @@ def main(argv: list[str] | None = None) -> int:
                         w_ok = None
                         if args.ensure_servers:
                             w_ok, _o_ok = ensure_local_servers()
-                        return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False, whisper_ready=w_ok))
+                        return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False, whisper_ready=w_ok, watch=args.watch, watch_mode=args.watch_mode, watch_keywords=args.watch_keywords, watch_ollama=args.ollama_filter))
                     finally:
                         release_voice_mutex(mutex_h)
                 # choice == "standby" falls through into normal Standby launch below.
@@ -3322,7 +2605,7 @@ def main(argv: list[str] | None = None) -> int:
                 w_ok = None
                 if args.ensure_servers:
                     w_ok, _o_ok = ensure_local_servers()
-                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=True, whisper_ready=w_ok))
+                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=True, whisper_ready=w_ok, watch=args.watch, watch_mode=args.watch_mode, watch_keywords=args.watch_keywords, watch_ollama=args.ollama_filter))
             finally:
                 release_voice_mutex(mutex_h)
         w_ok = None
@@ -3334,7 +2617,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("[Aero] Another Aero voice/standby listener is already active.")
                 return 1
             try:
-                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False, whisper_ready=w_ok))
+                return asyncio.run(_run_voice(use_overlay=use_overlay, use_tts=use_tts, standby=False, whisper_ready=w_ok, watch=args.watch, watch_mode=args.watch_mode, watch_keywords=args.watch_keywords, watch_ollama=args.ollama_filter))
             finally:
                 release_voice_mutex(mutex_h)
         if args.repl:

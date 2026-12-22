@@ -139,11 +139,14 @@ def build_menu_items(snap: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def _launch_aero_console(subargs: str) -> None:
+def _launch_aero_console(subargs: str | list[str]) -> None:
+    """Launch an Aero CLI command in a new console using sys.executable (no global PATH reliance)."""
+    parts = subargs.split() if isinstance(subargs, str) else list(subargs)
+    repo_root = str(Path(__file__).resolve().parent.parent)
     flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve().parent / "cli.py"), *subargs.split()],
-        cwd=str(DEFAULT_HOME_DIR),
+        [sys.executable, "-m", "local_agent.cli", *parts],
+        cwd=repo_root,
         creationflags=flags,
     )
 
@@ -153,33 +156,34 @@ def _handle_action(action: str) -> bool:
     if action == "quit":
         return False
     if action == "status":
-        subprocess.Popen(["cmd", "/k", "aero", "status"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        _launch_aero_console(["status"])
     elif action == "bar":
         subprocess.Popen(
             [sys.executable, "-m", "local_agent.cli", "bar"],
-            cwd=str(DEFAULT_HOME_DIR),
+            cwd=str(Path(__file__).resolve().parent.parent),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     elif action == "dashboard":
-        subprocess.Popen(["cmd", "/k", "aero", "dashboard"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        _launch_aero_console(["dashboard"])
     elif action == "stop":
         from .desktop_state import request_remote_stop
 
         request_remote_stop(reason="Tray Stop")
     elif action == "briefing":
-        subprocess.Popen(["cmd", "/k", "aero", "briefing"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        _launch_aero_console(["briefing"])
     elif action == "inbox":
-        subprocess.Popen(["cmd", "/k", "aero", "inbox", "list"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        _launch_aero_console(["inbox", "list"])
     elif action == "standby":
-        aero_cmd = DEFAULT_HOME_DIR / "Aero.cmd"
+        repo_cmd = Path(__file__).resolve().parent.parent / "Aero.cmd"
+        aero_cmd = repo_cmd if repo_cmd.is_file() else (DEFAULT_HOME_DIR / "Aero.cmd")
         if aero_cmd.is_file():
-            subprocess.Popen(["cmd", "/c", str(aero_cmd)], cwd=str(DEFAULT_HOME_DIR), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            subprocess.Popen(["cmd", "/c", str(aero_cmd)], cwd=str(aero_cmd.parent), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         else:
-            _launch_aero_console("standby")
+            _launch_aero_console(["standby"])
     elif action.startswith("playbook:"):
         pb_name = action.split(":", 1)[1].strip()
         if pb_name:
-            subprocess.Popen(["cmd", "/k", "aero", "playbook", "run", pb_name], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            _launch_aero_console(["playbook", "run", pb_name])
     return True
 
 

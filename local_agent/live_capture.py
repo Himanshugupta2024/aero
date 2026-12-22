@@ -10,12 +10,13 @@ from __future__ import annotations
 import atexit
 from collections import deque
 from dataclasses import dataclass, field
+from io import BytesIO
 import os
 import threading
 import time
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
-from .visual_target import is_sensitive_window
+from .visual_target import is_sensitive_window, mask_password_rects
 from .window_reuse import get_process_exe_path, list_visible_windows
 
 
@@ -26,6 +27,7 @@ class CaptureTarget:
     monitor_index: int = 1
     expected_proc: str = ""
     expected_title_substr: str = ""
+    private_mode: bool = False
 
 
 @dataclass(slots=True)
@@ -41,6 +43,13 @@ class CapturedFrame:
     image: Any = None  # PIL.Image (RGB) held strictly in memory; cleared on release()
     size_bytes: int = 0
     arrival_latency_ms: float = 0.0
+    origin_x: int = 0
+    origin_y: int = 0
+    mask_scale: float = 1.0
+    private_mode: bool = False
+    masked_count: int = 0
+    blacked_out: bool = False
+    privacy_reason: str = ""
 
     def release(self) -> None:
         img = self.image
@@ -50,6 +59,167 @@ class CapturedFrame:
                 img.close()
             except Exception:
                 pass
+
+
+def black_image_like(img: Any) -> Any:
+    """Return a solid #000000 image matching img's mode and size (never mutates img)."""
+    from PIL import Image
+
+    mode = getattr(img, "mode", "RGB")
+    size = getattr(img, "size", (1, 1))
+    if mode == "RGBA":
+        return Image.new("RGBA", size, (0, 0, 0, 255))
+    if mode in {"1", "L", "I", "F", "P"}:
+        return Image.new(mode, size, 0)
+    return Image.new("RGB", size, (0, 0, 0))
+
+
+def _fetch_password_rects(
+    hwnd: int,
+    *,
+    fetch_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
+) -> list[dict[str, int]] | None:
+    """Fetch UIA IsPassword rects lazily (returns None on failure/missing)."""
+    try:
+        if fetch_fn is not None:
+            res = fetch_fn(int(hwnd or 0))
+        else:
+            from . import screen_find
+
+            res = screen_find.uia_password_rects(hwnd=int(hwnd or 0))
+    except Exception:
+        return None
+    if res is None or not isinstance(res, list):
+        return None
+    return res
+
+
+class _PasswordRectCache:
+    """Thread-safe per-HWND cache for UIA password rects with refresh and staleness bounds."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hwnd: int | None = None
+        self._ts_mono: float | None = None
+        self._rects: list[dict[str, int]] | None = None
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._hwnd = None
+            self._ts_mono = None
+            self._rects = None
+
+    def get_rects(
+        self,
+        *,
+        hwnd: int,
+        now_mono: float,
+        fetch_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
+        refresh_s: float = 0.5,
+        max_age_s: float = 2.0,
+    ) -> list[dict[str, int]] | None:
+        target_hwnd = int(hwnd or 0)
+        with self._lock:
+            same_hwnd = self._hwnd == target_hwnd
+            cached_ts = self._ts_mono if same_hwnd else None
+            cached_rects = self._rects if same_hwnd else None
+            if cached_ts is not None and cached_rects is not None:
+                age = now_mono - cached_ts
+                if 0.0 <= age < max(0.0, float(refresh_s)):
+                    return cached_rects
+
+        fetched = _fetch_password_rects(target_hwnd, fetch_fn=fetch_fn)
+        with self._lock:
+            if fetched is not None:
+                self._hwnd = target_hwnd
+                self._ts_mono = now_mono
+                self._rects = fetched
+                return fetched
+            if self._hwnd == target_hwnd and self._ts_mono is not None and self._rects is not None:
+                age = now_mono - self._ts_mono
+                if 0.0 <= age <= max(0.0, float(max_age_s)):
+                    return self._rects
+            self._hwnd = target_hwnd
+            self._ts_mono = None
+            self._rects = None
+            return None
+
+
+def _check_frame_guard(guard: Any, img: Any) -> bool:
+    """Validate img against an unmodified aero_core.privacy.FrameGuard (fail closed)."""
+    if guard is None:
+        return True
+    try:
+        if hasattr(guard, "held_too_long") and guard.held_too_long():
+            return False
+        buf = BytesIO()
+        enc_img = img.convert("RGB") if getattr(img, "mode", "RGB") not in {"RGB", "L"} else img
+        try:
+            enc_img.save(buf, format="JPEG", quality=85)
+        finally:
+            if enc_img is not img and hasattr(enc_img, "close"):
+                enc_img.close()
+        return bool(guard(buf.getvalue()))
+    except Exception:
+        return False
+
+
+def apply_privacy_mask(
+    img: Any,
+    *,
+    hwnd: int = 0,
+    origin: tuple[int, int] = (0, 0),
+    scale: float = 1.0,
+    pad: int = 4,
+    private_mode: bool = False,
+    mask_passwords: bool = False,
+    password_rects_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
+    frame_guard: Any = None,
+    rect_cache: _PasswordRectCache | None = None,
+    rect_refresh_s: float = 0.5,
+    rect_max_age_s: float = 2.0,
+    now_mono: float | None = None,
+) -> tuple[Any, bool, int, str]:
+    """Apply password-rect masking and optional FrameGuard (fail closed -> all-black frame).
+
+    Returns (out_image, blacked_out, masked_count, reason). Never mutates caller image.
+    """
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    out_img = img
+    masked_count = 0
+    should_mask = bool(private_mode or mask_passwords or password_rects_fn is not None)
+    if should_mask:
+        if rect_cache is not None:
+            rects = rect_cache.get_rects(
+                hwnd=hwnd,
+                now_mono=now,
+                fetch_fn=password_rects_fn,
+                refresh_s=rect_refresh_s,
+                max_age_s=rect_max_age_s,
+            )
+        else:
+            rects = _fetch_password_rects(hwnd, fetch_fn=password_rects_fn)
+        if rects is None:
+            if private_mode:
+                return black_image_like(img), True, 0, "password_rects_missing_or_stale"
+        else:
+            try:
+                out_img = mask_password_rects(img, rects, origin=origin, scale=scale, pad=pad)
+                masked_count = len(rects)
+            except Exception:
+                if private_mode:
+                    return black_image_like(img), True, 0, "password_mask_failed"
+                out_img = img
+
+    if frame_guard is not None and not _check_frame_guard(frame_guard, out_img):
+        if out_img is not img and hasattr(out_img, "close"):
+            try:
+                out_img.close()
+            except Exception:
+                pass
+        return black_image_like(img), True, masked_count, "frame_guard_blocked"
+
+    return out_img, False, masked_count, ""
 
 
 class LatestFrameBuffer:
@@ -173,13 +343,14 @@ def list_capture_targets() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for w in list_visible_windows():
         title = str(w.get("title") or "")
-        if not title or is_sensitive_window(title):
+        proc = str(w.get("proc") or "")
+        if not title or is_sensitive_window(title, process_name=proc):
             continue
         out.append(
             {
                 "kind": "window",
                 "hwnd": int(w.get("hwnd") or 0),
-                "proc": str(w.get("proc") or ""),
+                "proc": proc,
                 "title": title[:120],
                 "minimized": bool(w.get("minimized")),
             }
@@ -200,7 +371,17 @@ class CaptureBackend(Protocol):
 class MssCaptureBackend:
     """Zero-install Milestone 1 capture backend using mss + strict sensitive-window gating."""
 
-    def __init__(self, buffer: LatestFrameBuffer | None = None) -> None:
+    def __init__(
+        self,
+        buffer: LatestFrameBuffer | None = None,
+        *,
+        private_mode: bool = False,
+        frame_guard: Any = None,
+        password_rects_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
+        rect_refresh_s: float = 0.5,
+        rect_max_age_s: float = 2.0,
+        mask_pad: int = 4,
+    ) -> None:
         self.buffer = buffer if buffer is not None else LatestFrameBuffer(max_frames=2)
         self._target = CaptureTarget()
         self._fps = 12.0
@@ -211,20 +392,32 @@ class MssCaptureBackend:
         self._state = "stopped"
         self._last_error = ""
         self._sensitive_blocks = 0
+        self._privacy_blackouts = 0
+        self._last_privacy_reason = ""
         self._resize_count = 0
         self._last_dims: tuple[int, int] = (0, 0)
         self._window_closed = False
+        self._private_mode = bool(private_mode)
+        self._frame_guard = frame_guard
+        self._password_rects_fn = password_rects_fn
+        self._rect_refresh_s = float(rect_refresh_s)
+        self._rect_max_age_s = float(rect_max_age_s)
+        self._mask_pad = int(mask_pad)
+        self._rect_cache = _PasswordRectCache()
 
     def start(self, target: CaptureTarget, fps: float = 12.0) -> bool:
         if self._thread is not None and self._thread.is_alive():
             self.stop()
         self.buffer.reset_stats()
+        self._rect_cache.invalidate()
         self._target = target
         self._fps = max(0.5, min(30.0, float(fps)))
         self._stop_evt.clear()
         self._pause_evt.clear()
         self._window_closed = False
         self._last_error = ""
+        self._privacy_blackouts = 0
+        self._last_privacy_reason = ""
         self._state = "running"
         self._thread = threading.Thread(target=self._loop, name="aero-live-capture", daemon=True)
         self._thread.start()
@@ -259,8 +452,8 @@ class MssCaptureBackend:
 
     def _loop(self) -> None:
         try:
-            import mss
             from PIL import Image
+            from . import screen_find
         except Exception as exc:
             self._last_error = f"capture_dep_missing:{type(exc).__name__}"
             self._state = "error"
@@ -268,7 +461,7 @@ class MssCaptureBackend:
 
         sct = None
         try:
-            sct = (getattr(mss, "MSS", None) or mss.mss)()
+            sct = screen_find.create_mss()
             while not self._stop_evt.is_set():
                 if self._pause_evt.is_set():
                     time.sleep(0.05)
@@ -286,7 +479,7 @@ class MssCaptureBackend:
                         self._state = "target_closed"
                         self._last_error = "target_window_closed"
                         break
-                    if is_sensitive_window(title):
+                    if is_sensitive_window(title, process_name=proc):
                         self._sensitive_blocks += 1
                         self._state = "blocked_sensitive"
                         self.buffer.clear()
@@ -311,6 +504,7 @@ class MssCaptureBackend:
                     left, top, w, h = box
                     if self._last_dims != (0, 0) and self._last_dims != (w, h):
                         self._resize_count += 1
+                        self._rect_cache.invalidate()
                     self._last_dims = (w, h)
                     rect = {"left": left, "top": top, "width": w, "height": h}
                     self._state = "running"
@@ -334,6 +528,42 @@ class MssCaptureBackend:
 
                 raw = sct.grab(rect)
                 img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                ox = int(rect.get("left", 0))
+                oy = int(rect.get("top", 0))
+                rw = int(rect.get("width", img.width) or img.width)
+                scale = (float(img.width) / float(rw)) if rw > 0 else 1.0
+                is_private = bool(self._private_mode or tgt.private_mode)
+                masked_count = 0
+                blacked_out = False
+                privacy_reason = ""
+                if is_private or self._frame_guard is not None or self._password_rects_fn is not None:
+                    raw_img = img
+                    img, blacked_out, masked_count, privacy_reason = apply_privacy_mask(
+                        raw_img,
+                        hwnd=hwnd,
+                        origin=(ox, oy),
+                        scale=scale,
+                        pad=self._mask_pad,
+                        private_mode=is_private,
+                        password_rects_fn=self._password_rects_fn,
+                        frame_guard=self._frame_guard,
+                        rect_cache=self._rect_cache,
+                        rect_refresh_s=self._rect_refresh_s,
+                        rect_max_age_s=self._rect_max_age_s,
+                    )
+                    if img is not raw_img and hasattr(raw_img, "close"):
+                        try:
+                            raw_img.close()
+                        except Exception:
+                            pass
+                    if blacked_out:
+                        self._privacy_blackouts += 1
+                        self._last_privacy_reason = privacy_reason
+                        self._state = "blocked_sensitive"
+                        if privacy_reason == "frame_guard_blocked" and getattr(self._frame_guard, "tripped", None):
+                            self._last_error = f"frame_guard_tripped:{self._frame_guard.tripped}"[:120]
+                    else:
+                        self._last_privacy_reason = ""
                 self._seq += 1
                 t1 = time.monotonic()
                 frame = CapturedFrame(
@@ -348,6 +578,13 @@ class MssCaptureBackend:
                     image=img,
                     size_bytes=int(img.width * img.height * 3),
                     arrival_latency_ms=round((t1 - t0) * 1000.0, 2),
+                    origin_x=ox,
+                    origin_y=oy,
+                    mask_scale=scale,
+                    private_mode=is_private,
+                    masked_count=masked_count,
+                    blacked_out=blacked_out,
+                    privacy_reason=privacy_reason,
                 )
                 self.buffer.push(frame)
                 budget = 1.0 / max(0.5, self._fps)
@@ -371,6 +608,9 @@ class MssCaptureBackend:
             "state": self._state,
             "fps_target": round(self._fps, 2),
             "sensitive_blocks": self._sensitive_blocks,
+            "private_mode": bool(self._private_mode or self._target.private_mode),
+            "privacy_blackouts": self._privacy_blackouts,
+            "last_privacy_reason": self._last_privacy_reason,
             "resize_count": self._resize_count,
             "window_closed": self._window_closed,
             "last_error": self._last_error,
@@ -420,7 +660,8 @@ def has_sensitive_window_on_monitor(_monitor_index: int = 1) -> tuple[bool, str]
             if w.get("minimized"):
                 continue
             title = str(w.get("title") or "")
-            if title and is_sensitive_window(title):
+            proc = str(w.get("proc") or "")
+            if (title or proc) and is_sensitive_window(title, process_name=proc):
                 return True, "sensitive_visible_window"
     except Exception:
         return True, "sensitive_probe_error"
@@ -487,6 +728,12 @@ class WgcBridgeBackend:
         buffer: LatestFrameBuffer | None = None,
         *,
         max_width: int = 1280,
+        private_mode: bool = False,
+        frame_guard: Any = None,
+        password_rects_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
+        rect_refresh_s: float = 0.5,
+        rect_max_age_s: float = 2.0,
+        mask_pad: int = 4,
     ) -> None:
         self.bridge_exe = bridge_exe
         self.buffer = buffer if buffer is not None else LatestFrameBuffer(max_frames=2)
@@ -504,9 +751,18 @@ class WgcBridgeBackend:
         self._dropped_native = 0
         self._resize_count = 0
         self._sensitive_blocks = 0
+        self._privacy_blackouts = 0
+        self._last_privacy_reason = ""
         self._window_closed = False
         self._paused = False
         self._guard_paused = False
+        self._private_mode = bool(private_mode)
+        self._frame_guard = frame_guard
+        self._password_rects_fn = password_rects_fn
+        self._rect_refresh_s = float(rect_refresh_s)
+        self._rect_max_age_s = float(rect_max_age_s)
+        self._mask_pad = int(mask_pad)
+        self._rect_cache = _PasswordRectCache()
 
     def _send_cmd(self, obj: dict[str, Any]) -> bool:
         import json
@@ -537,7 +793,7 @@ class WgcBridgeBackend:
                 self._window_closed = True
                 self._last_error = "target_window_closed"
                 return False
-            if is_sensitive_window(title):
+            if is_sensitive_window(title, process_name=proc_name):
                 self._sensitive_blocks += 1
                 self._state = "blocked_sensitive"
                 self._last_error = "sensitive_window"
@@ -556,11 +812,14 @@ class WgcBridgeBackend:
 
         self.stop()
         self.buffer.reset_stats()
+        self._rect_cache.invalidate()
         self._target = target
         self._fps = max(0.5, min(30.0, float(fps)))
         self._stop_evt.clear()
         self._window_closed = False
         self._last_error = ""
+        self._privacy_blackouts = 0
+        self._last_privacy_reason = ""
         self._dropped_native = 0
         self._paused = False
         self._guard_paused = False
@@ -726,15 +985,22 @@ class WgcBridgeBackend:
                     continue
                 title = ""
                 proc_name = ""
+                ox = 0
+                oy = 0
+                scale = 1.0
                 hwnd = int(header.get("hwnd") or self._target.hwnd or 0)
                 if self._target.kind == "window" and hwnd > 0:
-                    _ex, title, proc_name, _bx, _mn = _inspect_hwnd_meta(hwnd)
+                    _ex, title, proc_name, box, _mn = _inspect_hwnd_meta(hwnd)
                     if is_sensitive_window(title, process_name=proc_name):
                         img.close()
                         self._sensitive_blocks += 1
                         self._state = "blocked_sensitive"
                         self.buffer.clear()
                         continue
+                    if box is not None:
+                        ox, oy, bw, _bh = box
+                        if bw > 0:
+                            scale = float(w) / float(bw)
                 elif self._target.kind == "monitor":
                     sens_hit, _sens_why = has_sensitive_window_on_monitor(self._target.monitor_index)
                     if sens_hit:
@@ -743,6 +1009,38 @@ class WgcBridgeBackend:
                         self._state = "blocked_sensitive"
                         self.buffer.clear()
                         continue
+                is_private = bool(self._private_mode or self._target.private_mode)
+                masked_count = 0
+                blacked_out = False
+                privacy_reason = ""
+                if is_private or self._frame_guard is not None or self._password_rects_fn is not None:
+                    raw_img = img
+                    img, blacked_out, masked_count, privacy_reason = apply_privacy_mask(
+                        raw_img,
+                        hwnd=hwnd,
+                        origin=(ox, oy),
+                        scale=scale,
+                        pad=self._mask_pad,
+                        private_mode=is_private,
+                        password_rects_fn=self._password_rects_fn,
+                        frame_guard=self._frame_guard,
+                        rect_cache=self._rect_cache,
+                        rect_refresh_s=self._rect_refresh_s,
+                        rect_max_age_s=self._rect_max_age_s,
+                    )
+                    if img is not raw_img and hasattr(raw_img, "close"):
+                        try:
+                            raw_img.close()
+                        except Exception:
+                            pass
+                    if blacked_out:
+                        self._privacy_blackouts += 1
+                        self._last_privacy_reason = privacy_reason
+                        self._state = "blocked_sensitive"
+                        if privacy_reason == "frame_guard_blocked" and getattr(self._frame_guard, "tripped", None):
+                            self._last_error = f"frame_guard_tripped:{self._frame_guard.tripped}"[:120]
+                    else:
+                        self._last_privacy_reason = ""
                 frame = CapturedFrame(
                     seq=int(header.get("seq") or 0),
                     ts_mono=now_mono,
@@ -755,6 +1053,13 @@ class WgcBridgeBackend:
                     image=img,
                     size_bytes=len(payload),
                     arrival_latency_ms=arrival_ms,
+                    origin_x=ox,
+                    origin_y=oy,
+                    mask_scale=scale,
+                    private_mode=is_private,
+                    masked_count=masked_count,
+                    blacked_out=blacked_out,
+                    privacy_reason=privacy_reason,
                 )
                 self.buffer.push(frame)
         except Exception as exc:
@@ -836,6 +1141,9 @@ class WgcBridgeBackend:
             "dropped_native": self._dropped_native,
             "resize_count": self._resize_count,
             "sensitive_blocks": self._sensitive_blocks,
+            "private_mode": bool(self._private_mode or self._target.private_mode),
+            "privacy_blackouts": self._privacy_blackouts,
+            "last_privacy_reason": self._last_privacy_reason,
             "window_closed": self._window_closed,
             "last_error": self._last_error,
             **self.buffer.stats(),
@@ -852,7 +1160,11 @@ class LiveCaptureSession:
         atexit.register(self.stop)
 
     def start(self, target: CaptureTarget, *, fps: float = 12.0) -> dict[str, Any]:
-        if target.kind == "window" and target.expected_title_substr and is_sensitive_window(target.expected_title_substr):
+        if (
+            target.kind == "window"
+            and (target.expected_title_substr or target.expected_proc)
+            and is_sensitive_window(target.expected_title_substr, process_name=target.expected_proc)
+        ):
             return {"ok": False, "state": "blocked_sensitive", "error": "Sensitive window refused before capture."}
         self.target = target
         ok = self.backend.start(target, fps=fps)

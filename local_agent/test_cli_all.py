@@ -1306,5 +1306,223 @@ class TestStandbyPttWake(_FakeHomeGuardMixin, unittest.TestCase):
         ex.run_all.assert_called_once()
 
 
+class TestVisionCloudConsent(_FakeHomeGuardMixin, unittest.TestCase):
+    def test_vision_consent_status_grant_revoke_lifecycle(self) -> None:
+        fake_gem_key = "AIzaSyFAKE_DO_NOT_LEAK_KEY_999"
+        fake_oai_key = "sk-FAKE_DO_NOT_LEAK_KEY_888"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(
+                os.environ,
+                {
+                    "AERO_HOME": td,
+                    "GEMINI_API_KEY": fake_gem_key,
+                    "OPENAI_API_KEY": fake_oai_key,
+                },
+            ),
+        ):
+            # Default deny with no persisted store.
+            rc0, out0, err0 = _run_cli(["vision", "consent", "status", "--json"])
+            self.assertEqual(rc0, 0, err0)
+            p0 = json.loads(out0)
+            self.assertTrue(p0["ok"])
+            self.assertEqual(p0["command"], "vision")
+            self.assertEqual(p0["data"]["default_policy"], "deny")
+            self.assertEqual(p0["data"]["providers"], {})
+
+            # Usage errors for missing provider or invalid TTL.
+            for bad_argv in (
+                ["vision", "consent", "grant", "--json"],
+                ["vision", "consent", "grant", "--provider", "gemini_live_ws", "--ttl-hours", "0", "--json"],
+                ["vision", "consent", "grant", "--provider", "gemini_live_ws", "--ttl-hours", "-1", "--json"],
+                ["vision", "consent", "grant", "--provider", "gemini_live_ws", "--ttl-hours", "nan", "--json"],
+                ["vision", "consent", "grant", "--provider", "gemini_live_ws", "--ttl-hours", "inf", "--json"],
+                ["vision", "consent", "grant", "--provider", "gemini_live_ws", "--ttl-hours", "1e308", "--json"],
+                ["vision", "consent", "revoke", "--json"],
+                ["vision", "consent", "bogus", "--json"],
+            ):
+                rc_bad, _out_bad, _err_bad = _run_cli(bad_argv)
+                self.assertEqual(rc_bad, 2, msg=f"Expected exit 2 for {bad_argv}, got {rc_bad}")
+
+            # Grant returns raw token only on explicit grant call; disk stores hash only.
+            rc_g, out_g, err_g = _run_cli(
+                ["vision", "consent", "grant", "--provider", "gemini_live_ws", "--ttl-hours", "12", "--json"]
+            )
+            self.assertEqual(rc_g, 0, err_g)
+            pg = json.loads(out_g)
+            self.assertTrue(pg["ok"])
+            tok_gem = str(pg["data"]["token"])
+            self.assertTrue(tok_gem.startswith("aero_cc_"))
+            self.assertEqual(pg["data"]["provider"], "gemini_live_ws")
+            self.assertNotIn(fake_gem_key, out_g + err_g)
+            self.assertNotIn(fake_oai_key, out_g + err_g)
+
+            store_raw = (Path(td) / "cloud_consent.json").read_text(encoding="utf-8")
+            self.assertNotIn(tok_gem, store_raw)
+            self.assertNotIn(fake_gem_key, store_raw)
+
+            # Grant second provider (OpenAI GPT Live 1.2).
+            rc_go, out_go, err_go = _run_cli(
+                ["vision", "consent", "grant", "--provider", "openai_gpt_live_1_2", "--ttl-hours", "24", "--json"]
+            )
+            self.assertEqual(rc_go, 0, err_go)
+            tok_oai = str(json.loads(out_go)["data"]["token"])
+            self.assertTrue(tok_oai.startswith("aero_cc_"))
+
+            # Status (all / single / human) never leaks raw tokens or API keys.
+            for st_argv in (
+                ["vision", "consent", "status", "--json"],
+                ["vision", "consent", "status", "--provider", "gemini_live_ws", "--json"],
+                ["vision", "consent", "status", "--provider", "gemini_live_ws"],
+                ["vision", "consent", "status"],
+            ):
+                rc_s, out_s, err_s = _run_cli(st_argv)
+                self.assertEqual(rc_s, 0, err_s)
+                blob = out_s + err_s
+                self.assertNotIn(tok_gem, blob)
+                self.assertNotIn(tok_oai, blob)
+                self.assertNotIn(fake_gem_key, blob)
+                self.assertNotIn(fake_oai_key, blob)
+
+            _, out_sg, _ = _run_cli(["vision", "consent", "status", "--provider", "gemini_live_ws", "--json"])
+            sg = json.loads(out_sg)["data"]
+            self.assertTrue(sg["granted"])
+            self.assertTrue(sg["active"])
+            self.assertFalse(sg["expired"])
+
+            # Revoking an unknown provider reports revoked=False.
+            rc_ru, out_ru, err_ru = _run_cli(["vision", "consent", "revoke", "--provider", "never_granted_prov", "--json"])
+            self.assertEqual(rc_ru, 0, err_ru)
+            ru = json.loads(out_ru)["data"]
+            self.assertFalse(ru["revoked"])
+            self.assertFalse(ru["granted"])
+
+            # Revoke clears active grant and stays granted=False on repeat calls.
+            rc_r1, out_r1, err_r1 = _run_cli(["vision", "consent", "revoke", "--provider", "gemini_live_ws", "--json"])
+            self.assertEqual(rc_r1, 0, err_r1)
+            r1 = json.loads(out_r1)["data"]
+            self.assertTrue(r1["revoked"])
+            self.assertFalse(r1["granted"])
+            self.assertNotIn(tok_gem, out_r1 + err_r1)
+
+            rc_r2, out_r2, err_r2 = _run_cli(["vision", "consent", "revoke", "--provider", "gemini_live_ws", "--json"])
+            self.assertEqual(rc_r2, 0, err_r2)
+            r2 = json.loads(out_r2)["data"]
+            self.assertTrue(r2["ok"])
+            self.assertFalse(r2["granted"])
+
+            _, out_sa, _ = _run_cli(["vision", "consent", "status", "--provider", "gemini_live_ws", "--json"])
+            self.assertFalse(json.loads(out_sa)["data"]["granted"])
+
+    def test_vision_watch_gemini_live_refuses_unverified_and_accepts_valid_token(self) -> None:
+        from local_agent import cloud_consent, live_capture
+        import time
+
+        fake_gem_key = "AIzaSyFAKE_WATCH_KEY_777"
+        fake_daemon = mock.MagicMock()
+        fake_daemon.is_running = False
+        fake_daemon.start.return_value = {"ok": True, "capture_state": "running"}
+        fake_daemon.stop.return_value = {
+            "ok": True,
+            "events_seen": 1,
+            "rule_hits": 0,
+            "dropped_frames": 0,
+            "cloud_sharing": True,
+        }
+        fake_target = live_capture.CaptureTarget(kind="monitor", monitor_index=1)
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(os.environ, {"AERO_HOME": td, "GEMINI_API_KEY": fake_gem_key}),
+        ):
+            # Missing token and arbitrary non-empty tokens must refuse with cloud_sharing=False.
+            with mock.patch("local_agent.live_watcher.LiveVisionDaemon", return_value=fake_daemon) as m_daemon:
+                for argv, expected_status in (
+                    (["vision", "watch", "--mode", "gemini_live", "--json"], "explicit_consent_required"),
+                    (
+                        ["vision", "watch", "--mode", "gemini_live", "--consent-token", "arbitrary-non-empty", "--json"],
+                        "invalid_or_expired_consent_token",
+                    ),
+                    (
+                        ["vision", "watch", "--mode", "gemini_live", "--cloud-consent", "arbitrary-non-empty", "--json"],
+                        "invalid_or_expired_consent_token",
+                    ),
+                ):
+                    rc, out, err = _run_cli(argv)
+                    self.assertEqual(rc, 1, msg=f"Expected refusal for {argv}: out={out!r} err={err!r}")
+                    payload = json.loads(out)
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["command"], "vision")
+                    self.assertEqual(payload["status"], expected_status)
+                    self.assertIs(payload["data"]["cloud_sharing"], False)
+                    self.assertNotIn("arbitrary-non-empty", out + err)
+                    self.assertNotIn(fake_gem_key, out + err)
+
+                # Token issued for a different provider must be refused for gemini_live_ws.
+                oai_tok = str(cloud_consent.grant_consent("openai_gpt_live_1_2", ttl_s=60.0)["token"])
+                rc_x, out_x, err_x = _run_cli(
+                    ["vision", "watch", "--mode", "gemini_live", "--consent-token", oai_tok, "--json"]
+                )
+                self.assertEqual(rc_x, 1, err_x)
+                px = json.loads(out_x)
+                self.assertFalse(px["ok"])
+                self.assertIs(px["data"]["cloud_sharing"], False)
+                self.assertNotIn(oai_tok, out_x + err_x)
+
+                # Expired token must be refused.
+                exp_tok = str(cloud_consent.grant_consent("gemini_live_ws", ttl_s=0.05)["token"])
+                time.sleep(0.08)
+                rc_e, out_e, err_e = _run_cli(
+                    ["vision", "watch", "--mode", "gemini_live", "--consent-token", exp_tok, "--json"]
+                )
+                self.assertEqual(rc_e, 1, err_e)
+                pe = json.loads(out_e)
+                self.assertFalse(pe["ok"])
+                self.assertIs(pe["data"]["cloud_sharing"], False)
+                self.assertNotIn(exp_tok, out_e + err_e)
+
+                # Revoked token must be refused.
+                rev_tok = str(cloud_consent.grant_consent("gemini_live_ws", ttl_s=60.0)["token"])
+                cloud_consent.revoke_consent("gemini_live_ws")
+                rc_rv, out_rv, err_rv = _run_cli(
+                    ["vision", "watch", "--mode", "gemini_live", "--consent-token", rev_tok, "--json"]
+                )
+                self.assertEqual(rc_rv, 1, err_rv)
+                prv = json.loads(out_rv)
+                self.assertFalse(prv["ok"])
+                self.assertIs(prv["data"]["cloud_sharing"], False)
+                self.assertNotIn(rev_tok, out_rv + err_rv)
+
+                m_daemon.assert_not_called()
+
+            # Valid issued token for gemini_live_ws enables cloud_sharing=True.
+            valid_tok = str(cloud_consent.grant_consent("gemini_live_ws", ttl_s=60.0)["token"])
+            with (
+                mock.patch("local_agent.live_watcher.resolve_capture_target", return_value=(True, fake_target, "")),
+                mock.patch("local_agent.live_watcher.LiveVisionDaemon", return_value=fake_daemon),
+            ):
+                rc_ok, out_ok, err_ok = _run_cli(
+                    ["vision", "watch", "--mode", "gemini_live", "--consent-token", valid_tok, "--seconds", "0.5", "--json"]
+                )
+            self.assertEqual(rc_ok, 0, err_ok)
+            self.assertTrue(json.loads(out_ok)["ok"])
+            self.assertIs(fake_daemon.start.call_args.kwargs["cloud_sharing"], True)
+            self.assertEqual(fake_daemon.start.call_args.kwargs["consent_token"], valid_tok)
+            self.assertNotIn(valid_tok, out_ok + err_ok)
+
+            # In local_diff mode, passing a consent token still keeps cloud_sharing=False.
+            fake_daemon.start.reset_mock()
+            with (
+                mock.patch("local_agent.live_watcher.resolve_capture_target", return_value=(True, fake_target, "")),
+                mock.patch("local_agent.live_watcher.LiveVisionDaemon", return_value=fake_daemon),
+            ):
+                rc_ld, _out_ld, err_ld = _run_cli(
+                    ["vision", "watch", "--mode", "local_diff", "--consent-token", valid_tok, "--seconds", "0.5", "--json"]
+                )
+            self.assertEqual(rc_ld, 0, err_ld)
+            self.assertIs(fake_daemon.start.call_args.kwargs["cloud_sharing"], False)
+            self.assertEqual(fake_daemon.start.call_args.kwargs["consent_token"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
