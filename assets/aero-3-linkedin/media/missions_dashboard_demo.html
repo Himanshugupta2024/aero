@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aero Missions Live Dashboard</title>
+<style>
+:root{color-scheme:dark;--bg:#0a0f16;--panel:#111924;--card:#152030;--line:#243348;--fg:#e5ecf4;--mut:#8b9cb3;--acc:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);background:#0d141e}
+h1{margin:0;font-size:17px;font-weight:650}h1 span{color:var(--acc)}
+main{max-width:1280px;margin:0 auto;padding:16px;display:grid;grid-template-columns:1.1fr 1.4fr;gap:14px}
+@media(max-width:920px){main{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.card.wide{grid-column:1/-1}
+h2{margin:0 0 10px;font-size:12px;letter-spacing:.07em;text-transform:uppercase;color:var(--mut)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.list{display:flex;flex-direction:column;gap:8px}
+.item{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;cursor:pointer}
+.item.active{border-color:var(--acc)}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.mut{color:var(--mut);font-size:12px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:#1e2c3f;color:var(--mut)}
+.pill.ok{background:rgba(34,197,94,.16);color:#86efac}
+.pill.warn{background:rgba(245,158,11,.18);color:#fde68a}
+.pill.err{background:rgba(239,68,68,.18);color:#fca5a5}
+button{background:#1c2939;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}
+button:hover{border-color:var(--acc)}
+button.ok{border-color:var(--ok);color:#bbf7d0}
+button.err{border-color:var(--err);color:#fecaca}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:6px 6px;border-bottom:1px solid rgba(255,255,255,.06);vertical-align:top}
+th{color:var(--mut);font-weight:600}
+pre{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);border-radius:6px;overflow:auto;max-height:180px;font-size:11px;white-space:pre-wrap;word-break:break-word}
+#statusMsg{font-size:12px;color:var(--acc)}
+</style>
+<style>
+html, body { overflow: hidden !important; }
+::-webkit-scrollbar { display: none; }
+table td { padding: 6px 8px !important; }
+pre { margin: 0 !important; padding: 6px 8px !important; font-size: 11px !important; line-height: 1.32 !important; }
+main { padding: 14px 20px !important; gap: 14px !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1><span>Aero</span> Missions Live</h1>
+    <span class="pill">127.0.0.1 offline</span>
+  </div>
+  <div class="row">
+    <span id="statusMsg">Initializing...</span>
+    <button id="refreshBtn" type="button">Refresh</button>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h2>Missions</h2>
+    <div id="missionsList" class="list"></div>
+  </section>
+  <section class="card">
+    <h2>Step Trace &amp; Approvals</h2>
+    <div id="missionDetail" class="mut">Select a mission to inspect step trace, checkpoints, verification, and approvals.</div>
+  </section>
+  <section class="card">
+    <h2>Restore Points (Undo)</h2>
+    <div id="undoList" class="list"></div>
+  </section>
+  <section class="card">
+    <h2>Open Capability Gaps</h2>
+    <div id="gapsList" class="list"></div>
+  </section>
+</main>
+<script>
+window.fetch = async (url) => {
+  const u = String(url);
+  if (u === "/api/missions") {
+    return new Response(JSON.stringify({
+      missions: [
+        {task_id: "m-04a9f2", goal: "Audit project docs, verify build, and prepare release checklist", status: "COMPLETED", mode: "dag", completed_steps: 4, total_steps: 4, verified_steps: 4, waiting_approvals: [], elapsed_ms: 4820},
+        {task_id: "m-07c3e1", goal: "Draft status summary for target app window (approval gated)", status: "WAITING_APPROVAL", mode: "dag", completed_steps: 2, total_steps: 3, verified_steps: 2, waiting_approvals: [{step_id: "s3_send", title: "Review draft before send", skill: "ide_relay.send", permission_tier: "high"}], elapsed_ms: 2140}
+      ]
+    }), {status: 200, headers: {"Content-Type": "application/json"}});
+  }
+  if (u.startsWith("/api/missions/")) {
+    return new Response(JSON.stringify({
+      task_id: "m-04a9f2",
+      goal: "Audit project docs, verify build, and prepare release checklist",
+      status: "COMPLETED",
+      mode: "dag",
+      steps: [
+        {step_id: "s1_observe", title: "Inspect active workspace window", skill: "desktop.observe", permission_tier: "low", status: "completed", verification: {hwnd_match: true, sensitive: false}},
+        {step_id: "s2_plan", title: "Build dependency-ordered DAG", skill: "planner.dag", permission_tier: "low", status: "completed", verification: {cycles: 0, steps: 4}},
+        {step_id: "s3_execute", title: "Run local checks and collect evidence", skill: "shell.run", permission_tier: "medium", status: "completed", verification: {exit_code: 0, artifacts: 2}},
+        {step_id: "s4_verify", title: "Verify postconditions & checkpoint", skill: "verify.check", permission_tier: "low", status: "verified", verification: {passed: true, status: "COMPLETED"}}
+      ],
+      checkpoints: [
+        {step_id: "s1_observe", note: "Target identity verified (local workspace)"},
+        {step_id: "s4_verify", note: "All 4 postconditions verified"}
+      ]
+    }), {status: 200, headers: {"Content-Type": "application/json"}});
+  }
+  if (u === "/api/undo") return new Response(JSON.stringify({points: [{id: "rp-108", label: "Before docs checklist update", created: "sample"}]}), {status: 200, headers: {"Content-Type": "application/json"}});
+  if (u === "/api/gaps") return new Response(JSON.stringify({gaps: []}), {status: 200, headers: {"Content-Type": "application/json"}});
+  return new Response("{}", {status: 200, headers: {"Content-Type": "application/json"}});
+};
+</script>
+<script id="aero-cfg" type="application/json">{"csrf": "demo-local-only"}</script>
+<script>
+(() => {
+  const cfgEl = document.getElementById("aero-cfg");
+  const cfg = cfgEl ? JSON.parse(cfgEl.textContent || "{}") : {};
+  const CSRF = String(cfg.csrf || "");
+  let selectedId = "";
+
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  };
+
+  const pillClass = (status) => {
+    const s = String(status || "").toUpperCase();
+    if (["COMPLETED", "VERIFIED", "DRY_RUN", "UNDONE"].includes(s)) return "pill ok";
+    if (["FAILED", "CANCELLED", "DENIED", "ERROR"].includes(s)) return "pill err";
+    if (["WAITING_APPROVAL", "PAUSED", "PARTIAL", "RUNNING", "EXECUTING"].includes(s)) return "pill warn";
+    return "pill";
+  };
+
+  const setMsg = (txt) => {
+    const m = document.getElementById("statusMsg");
+    if (m) m.textContent = String(txt || "");
+  };
+
+  async function api(path, method = "GET", body = null) {
+    const headers = {};
+    const opts = { method, headers };
+    if (method !== "GET") {
+      headers["X-Aero-CSRF"] = CSRF;
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body || {});
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({ error: "Invalid JSON response" }));
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  async function loadMissions() {
+    const data = await api("/api/missions");
+    const box = document.getElementById("missionsList");
+    box.replaceChildren();
+    const items = Array.isArray(data.missions) ? data.missions : [];
+    if (!items.length) {
+      box.appendChild(el("div", "mut", "No missions recorded yet."));
+      return;
+    }
+    if (!selectedId || !items.some((m) => m.task_id === selectedId)) {
+      selectedId = items[0].task_id;
+    }
+    for (const m of items) {
+      const card = el("div", m.task_id === selectedId ? "item active" : "item");
+      const top = el("div", "row");
+      top.appendChild(el("span", "mono", m.task_id));
+      top.appendChild(el("span", pillClass(m.status), m.status));
+      if ((m.waiting_approvals || []).length > 0) {
+        top.appendChild(el("span", "pill warn", m.waiting_approvals.length + " approval(s)"));
+      }
+      card.appendChild(top);
+      card.appendChild(el("div", "", m.goal || "(no goal)"));
+      const meta = el("div", "mut",
+        "Steps: " + (m.completed_steps || 0) + "/" + (m.total_steps || 0) +
+        " | Verified: " + (m.verified_steps || 0) +
+        (m.error ? " | Error: " + m.error : "")
+      );
+      card.appendChild(meta);
+      card.addEventListener("click", () => {
+        selectedId = m.task_id;
+        loadAll();
+      });
+      box.appendChild(card);
+    }
+  }
+
+  async function decideStep(taskId, stepId, decision) {
+    try {
+      const r = await api("/api/missions/" + encodeURIComponent(taskId) + "/approve", "POST", {
+        step_id: stepId,
+        decision,
+      });
+      setMsg("Recorded " + r.decision + " for " + taskId + "/" + stepId);
+      await loadAll();
+    } catch (e) {
+      setMsg("Error: " + e.message);
+    }
+  }
+
+  async function loadDetail() {
+    const box = document.getElementById("missionDetail");
+    box.replaceChildren();
+    if (!selectedId) {
+      box.appendChild(el("div", "mut", "Select a mission."));
+      return;
+    }
+    const d = await api("/api/missions/" + encodeURIComponent(selectedId));
+    const hdr = el("div", "row");
+    hdr.appendChild(el("span", "mono", d.task_id));
+    hdr.appendChild(el("span", pillClass(d.status), d.status));
+    hdr.appendChild(el("span", "pill", d.mode || "dag"));
+    box.appendChild(hdr);
+    box.appendChild(el("div", "", d.goal || ""));
+    if (d.error) box.appendChild(el("div", "pill err", "Error: " + d.error));
+
+    const steps = Array.isArray(d.steps) ? d.steps : [];
+    if (steps.length) {
+      const tbl = el("table");
+      const thr = el("tr");
+      for (const h of ["Step", "Skill / Tier", "Status", "Trace / Action"]) thr.appendChild(el("th", "", h));
+      tbl.appendChild(thr);
+      for (const s of steps) {
+        const tr = el("tr");
+        const c1 = el("td", "mono", s.step_id);
+        const c2 = el("td", "mono", (s.skill || "") + " [" + (s.permission_tier || "") + "]");
+        const c3 = el("td");
+        c3.appendChild(el("span", pillClass(s.status), s.status));
+        const c4 = el("td");
+        if (s.status === "waiting_approval") {
+          const bar = el("div", "row");
+          const okBtn = el("button", "ok", "Approve");
+          okBtn.type = "button";
+          okBtn.addEventListener("click", () => decideStep(d.task_id, s.step_id, "approved"));
+          const dnBtn = el("button", "err", "Deny");
+          dnBtn.type = "button";
+          dnBtn.addEventListener("click", () => decideStep(d.task_id, s.step_id, "denied"));
+          bar.appendChild(okBtn);
+          bar.appendChild(dnBtn);
+          c4.appendChild(bar);
+        }
+        if (s.error) c4.appendChild(el("div", "mut", "err: " + s.error));
+        if (s.verification && Object.keys(s.verification).length) {
+          c4.appendChild(el("pre", "mono", JSON.stringify(s.verification, null, 2)));
+        }
+        if (s.output && Object.keys(s.output).length) {
+          c4.appendChild(el("pre", "mono", JSON.stringify(s.output, null, 2)));
+        }
+        tr.appendChild(c1);
+        tr.appendChild(c2);
+        tr.appendChild(c3);
+        tr.appendChild(c4);
+        tbl.appendChild(tr);
+      }
+      box.appendChild(tbl);
+    } else {
+      box.appendChild(el("div", "mut", "No steps recorded for this mission."));
+    }
+
+    const cps = Array.isArray(d.checkpoints) ? d.checkpoints : [];
+    if (cps.length) {
+      box.appendChild(el("h2", "", "Checkpoints"));
+      for (const cp of cps.slice(-8)) {
+        box.appendChild(el("div", "mut mono", (cp.step_id || "-") + ": " + (cp.note || "")));
+      }
+    }
+
+    const apps = Array.isArray(d.approvals) ? d.approvals : [];
+    if (apps.length) {
+      box.appendChild(el("h2", "", "Approval Log"));
+      for (const a of apps.slice(-10)) {
+        box.appendChild(el("div", "mut mono", (a.step_id || "-") + " -> " + (a.decision || "") + " (" + (a.actor || "") + ")"));
+      }
+    }
+  }
+
+  async function runUndo(rpId, dryRun) {
+    try {
+      const r = await api("/api/undo/" + encodeURIComponent(rpId), "POST", { dry_run: dryRun });
+      setMsg((dryRun ? "Dry-run undo " : "Undo ") + rpId + ": " + (r.ok ? "ok" : (r.error || "failed")));
+      await loadAll();
+    } catch (e) {
+      setMsg("Undo error: " + e.message);
+    }
+  }
+
+  async function loadUndo() {
+    const data = await api("/api/undo");
+    const box = document.getElementById("undoList");
+    box.replaceChildren();
+    const items = Array.isArray(data.restore_points) ? data.restore_points : [];
+    if (!items.length) {
+      box.appendChild(el("div", "mut", "No restore points available."));
+      return;
+    }
+    for (const rp of items) {
+      const id = String(rp.rp_id || rp.id || "");
+      const card = el("div", "item");
+      const top = el("div", "row");
+      top.appendChild(el("span", "mono", id));
+      top.appendChild(el("span", pillClass(rp.status || "ready"), rp.status || "ready"));
+      card.appendChild(top);
+      card.appendChild(el("div", "", rp.label || rp.mission_id || "(snapshot)"));
+      const bar = el("div", "row");
+      if (id && String(rp.status || "") !== "undone") {
+        const dryBtn = el("button", "", "Dry-run");
+        dryBtn.type = "button";
+        dryBtn.addEventListener("click", () => runUndo(id, true));
+        const revBtn = el("button", "err", "Undo");
+        revBtn.type = "button";
+        revBtn.addEventListener("click", () => runUndo(id, false));
+        bar.appendChild(dryBtn);
+        bar.appendChild(revBtn);
+      }
+      card.appendChild(bar);
+      box.appendChild(card);
+    }
+  }
+
+  async function loadGaps() {
+    const data = await api("/api/gaps");
+    const box = document.getElementById("gapsList");
+    box.replaceChildren();
+    const items = Array.isArray(data.gaps) ? data.gaps : [];
+    if (!items.length) {
+      box.appendChild(el("div", "mut", "No open capability gaps."));
+      return;
+    }
+    for (const g of items) {
+      const card = el("div", "item");
+      const top = el("div", "row");
+      top.appendChild(el("span", "mono", g.missing_capability || "general.unclassified"));
+      top.appendChild(el("span", "pill warn", "x" + (g.occurrences || 1)));
+      card.appendChild(top);
+      card.appendChild(el("div", "mut", g.goal_text || ""));
+      box.appendChild(card);
+    }
+  }
+
+  async function loadAll() {
+    try {
+      await Promise.all([loadMissions(), loadUndo(), loadGaps()]);
+      await loadDetail();
+      setMsg("Updated " + new Date().toLocaleTimeString());
+    } catch (e) {
+      setMsg("Error: " + e.message);
+    }
+  }
+
+  document.getElementById("refreshBtn").addEventListener("click", loadAll);
+  loadAll();
+  setInterval(loadAll, 5000);
+})();
+</script>
+</body>
+</html>

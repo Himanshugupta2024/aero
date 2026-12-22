@@ -35,16 +35,27 @@ Optional Office/PDF extras: `.\install.ps1 -WithOffice`
 - **Safety Guarantees:** No auto-send (WhatsApp/Gmail drafts only), no auto-submit / file-upload on job applications, untrusted screen-text fencing, loopback-only dashboard (`127.0.0.1:8787` with `Host` + `X-Aero-Token`), physical input takeover, and `Esc x2` kill switch.
 - **Diagnostics & Offline Replay:** `aero doctor --deep` and `aero replay --json` (`side_effects_attempted = 0`).
 
-## Verified Local Benchmarks (`v1.0.0`, Windows 11)
+## Versions
+
+- CLI & Command Center UI: `3.0` (`local_agent/terminal_ui.py`)
+- Unified `aero-desktop` MCP Server: `3.0.0-phase2` (`local_agent/mcp_desktop_server.py`)
+- Native WGC Capture Bridge: `2.0.0` (`ipc_version=2`, `native/AeroCaptureBridge`)
+- Python Package & Latest Git Tag: `1.0.0` / `v1.0.0` (`pyproject.toml`, `CHANGELOG.md`)
+- Core Helpers: `0.2.0` (`aero_core/__init__.py`)
+
+## Verified Checks (2026-12-22)
 
 - Offline Trace Replay (`aero replay --json`): 12 / 12 (`side_effects_attempted = 0`)
 - Routing Evaluation (`eval_suite --json`): 73 / 73 (100%) — EN / HI / Hinglish
-- Visual Target Evaluation: 10 / 10 (100%)
+- Visual Target Evaluation (simulated): 10 / 10 (100%)
 - Safety Checks: 6 / 6 (100%)
-- Unit & Regression Suite (Windows 11, post-Wave-4 on `0abadae`, 2026-12-22): 761 / 761 (100%)
+- MCP Connect Status (`aero connect status --json`): 5 / 5 detected (`stale_cwd = false`, `live_client_tested = false`)
+- Unit & Regression Suite (baseline on `0abadae`, 2026-12-22): 761 / 761 (100%)
 
 ## Limitations
 
-- Windows 10/11 first (Win32, UIA, WDM-KS mic filter, PDH VRAM probes).
-- Requires Python 3.11/3.12 and Git for source installs (or build a zero-Git, zero-Python core Windows zip with `scripts/build_portable_windows.ps1` using official embeddable Python `3.12.9`, `51.8 MB`); optional `.NET 8` runtime for `native/AeroCaptureBridge` WGC capture, optional `whisper.cpp` for local pre-wake, and optional Ollama or free API keys for LLM reasoning.
+- Windows 10/11 first (Win32, UIA, WDM-KS mic filter, WGC, PDH VRAM probes).
+- Cloud live video streaming is **not currently available** (disabled by default; local capture and cloud egress are separate controls).
+- Normal-mode `10–15 FPS` native WGC capture is **not yet verified**; reported `60.47%` suppression (`30.7 s`) is from a constrained-mode synthetic test.
+- Requires Python 3.11/3.12 and Git for source installs (or build a zero-Git, zero-Python core Windows zip with `scripts/build_portable_windows.ps1` using official embeddable Python `3.12.9`); optional `.NET 8` runtime for `native/AeroCaptureBridge` WGC capture, optional `whisper.cpp` for local pre-wake, and optional Ollama or free API keys for LLM reasoning.
 - No IMAP inbox sync or bundled local image generation weights.

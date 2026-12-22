@@ -1,0 +1,1408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Aero 3.0 — LinkedIn Launch Showcase (1280×720)</title>
+<style>
+  :root {
+    --bg-0: #040812;
+    --bg-1: #071022;
+    --panel: rgba(10, 19, 36, 0.88);
+    --panel-strong: rgba(8, 15, 29, 0.96);
+    --line: rgba(125, 211, 252, 0.16);
+    --line-strong: rgba(56, 189, 248, 0.42);
+    --ice: #f0f9ff;
+    --slate-1: #cbd5e1;
+    --slate-2: #94a3b8;
+    --slate-3: #64748b;
+    --cyan: #38bdf8;
+    --cyan-soft: #7dd3fc;
+    --blue: #2563eb;
+    --violet: #a78bfa;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --font-sans: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+    --font-mono: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #02050c;
+    color: var(--ice);
+    font-family: var(--font-sans);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #stage {
+    position: relative;
+    width: 1280px;
+    height: 720px;
+    overflow: hidden;
+    background: radial-gradient(circle at 20% 24%, #0d1d3b 0%, #060d1c 46%, #040812 100%);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+
+  /* Ambient Glacial Aurora backdrop */
+  .bg-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      radial-gradient(rgba(125, 211, 252, 0.11) 1px, transparent 1px);
+    background-size: 32px 32px;
+    opacity: 0.36;
+    mask-image: radial-gradient(ellipse 82% 78% at 50% 48%, #000 35%, transparent 100%);
+    pointer-events: none;
+  }
+
+  .bg-orb {
+    position: absolute;
+    border-radius: 999px;
+    pointer-events: none;
+  }
+
+  #orb-a {
+    width: 640px; height: 640px;
+    left: -140px; top: -180px;
+    background: radial-gradient(circle, rgba(56, 189, 248, 0.16) 0%, rgba(56, 189, 248, 0.04) 45%, transparent 72%);
+  }
+
+  #orb-b {
+    width: 600px; height: 600px;
+    right: -130px; bottom: -210px;
+    background: radial-gradient(circle, rgba(167, 139, 250, 0.14) 0%, rgba(37, 99, 235, 0.04) 45%, transparent 72%);
+  }
+
+  .scan-lines {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(125, 211, 252, 0.025) 0%, transparent 18%, transparent 82%, rgba(4, 8, 18, 0.35) 100%);
+    pointer-events: none;
+  }
+
+  /* Persistent minimal HUD header */
+  #hud-top {
+    position: absolute;
+    left: 44px; right: 44px; top: 26px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 20;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    color: var(--slate-2);
+  }
+
+  .hud-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    color: var(--ice);
+  }
+
+  .hud-brand img {
+    width: 22px; height: 22px;
+    border-radius: 6px;
+    display: block;
+  }
+
+  .hud-brand span.dim {
+    color: var(--slate-3);
+    font-weight: 500;
+  }
+
+  .hud-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .hud-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(7, 16, 34, 0.72);
+    color: var(--cyan-soft);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .dot-live {
+    width: 6px; height: 6px;
+    border-radius: 999px;
+    background: var(--emerald);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+  }
+
+  /* Bottom timeline progress rail */
+  #hud-bottom {
+    position: absolute;
+    left: 44px; right: 44px; bottom: 24px;
+    z-index: 20;
+  }
+
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--slate-3);
+    margin-bottom: 8px;
+  }
+
+  .progress-track {
+    position: relative;
+    height: 3px;
+    width: 100%;
+    background: rgba(148, 163, 184, 0.16);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+
+  #progress-fill {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    width: 100%;
+    transform-origin: left center;
+    transform: scaleX(0);
+    background: linear-gradient(90deg, #38bdf8 0%, #60a5fa 60%, #a78bfa 100%);
+    border-radius: 99px;
+  }
+
+  /* Scenes */
+  .scene {
+    position: absolute;
+    inset: 0;
+    padding: 78px 56px 66px;
+    display: flex;
+    align-items: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 10;
+  }
+
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    background: rgba(14, 116, 144, 0.18);
+    color: var(--cyan-soft);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    margin-bottom: 18px;
+  }
+
+  .kicker .dot {
+    width: 6px; height: 6px;
+    border-radius: 999px;
+    background: var(--cyan);
+  }
+
+  h1.hero-title {
+    font-size: 76px;
+    font-weight: 800;
+    line-height: 1.03;
+    letter-spacing: -0.03em;
+    color: var(--ice);
+  }
+
+  h2.scene-title {
+    font-size: 46px;
+    font-weight: 800;
+    line-height: 1.08;
+    letter-spacing: -0.025em;
+    color: var(--ice);
+    margin-bottom: 14px;
+  }
+
+  .scene-sub {
+    font-size: 23px;
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--cyan-soft);
+    margin-bottom: 20px;
+  }
+
+  .scene-copy {
+    font-size: 16px;
+    line-height: 1.55;
+    color: var(--slate-1);
+    max-width: 410px;
+  }
+
+  .split {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    gap: 44px;
+  }
+
+  .col-left {
+    flex: 0 0 410px;
+  }
+
+  .col-right {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+
+  /* Sleek window bezel */
+  .bezel {
+    position: relative;
+    border-radius: 16px;
+    border: 1px solid rgba(125, 211, 252, 0.22);
+    background: var(--panel-strong);
+    box-shadow: 0 28px 64px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    overflow: hidden;
+  }
+
+  .bezel-bar {
+    height: 32px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: rgba(12, 23, 44, 0.92);
+    border-bottom: 1px solid rgba(125, 211, 252, 0.12);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--slate-2);
+  }
+
+  .bezel-bar .wdot {
+    width: 9px; height: 9px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.28);
+  }
+  .bezel-bar .wdot.r { background: rgba(248, 113, 113, 0.85); }
+  .bezel-bar .wdot.y { background: rgba(251, 191, 36, 0.85); }
+  .bezel-bar .wdot.g { background: rgba(52, 211, 153, 0.85); }
+  .bezel-bar .title { margin-left: 8px; }
+
+  .bezel-bar .tag-right {
+    margin-left: auto;
+    color: var(--cyan-soft);
+    opacity: 0.85;
+  }
+
+  /* Scene 1 & 7 centered */
+  .center-stack {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+
+  .logo-wrap {
+    position: relative;
+    width: 186px;
+    height: 186px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 26px;
+  }
+
+  .logo-ring {
+    position: absolute;
+    inset: -24px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.24);
+  }
+
+  .logo-ring-outer {
+    position: absolute;
+    inset: -48px;
+    border-radius: 999px;
+    border: 1px dashed rgba(167, 139, 250, 0.22);
+  }
+
+  .logo-img {
+    width: 158px;
+    height: 158px;
+    border-radius: 34px;
+    display: block;
+    box-shadow: 0 18px 54px rgba(56, 189, 248, 0.22), 0 0 80px rgba(167, 139, 250, 0.16);
+  }
+
+  .chip-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 26px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .chip {
+    padding: 8px 16px;
+    border-radius: 999px;
+    border: 1px solid rgba(125, 211, 252, 0.2);
+    background: rgba(10, 19, 36, 0.8);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--slate-1);
+    letter-spacing: 0.03em;
+  }
+
+  .chip.accent {
+    border-color: rgba(56, 189, 248, 0.48);
+    background: rgba(12, 74, 110, 0.36);
+    color: var(--ice);
+    font-weight: 600;
+  }
+
+  /* Scene 2: Voice wave */
+  .wave-card {
+    margin-top: 22px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    background: rgba(8, 17, 34, 0.88);
+    width: 380px;
+  }
+
+  .wave-hdr {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--slate-2);
+    margin-bottom: 10px;
+  }
+
+  .wave-bars {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 44px;
+    gap: 5px;
+  }
+
+  .wbar {
+    flex: 1;
+    height: 100%;
+    border-radius: 99px;
+    background: linear-gradient(180deg, #7dd3fc 0%, #38bdf8 55%, #6366f1 100%);
+    transform-origin: center center;
+    transform: scaleY(0.18);
+  }
+
+  .float-pill {
+    position: absolute;
+    filter: drop-shadow(0 16px 28px rgba(0, 0, 0, 0.52));
+    z-index: 5;
+  }
+
+  /* Scene 3: Automation steps + sanitized workspace */
+  .step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    margin-top: 18px;
+  }
+
+  .step-item {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    padding: 12px 15px;
+    border-radius: 12px;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    background: rgba(10, 19, 36, 0.72);
+    font-size: 15px;
+    color: var(--slate-1);
+  }
+
+  .step-num {
+    width: 28px; height: 28px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--cyan-soft);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    flex-shrink: 0;
+  }
+
+  .step-item.active {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(14, 116, 144, 0.24);
+    color: var(--ice);
+  }
+
+  .step-item.done .step-num {
+    background: rgba(52, 211, 153, 0.18);
+    border-color: rgba(52, 211, 153, 0.5);
+    color: var(--emerald);
+  }
+
+  .mock-desktop {
+    width: 690px;
+    height: 430px;
+    position: relative;
+    background: linear-gradient(155deg, #0b162b 0%, #070f20 100%);
+    padding: 20px;
+  }
+
+  .mock-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+
+  .mock-url {
+    flex: 1;
+    height: 34px;
+    border-radius: 8px;
+    border: 1px solid rgba(125, 211, 252, 0.18);
+    background: rgba(4, 10, 22, 0.8);
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--slate-2);
+  }
+
+  .mock-btn {
+    padding: 0 16px;
+    height: 34px;
+    border-radius: 8px;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(14, 116, 144, 0.28);
+    color: var(--ice);
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mock-btn.target-hit {
+    border-color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.34);
+    box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.18), 0 0 24px rgba(56, 189, 248, 0.32);
+  }
+
+  .mock-body {
+    display: grid;
+    grid-template-columns: 185px 1fr;
+    gap: 14px;
+    height: 320px;
+  }
+
+  .mock-pane {
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    background: rgba(7, 15, 30, 0.72);
+    padding: 14px;
+  }
+
+  .mock-row {
+    height: 11px;
+    border-radius: 99px;
+    background: rgba(148, 163, 184, 0.18);
+    margin-bottom: 11px;
+  }
+
+  .mock-row.short { width: 62%; }
+  .mock-row.med { width: 82%; }
+  .mock-row.cyan { background: rgba(56, 189, 248, 0.32); width: 72%; }
+
+  .mock-card {
+    border-radius: 10px;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    background: rgba(12, 34, 62, 0.45);
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+
+  .mock-card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ice);
+    margin-bottom: 8px;
+  }
+
+  .mock-card-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--cyan-soft);
+  }
+
+  .num-badge {
+    position: absolute;
+    width: 26px; height: 26px;
+    border-radius: 999px;
+    background: #0c4a6e;
+    border: 1.5px solid #7dd3fc;
+    color: #f0f9ff;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    z-index: 4;
+  }
+
+  .click-ring {
+    position: absolute;
+    width: 56px; height: 56px;
+    border-radius: 999px;
+    border: 2px solid #7dd3fc;
+    pointer-events: none;
+    transform: translate(-50%, -50%) scale(0.2);
+    opacity: 0;
+    z-index: 6;
+  }
+
+  #demo-pointer {
+    position: absolute;
+    width: 240px;
+    height: auto;
+    left: 0; top: 0;
+    pointer-events: none;
+    z-index: 7;
+    transform: translate(180px, 240px);
+    filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.55));
+  }
+
+  /* Scene 4: ChangeGate */
+  .kpi-card {
+    margin-top: 16px;
+    padding: 20px 22px;
+    border-radius: 16px;
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    background: linear-gradient(135deg, rgba(12, 42, 74, 0.62) 0%, rgba(8, 17, 34, 0.9) 100%);
+  }
+
+  .kpi-num {
+    font-size: 56px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1;
+    color: var(--ice);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kpi-label {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--cyan-soft);
+    margin-top: 6px;
+  }
+
+  .kpi-disclaimer {
+    display: inline-block;
+    margin-top: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(251, 191, 36, 0.14);
+    border: 1px solid rgba(251, 191, 36, 0.36);
+    color: #fde68a;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .cg-stage {
+    width: 690px;
+    padding: 18px 20px 16px;
+  }
+
+  .cg-grid-wrap {
+    position: relative;
+    width: 648px;
+    height: 290px;
+    border-radius: 12px;
+    border: 1px solid rgba(125, 211, 252, 0.22);
+    background: #060d1c;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    grid-template-rows: repeat(5, 1fr);
+  }
+
+  .cg-tile {
+    border: 1px solid rgba(148, 163, 184, 0.08);
+    background: transparent;
+    transition: none;
+  }
+
+  .cg-tile.active {
+    background: rgba(56, 189, 248, 0.28);
+    border-color: rgba(125, 211, 252, 0.72);
+    box-shadow: inset 0 0 18px rgba(56, 189, 248, 0.22);
+  }
+
+  .cg-mock-ui {
+    position: absolute;
+    inset: 0;
+    padding: 18px;
+    pointer-events: none;
+  }
+
+  .cg-decision-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-top: 14px;
+  }
+
+  .cg-dec {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    background: rgba(10, 19, 36, 0.76);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .cg-dec .d-title {
+    font-weight: 700;
+    color: var(--ice);
+    margin-bottom: 3px;
+  }
+  .cg-dec .d-tag { color: var(--slate-2); }
+  .cg-dec.on-ok { border-color: rgba(52, 211, 153, 0.58); background: rgba(6, 78, 59, 0.26); }
+  .cg-dec.on-ok .d-tag { color: #6ee7b7; }
+  .cg-dec.on-sup { border-color: rgba(251, 191, 36, 0.5); background: rgba(120, 53, 15, 0.24); }
+  .cg-dec.on-sup .d-tag { color: #fde68a; }
+  .cg-dec.on-chg { border-color: rgba(56, 189, 248, 0.68); background: rgba(12, 74, 110, 0.36); }
+  .cg-dec.on-chg .d-tag { color: var(--cyan-soft); }
+
+  .ipc-strip {
+    margin-top: 12px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: rgba(4, 10, 22, 0.92);
+    border: 1px solid rgba(125, 211, 252, 0.16);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--slate-2);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .ipc-strip span.ok { color: var(--emerald); font-weight: 700; }
+
+  /* Scene 5: Missions */
+  .s5-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .s5-top {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 24px;
+  }
+
+  .pipeline-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-bottom: 6px;
+  }
+
+  .p-node {
+    padding: 9px 16px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(10, 19, 36, 0.85);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--slate-2);
+  }
+
+  .p-node.active {
+    border-color: rgba(56, 189, 248, 0.65);
+    background: rgba(12, 74, 110, 0.42);
+    color: var(--ice);
+  }
+
+  .p-node.done {
+    border-color: rgba(52, 211, 153, 0.58);
+    background: rgba(6, 78, 59, 0.34);
+    color: #a7f3d0;
+  }
+
+  .p-arrow {
+    color: var(--slate-3);
+    font-family: var(--font-mono);
+    font-size: 16px;
+  }
+
+  /* Scene 6: Security cards */
+  .sec-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 16px;
+  }
+
+  .sec-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid rgba(125, 211, 252, 0.16);
+    background: rgba(8, 17, 34, 0.84);
+  }
+
+  .sec-ico {
+    width: 30px; height: 30px;
+    border-radius: 8px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--cyan-soft);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 800;
+    flex-shrink: 0;
+  }
+
+  .sec-row strong {
+    display: block;
+    font-size: 15px;
+    color: var(--ice);
+  }
+
+  .sec-row span {
+    font-size: 12.5px;
+    color: var(--slate-2);
+  }
+
+  .sec-stage {
+    width: 660px;
+    height: 410px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sec-panel {
+    position: relative;
+    width: 560px;
+    border-radius: 20px;
+    border: 1px solid rgba(125, 211, 252, 0.24);
+    background: linear-gradient(155deg, rgba(10, 20, 40, 0.96) 0%, rgba(5, 11, 24, 0.98) 100%);
+    padding: 28px 30px 26px;
+    box-shadow: 0 30px 72px rgba(0, 0, 0, 0.62);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+  }
+
+  .sec-panel-hdr {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--slate-2);
+  }
+
+  .sec-pill-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    width: 100%;
+  }
+
+  .micro-note {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--slate-3);
+    margin-top: 10px;
+    letter-spacing: 0.03em;
+  }
+
+  /* Loop fade veil */
+  #loop-veil {
+    position: absolute;
+    inset: 0;
+    background: #040812;
+    opacity: 0;
+    z-index: 40;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid"></div>
+  <div class="bg-orb" id="orb-a"></div>
+  <div class="bg-orb" id="orb-b"></div>
+  <div class="scan-lines"></div>
+
+  <!-- Persistent minimal top HUD -->
+  <header id="hud-top">
+    <div class="hud-brand">
+      <img src="media/aero-logo.svg" alt="Aero logo" />
+      <span>AERO 3.0</span>
+      <span class="dim">· LOCAL-FIRST WINDOWS AI AGENT</span>
+    </div>
+    <div class="hud-right">
+      <span id="hud-scene-idx">01 / 07</span>
+      <span class="hud-pill"><span class="dot-live"></span>LOCAL-FIRST · PRIVACY SAFE</span>
+    </div>
+  </header>
+
+  <!-- SCENE 1: Logo Reveal (0.0 – 3.0s) -->
+  <section class="scene" id="s1">
+    <div class="center-stack">
+      <div class="logo-wrap" id="s1-logo-wrap">
+        <div class="logo-ring" id="s1-ring-1"></div>
+        <div class="logo-ring-outer" id="s1-ring-2"></div>
+        <img class="logo-img" id="s1-logo" src="media/aero-logo.svg" alt="Aero 3.0 Official Logo" />
+      </div>
+      <h1 class="hero-title" id="s1-title">Meet Aero 3.0</h1>
+      <div class="scene-sub" id="s1-sub" style="font-size:27px;margin-top:12px;margin-bottom:0;color:#bae6fd;">Your Local-First Windows AI Agent</div>
+      <div class="chip-row" id="s1-chips">
+        <span class="chip accent">Voice Intelligence</span>
+        <span class="chip">Desktop Automation</span>
+        <span class="chip">Native WGC</span>
+        <span class="chip">Mission Engine</span>
+        <span class="chip">MCP</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 2: Voice Intelligence (3.0 – 6.0s) -->
+  <section class="scene" id="s2">
+    <div class="split">
+      <div class="col-left" id="s2-left">
+        <div class="kicker"><span class="dot"></span>02 · Voice Pipeline</div>
+        <h2 class="scene-title">Voice<br/>Intelligence</h2>
+        <div class="scene-sub">English · Hindi · Hinglish</div>
+        <p class="scene-copy">Streaming local wake word keeps Whisper out of standby, with hybrid STT routing and live microphone telemetry.</p>
+        <div class="wave-card">
+          <div class="wave-hdr">
+            <span style="color:#7dd3fc;">● MIC STREAM · 16 KHZ MONO</span>
+            <span id="s2-dbfs">-32.4 dBFS</span>
+          </div>
+          <div class="wave-bars" id="s2-wave"></div>
+        </div>
+        <div class="micro-note">Rendered from Aero's terminal_ui.py with sanitized mock data</div>
+      </div>
+      <div class="col-right" id="s2-right">
+        <div class="bezel" style="width:710px;">
+          <div class="bezel-bar">
+            <span class="wdot r"></span><span class="wdot y"></span><span class="wdot g"></span>
+            <span class="title">Aero Command Center · Local</span>
+            <span class="tag-right">Auto · Offline Ready</span>
+          </div>
+          <img src="media/voice_command_center.png" alt="Aero Command Center" style="display:block;width:100%;height:auto;" />
+        </div>
+        <img class="float-pill" id="s2-pill" src="media/overlay_status_listen.png" alt="Listening pill" style="right:-10px;bottom:-24px;width:270px;height:auto;" />
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 3: Desktop Automation (6.0 – 10.0s) -->
+  <section class="scene" id="s3">
+    <div class="split">
+      <div class="col-left" id="s3-left">
+        <div class="kicker"><span class="dot"></span>03 · Hybrid Automation</div>
+        <h2 class="scene-title">Desktop<br/>Automation</h2>
+        <div class="scene-sub">Observe · Understand · Act</div>
+        <div class="step-list">
+          <div class="step-item" id="s3-st1"><span class="step-num">01</span><span><strong>Observe</strong> — Verify HWND, process &amp; UIA tree</span></div>
+          <div class="step-item" id="s3-st2"><span class="step-num">02</span><span><strong>Understand</strong> — Resolve semantic target &amp; bounds</span></div>
+          <div class="step-item" id="s3-st3"><span class="step-num">03</span><span><strong>Act</strong> — Click, highlight &amp; confirm postcondition</span></div>
+        </div>
+        <div class="micro-note">Authentic overlay.py prism pointer · Sanitized demo window</div>
+      </div>
+      <div class="col-right" id="s3-right">
+        <div class="bezel" style="width:690px;">
+          <div class="bezel-bar">
+            <span class="wdot r"></span><span class="wdot y"></span><span class="wdot g"></span>
+            <span class="title">Sanitized Demo Workspace</span>
+            <span class="tag-right">Illustrative UI flow</span>
+          </div>
+          <div class="mock-desktop">
+            <div class="mock-toolbar">
+              <div class="mock-url">workspace://notes/release-summary</div>
+              <div class="mock-btn" id="s3-target-btn">Open Draft</div>
+            </div>
+            <div class="mock-body">
+              <div class="mock-pane">
+                <div style="font-family:var(--font-mono);font-size:11px;color:#7dd3fc;margin-bottom:14px;">CHANNELS</div>
+                <div class="mock-row cyan"></div>
+                <div class="mock-row med"></div>
+                <div class="mock-row short"></div>
+                <div class="mock-row med"></div>
+                <div class="mock-row short"></div>
+              </div>
+              <div class="mock-pane">
+                <div class="mock-card">
+                  <div class="mock-card-title">Draft Release Notes</div>
+                  <div class="mock-row med"></div>
+                  <div class="mock-row short"></div>
+                  <div class="mock-card-meta">UIA Target #1 · Verified Window Identity</div>
+                </div>
+                <div class="mock-card" id="s3-result-card" style="opacity:0.42;">
+                  <div class="mock-card-title">Action Postcondition</div>
+                  <div class="mock-card-meta" id="s3-result-txt">Waiting for target interaction...</div>
+                </div>
+              </div>
+            </div>
+            <div class="num-badge" style="left:526px;top:14px;">1</div>
+            <div class="num-badge" style="left:212px;top:76px;">2</div>
+            <div class="num-badge" style="left:212px;top:216px;">3</div>
+            <div class="click-ring" id="s3-click-ring" style="left:596px;top:37px;"></div>
+            <img id="demo-pointer" src="media/overlay_pointer.png" alt="Aero Prism Pointer" />
+          </div>
+        </div>
+        <img class="float-pill" id="s3-pill" src="media/overlay_status_observe.png" alt="Observing pill" style="left:-14px;bottom:-24px;width:270px;height:auto;" />
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 4: Native Windows Screen Capture (10.0 – 14.0s) -->
+  <section class="scene" id="s4">
+    <div class="split">
+      <div class="col-left" id="s4-left">
+        <div class="kicker"><span class="dot"></span>04 · Native WGC Bridge</div>
+        <h2 class="scene-title" style="font-size:41px;">Native Windows<br/>Screen Capture</h2>
+        <div class="scene-sub" style="font-size:20px;">Continuous Changed-Frame Filtering</div>
+        <div class="kpi-card">
+          <div class="kpi-num">60.47%</div>
+          <div class="kpi-label">frame suppression · 30.7 s capture window</div>
+          <div class="kpi-disclaimer">Constrained-mode synthetic test</div>
+        </div>
+        <div class="micro-note">8×5 tile grid + 64-bit dHash · Local pipe IPC (no cloud stream)</div>
+      </div>
+      <div class="col-right" id="s4-right">
+        <div class="bezel cg-stage">
+          <div class="bezel-bar" style="margin:-18px -20px 14px;">
+            <span class="wdot r"></span><span class="wdot y"></span><span class="wdot g"></span>
+            <span class="title">ChangeGate · 8×5 Tile Analyzer</span>
+            <span class="tag-right" id="s4-mode-tag">EVALUATING</span>
+          </div>
+          <div class="cg-grid-wrap" id="cg-grid">
+            <div class="cg-mock-ui">
+              <div style="height:26px;width:100%;border-radius:7px;background:rgba(30,58,95,0.42);margin-bottom:14px;"></div>
+              <div style="display:flex;gap:14px;height:212px;">
+                <div style="flex:1.25;border-radius:9px;background:rgba(15,29,54,0.65);border:1px solid rgba(148,163,184,0.12);padding:16px;position:relative;">
+                  <div class="mock-row med"></div>
+                  <div class="mock-row short"></div>
+                  <div id="cg-caret" style="width:3px;height:18px;background:#e0f2fe;border-radius:2px;margin-top:16px;opacity:0;"></div>
+                </div>
+                <div id="cg-right-pane" style="flex:1;border-radius:9px;background:rgba(15,29,54,0.65);border:1px solid rgba(148,163,184,0.12);padding:16px;">
+                  <div id="cg-new-card" style="opacity:0;height:100%;border-radius:8px;border:1.5px solid #38bdf8;background:rgba(14,116,144,0.34);padding:14px;display:flex;flex-direction:column;justify-content:center;gap:8px;">
+                    <div style="font-family:var(--font-mono);font-size:12px;color:#e0f2fe;font-weight:700;">PANEL UPDATED</div>
+                    <div style="font-family:var(--font-mono);font-size:11px;color:#7dd3fc;">12 / 40 active tiles</div>
+                    <div style="font-family:var(--font-mono);font-size:11px;color:#bae6fd;">score 0.375 · 3.79 ms</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="cg-decision-row">
+            <div class="cg-dec" id="cg-d1"><div class="d-title">f#01 · Baseline</div><div class="d-tag">initial_frame</div></div>
+            <div class="cg-dec" id="cg-d2"><div class="d-title">f#02 · Caret Blink</div><div class="d-tag">noise_suppressed · 0.0007</div></div>
+            <div class="cg-dec" id="cg-d3"><div class="d-title">f#03 · Panel Shift</div><div class="d-tag">visual_change · 12 tiles</div></div>
+          </div>
+          <div class="ipc-strip">
+            <span class="ok">● READY</span>
+            <span>AWGC v2 binary pipe · AeroCaptureBridge.exe · bridge_version=2.0.0 · wgc_supported=True</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 5: Autonomous Mission Engine (14.0 – 18.0s) -->
+  <section class="scene" id="s5">
+    <div class="s5-wrap">
+      <div class="s5-top" id="s5-top">
+        <div>
+          <div class="kicker" style="margin-bottom:10px;"><span class="dot"></span>05 · Mission Engine</div>
+          <h2 class="scene-title" style="margin-bottom:6px;font-size:42px;">Autonomous Mission Engine</h2>
+          <div class="scene-sub" style="margin-bottom:0;font-size:21px;">Plan · Execute · Verify</div>
+        </div>
+        <div class="pipeline-strip">
+          <div class="p-node" id="p-plan">1 · PLAN DAG</div>
+          <div class="p-arrow">→</div>
+          <div class="p-node" id="p-exec">2 · EXECUTE</div>
+          <div class="p-arrow">→</div>
+          <div class="p-node" id="p-ver">3 · VERIFY</div>
+        </div>
+      </div>
+      <div class="bezel" id="s5-board" style="width:100%;max-height:444px;">
+        <div class="bezel-bar">
+          <span class="wdot r"></span><span class="wdot y"></span><span class="wdot g"></span>
+          <span class="title">Aero Missions Live · 127.0.0.1 (CSRF-protected loopback UI)</span>
+          <span class="tag-right">Sanitized sample trace</span>
+        </div>
+        <div style="background:#0b111b;display:flex;justify-content:center;">
+          <img src="media/missions_dashboard.png" alt="Aero Missions Dashboard" style="display:block;width:100%;height:412px;object-fit:contain;object-position:top center;" />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 6: Privacy First (18.0 – 21.0s) -->
+  <section class="scene" id="s6">
+    <div class="split">
+      <div class="col-left" id="s6-left">
+        <div class="kicker"><span class="dot"></span>06 · Security &amp; Control</div>
+        <h2 class="scene-title">Privacy First</h2>
+        <div class="scene-sub" style="font-size:19.5px;line-height:1.4;">Human Approval · KillSwitch<br/>Protected Actions</div>
+        <div class="sec-list">
+          <div class="sec-row">
+            <div class="sec-ico">✓</div>
+            <div><strong>Human-Gated Actions</strong><span>Single-use tokens; no self-approval</span></div>
+          </div>
+          <div class="sec-row">
+            <div class="sec-ico">×2</div>
+            <div><strong>Esc ×2 Global KillSwitch</strong><span>Instant emergency halt anytime</span></div>
+          </div>
+          <div class="sec-row">
+            <div class="sec-ico">◆</div>
+            <div><strong>Fail-Closed Guards</strong><span>Sensitive-window &amp; protected-path checks</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="col-right" id="s6-right">
+        <div class="sec-stage">
+          <div class="sec-panel" id="s6-panel">
+            <div class="sec-panel-hdr">
+              <span>POLICY GATE · LOCAL CONFIRMATION</span>
+              <span style="color:#34d399;">CLOUD STREAM: OFF</span>
+            </div>
+            <img src="media/overlay_confirm.png" alt="Confirm Gate" style="width:470px;height:auto;border-radius:14px;filter:drop-shadow(0 16px 32px rgba(0,0,0,0.48));" />
+            <div class="sec-pill-row">
+              <img src="media/overlay_egress_local.png" alt="Local only egress pill" style="width:205px;height:auto;" />
+              <img src="media/overlay_status_paused.png" alt="Paused KillSwitch pill" style="width:248px;height:auto;" />
+            </div>
+            <div class="micro-note" style="margin-top:2px;">Actual overlay.py confirmation gate, egress indicator &amp; KillSwitch state</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 7: Closing CTA (21.0 – 24.0s) -->
+  <section class="scene" id="s7">
+    <div class="center-stack">
+      <div class="logo-wrap" style="width:154px;height:154px;margin-bottom:24px;">
+        <div class="logo-ring" id="s7-ring" style="inset:-20px;"></div>
+        <img class="logo-img" id="s7-logo" src="media/aero-logo.svg" alt="Aero 3.0 Logo" style="width:134px;height:134px;border-radius:30px;" />
+      </div>
+      <div class="scene-sub" id="s7-stack" style="font-size:21px;font-family:var(--font-mono);letter-spacing:0.04em;color:#94a3b8;margin-bottom:14px;">Built with Python · C# · .NET 8 · MCP</div>
+      <h1 class="hero-title" id="s7-cta" style="font-size:64px;margin-bottom:20px;">Explore the Project</h1>
+      <div id="s7-url" style="padding:14px 28px;border-radius:999px;border:1px solid rgba(56,189,248,0.5);background:rgba(12,74,110,0.34);font-family:var(--font-mono);font-size:24px;font-weight:700;color:#e0f2fe;letter-spacing:0.01em;box-shadow:0 0 42px rgba(56,189,248,0.2);">
+        github.com/Himanshugupta2024/aero
+      </div>
+      <div class="micro-note" style="margin-top:22px;font-size:13px;color:#64748b;">Open Source · Windows 10/11 · English · Hindi · Hinglish</div>
+    </div>
+  </section>
+
+  <!-- Bottom progress rail -->
+  <footer id="hud-bottom">
+    <div class="progress-meta">
+      <span id="hud-chapter">INTRO</span>
+      <span>AERO 3.0 SHOWCASE · 24.0S</span>
+    </div>
+    <div class="progress-track">
+      <div id="progress-fill"></div>
+    </div>
+  </footer>
+
+  <div id="loop-veil"></div>
+</div>
+
+<script>
+(() => {
+  const DURATION = 24.0;
+  const SCENES = [
+    { id: "s1", start: 0.0,  end: 3.0,  label: "01 / 07", chapter: "MEET AERO 3.0" },
+    { id: "s2", start: 3.0,  end: 6.0,  label: "02 / 07", chapter: "VOICE INTELLIGENCE" },
+    { id: "s3", start: 6.0,  end: 10.0, label: "03 / 07", chapter: "DESKTOP AUTOMATION" },
+    { id: "s4", start: 10.0, end: 14.0, label: "04 / 07", chapter: "NATIVE WINDOWS SCREEN CAPTURE" },
+    { id: "s5", start: 14.0, end: 18.0, label: "05 / 07", chapter: "AUTONOMOUS MISSION ENGINE" },
+    { id: "s6", start: 18.0, end: 21.0, label: "06 / 07", chapter: "PRIVACY FIRST" },
+    { id: "s7", start: 21.0, end: 24.0, label: "07 / 07", chapter: "EXPLORE THE PROJECT" },
+  ];
+
+  // Build 18 waveform bars
+  const waveEl = document.getElementById("s2-wave");
+  const waveBars = [];
+  for (let i = 0; i < 18; i++) {
+    const b = document.createElement("div");
+    b.className = "wbar";
+    waveEl.appendChild(b);
+    waveBars.push(b);
+  }
+
+  // Build 8x5 ChangeGate tile grid
+  const cgGrid = document.getElementById("cg-grid");
+  const cgTiles = [];
+  for (let r = 0; r < 5; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = document.createElement("div");
+      cell.className = "cg-tile";
+      cgGrid.insertBefore(cell, cgGrid.firstChild);
+      cgTiles.push({ el: cell, r, c });
+    }
+  }
+  // Exact ordering (row-major 0..39)
+  const orderedTiles = [];
+  for (let i = 0; i < 40; i++) orderedTiles.push(cgGrid.children[i]);
+  // Authentic active region matching right panel update (cols 5..7, rows 1..4 = 12 tiles!)
+  const activeTileIdx = new Set([13,14,15, 21,22,23, 29,30,31, 37,38,39]);
+
+  // Easing helpers (no linear robotic slides)
+  const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
+  const easeOutExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * x));
+  const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+  const easeInOutCubic = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+  const prog = (t, a, b) => clamp((t - a) / (b - a));
+
+  function sceneOpacity(t, s) {
+    const fadeIn = s.id === "s1" ? 0.35 : 0.38;
+    const fadeOut = 0.34;
+    if (t < s.start - 0.02 || t > s.end + 0.02) return 0;
+    const a = s.id === "s1" && t < 0.35 ? easeOutCubic(t / 0.35) : prog(t, s.start, s.start + fadeIn);
+    const b = s.id === "s7" ? 1 : 1 - prog(t, s.end - fadeOut, s.end);
+    return Math.min(easeOutCubic(a), easeOutCubic(b));
+  }
+
+  function setTransform(id, tr, op) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (tr !== undefined) el.style.transform = tr;
+    if (op !== undefined) el.style.opacity = String(op);
+  }
+
+  window.setFrame = function(rawT) {
+    const t = ((rawT % DURATION) + DURATION) % DURATION;
+
+    // Gentle ambient drift
+    setTransform("orb-a", `translate(${Math.sin(t * 0.32) * 34}px, ${Math.cos(t * 0.25) * 24}px)`);
+    setTransform("orb-b", `translate(${Math.cos(t * 0.29) * 36}px, ${Math.sin(t * 0.24) * 26}px)`);
+
+    // Progress bar & HUD labels
+    document.getElementById("progress-fill").style.transform = `scaleX(${clamp(t / DURATION)})`;
+    let current = SCENES[0];
+    for (const s of SCENES) {
+      if (t >= s.start && t < s.end) { current = s; break; }
+      if (t >= DURATION) current = SCENES[SCENES.length - 1];
+    }
+    document.getElementById("hud-scene-idx").textContent = current.label;
+    document.getElementById("hud-chapter").textContent = current.chapter;
+
+    // Base scene visibility
+    for (const s of SCENES) {
+      document.getElementById(s.id).style.opacity = String(sceneOpacity(t, s));
+    }
+
+    // Scene 1: Logo reveal (0 - 3s)
+    {
+      const e1 = easeOutExpo(prog(t, 0.0, 1.0));
+      const e2 = easeOutExpo(prog(t, 0.28, 1.15));
+      const e3 = easeOutExpo(prog(t, 0.55, 1.35));
+      const e4 = easeOutExpo(prog(t, 0.85, 1.65));
+      const floatY = Math.sin(t * 2.1) * 4;
+      setTransform("s1-logo-wrap", `translateY(${(1 - e1) * 22 + floatY}px) scale(${0.86 + 0.14 * e1})`, e1);
+      setTransform("s1-ring-1", `rotate(${t * 26}deg) scale(${0.92 + 0.08 * e1})`, 0.45 + 0.45 * e1);
+      setTransform("s1-ring-2", `rotate(${-t * 15}deg) scale(${0.94 + 0.06 * e1})`, 0.35 + 0.4 * e1);
+      setTransform("s1-title", `translateY(${(1 - e2) * 24}px)`, e2);
+      setTransform("s1-sub", `translateY(${(1 - e3) * 18}px)`, e3);
+      setTransform("s1-chips", `translateY(${(1 - e4) * 16}px)`, e4);
+    }
+
+    // Scene 2: Voice Intelligence (3 - 6s)
+    {
+      const lt = t - 3.0;
+      const el = easeOutExpo(prog(lt, 0.0, 0.7));
+      const er = easeOutExpo(prog(lt, 0.12, 0.88));
+      const ep = easeOutExpo(prog(lt, 0.45, 1.0));
+      setTransform("s2-left", `translateX(${(1 - el) * -28}px)`, el);
+      setTransform("s2-right", `translateY(${(1 - er) * 22}px) scale(${0.96 + 0.04 * er})`, er);
+      setTransform("s2-pill", `translateY(${(1 - ep) * 18 + Math.sin(lt * 3.0) * 2.5}px)`, ep);
+      const env = Math.max(0.28, Math.sin(clamp(lt / 2.6) * Math.PI));
+      for (let i = 0; i < waveBars.length; i++) {
+        const v = 0.16 + 0.78 * env * Math.abs(Math.sin(lt * 6.8 + i * 0.56) * Math.cos(lt * 2.9 - i * 0.25));
+        waveBars[i].style.transform = `scaleY(${clamp(v, 0.14, 0.96).toFixed(3)})`;
+      }
+      const dbfs = (-48 + env * 19 + Math.sin(lt * 9) * 2.2).toFixed(1);
+      document.getElementById("s2-dbfs").textContent = `${dbfs} dBFS`;
+    }
+
+    // Scene 3: Desktop Automation (6 - 10s)
+    {
+      const lt = t - 6.0;
+      const el = easeOutExpo(prog(lt, 0.0, 0.7));
+      const er = easeOutExpo(prog(lt, 0.12, 0.85));
+      setTransform("s3-left", `translateX(${(1 - el) * -26}px)`, el);
+      setTransform("s3-right", `translateY(${(1 - er) * 20}px) scale(${0.965 + 0.035 * er})`, er);
+
+      // Step lighting
+      const st1 = document.getElementById("s3-st1");
+      const st2 = document.getElementById("s3-st2");
+      const st3 = document.getElementById("s3-st3");
+      st1.className = "step-item" + (lt < 1.3 ? " active" : " done");
+      st2.className = "step-item" + (lt >= 1.3 && lt < 2.35 ? " active" : (lt >= 2.35 ? " done" : ""));
+      st3.className = "step-item" + (lt >= 2.35 ? " active done" : "");
+
+      // Smooth curved pointer motion toward "Open Draft" (flipped pill sits cleanly left of button)
+      // Tip in 240x72 flipped image is at (204, 36); button bottom-left edge is ~(576, 46)
+      const move = easeInOutCubic(prog(lt, 0.45, 2.25));
+      const px = 90 + move * (372 - 90);
+      const py = 210 + move * (18 - 210) - Math.sin(move * Math.PI) * 52;
+      setTransform("demo-pointer", `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px)`);
+
+      const hit = lt >= 2.32;
+      document.getElementById("s3-target-btn").className = "mock-btn" + (hit ? " target-hit" : "");
+      const ringP = prog(lt, 2.32, 3.05);
+      const ring = document.getElementById("s3-click-ring");
+      ring.style.transform = `translate(-50%, -50%) scale(${(0.25 + ringP * 1.45).toFixed(3)})`;
+      ring.style.opacity = String(ringP > 0 && ringP < 1 ? (1 - ringP) * 0.9 : 0);
+
+      const resCard = document.getElementById("s3-result-card");
+      resCard.style.opacity = hit ? "1" : "0.42";
+      document.getElementById("s3-result-txt").textContent = hit
+        ? "✓ Verified: Draft panel opened in target window"
+        : "Waiting for target interaction...";
+      resCard.style.borderColor = hit ? "rgba(52,211,153,0.62)" : "rgba(56,189,248,0.28)";
+      setTransform("s3-pill", `translateY(${Math.sin(lt * 2.5) * 2.5}px)`, easeOutExpo(prog(lt, 0.35, 0.9)));
+    }
+
+    // Scene 4: Native Windows Screen Capture + ChangeGate (10 - 14s)
+    {
+      const lt = t - 10.0;
+      const el = easeOutExpo(prog(lt, 0.0, 0.7));
+      const er = easeOutExpo(prog(lt, 0.14, 0.85));
+      setTransform("s4-left", `translateX(${(1 - el) * -26}px)`, el);
+      setTransform("s4-right", `translateY(${(1 - er) * 20}px) scale(${0.965 + 0.035 * er})`, er);
+
+      // 3 real verified ChangeGate decisions
+      const phase = lt < 1.15 ? 1 : (lt < 2.25 ? 2 : 3);
+      document.getElementById("cg-d1").className = "cg-dec" + (phase === 1 ? " on-ok" : "");
+      document.getElementById("cg-d2").className = "cg-dec" + (phase === 2 ? " on-sup" : "");
+      document.getElementById("cg-d3").className = "cg-dec" + (phase === 3 ? " on-chg" : "");
+      document.getElementById("s4-mode-tag").textContent =
+        phase === 1 ? "INITIAL FRAME" : (phase === 2 ? "NOISE SUPPRESSED" : "CHANGE ACCEPTED");
+
+      // Caret blink during phase 2
+      document.getElementById("cg-caret").style.opacity =
+        phase === 2 ? (Math.floor(lt * 5) % 2 === 0 ? "1" : "0.15") : "0";
+
+      // Panel update + 12/40 tile glow during phase 3
+      const p3 = easeOutExpo(prog(lt, 2.25, 2.8));
+      document.getElementById("cg-new-card").style.opacity = String(phase === 3 ? p3 : 0);
+      document.getElementById("cg-new-card").style.transform = `translateY(${phase === 3 ? (1 - p3) * 14 : 14}px)`;
+      for (let i = 0; i < 40; i++) {
+        orderedTiles[i].className = "cg-tile" + (phase === 3 && activeTileIdx.has(i) ? " active" : "");
+      }
+    }
+
+    // Scene 5: Autonomous Mission Engine (14 - 18s)
+    {
+      const lt = t - 14.0;
+      const et = easeOutExpo(prog(lt, 0.0, 0.65));
+      const eb = easeOutExpo(prog(lt, 0.16, 0.85));
+      setTransform("s5-top", `translateY(${(1 - et) * -16}px)`, et);
+      setTransform("s5-board", `translateY(${(1 - eb) * 24}px) scale(${0.97 + 0.03 * eb})`, eb);
+
+      document.getElementById("p-plan").className = "p-node " + (lt < 1.1 ? "active" : "done");
+      document.getElementById("p-exec").className = "p-node " + (lt >= 1.1 && lt < 2.2 ? "active" : (lt >= 2.2 ? "done" : ""));
+      document.getElementById("p-ver").className = "p-node " + (lt >= 2.2 ? "done" : "");
+    }
+
+    // Scene 6: Privacy First (18 - 21s)
+    {
+      const lt = t - 18.0;
+      const el = easeOutExpo(prog(lt, 0.0, 0.7));
+      const er = easeOutExpo(prog(lt, 0.18, 0.85));
+      setTransform("s6-left", `translateX(${(1 - el) * -26}px)`, el);
+      setTransform("s6-panel", `translateY(${(1 - er) * 24 + Math.sin(lt * 2.0) * 2.5}px) scale(${0.95 + 0.05 * er})`, er);
+    }
+
+    // Scene 7: Closing CTA (21 - 24s)
+    {
+      const lt = t - 21.0;
+      const e1 = easeOutExpo(prog(lt, 0.0, 0.75));
+      const e2 = easeOutExpo(prog(lt, 0.2, 0.95));
+      const e3 = easeOutExpo(prog(lt, 0.35, 1.05));
+      setTransform("s7-logo", `scale(${0.9 + 0.1 * e1})`, e1);
+      setTransform("s7-ring", `rotate(${lt * 22}deg)`, 0.45 + 0.35 * e1);
+      setTransform("s7-stack", `translateY(${(1 - e2) * 14}px)`, e2);
+      setTransform("s7-cta", `translateY(${(1 - e2) * 18}px)`, e2);
+      setTransform("s7-url", `translateY(${(1 - e3) * 16}px) scale(${0.96 + 0.04 * e3})`, e3);
+    }
+
+    // Seamless loop crossfade through #040812 at 23.55 -> 24.0s
+    const fadeTail = easeInOutCubic(prog(t, 23.5, 24.0));
+    const fadeHead = 1 - easeOutCubic(prog(t, 0.0, 0.28));
+    document.getElementById("loop-veil").style.opacity = String(Math.max(fadeTail, fadeHead));
+  };
+
+  // Interactive preview mode when opened directly in a normal browser
+  const isCapture = new URLSearchParams(location.search).has("capture");
+  if (!isCapture) {
+    let start = performance.now();
+    const tick = (now) => {
+      window.setFrame(((now - start) / 1000) % DURATION);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  } else {
+    window.setFrame(0);
+  }
+})();
+</script>
+</body>
+</html>

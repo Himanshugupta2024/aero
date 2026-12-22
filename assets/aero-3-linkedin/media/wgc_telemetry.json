@@ -1,0 +1,59 @@
+{
+  "bridge_probe": {
+    "exe_found": true,
+    "protocol": "AWGC binary pipe",
+    "events": [
+      {
+        "type": "event",
+        "ipc_version": 2,
+        "ev": "ready",
+        "detail": "ipc_version=2;bridge_version=2.0.0;wgc_supported=True",
+        "width": 0,
+        "height": 0,
+        "dropped_native": 0
+      },
+      {
+        "type": "event",
+        "ipc_version": 2,
+        "ev": "error",
+        "detail": "bad_command::JsonReaderException",
+        "width": 0,
+        "height": 0,
+        "dropped_native": 0
+      }
+    ],
+    "error": "ValueError: write to closed file"
+  },
+  "change_gate_demo": {
+    "init": {
+      "accepted": true,
+      "reason": "initial_frame"
+    },
+    "caret": {
+      "accepted": false,
+      "reason": "noise_suppressed",
+      "score": 0.0007,
+      "active_tiles": 0
+    },
+    "panel_change": {
+      "accepted": true,
+      "reason": "visual_change",
+      "score": 0.375,
+      "active_tiles": 12,
+      "region_ratio": 0.3,
+      "phash_dist": 0.2656,
+      "roi_box": [
+        98,
+        31,
+        150,
+        78
+      ],
+      "processing_ms": 3.79
+    }
+  },
+  "user_cited_phase_8_3": {
+    "suppression_pct": 60.47,
+    "duration_s": 30.7,
+    "label": "Constrained-mode synthetic test"
+  }
+}
