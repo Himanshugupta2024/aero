@@ -59,6 +59,20 @@ def _foreground_info() -> tuple[int, str]:
     return hwnd, buf.value.strip()
 
 
+def _proc_name_for_hwnd(hwnd: int) -> str:
+    """Return lowercased executable basename for hwnd, or '' safely."""
+    h = int(hwnd or 0)
+    if h <= 0 or os.name != "nt":
+        return ""
+    try:
+        from .screen_find import _hwnd_title_and_proc
+
+        _t, proc = _hwnd_title_and_proc(h)
+        return str(proc or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _cursor_pos() -> tuple[int, int]:
     pt = wintypes.POINT()
     ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
@@ -635,6 +649,9 @@ class WindowsExecutor:
 
         if k == "move":
             return self._move_to(intent)
+
+        if k == "drag":
+            return self._drag(intent)
 
         if k == "volume":
             return self._volume(intent.target, int(intent.args.get("steps", 4)), intent.args.get("level"))
@@ -1668,7 +1685,9 @@ class WindowsExecutor:
 
         # 2) Guarded single-shot vision lookup for icon-only buttons (blocked on password/login/banking windows).
         _fg_hwnd, fg_title = _foreground_info()
-        if self.brain is not None and not is_sensitive_window(fg_title):
+        fg_proc = _proc_name_for_hwnd(_fg_hwnd)
+        fg_sensitive = bool(is_sensitive_window(fg_title, process_name=fg_proc))
+        if self.brain is not None and not fg_sensitive:
             roi_rect = get_foreground_rect()
             v_hit = locate_icon_via_vision(
                 intent.target,
@@ -1687,7 +1706,7 @@ class WindowsExecutor:
                     try_uia_invoke=False,
                     query=intent.target,
                 )
-        elif is_sensitive_window(fg_title):
+        elif fg_sensitive:
             self._status("Vision skipped (sensitive)", "#f59e0b")
             return ExecutionResult(
                 False,
@@ -1813,7 +1832,8 @@ class WindowsExecutor:
         from .visual_target import is_sensitive_window as _is_sens_fill
 
         _fg_h, _fg_t = _foreground_info()
-        if _is_sens_fill(_fg_t):
+        _fg_p = _proc_name_for_hwnd(_fg_h)
+        if _is_sens_fill(_fg_t, process_name=_fg_p):
             self._overlay_state("blocked", "Sensitive window")
             self._status("Sensitive window blocked", "#f59e0b")
             return ExecutionResult(
@@ -1896,27 +1916,94 @@ class WindowsExecutor:
             return ExecutionResult(ok, out, verified=True, action_taken="schedule")
         return ExecutionResult(False, f"Unknown schedule action: {t}", verified=True)
 
-    def _move_to(self, intent: Intent) -> ExecutionResult:
+    def _virtual_bounds(self) -> tuple[int, int, int, int]:
+        """Return virtual screen (left, top, width, height) covering all monitors."""
+        try:
+            vx, vy, vw, vh = self.backend._virtual_screen()
+            if vw > 0 and vh > 0:
+                return int(vx), int(vy), int(vw), int(vh)
+        except Exception:
+            pass
         u32 = ctypes.windll.user32
-        w = max(1, int(u32.GetSystemMetrics(0)))
-        h = max(1, int(u32.GetSystemMetrics(1)))
+        return (
+            int(u32.GetSystemMetrics(76)),
+            int(u32.GetSystemMetrics(77)),
+            max(1, int(u32.GetSystemMetrics(78) or u32.GetSystemMetrics(0))),
+            max(1, int(u32.GetSystemMetrics(79) or u32.GetSystemMetrics(1))),
+        )
+
+    def _move_to(self, intent: Intent) -> ExecutionResult:
+        vx, vy, vw, vh = self._virtual_bounds()
         anchors = {
-            "center": (w * 0.5, h * 0.5),
-            "left": (w * 0.2, h * 0.5),
-            "right": (w * 0.8, h * 0.5),
-            "top": (w * 0.5, h * 0.15),
-            "bottom": (w * 0.5, h * 0.85),
+            "center": (vx + vw * 0.5, vy + vh * 0.5),
+            "left": (vx + vw * 0.2, vy + vh * 0.5),
+            "right": (vx + vw * 0.8, vy + vh * 0.5),
+            "top": (vx + vw * 0.5, vy + vh * 0.15),
+            "bottom": (vx + vw * 0.5, vy + vh * 0.85),
         }
         if intent.target == "xy":
-            tx = max(0, min(w - 1, int(intent.args["x"])))
-            ty = max(0, min(h - 1, int(intent.args["y"])))
+            tx = max(vx, min(vx + vw - 1, int(intent.args["x"])))
+            ty = max(vy, min(vy + vh - 1, int(intent.args["y"])))
         else:
-            tx, ty = anchors.get(intent.target, (w * 0.5, h * 0.5))
+            tx, ty = anchors.get(intent.target, (vx + vw * 0.5, vy + vh * 0.5))
         self._status(f"Moving cursor -> {intent.target}", "#38bdf8")
         self.smooth_move_to(tx, ty, label=f"Move -> {intent.target}")
         cx, cy = _cursor_pos()
         self._pointer(cx, cy, pulse=True, label=f"At {intent.target}")
         return ExecutionResult(True, f"Moved cursor to ({cx},{cy})", verified=True, action_taken="move")
+
+    def _drag(self, intent: Intent) -> ExecutionResult:
+        """Drag between two virtual-screen coordinates via tagged WindowsBackend events."""
+        if self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="drag_cancelled")
+        args = intent.args or {}
+        cx, cy = _cursor_pos()
+        raw_x1 = args.get("start_x", args.get("from_x", args.get("x1", cx)))
+        raw_y1 = args.get("start_y", args.get("from_y", args.get("y1", cy)))
+        raw_x2 = args.get("end_x", args.get("to_x", args.get("x2", args.get("x"))))
+        raw_y2 = args.get("end_y", args.get("to_y", args.get("y2", args.get("y"))))
+        if raw_x2 is None or raw_y2 is None:
+            return ExecutionResult(False, "Drag requires end coordinates (end_x/end_y or x2/y2).", verified=True, action_taken="drag_invalid")
+        button = str(args.get("button") or "left").strip().lower()
+        if button not in BUTTON_DOWN:
+            return ExecutionResult(False, f"Unsupported drag button '{button}'.", verified=True, action_taken="drag_invalid")
+        vx, vy, vw, vh = self._virtual_bounds()
+        max_x, max_y = vx + vw - 1, vy + vh - 1
+        x1 = max(vx, min(max_x, int(raw_x1)))
+        y1 = max(vy, min(max_y, int(raw_y1)))
+        x2 = max(vx, min(max_x, int(raw_x2)))
+        y2 = max(vy, min(max_y, int(raw_y2)))
+        steps = max(2, min(40, int(args.get("steps") or 12)))
+        step_ms = max(0, min(50, int(args.get("step_ms") or 10)))
+
+        self._status(f"Dragging ({x1},{y1}) -> ({x2},{y2})", "#38bdf8")
+        pressed = False
+        try:
+            self.backend.post(OSEvent(kind="mouse_move", x=x1, y=y1))
+            if self.killswitch.stopped:
+                return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="drag_cancelled")
+            self.backend.post(OSEvent(kind="mouse_down", button=button, x=x1, y=y1))
+            pressed = True
+            for i in range(1, steps + 1):
+                if self.killswitch.stopped:
+                    return ExecutionResult(False, "Drag stopped by user.", verified=True, action_taken="drag_cancelled")
+                frac = i / float(steps)
+                ix = max(vx, min(max_x, round(x1 + (x2 - x1) * frac)))
+                iy = max(vy, min(max_y, round(y1 + (y2 - y1) * frac)))
+                self.backend.post(OSEvent(kind="mouse_drag", button=button, x=ix, y=iy))
+                if step_ms > 0:
+                    time.sleep(step_ms / 1000.0)
+        except OSError as exc:
+            self._status("Drag blocked (Admin window?)", "#ef4444")
+            return ExecutionResult(False, f"Drag blocked by Windows (Admin window?): {exc}", verified=True, action_taken="drag_failed")
+        finally:
+            if pressed:
+                try:
+                    self.backend.post(OSEvent(kind="mouse_up", button=button))
+                except OSError:
+                    pass
+        self._pointer(x2, y2, pulse=True, label="Dropped")
+        return ExecutionResult(True, f"Dragged ({x1},{y1}) -> ({x2},{y2})", verified=True, action_taken="drag")
 
     def _tap_vk(self, vk: int, repeats: int = 1) -> str | None:
         inputs = []
@@ -2106,7 +2193,6 @@ class WindowsExecutor:
             "run",
             "--live",
             "--yes-live",
-            "--no-confirm",
             "--max-turns",
             "12",
             "--text",
@@ -2196,6 +2282,7 @@ class WindowsExecutor:
         self._status("Reading screen (OCR)...", "#38bdf8")
         self._pulse_here("Reading screen", pulse=False)
         fg_title = ""
+        fg_proc = ""
         ocr_text = ""
         try:
             from .live_watcher import get_shared_watcher
@@ -2206,12 +2293,16 @@ class WindowsExecutor:
                 ev = snap.get("event") if snap.get("ok") else None
                 if isinstance(ev, dict) and str(ev.get("plain_text") or "").strip():
                     fg_title = str(ev.get("title") or "")
+                    fg_proc = str(ev.get("proc") or "")
                     ocr_text = str(ev.get("plain_text") or "")
         except Exception:
-            fg_title, ocr_text = "", ""
+            fg_title, fg_proc, ocr_text = "", "", ""
         if not ocr_text:
             fg_title, ocr_text = read_screen_text(max_chars=3600)
-        win_info = screen_context.identify_active_window(title_override=fg_title)
+        if not fg_proc:
+            fg_hwnd, _ = _foreground_info()
+            fg_proc = _proc_name_for_hwnd(fg_hwnd)
+        win_info = screen_context.identify_active_window(title_override=fg_title, process_name_override=fg_proc or None)
 
         # Mandatory safeguard: check sensitive window BEFORE capturing PNG or sending OCR text to cloud!
         if win_info["sensitive"] and not screen_context._allow_local_only_brain(self.brain):
@@ -2309,6 +2400,7 @@ class WindowsExecutor:
         if ok and res.get("truncated") and not win_info["sensitive"]:
             self._last_truncated_qa = {
                 "active_window": str(win_info["title"]),
+                "process_name": str(win_info.get("process_name") or fg_proc or ""),
                 "question": prompt_q,
                 "partial_answer": str(res.get("raw_answer") or msg)[:3000],
                 "ocr_text": str(ocr_text or "")[:3600],
@@ -2342,8 +2434,9 @@ class WindowsExecutor:
             return ExecutionResult(False, "No truncated reply available to continue.", verified=True, action_taken="continue_reply")
         st = dict(self._last_truncated_qa or {})
         active_window = str(st.get("active_window") or "")
+        saved_proc = str(st.get("process_name") or "") or None
         lang = str(reply_lang or st.get("reply_lang") or "en")
-        win_info = screen_context.identify_active_window(title_override=active_window)
+        win_info = screen_context.identify_active_window(title_override=active_window, process_name_override=saved_proc)
         if win_info["sensitive"] and not screen_context._allow_local_only_brain(self.brain):
             self._last_truncated_qa = None
             blk = screen_context._sensitive_block_result("screen_qa", win_info["title"], lang)
@@ -2378,7 +2471,8 @@ class WindowsExecutor:
         from .visual_target import is_sensitive_window as _is_sens_clip
 
         _fg_h, fg_title = _foreground_info()
-        if _is_sens_clip(fg_title) and not _sc._allow_local_only_brain(self.brain):
+        _fg_proc = _proc_name_for_hwnd(_fg_h)
+        if _is_sens_clip(fg_title, process_name=_fg_proc) and not _sc._allow_local_only_brain(self.brain):
             self._overlay_state("blocked", "Sensitive window")
             self._status("Sensitive window protected", "#f59e0b")
             return ExecutionResult(

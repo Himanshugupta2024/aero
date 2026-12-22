@@ -44,7 +44,7 @@ class TestTerminalUI(unittest.TestCase):
         self.assertIn("▀", out)
         self.assertIn("┃", out)
         plain = strip_ansi(out)
-        self.assertIn("Aero CLI 3.0", plain)
+        self.assertIn("Aero CLI 1.0.0", plain)
         self.assertIn("C:/Users/Demo", plain)
         self.assertIn("RAM: 3200/16167 MB free", plain)
         self.assertIn("Run /keys", plain)
@@ -60,7 +60,7 @@ class TestTerminalUI(unittest.TestCase):
         # Plain-text / narrow fallback emits zero ANSI codes.
         out_plain = render_startup_banner(self.brain, width=96, color=False)
         self.assertNotIn("\x1b[", out_plain)
-        self.assertIn("[A]  Aero CLI 3.0", out_plain)
+        self.assertIn("[A]  Aero CLI 1.0.0", out_plain)
         self.assertNotIn(fake_key, out_plain)
 
         out_narrow = render_startup_banner(self.brain, width=40, color=True)
@@ -218,7 +218,7 @@ class TestTerminalUI(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         out = strip_ansi(buf.getvalue())
-        self.assertIn("Aero CLI 3.0 · Standby", out)
+        self.assertIn("Aero CLI 1.0.0 · Standby", out)
         self.assertIn("realme Buds Air7", out)
         self.assertIn("Hey Aero", out)
         self.assertIn("/keys", out)

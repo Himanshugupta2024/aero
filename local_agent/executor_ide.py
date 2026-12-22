@@ -27,6 +27,16 @@ def _window_title_for_hwnd(hwnd: int) -> str:
         return ""
 
 
+def _proc_name_for_hwnd(hwnd: int) -> str:
+    try:
+        from .screen_find import _hwnd_title_and_proc
+
+        _t, proc = _hwnd_title_and_proc(int(hwnd))
+        return str(proc or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def dev_project(executor: Any, intent: Intent) -> ExecutionResult:
     """Switch or inspect active coding project."""
     from .dev_copilot import get_active_project, list_projects, set_active_project
@@ -204,7 +214,8 @@ def ide_relay(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execu
             hwnds = ide_only_hwnds or executor._find_app_hwnds(ide_procs)
             if hwnds:
                 boot_title = executor._window_title_for_hwnd(int(hwnds[0]))
-                if is_sensitive_window(boot_title):
+                boot_proc = _proc_name_for_hwnd(int(hwnds[0]))
+                if is_sensitive_window(boot_title, process_name=boot_proc):
                     executor._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
                     executor._status("Sensitive window blocked", "#f59e0b")
                     return ExecutionResult(
@@ -265,7 +276,8 @@ def ide_relay(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execu
         )
 
     win_title = hwnd_titles.get(chosen_hwnd, "")
-    if is_sensitive_window(win_title):
+    win_proc = _proc_name_for_hwnd(chosen_hwnd)
+    if is_sensitive_window(win_title, process_name=win_proc):
         executor._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
         executor._status("Sensitive window blocked", "#f59e0b")
         return ExecutionResult(
@@ -296,7 +308,8 @@ def ide_relay(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execu
             action_taken="ide_relay_focus_failed",
         )
     win_title = hwnd_titles.get(chosen_hwnd, fg_title)
-    if is_sensitive_window(win_title):
+    win_proc = _proc_name_for_hwnd(chosen_hwnd)
+    if is_sensitive_window(win_title, process_name=win_proc):
         executor._overlay_state("blocked", "Sensitive window", app="Antigravity IDE")
         return ExecutionResult(
             False,

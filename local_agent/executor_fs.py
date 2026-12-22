@@ -171,7 +171,7 @@ def find_file(executor: Any, intent: Intent, *, search_roots: list[Path] | None 
                     for entry in it:
                         scanned += 1
                         name = entry.name
-                        if name.startswith("."):
+                        if name.startswith(".") or _SECRET_FILE_RE.search(name):
                             continue
                         p = Path(entry.path)
                         if entry.is_dir(follow_symlinks=False):
@@ -201,6 +201,10 @@ def find_file(executor: Any, intent: Intent, *, search_roots: list[Path] | None 
 
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     best = candidates[0][2]
+    resolved_best = best.resolve(strict=False)
+    if _SECRET_FILE_RE.search(best.name) or _SECRET_FILE_RE.search(resolved_best.name):
+        executor._status("Blocked secret file", "#ef4444")
+        return ExecutionResult(False, f"Refused to open sensitive file '{best.name}'.", verified=True, action_taken="find_file_blocked")
     executor._status(f"Opening {best.name[:32]}", "#38bdf8")
     try:
         os.startfile(str(best))  # type: ignore[attr-defined]

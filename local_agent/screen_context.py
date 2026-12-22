@@ -76,10 +76,10 @@ def identify_active_window(
     title = get_foreground_title() if title_override is None else str(title_override or "")
     if process_name_override is not None:
         proc = str(process_name_override or "")
-    elif title_override is None:
-        proc = _get_foreground_process_name()
     else:
-        proc = ""
+        # Resolve live foreground process name even when title_override is passed,
+        # so a benign title cannot bypass process-name sensitivity checks.
+        proc = _get_foreground_process_name()
     cat = classify_app_category(title)
     sensitive = bool(is_sensitive_window(title, process_name=proc))
     out: dict[str, Any] = {

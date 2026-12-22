@@ -293,7 +293,7 @@ def extract_antigravity_snapshot(
     hwnd = int(win.get("hwnd") or 0)
     title = str(win.get("title") or "Antigravity IDE")
     proc = str(win.get("proc") or "")
-    sensitive = bool(is_sensitive_window(title))
+    sensitive = bool(is_sensitive_window(title, process_name=proc))
     if sensitive:
         return {
             "ok": False,

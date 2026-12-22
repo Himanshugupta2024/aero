@@ -19,6 +19,37 @@ OLLAMA_PORT = 11434
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
+_KNOWN_VISION_MODEL_TOKENS = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "o4-mini",
+    "gemini-",
+    "claude-3",
+    "claude-4",
+    "qwen2.5-vl",
+    "qwen2.5vl",
+    "qwen3-vl",
+    "qwen3vl",
+    "qwen-vl",
+    "llava",
+    "llama-3.2-11b-vision",
+    "llama-3.2-90b-vision",
+    "llama3.2-vision",
+    "moondream",
+    "minicpm-v",
+    "pixtral",
+    "deepseek-flash",
+)
+
+
+def is_known_vision_model(model: str) -> bool:
+    """Return True only when the model id matches an explicit vision-capable allowlist."""
+    low = (model or "").strip().lower()
+    if not low or low == "openrouter/free":
+        return False
+    return any(tok in low for tok in _KNOWN_VISION_MODEL_TOKENS)
+
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
@@ -41,7 +72,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
 
 
 class OpenAICompatibleProvider:
-    supports_images = True
+    supports_images = False
     supports_audio_in = False
     vendor = "openai-compatible"
 
@@ -53,6 +84,7 @@ class OpenAICompatibleProvider:
         vendor: str | None = None,
         think_off: bool = False,
         reasoning_effort: str = "",
+        supports_images: bool | None = None,
     ):
         if vendor:
             self.vendor = vendor
@@ -63,6 +95,9 @@ class OpenAICompatibleProvider:
         # DeepSeek and Vercel subclasses build their own and never send it.
         self.reasoning_effort = reasoning_effort.strip()
         self.model = model
+        self.supports_images = (
+            bool(supports_images) if supports_images is not None else is_known_vision_model(model)
+        )
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url

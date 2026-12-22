@@ -80,6 +80,16 @@ def _is_within_roots(resolved_path: Path, roots: Sequence[Path | str]) -> bool:
     return False
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS junction."""
+    if path.is_symlink():
+        return True
+    isj = getattr(os.path, "isjunction", None)
+    if callable(isj) and isj(path):
+        return True
+    return False
+
+
 def _validate_target_path(
     raw_path: Path | str,
     *,
@@ -91,8 +101,8 @@ def _validate_target_path(
         return None, "Empty or invalid path."
     p = Path(s).expanduser()
     try:
-        if p.is_symlink():
-            return None, f"Symlink refused: '{p.name}'."
+        if _is_symlink_or_junction(p):
+            return None, f"Symlink/junction refused: '{p.name}'."
     except OSError as exc:
         return None, f"Cannot inspect path '{s}': {type(exc).__name__}"
     try:
@@ -223,7 +233,7 @@ class UndoManager:
                     for dname in sorted(dirs):
                         dp = root_p / dname
                         try:
-                            if dp.is_symlink():
+                            if _is_symlink_or_junction(dp):
                                 continue
                         except OSError:
                             continue
@@ -367,7 +377,9 @@ class UndoManager:
         dst: str | Path = "",
         backup_path: str | Path = "",
         *,
+        pre_sha256: str = "",
         post_sha256: str = "",
+        sha256: str = "",
     ) -> dict[str, Any]:
         """Append a single step-level mutating op record to journal.jsonl."""
         mid = str(mission_id or "").strip()[:80]
@@ -387,11 +399,29 @@ class UndoManager:
             dst_str = str(dst_clean)
 
         bp_str = ""
+        bp_clean: Path | None = None
         if str(backup_path or "").strip():
-            bp_clean = Path(str(backup_path)).expanduser().resolve(strict=False)
-            if bp_clean.is_symlink():
-                return {"ok": False, "error": "Symlink backup_path refused."}
+            bp_raw_p = Path(str(backup_path)).expanduser()
+            try:
+                if _is_symlink_or_junction(bp_raw_p):
+                    return {"ok": False, "error": "Symlink/junction backup_path refused."}
+                bp_clean = bp_raw_p.resolve(strict=False)
+                if _is_symlink_or_junction(bp_clean):
+                    return {"ok": False, "error": "Symlink/junction backup_path refused."}
+            except OSError as exc:
+                return {"ok": False, "error": f"Cannot inspect backup_path: {type(exc).__name__}"}
             bp_str = str(bp_clean)
+
+        eff_pre_sha = str(pre_sha256 or "").strip()[:64]
+        if not eff_pre_sha and op_low in {"write", "edit"}:
+            try:
+                if bp_clean is not None and bp_clean.is_file():
+                    eff_pre_sha = _sha256_file(bp_clean)
+                elif src_clean.is_file():
+                    eff_pre_sha = _sha256_file(src_clean)
+            except OSError:
+                eff_pre_sha = ""
+        eff_post_sha = str(post_sha256 or sha256 or "").strip()[:64]
 
         entry = {
             "op_id": f"op_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
@@ -401,7 +431,9 @@ class UndoManager:
             "src": str(src_clean),
             "dst": dst_str,
             "backup_path": bp_str,
-            "post_sha256": str(post_sha256 or "").strip()[:64],
+            "pre_sha256": eff_pre_sha,
+            "post_sha256": eff_post_sha,
+            "sha256": str(sha256 or eff_post_sha or "").strip()[:64],
             "status": "recorded",
         }
         with self._lock:
@@ -611,9 +643,30 @@ class UndoManager:
                 if dry_run:
                     actions.append({"path": str(dst_p), "dst": str(src_p), "action": "would_move_back"})
                     continue
+                overwritten_backup = ""
+                if src_p.exists():
+                    if not force:
+                        conflicts.append({"path": str(src_p), "action": "move_back", "reason": "Original source path already exists."})
+                        continue
+                    try:
+                        if _is_symlink_or_junction(src_p) or not src_p.is_file():
+                            errors.append(f"Refusing force overwrite of non-file or symlink/junction '{src_p}'.")
+                            continue
+                        fb_dir = self.store_dir / "force_backups"
+                        fb_dir.mkdir(parents=True, exist_ok=True)
+                        safe_nm = _SAFE_NAME_RE.sub("_", src_p.name)[:60] or "file"
+                        fb_path = fb_dir / f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}_{safe_nm}"
+                        shutil.copy2(src_p, fb_path)
+                        overwritten_backup = str(fb_path)
+                    except OSError as exc:
+                        errors.append(f"Failed to back up existing destination before force overwrite '{src_p.name}': {type(exc).__name__}")
+                        continue
                 src_p.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(dst_p, src_p)
-                actions.append({"path": str(dst_p), "dst": str(src_p), "action": "moved_back"})
+                act_rec: dict[str, Any] = {"path": str(dst_p), "dst": str(src_p), "action": "moved_back"}
+                if overwritten_backup:
+                    act_rec["overwritten_backup"] = overwritten_backup
+                actions.append(act_rec)
 
             elif op in {"copy", "create"}:
                 rem_raw = dst_raw or src_raw
@@ -638,12 +691,24 @@ class UndoManager:
 
             elif op in {"write", "edit"} and bp_raw:
                 src_p, es = _validate_target_path(src_raw, allowed_roots=allowed_roots, require_allowed_roots=True)
-                bp = Path(bp_raw).expanduser().resolve(strict=False)
+                bp_raw_p = Path(bp_raw).expanduser()
+                try:
+                    bp_is_link = _is_symlink_or_junction(bp_raw_p)
+                    bp = bp_raw_p.resolve(strict=False)
+                    if not bp_is_link:
+                        bp_is_link = _is_symlink_or_junction(bp)
+                except OSError:
+                    bp = bp_raw_p
+                    bp_is_link = True
                 in_store = _is_within_roots(bp, (self.store_dir,))
-                if es or src_p is None or not in_store or not bp.is_file() or bp.is_symlink():
+                if es or src_p is None or not in_store or not bp.is_file() or bp_is_link:
                     errors.append(es or f"Invalid or outside-store backup for '{src_raw}'.")
                     continue
                 expected_sha = str(entry.get("pre_sha256") or entry.get("sha256") or "")
+                post_check_sha = str(entry.get("post_sha256") or entry.get("sha256") or "")
+                if src_p.is_file() and post_check_sha and not force and _sha256_file(src_p) != post_check_sha:
+                    conflicts.append({"path": str(src_p), "action": "restore", "reason": "File modified externally after recorded op."})
+                    continue
                 if dry_run:
                     actions.append({"path": str(src_p), "action": "would_restore", "expected_sha256": expected_sha})
                     continue

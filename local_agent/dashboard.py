@@ -17,6 +17,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
+from aero_core.safety.killswitch import KillSwitch
+
 from . import health_ptt, mic_config, resources, voice_metrics
 from .brain import DEFAULT_HOME_DIR, AeroBrain, scrub_secrets
 from .memory import MemoryStore
@@ -478,6 +480,28 @@ refresh();
 """
 
 
+def _scoped_killswitch(global_ks: KillSwitch, local_ks: KillSwitch) -> Any:
+    """Read-only combined view so global emergency stop or per-mission cancel halts runs."""
+
+    class _CombinedKillSwitch:
+        @property
+        def stopped(self) -> bool:
+            return bool(global_ks.stopped or local_ks.stopped)
+
+        @property
+        def reason(self) -> str | None:
+            return global_ks.reason if global_ks.stopped else local_ks.reason
+
+        def trigger(self, reason: str) -> None:
+            local_ks.trigger(reason)
+
+        def reset(self) -> None:
+            # Never clear global emergency stop implicitly from a mission resume.
+            local_ks.reset()
+
+    return _CombinedKillSwitch()
+
+
 def create_dashboard_server(
     *,
     host: str = DEFAULT_DASHBOARD_HOST,
@@ -485,6 +509,7 @@ def create_dashboard_server(
     token: str | None = None,
     brain: AeroBrain | None = None,
     memory: MemoryStore | None = None,
+    killswitch: KillSwitch | None = None,
     status_fn: Callable[[bool], dict[str, Any]] | None = None,
     replay_fn: Callable[[], dict[str, Any]] | None = None,
     unload_fn: Callable[[str], bool] | None = None,
@@ -494,6 +519,17 @@ def create_dashboard_server(
     session_token = token or secrets.token_urlsafe(24)
     br = brain or AeroBrain()
     mem = memory or MemoryStore()
+    dash_ks = killswitch if killswitch is not None else KillSwitch()
+    ks_lock = threading.Lock()
+    mission_ks_map: dict[str, KillSwitch] = {}
+
+    def _get_mission_ks(task_id: str) -> KillSwitch:
+        with ks_lock:
+            mks = mission_ks_map.get(task_id)
+            if mks is None:
+                mks = KillSwitch()
+                mission_ks_map[task_id] = mks
+            return mks
 
     get_status = status_fn or (lambda live_mcp=False: collect_dashboard_status(brain=br, memory=mem, live_mcp=live_mcp))
     do_replay = replay_fn or (lambda: replay_traces(builtin_regression_traces()))
@@ -697,15 +733,27 @@ def create_dashboard_server(
                 from .mission_engine import MissionEngine
 
                 eng = MissionEngine(memory=mem, brain=br)
+                mks = _get_mission_ks(tid)
+                run_ks = _scoped_killswitch(dash_ks, mks)
                 try:
                     if verb == "pause":
+                        mks.trigger(f"dashboard pause {tid}")
                         res = eng.pause(tid)
                     elif verb == "cancel":
+                        mks.trigger(f"dashboard cancel {tid}")
                         res = eng.cancel(tid)
                     elif verb == "approve":
-                        res = eng.approve_step(tid)
+                        if dash_ks.stopped:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "Dashboard killswitch active; cannot approve/run mission."})
+                            return
+                        mks.reset()
+                        res = eng.approve_step(tid, killswitch=run_ks)
                     else:
-                        res = eng.run_mission(tid)
+                        if dash_ks.stopped:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "Dashboard killswitch active; cannot resume mission."})
+                            return
+                        mks.reset()
+                        res = eng.run_mission(tid, killswitch=run_ks)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                     return

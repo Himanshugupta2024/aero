@@ -10,12 +10,16 @@ Worker contract:
 - Constraints:
   - Strictly binds to loopback (`127.0.0.1` / `::1`); refuses `0.0.0.0` and LAN/public hosts.
   - Validates loopback `Host` header (DNS rebinding guard) reusing `dashboard.py` primitives.
-  - Mutating POST endpoints require: CSRF header `X-Aero-CSRF` (constant-time compare),
+  - Requires `X-Aero-Token` auth header (constant-time compare) on all `/api/*` GET and POST routes.
+    The session token is delivered in the returned launch URL (`/?t=<token>`), never embedded in
+    unauthenticated `GET /` HTML.
+  - Mutating POST endpoints additionally require: CSRF header `X-Aero-CSRF` (constant-time compare),
     same-origin `Origin` (or `Referer`) header, `Content-Type: application/json`, and bounded body size.
   - Secret-scrubs every JSON response via `dashboard._scrub_obj` + `brain.scrub_secrets`.
   - Zero CDN/external assets; all untrusted strings rendered strictly via `textContent` / escaping.
-  - Approval endpoint ONLY records decision in `TaskStateStore` (never executes arbitrary code
-    or bypasses `permission_policy`).
+  - Approval endpoint ONLY records decision in `TaskStateStore` for steps actually in
+    `waiting_approval` status (never executes arbitrary code or bypasses `permission_policy`),
+    and verifies optional `param_digest` / `params_digest` against canonical step params when provided.
   - Undo endpoint refuses when `allowed_roots` is empty.
 - Failure cases: Unknown mission returns 404; bad Host/CSRF/Origin returns 403; wrong Content-Type
   returns 415; oversized body returns 413; missing stores degrade cleanly to empty lists / 503.
@@ -23,6 +27,7 @@ Worker contract:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import re
@@ -46,6 +51,16 @@ _MAX_POST_BYTES = 16_384
 _MISSION_DETAIL_RE = re.compile(r"^/api/missions/([A-Za-z0-9._-]{1,64})$")
 _MISSION_APPROVE_RE = re.compile(r"^/api/missions/([A-Za-z0-9._-]{1,64})/approve$")
 _UNDO_POST_RE = re.compile(r"^/api/undo/([A-Za-z0-9._-]{1,80})$")
+
+
+def _step_param_digest(step: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 digest of a mission step's skill + params."""
+    payload = {
+        "skill": str(step.get("skill") or ""),
+        "params": step.get("params") if isinstance(step.get("params"), dict) else {},
+    }
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -108,6 +123,7 @@ def _scrub_mission_detail(m: dict[str, Any], secs: list[str]) -> dict[str, Any]:
             "verifier": str(s.get("verifier") or ""),
             "status": str(s.get("status") or ""),
             "attempts": _safe_int(s.get("attempts"), 0),
+            "param_digest": _step_param_digest(s),
             "output": s.get("output") or {},
             "verification": s.get("verification") or {},
             "error": str(s.get("error") or ""),
@@ -191,10 +207,14 @@ def _read_open_gaps(gap_store: Any, *, limit: int = 15) -> list[dict[str, Any]]:
 
 
 def render_missions_html(csrf_token: str = "") -> str:
-    """Return a self-contained, zero-CDN, XSS-safe HTML/CSS/JS live missions dashboard."""
-    # Embed CSRF token via JSON encoding inside a non-executable script block to avoid XSS.
-    safe_cfg = json.dumps({"csrf": str(csrf_token or "")}).replace("<", "\\u003c").replace(">", "\\u003e")
-    return f"""<!doctype html>
+    """Return a self-contained, zero-CDN, XSS-safe HTML/CSS/JS live missions dashboard.
+
+    Never embeds the session/CSRF token in HTML; the JS client reads `?t=<token>` from
+    the launch URL, strips it via `history.replaceState`, and sends `X-Aero-Token` /
+    `X-Aero-CSRF` on API calls.
+    """
+    _ = csrf_token
+    return """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -261,68 +281,68 @@ pre{{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);
     <div id="gapsList" class="list"></div>
   </section>
 </main>
-<script id="aero-cfg" type="application/json">{safe_cfg}</script>
 <script>
-(() => {{
-  const cfgEl = document.getElementById("aero-cfg");
-  const cfg = cfgEl ? JSON.parse(cfgEl.textContent || "{{}}") : {{}};
-  const CSRF = String(cfg.csrf || "");
+(() => {
+  const QS = new URLSearchParams(location.search);
+  const TOKEN = QS.get("t") || "";
+  if (QS.has("t")) history.replaceState(null, "", location.pathname);
+  const CSRF = TOKEN;
   let selectedId = "";
 
-  const el = (tag, cls, text) => {{
+  const el = (tag, cls, text) => {
     const n = document.createElement(tag);
     if (cls) n.className = cls;
     if (text !== undefined && text !== null) n.textContent = String(text);
     return n;
-  }};
+  };
 
-  const pillClass = (status) => {{
+  const pillClass = (status) => {
     const s = String(status || "").toUpperCase();
     if (["COMPLETED", "VERIFIED", "DRY_RUN", "UNDONE"].includes(s)) return "pill ok";
     if (["FAILED", "CANCELLED", "DENIED", "ERROR"].includes(s)) return "pill err";
     if (["WAITING_APPROVAL", "PAUSED", "PARTIAL", "RUNNING", "EXECUTING"].includes(s)) return "pill warn";
     return "pill";
-  }};
+  };
 
-  const setMsg = (txt) => {{
+  const setMsg = (txt) => {
     const m = document.getElementById("statusMsg");
     if (m) m.textContent = String(txt || "");
-  }};
+  };
 
-  async function api(path, method = "GET", body = null) {{
-    const headers = {{}};
-    const opts = {{ method, headers }};
-    if (method !== "GET") {{
+  async function api(path, method = "GET", body = null) {
+    const headers = { "X-Aero-Token": TOKEN };
+    const opts = { method, headers };
+    if (method !== "GET") {
       headers["X-Aero-CSRF"] = CSRF;
       headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body || {{}});
-    }}
+      opts.body = JSON.stringify(body || {});
+    }
     const res = await fetch(path, opts);
-    const data = await res.json().catch(() => ({{ error: "Invalid JSON response" }}));
+    const data = await res.json().catch(() => ({ error: "Invalid JSON response" }));
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
     return data;
-  }}
+  }
 
-  async function loadMissions() {{
+  async function loadMissions() {
     const data = await api("/api/missions");
     const box = document.getElementById("missionsList");
     box.replaceChildren();
     const items = Array.isArray(data.missions) ? data.missions : [];
-    if (!items.length) {{
+    if (!items.length) {
       box.appendChild(el("div", "mut", "No missions recorded yet."));
       return;
-    }}
-    if (!selectedId || !items.some((m) => m.task_id === selectedId)) {{
+    }
+    if (!selectedId || !items.some((m) => m.task_id === selectedId)) {
       selectedId = items[0].task_id;
-    }}
-    for (const m of items) {{
+    }
+    for (const m of items) {
       const card = el("div", m.task_id === selectedId ? "item active" : "item");
       const top = el("div", "row");
       top.appendChild(el("span", "mono", m.task_id));
       top.appendChild(el("span", pillClass(m.status), m.status));
-      if ((m.waiting_approvals || []).length > 0) {{
+      if ((m.waiting_approvals || []).length > 0) {
         top.appendChild(el("span", "pill warn", m.waiting_approvals.length + " approval(s)"));
-      }}
+      }
       card.appendChild(top);
       card.appendChild(el("div", "", m.goal || "(no goal)"));
       const meta = el("div", "mut",
@@ -331,34 +351,33 @@ pre{{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);
         (m.error ? " | Error: " + m.error : "")
       );
       card.appendChild(meta);
-      card.addEventListener("click", () => {{
+      card.addEventListener("click", () => {
         selectedId = m.task_id;
         loadAll();
-      }});
+      });
       box.appendChild(card);
-    }}
-  }}
+    }
+  }
 
-  async function decideStep(taskId, stepId, decision) {{
-    try {{
-      const r = await api("/api/missions/" + encodeURIComponent(taskId) + "/approve", "POST", {{
-        step_id: stepId,
-        decision,
-      }});
+  async function decideStep(taskId, stepId, decision, paramDigest) {
+    try {
+      const payload = { step_id: stepId, decision };
+      if (paramDigest) payload.param_digest = paramDigest;
+      const r = await api("/api/missions/" + encodeURIComponent(taskId) + "/approve", "POST", payload);
       setMsg("Recorded " + r.decision + " for " + taskId + "/" + stepId);
       await loadAll();
-    }} catch (e) {{
+    } catch (e) {
       setMsg("Error: " + e.message);
-    }}
-  }}
+    }
+  }
 
-  async function loadDetail() {{
+  async function loadDetail() {
     const box = document.getElementById("missionDetail");
     box.replaceChildren();
-    if (!selectedId) {{
+    if (!selectedId) {
       box.appendChild(el("div", "mut", "Select a mission."));
       return;
-    }}
+    }
     const d = await api("/api/missions/" + encodeURIComponent(selectedId));
     const hdr = el("div", "row");
     hdr.appendChild(el("span", "mono", d.task_id));
@@ -369,85 +388,85 @@ pre{{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);
     if (d.error) box.appendChild(el("div", "pill err", "Error: " + d.error));
 
     const steps = Array.isArray(d.steps) ? d.steps : [];
-    if (steps.length) {{
+    if (steps.length) {
       const tbl = el("table");
       const thr = el("tr");
       for (const h of ["Step", "Skill / Tier", "Status", "Trace / Action"]) thr.appendChild(el("th", "", h));
       tbl.appendChild(thr);
-      for (const s of steps) {{
+      for (const s of steps) {
         const tr = el("tr");
         const c1 = el("td", "mono", s.step_id);
         const c2 = el("td", "mono", (s.skill || "") + " [" + (s.permission_tier || "") + "]");
         const c3 = el("td");
         c3.appendChild(el("span", pillClass(s.status), s.status));
         const c4 = el("td");
-        if (s.status === "waiting_approval") {{
+        if (s.status === "waiting_approval") {
           const bar = el("div", "row");
           const okBtn = el("button", "ok", "Approve");
           okBtn.type = "button";
-          okBtn.addEventListener("click", () => decideStep(d.task_id, s.step_id, "approved"));
+          okBtn.addEventListener("click", () => decideStep(d.task_id, s.step_id, "approved", s.param_digest || ""));
           const dnBtn = el("button", "err", "Deny");
           dnBtn.type = "button";
-          dnBtn.addEventListener("click", () => decideStep(d.task_id, s.step_id, "denied"));
+          dnBtn.addEventListener("click", () => decideStep(d.task_id, s.step_id, "denied", s.param_digest || ""));
           bar.appendChild(okBtn);
           bar.appendChild(dnBtn);
           c4.appendChild(bar);
-        }}
+        }
         if (s.error) c4.appendChild(el("div", "mut", "err: " + s.error));
-        if (s.verification && Object.keys(s.verification).length) {{
+        if (s.verification && Object.keys(s.verification).length) {
           c4.appendChild(el("pre", "mono", JSON.stringify(s.verification, null, 2)));
-        }}
-        if (s.output && Object.keys(s.output).length) {{
+        }
+        if (s.output && Object.keys(s.output).length) {
           c4.appendChild(el("pre", "mono", JSON.stringify(s.output, null, 2)));
-        }}
+        }
         tr.appendChild(c1);
         tr.appendChild(c2);
         tr.appendChild(c3);
         tr.appendChild(c4);
         tbl.appendChild(tr);
-      }}
+      }
       box.appendChild(tbl);
-    }} else {{
+    } else {
       box.appendChild(el("div", "mut", "No steps recorded for this mission."));
-    }}
+    }
 
     const cps = Array.isArray(d.checkpoints) ? d.checkpoints : [];
-    if (cps.length) {{
+    if (cps.length) {
       box.appendChild(el("h2", "", "Checkpoints"));
-      for (const cp of cps.slice(-8)) {{
+      for (const cp of cps.slice(-8)) {
         box.appendChild(el("div", "mut mono", (cp.step_id || "-") + ": " + (cp.note || "")));
-      }}
-    }}
+      }
+    }
 
     const apps = Array.isArray(d.approvals) ? d.approvals : [];
-    if (apps.length) {{
+    if (apps.length) {
       box.appendChild(el("h2", "", "Approval Log"));
-      for (const a of apps.slice(-10)) {{
+      for (const a of apps.slice(-10)) {
         box.appendChild(el("div", "mut mono", (a.step_id || "-") + " -> " + (a.decision || "") + " (" + (a.actor || "") + ")"));
-      }}
-    }}
-  }}
+      }
+    }
+  }
 
-  async function runUndo(rpId, dryRun) {{
-    try {{
-      const r = await api("/api/undo/" + encodeURIComponent(rpId), "POST", {{ dry_run: dryRun }});
+  async function runUndo(rpId, dryRun) {
+    try {
+      const r = await api("/api/undo/" + encodeURIComponent(rpId), "POST", { dry_run: dryRun });
       setMsg((dryRun ? "Dry-run undo " : "Undo ") + rpId + ": " + (r.ok ? "ok" : (r.error || "failed")));
       await loadAll();
-    }} catch (e) {{
+    } catch (e) {
       setMsg("Undo error: " + e.message);
-    }}
-  }}
+    }
+  }
 
-  async function loadUndo() {{
+  async function loadUndo() {
     const data = await api("/api/undo");
     const box = document.getElementById("undoList");
     box.replaceChildren();
     const items = Array.isArray(data.restore_points) ? data.restore_points : [];
-    if (!items.length) {{
+    if (!items.length) {
       box.appendChild(el("div", "mut", "No restore points available."));
       return;
-    }}
-    for (const rp of items) {{
+    }
+    for (const rp of items) {
       const id = String(rp.rp_id || rp.id || "");
       const card = el("div", "item");
       const top = el("div", "row");
@@ -456,7 +475,7 @@ pre{{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);
       card.appendChild(top);
       card.appendChild(el("div", "", rp.label || rp.mission_id || "(snapshot)"));
       const bar = el("div", "row");
-      if (id && String(rp.status || "") !== "undone") {{
+      if (id && String(rp.status || "") !== "undone") {
         const dryBtn = el("button", "", "Dry-run");
         dryBtn.type = "button";
         dryBtn.addEventListener("click", () => runUndo(id, true));
@@ -465,22 +484,22 @@ pre{{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);
         revBtn.addEventListener("click", () => runUndo(id, false));
         bar.appendChild(dryBtn);
         bar.appendChild(revBtn);
-      }}
+      }
       card.appendChild(bar);
       box.appendChild(card);
-    }}
-  }}
+    }
+  }
 
-  async function loadGaps() {{
+  async function loadGaps() {
     const data = await api("/api/gaps");
     const box = document.getElementById("gapsList");
     box.replaceChildren();
     const items = Array.isArray(data.gaps) ? data.gaps : [];
-    if (!items.length) {{
+    if (!items.length) {
       box.appendChild(el("div", "mut", "No open capability gaps."));
       return;
-    }}
-    for (const g of items) {{
+    }
+    for (const g of items) {
       const card = el("div", "item");
       const top = el("div", "row");
       top.appendChild(el("span", "mono", g.missing_capability || "general.unclassified"));
@@ -488,23 +507,23 @@ pre{{margin:6px 0 0;padding:8px;background:#0b111a;border:1px solid var(--line);
       card.appendChild(top);
       card.appendChild(el("div", "mut", g.goal_text || ""));
       box.appendChild(card);
-    }}
-  }}
+    }
+  }
 
-  async function loadAll() {{
-    try {{
+  async function loadAll() {
+    try {
       await Promise.all([loadMissions(), loadUndo(), loadGaps()]);
       await loadDetail();
       setMsg("Updated " + new Date().toLocaleTimeString());
-    }} catch (e) {{
+    } catch (e) {
       setMsg("Error: " + e.message);
-    }}
-  }}
+    }
+  }
 
   document.getElementById("refreshBtn").addEventListener("click", loadAll);
   loadAll();
   setInterval(loadAll, 5000);
-}})();
+})();
 </script>
 </body>
 </html>
@@ -565,6 +584,13 @@ def create_missions_dashboard_server(
                 return False
             return True
 
+        def _check_token(self) -> bool:
+            got = self.headers.get("X-Aero-Token", "")
+            if not got or not hmac.compare_digest(got, token):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Missing or invalid X-Aero-Token."})
+                return False
+            return True
+
         def _drain_request_body(self, max_bytes: int = 65_536) -> None:
             raw_len = self.headers.get("Content-Length") or "0"
             try:
@@ -582,6 +608,8 @@ def create_missions_dashboard_server(
 
         def _check_mutation_security(self) -> bool:
             if not self._check_host():
+                return False
+            if not self._check_token():
                 return False
             srv_port = int(self.server.server_address[1])
             origin = self.headers.get("Origin", "")
@@ -640,13 +668,16 @@ def create_missions_dashboard_server(
             secs = _extra_secrets(br)
 
             if path in {"/", "/index.html"}:
-                html_bytes = render_missions_html(token).encode("utf-8")
+                html_bytes = render_missions_html("").encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self._sec_headers()
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html_bytes)))
                 self.end_headers()
                 self.wfile.write(html_bytes)
+                return
+
+            if path.startswith("/api/") and not self._check_token():
                 return
 
             if path == "/api/missions":
@@ -699,10 +730,30 @@ def create_missions_dashboard_server(
                 if mission is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Mission '{tid}' not found."})
                     return
-                step_ids = {str(s.get("step_id") or "") for s in mission.get("steps") or []}
-                if step_id not in step_ids:
+                steps_by_id = {str(s.get("step_id") or ""): s for s in mission.get("steps") or []}
+                target_step = steps_by_id.get(step_id)
+                if target_step is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Step '{step_id}' not found in mission '{tid}'."})
                     return
+                cur_status = str(target_step.get("status") or "")
+                if cur_status != "waiting_approval":
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"ok": False, "error": f"Step '{step_id}' is not awaiting approval (status={cur_status!r})."},
+                    )
+                    return
+                expected_digest = _step_param_digest(target_step)
+                provided_digest = body.get("param_digest")
+                if provided_digest is None and "params_digest" in body:
+                    provided_digest = body.get("params_digest")
+                if provided_digest is not None:
+                    got_digest = str(provided_digest).strip().lower()
+                    if not got_digest or not hmac.compare_digest(got_digest, expected_digest):
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"ok": False, "error": "Approval param_digest mismatch (step parameters changed)."},
+                        )
+                        return
                 t_store.record_approval(tid, step_id, decision, actor="mission_dashboard")
                 self._send_json(
                     HTTPStatus.OK,
@@ -711,6 +762,7 @@ def create_missions_dashboard_server(
                         "task_id": tid,
                         "step_id": step_id,
                         "decision": decision,
+                        "param_digest": expected_digest,
                         "actor": "mission_dashboard",
                         "message": f"Recorded {decision} for {tid}/{step_id} (no arbitrary execution triggered).",
                     },
@@ -751,7 +803,7 @@ def create_missions_dashboard_server(
 
     server = ThreadingHTTPServer((bind_host, int(port)), _Handler)
     actual_port = int(server.server_address[1])
-    url = f"http://{bind_host}:{actual_port}/"
+    url = f"http://{bind_host}:{actual_port}/?t={token}"
     return server, url, token
 
 

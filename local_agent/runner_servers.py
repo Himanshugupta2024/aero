@@ -277,21 +277,28 @@ def install_startup_shortcut(*, aero_home: Path | None = None, lnk_path: Path | 
         return False, f"Launcher not found: {aero_cmd}"
     lnk = lnk_path or startup_shortcut_path()
     lnk.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["AERO_SC_LNK"] = str(lnk)
+    env["AERO_SC_TARGET"] = str(aero_cmd)
+    env["AERO_SC_ARGS"] = "--startup"
+    env["AERO_SC_WORKDIR"] = str(home)
+    env["AERO_SC_DESC"] = f"Aero Local Voice Assistant (Standby: say {_wake_phrase_hint()})"
     ps = (
-        f"$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut({json.dumps(str(lnk))}); "
-        f"$sc.TargetPath = {json.dumps(str(aero_cmd))}; "
-        f"$sc.Arguments = '--startup'; "
-        f"$sc.WorkingDirectory = {json.dumps(str(home))}; "
-        f"$sc.WindowStyle = 7; "
-        f"$sc.Description = {json.dumps(f'Aero Local Voice Assistant (Standby: say {_wake_phrase_hint()})')}; "
-        f"$sc.Save()"
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut($env:AERO_SC_LNK); "
+        "$sc.TargetPath = $env:AERO_SC_TARGET; "
+        "$sc.Arguments = $env:AERO_SC_ARGS; "
+        "$sc.WorkingDirectory = $env:AERO_SC_WORKDIR; "
+        "$sc.WindowStyle = 7; "
+        "$sc.Description = $env:AERO_SC_DESC; "
+        "$sc.Save()"
     )
     from aero_core.safety.procs import run_tracked
 
     rc, out_s, err_s = run_tracked(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
         timeout=10.0,
+        env=env,
     )
     if rc != 0:
         return False, (err_s or out_s or f"exit {rc}").strip()

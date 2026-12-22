@@ -578,11 +578,7 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
         status_kind, step_res = executor._goal_exec_step(parsed, intent, reply_lang=reply_lang, cdp_active=cdp_active)
         if status_kind == "done":
             executor._pulse_here("Goal done", pulse=True)
-            has_evidence = (
-                (actions_taken > 0 and last_step_verified)
-                or bool(parsed.get("evidence"))
-                or (actions_taken > 0 and last_step_ok and mad_before is None)
-            )
+            has_evidence = actions_taken > 0 and last_step_verified
             if has_evidence:
                 executor._overlay_state("completed", step_res.message[:36])
                 executor._status(step_res.message[:36], "#22c55e")
@@ -610,14 +606,31 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
         actions_taken += 1
         if step_res.ok and act not in {"wait_ms", "remember"} and not executor.killswitch.stopped:
             time.sleep(0.35)
-        _, fg_after = fg_info_fn()
+        fg_after_hwnd = 0
+        try:
+            fg_after_raw = fg_info_fn()
+            fg_after_hwnd = int(fg_after_raw[0] or 0)
+            fg_after = str(fg_after_raw[1] or "")
+        except Exception:
+            fg_after = ""
         mad_after = mad_fn(roi_rect)
         diff_val = diff_fn(mad_before, mad_after) if (mad_before is not None and mad_after is not None) else 0.0
+        cdp_changed = False
+        if act in {"cdp_navigate", "cdp_click", "cdp_fill"} and step_res.ok and cdp_snap is not None:
+            cdp_after = executor._goal_cdp_snapshot(fg_after or fg)
+            if cdp_after is not None:
+                before_els = [(e.get("id"), e.get("tag"), e.get("label"), e.get("value")) for e in (cdp_snap.get("elements") or [])]
+                after_els = [(e.get("id"), e.get("tag"), e.get("label"), e.get("value")) for e in (cdp_after.get("elements") or [])]
+                cdp_changed = (
+                    str(cdp_after.get("url") or "") != str(cdp_snap.get("url") or "")
+                    or str(cdp_after.get("title") or "") != str(cdp_snap.get("title") or "")
+                    or after_els != before_els
+                )
         screen_changed = (
-            (fg_after and fg_after != fg)
+            bool(fg_after and fg_after != fg)
+            or (fg_after_hwnd > 0 and diff_val >= 1.5)
             or diff_val >= 1.5
-            or act in {"cdp_navigate", "cdp_click", "cdp_fill"}
-            and step_res.ok
+            or cdp_changed
         )
         if not step_res.ok or (
             mad_before is not None

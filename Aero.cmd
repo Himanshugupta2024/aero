@@ -13,9 +13,27 @@ if not exist "%VOICE_PY%" set "VOICE_PY=%AERO_HOME%\.venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=%AERO_HOME%\voice-venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=python"
-if not defined AERO_WAKE_ENGINE set "AERO_WAKE_ENGINE=legacy"
-if not defined AERO_WHISPER_MODEL set "AERO_WHISPER_MODEL=base"
-set "WHISPER_PROMPT=Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open WhatsApp, Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Gemini, ChatGPT, login, sign in, profile, screenshot bhejo, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo, message bhejo."
+if not defined AERO_WAKE_ENGINE (
+    if exist "%AERO_HOME%\wake\tokens.txt" (
+        set "AERO_WAKE_ENGINE=sherpa"
+    ) else if exist "%AERO_HOME%\wake\*.onnx" (
+        set "AERO_WAKE_ENGINE=sherpa"
+    ) else (
+        set "AERO_WAKE_ENGINE=legacy"
+    )
+)
+if not defined AERO_WHISPER_MODEL (
+    if exist "%AERO_HOME%\models\ggml-small-q5_1.bin" (
+        set "AERO_WHISPER_MODEL=small-q5_1"
+    ) else if exist "%AERO_HOME%\whisper\ggml-small-q5_1.bin" (
+        set "AERO_WHISPER_MODEL=small-q5_1"
+    ) else if exist "%~dp0models\ggml-small-q5_1.bin" (
+        set "AERO_WHISPER_MODEL=small-q5_1"
+    ) else (
+        set "AERO_WHISPER_MODEL=base"
+    )
+)
+if not defined WHISPER_PROMPT set "WHISPER_PROMPT=Hey Aero. Open Chrome, Close Chrome, Open VS Code, Open Notepad, Open Explorer, screenshot, brightness 50%%, volume 60%%, go to sleep, open karo, band karo, awaz kam karo, niche scroll karo."
 
 pushd "%AERO_APP_DIR%"
 set "AERO_ARGS=%*"

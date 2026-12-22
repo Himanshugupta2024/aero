@@ -12,6 +12,7 @@ from typing import Any
 
 from .brain import DEFAULT_HOME_DIR
 from .runner import DEFAULT_UTTERANCE_LOG
+from .version import AERO_VERSION
 
 _WHISPER_PROBE_URL = "http://127.0.0.1:8178/"
 _OLLAMA_PROBE_URL = "http://127.0.0.1:11434/api/tags"
@@ -65,6 +66,102 @@ def _cmd_replay(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
         human_text="\n".join(lines),
     )
     return 0 if summary["ok"] else 1
+
+
+def _probe_doctor_environment() -> dict[str, Any]:
+    """Collect local OCR, Indian TTS voice, voice-venv, and Python/sherpa-onnx diagnostics."""
+    import shutil
+    import subprocess
+    import sys
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    sherpa_installed = False
+    try:
+        import importlib.util
+
+        sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
+    except Exception:
+        sherpa_installed = False
+    sherpa_note = (
+        "Python 3.14 detected: sherpa-onnx wheels may be unavailable; use whisper.cpp :8178 or Python 3.11/3.12 voice-venv."
+        if sys.version_info >= (3, 14) and not sherpa_installed
+        else ("sherpa-onnx installed" if sherpa_installed else "sherpa-onnx not installed")
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    voice_venv_dir = repo_root / "voice-venv"
+    voice_venv_scripts = voice_venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    voice_venv_status = "absent"
+    if voice_venv_dir.exists():
+        voice_venv_status = "ok" if voice_venv_scripts.is_dir() else "broken_missing_scripts"
+
+    tesseract_hin_available = False
+    tesseract_langs: list[str] = []
+    if shutil.which("tesseract"):
+        try:
+            tp = subprocess.run(
+                ["tesseract", "--list-langs"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if tp.returncode == 0:
+                tesseract_langs = [
+                    ln.strip()
+                    for ln in (tp.stdout or "").splitlines()
+                    if ln.strip() and not ln.lower().startswith("list of available languages")
+                ]
+                tesseract_hin_available = "hin" in {ln.lower() for ln in tesseract_langs}
+        except Exception:
+            pass
+
+    winrt_hi_in_available = False
+    winrt_ocr_langs: list[str] = []
+    onecore_en_in_voices: list[str] = []
+    if os.name == "nt":
+        ps_cmd = (
+            "$ErrorActionPreference='SilentlyContinue'; "
+            "[Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime] | Out-Null; "
+            "$langs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }); "
+            "$voices = @(Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices\\Tokens' | "
+            "ForEach-Object { (Get-ItemProperty $_.PsPath).'(default)' } | Where-Object { $_ -match 'India|en-IN|Heera|Ravi|Neerja|Prabhat' }); "
+            "@{ocr_langs=$langs; en_in_voices=$voices} | ConvertTo-Json -Compress"
+        )
+        try:
+            pp = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            if pp.returncode == 0 and (pp.stdout or "").strip():
+                parsed = json.loads(pp.stdout.strip())
+                if isinstance(parsed, dict):
+                    raw_langs = parsed.get("ocr_langs") or []
+                    if isinstance(raw_langs, str):
+                        raw_langs = [raw_langs]
+                    winrt_ocr_langs = [str(x) for x in raw_langs if x]
+                    winrt_hi_in_available = any(x.lower().startswith("hi") for x in winrt_ocr_langs)
+                    raw_voices = parsed.get("en_in_voices") or []
+                    if isinstance(raw_voices, str):
+                        raw_voices = [raw_voices]
+                    onecore_en_in_voices = [str(x) for x in raw_voices if x]
+        except Exception:
+            pass
+
+    return {
+        "version": AERO_VERSION,
+        "python_version": py_ver,
+        "winrt_hi_in_ocr": winrt_hi_in_available,
+        "winrt_ocr_languages": winrt_ocr_langs,
+        "tesseract_hin": tesseract_hin_available,
+        "tesseract_languages": tesseract_langs,
+        "onecore_en_in_voices": onecore_en_in_voices,
+        "voice_venv_status": voice_venv_status,
+        "voice_venv_path": str(voice_venv_dir),
+        "sherpa_onnx_installed": sherpa_installed,
+        "sherpa_onnx_compat_note": sherpa_note,
+    }
 
 
 def _cmd_doctor(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
@@ -134,8 +231,14 @@ def _cmd_doctor(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
     }
     if not _pdf_caps.get("ocr_ready"):
         warnings.append(f"pdf.ocr unavailable (missing: {', '.join(_ocr_missing)}).")
+    env_diag = _probe_doctor_environment()
+    if env_diag["voice_venv_status"] == "broken_missing_scripts":
+        warnings.append(f"Repo voice-venv looks broken (missing Scripts\\ directory): {env_diag['voice_venv_path']}.")
+    if env_diag["python_version"].startswith("3.14") and not env_diag["sherpa_onnx_installed"]:
+        warnings.append(env_diag["sherpa_onnx_compat_note"])
 
     data: dict[str, Any] = {
+        "version": AERO_VERSION,
         "whisper_ok": whisper_ok,
         "ollama_ok": ollama_ok,
         "aero_core_ok": aero_core_ok,
@@ -146,10 +249,12 @@ def _cmd_doctor(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
         "mic": mic_lbl,
         "standby_running": mutex_active,
         "startup_shortcut": startup_lnk,
+        "environment": env_diag,
         "feature_readiness": feature_readiness,
         "warnings": warnings,
     }
     lines = [
+        f"Aero version      : {AERO_VERSION}",
         f"Whisper :8178     : {'OK' if whisper_ok else 'OFFLINE'}",
         f"Ollama  :11434    : {'OK' if ollama_ok else 'OFFLINE'}",
         f"aero_core         : {'OK' if aero_core_ok else 'MISSING'}",
@@ -157,6 +262,11 @@ def _cmd_doctor(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
         f"Preferred mic     : {mic_lbl}",
         f"Standby listener  : {'running' if mutex_active else 'stopped'}",
         f"Startup shortcut  : {'installed' if startup_lnk else 'absent'}",
+        f"WinRT hi-IN OCR   : {'OK' if env_diag['winrt_hi_in_ocr'] else 'missing'} (langs={','.join(env_diag['winrt_ocr_languages']) or 'none'})",
+        f"Tesseract hin     : {'OK' if env_diag['tesseract_hin'] else 'missing'}",
+        f"OneCore en-IN TTS : {', '.join(env_diag['onecore_en_in_voices']) or 'none'}",
+        f"voice-venv        : {env_diag['voice_venv_status']}",
+        f"Python/sherpa     : {env_diag['python_version']} ({env_diag['sherpa_onnx_compat_note']})",
         f"pdf.ocr           : {'OK' if _pdf_caps.get('ocr_ready') else 'MISSING (' + ', '.join(_ocr_missing) + ')'}",
         f"canva.create_asset: manual_handoff (OAuth adapter not wired; key={'set' if _canva_key_set else 'unset'})",
         f"Google OAuth      : {'token present' if _google_tok_present else 'not configured'}",
@@ -538,6 +648,9 @@ def _cmd_logs(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
         return 0
     n = max(1, min(500, int(args.lines)))
     src = args.source
+    mission_filter = str(getattr(args, "mission", "") or "").strip()
+    role_filter = str(getattr(args, "role", "") or "").strip()
+    errors_only = bool(getattr(args, "errors_only", False))
     target: Path | None
     if src == "utterances":
         target = _cli.DEFAULT_UTTERANCE_LOG
@@ -547,13 +660,37 @@ def _cmd_logs(args: argparse.Namespace, *, cli_mod: Any = None) -> int:
         target = _cli.DEFAULT_HOME_DIR / "ollama.err.log"
     else:
         runs_dir = _cli.DEFAULT_HOME_DIR / "runs"
-        files = sorted(runs_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if runs_dir.is_dir() else []
-        target = files[0] if files else None
+        pref = runs_dir / "mission_telemetry.jsonl"
+        if (mission_filter or role_filter or errors_only) and pref.is_file():
+            target = pref
+        else:
+            files = sorted(runs_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if runs_dir.is_dir() else []
+            target = files[0] if files else None
     if target is None or not target.is_file():
         _cli._emit(json_mode=args.json, ok=False, command="logs", status="not_found", error=f"No log file found for '{src}'.")
         return 1
     brain = _cli._make_brain(args)
     secrets = brain._active_secrets()
+    if src == "runs" and (mission_filter or role_filter or errors_only):
+        from .mission_trace import filter_run_log
+
+        res = filter_run_log(
+            target,
+            mission_id=mission_filter,
+            role=role_filter,
+            errors_only=errors_only,
+            limit=n,
+            secrets=secrets,
+        )
+        _cli._emit(
+            json_mode=args.json,
+            ok=True,
+            command="logs",
+            status="ok",
+            data={"source": src, **res},
+            human_text="\n".join(res["lines"]) if res["lines"] else "No matching run-log events.",
+        )
+        return 0
     dq: deque[str] = deque(maxlen=n)
     with open(target, "r", encoding="utf-8", errors="ignore") as f:
         dq.extend(line.rstrip("\r\n") for line in f)

@@ -46,6 +46,36 @@ _SKIP_SCAN_NAMES = frozenset({
 })
 
 
+def _is_link_or_junction(path_or_entry: Path | os.DirEntry[str] | str) -> bool:
+    """Return True if path/entry is a symbolic link or Windows NTFS directory junction."""
+    try:
+        if isinstance(path_or_entry, os.DirEntry):
+            if path_or_entry.is_symlink():
+                return True
+            raw = path_or_entry.path
+        else:
+            p = Path(path_or_entry)
+            if p.is_symlink():
+                return True
+            raw = str(p)
+        is_junction_fn = getattr(os.path, "isjunction", None)
+        if callable(is_junction_fn) and is_junction_fn(raw):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _hwnd_proc_name(hwnd: int) -> str:
+    try:
+        from .screen_find import _hwnd_title_and_proc
+
+        _t, proc = _hwnd_title_and_proc(int(hwnd))
+        return str(proc or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _check_path(raw: str | Path, *, check_secret_name: bool = True) -> tuple[bool, Path | None, str]:
     s = str(raw or "").strip()
     if not s or "\x00" in s:
@@ -63,11 +93,11 @@ def _check_path(raw: str | Path, *, check_secret_name: bool = True) -> tuple[boo
         resolved = cand.resolve(strict=False)
     except Exception as exc:
         return False, None, f"Unresolvable path: {exc}"
-    if cand.is_symlink():
+    if _is_link_or_junction(cand):
         try:
             target = cand.resolve(strict=True)
         except OSError:
-            return False, None, f"Broken symlink refused: {s}"
+            return False, None, f"Broken symlink or junction refused: {s}"
         prot_t, why_t = is_protected_path(target)
         if prot_t:
             return False, None, why_t
@@ -140,7 +170,7 @@ def skill_files_list(params: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, 
     items: list[dict[str, Any]] = []
     it = folder.rglob(pattern) if recursive else folder.glob(pattern)
     for entry in it:
-        if entry.is_symlink():
+        if _is_link_or_junction(entry):
             continue
         prot, _ = is_protected_path(entry)
         if prot or is_secret_filename(entry.name):
@@ -230,7 +260,7 @@ def skill_files_find_largest(params: dict[str, Any], ctx: dict[str, Any]) -> dic
                     if name_low in _SKIP_SCAN_NAMES or is_secret_filename(ent.name):
                         continue
                     try:
-                        if ent.is_symlink():
+                        if _is_link_or_junction(ent):
                             continue
                         p = Path(ent.path)
                         prot, _ = is_protected_path(p)
@@ -719,7 +749,8 @@ def skill_desktop_window_list(_params: dict[str, Any], _ctx: dict[str, Any]) -> 
                 return True
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            sens = is_sensitive_window(title)
+            proc = _hwnd_proc_name(int(hwnd))
+            sens = is_sensitive_window(title, process_name=proc)
             wins.append({
                 "hwnd": int(hwnd),
                 "pid": int(pid.value),
@@ -831,9 +862,11 @@ def skill_desktop_type_text(params: dict[str, Any], ctx: dict[str, Any]) -> dict
     if sys.platform == "win32":
         try:
             from .screen_find import get_screen_context
+            import ctypes
 
             fg, _ = get_screen_context(max_labels=1)
-            if is_sensitive_window(fg):
+            fg_proc = _hwnd_proc_name(int(ctypes.windll.user32.GetForegroundWindow() or 0))
+            if is_sensitive_window(fg, process_name=fg_proc):
                 return {"ok": False, "error": "Refused typing into sensitive auth/password/banking window."}
         except Exception as exc:
             return {"ok": False, "error": f"Blocked typing: could not verify foreground window sensitivity ({type(exc).__name__})."}

@@ -1106,11 +1106,14 @@ class IntentRouter:
                 pass
         else:
             fg_is_sensitive = False
+            fg_proc = ""
             try:
+                from .screen_context import _get_foreground_process_name
                 from .visual_target import is_sensitive_window
 
+                fg_proc = _get_foreground_process_name()
                 fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
-                if fg_title and is_sensitive_window(fg_title):
+                if (fg_title or fg_proc) and is_sensitive_window(fg_title, process_name=fg_proc):
                     fg_is_sensitive = True
                     parts.append("Active window: [sensitive window redacted]")
                 else:
@@ -1122,10 +1125,12 @@ class IntentRouter:
                 pass
             if needs_screen_ocr_context(query) and not fg_is_sensitive:
                 try:
+                    from .screen_context import _get_foreground_process_name
                     from .visual_target import is_sensitive_window
 
                     _t, ocr_txt = read_screen_text(max_chars=900, timeout_s=1.8)
-                    if _t and is_sensitive_window(_t):
+                    _proc = _get_foreground_process_name() or fg_proc
+                    if (_t or _proc) and is_sensitive_window(_t, process_name=_proc):
                         fg_is_sensitive = True
                     elif ocr_txt:
                         from .audit import fence_untrusted_text

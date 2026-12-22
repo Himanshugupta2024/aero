@@ -188,6 +188,15 @@ def open_media_file(
     return {"ok": True, "player": player, "path": str(fp), "start_sec": pos, "message": f"Playing '{fp.name}' in {player.upper()}."}
 
 
+def _send_tagged_vk(vk: int) -> None:
+    """Dispatch a single VK tap via SendInput tagged with OUR_TAG."""
+    from aero_core.act.windows import WindowsBackend
+
+    backend = WindowsBackend()
+    inputs = backend._vk_inputs(int(vk), up=False) + backend._vk_inputs(int(vk), up=True)
+    backend._dispatch(inputs)
+
+
 def control_playback(action: str, *, seek_sec: int = 0, dry_run: bool = False) -> dict[str, Any]:
     """Send safe OS media control keys (play/pause/resume/stop/next/prev/mute; honest seek limit)."""
     act = (action or "").strip().lower()
@@ -206,11 +215,7 @@ def control_playback(action: str, *, seek_sec: int = 0, dry_run: bool = False) -
     if os.name != "nt":
         return {"ok": False, "error": "Media keys require Windows."}
     try:
-        import ctypes
-
-        u32 = ctypes.windll.user32
-        u32.keybd_event(vk, 0, 0, 0)
-        u32.keybd_event(vk, 0, 2, 0)
+        _send_tagged_vk(vk)
     except Exception as exc:
         return {"ok": False, "error": f"Media key dispatch failed: {type(exc).__name__}"}
     return {"ok": True, "action": act, "message": f"Sent media control '{act}'."}
@@ -369,11 +374,7 @@ def _default_tap_vk(vk: int) -> bool:
     if os.name != "nt":
         return False
     try:
-        import ctypes
-
-        u32 = ctypes.windll.user32
-        u32.keybd_event(vk, 0, 0, 0)
-        u32.keybd_event(vk, 0, 2, 0)
+        _send_tagged_vk(vk)
         return True
     except Exception:
         return False

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -576,12 +577,15 @@ class MissionEngine:
         brain: Any = None,
         artifact_store: ArtifactStore | None = None,
         telemetry_path: Path | None = None,
+        enable_hybrid_decide: bool = False,
+        enable_hybrid_verify: bool = False,
     ) -> None:
         self.store = store or TaskStateStore()
         self.registry = registry or build_default_registry()
         self.memory = memory
         self.brain = brain
         self.artifacts = artifact_store or ArtifactStore(db_path=self.store.path)
+        self._undo_manager: Any = None
         self._pool_lock = threading.Lock()
         self._step_pool: ThreadPoolExecutor | None = None
         self._active_step_workers = 0
@@ -589,8 +593,11 @@ class MissionEngine:
         self.telemetry_path = Path(telemetry_path) if telemetry_path is not None else _default_telemetry_path()
         self._telemetry_lock = threading.Lock()
         self._telemetry_seq = 0
+        self._telemetry_rotated_checked = False
         self._tele_ctx = threading.local()
         self._provider_ledger = ProviderTelemetryLedger()
+        self.enable_hybrid_decide = bool(enable_hybrid_decide)
+        self.enable_hybrid_verify = bool(enable_hybrid_verify)
         self.model_router: RoleModelRouter | None = (
             RoleModelRouter(self.brain, ledger=self._provider_ledger) if self.brain is not None else None
         )
@@ -648,6 +655,11 @@ class MissionEngine:
         with self._telemetry_lock:
             tele: Telemetry | None = None
             try:
+                if not self._telemetry_rotated_checked:
+                    self._telemetry_rotated_checked = True
+                    from .mission_trace import rotate_jsonl_if_needed
+
+                    rotate_jsonl_if_needed(target)
                 tele = Telemetry(runs_dir, self._clock, session_id=sid, enabled=True)
                 tele.event("timing", **rec)
             except OSError:
@@ -669,16 +681,24 @@ class MissionEngine:
         gate: str = "",
     ) -> tuple[dict[str, Any], bool | None]:
         t0 = self._clock.now()
-        risk = decide_risk(label, context)
+        if self.enable_hybrid_decide and self.model_router is not None:
+            risk = self.model_router.decide_risk_hybrid(label, context, enable_llm=True)
+        else:
+            risk = decide_risk(label, context)
+            risk = {**risk, "tier": "local", "provider": "local:decide.local"}
         imperative = is_imperative_command(label) if check_imperative else None
         t1 = self._clock.now()
         lat_ms = max(0.0, (t1 - t0) * 1000.0)
-        self._provider_ledger.record(Role.DECIDE, "local:decide.local", ok=True, latency_ms=lat_ms)
+        tier_val = str(risk.get("tier") or "local")
+        prov_val = str(risk.get("provider") or "local:decide.local")
+        if tier_val == "local":
+            self._provider_ledger.record(Role.DECIDE, "local:decide.local", ok=True, latency_ms=lat_ms)
         extra: dict[str, Any] = {
             "gate": gate,
             "risky": bool(risk.get("risky")),
             "level": str(risk.get("level") or ""),
             "reason_code": str(risk.get("reason") or ""),
+            "tier": tier_val,
         }
         if imperative is not None:
             extra["imperative"] = bool(imperative)
@@ -700,12 +720,70 @@ class MissionEngine:
             step_id=step_id,
             role=Role.DECIDE,
             timing=timing,
-            provider="local",
-            model="decide.local",
+            provider=prov_val.split(":", 1)[0] if ":" in prov_val else prov_val,
+            model=prov_val.split(":", 1)[1] if ":" in prov_val else "decide.local",
             error_cat="",
             extra_fields=extra,
         )
         return risk, imperative
+
+    def verify_step_advisory(
+        self,
+        *,
+        task_id: str,
+        step_id: str,
+        step_title: str,
+        expected: str,
+        observation: str,
+        tier0_verdict: str = "unknown",
+        turn: int = 0,
+    ) -> dict[str, Any]:
+        """Optional fail-closed advisory verifier; emits Role.VERIFY telemetry without retrying side effects."""
+        t0 = self._clock.now()
+        if self.enable_hybrid_verify and self.model_router is not None:
+            out = self.model_router.verify_outcome_hybrid(
+                step_title=step_title,
+                expected=expected,
+                observation=observation,
+                tier0_verdict=tier0_verdict,
+                enable_llm=True,
+            )
+        else:
+            v0 = str(tier0_verdict or "unknown").strip().lower()
+            out = {
+                "verdict": v0 if v0 in {"verified", "failed", "unknown"} else "unknown",
+                "reason": "deterministic_primary",
+                "evidence": "",
+                "tier": "deterministic",
+                "advisory": False,
+                "llm_calls": 0,
+            }
+        t1 = self._clock.now()
+        timing = ActionTiming(
+            turn=int(turn),
+            index=self._next_telemetry_index(),
+            command="verify_advisory",
+            frame_t=t0,
+            request_t=t0,
+            headers_t=t0,
+            line_start_t=t0,
+            line_done_t=t0,
+            dispatched_t=t1,
+            app_response_t=t1,
+            feedback_t=t1,
+        )
+        prov_raw = str(out.get("provider") or "local:verify")
+        self._emit_timing(
+            task_id=task_id,
+            step_id=step_id,
+            role=Role.VERIFY,
+            timing=timing,
+            provider=prov_raw.split(":", 1)[0] if ":" in prov_raw else prov_raw,
+            model=prov_raw.split(":", 1)[1] if ":" in prov_raw else "deterministic",
+            error_cat="",
+            extra_fields={"verdict": str(out.get("verdict") or "unknown"), "tier": str(out.get("tier") or "deterministic"), "advisory": bool(out.get("advisory"))},
+        )
+        return out
 
     def _handle_llm_timing(self, entry: dict[str, Any]) -> None:
         if not isinstance(entry, dict):
@@ -814,6 +892,152 @@ class MissionEngine:
             self._step_pool = None
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
+
+    def _get_undo_manager(self) -> Any:
+        if self._undo_manager is not None:
+            return self._undo_manager
+        try:
+            from .undo_manager import UndoManager
+
+            store_dir = self.store.path.parent / "restore_points"
+            self._undo_manager = UndoManager(store_dir=store_dir)
+            return self._undo_manager
+        except Exception:
+            return None
+
+    def _capture_pre_mutation_undo(self, task_id: str, skill_name: str, params_d: dict[str, Any]) -> dict[str, Any] | None:
+        """Record a lightweight restore point / pre-hash before mutating file/coding steps (never crashes mocks)."""
+        op_map = {
+            "coding.edit": "edit",
+            "files.write": "write",
+            "files.move": "move",
+            "files.rename": "rename",
+            "files.copy": "copy",
+            "files.trash": "trash",
+        }
+        op = op_map.get(str(skill_name or "").strip().lower())
+        if not op or not isinstance(params_d, dict):
+            return None
+        raw_src = ""
+        if skill_name == "coding.edit":
+            rp = str(params_d.get("repo_path") or "").strip()
+            rel = str(params_d.get("rel_path") or "").strip()
+            if rp and rel:
+                raw_src = str(Path(rp) / rel)
+        else:
+            raw_src = str(params_d.get("src") or params_d.get("path") or "").strip()
+        if not raw_src:
+            return None
+        raw_dst = str(params_d.get("dst") or "").strip()
+        mgr = self._get_undo_manager()
+        if mgr is None:
+            return None
+        pre_sha = ""
+        backup_path = ""
+        try:
+            src_p = Path(raw_src).expanduser()
+            if src_p.is_file() and not src_p.is_symlink():
+                from .undo_manager import _sha256_file
+
+                pre_sha = _sha256_file(src_p)
+                if op in {"write", "edit"}:
+                    rp_res = mgr.create_restore_point(
+                        task_id,
+                        f"auto:{skill_name}",
+                        [src_p],
+                        allowed_roots=[src_p.parent],
+                    )
+                    if rp_res.get("ok") and rp_res.get("manifest_path"):
+                        man = json.loads(Path(rp_res["manifest_path"]).read_text(encoding="utf-8"))
+                        entries = man.get("entries") or []
+                        if entries and entries[0].get("backup_rel"):
+                            backup_path = str(Path(rp_res["manifest_path"]).parent / str(entries[0]["backup_rel"]))
+            return {"op": op, "src": raw_src, "dst": raw_dst, "pre_sha256": pre_sha, "backup_path": backup_path}
+        except Exception:
+            return None
+
+    def _finalize_mutation_undo(self, task_id: str, pending: dict[str, Any] | None, out: dict[str, Any] | None) -> None:
+        if not pending or not isinstance(out, dict) or not out.get("ok"):
+            return
+        mgr = self._get_undo_manager()
+        if mgr is None:
+            return
+        try:
+            post_sha = ""
+            target_p = Path(str(pending.get("dst") or pending.get("src") or "")).expanduser()
+            if pending.get("op") in {"write", "edit", "copy"} and target_p.is_file() and not target_p.is_symlink():
+                from .undo_manager import _sha256_file
+
+                post_sha = _sha256_file(target_p)
+            mgr.record_op(
+                task_id,
+                str(pending["op"]),
+                str(pending["src"]),
+                str(pending.get("dst") or ""),
+                str(pending.get("backup_path") or ""),
+                pre_sha256=str(pending.get("pre_sha256") or ""),
+                post_sha256=post_sha,
+            )
+        except Exception:
+            pass
+
+    def _count_mission_mcp_calls(self, steps: list[dict[str, Any]]) -> int:
+        cnt = 0
+        for s in steps:
+            if str(s.get("skill") or "") == "mcp.call" and int(s.get("attempts") or 0) > 0:
+                cnt += 1
+        return cnt
+
+    def _is_step_approval_valid(
+        self,
+        task_id: str,
+        step_id: str,
+        skill: str,
+        params: dict[str, Any] | None,
+        mission: dict[str, Any],
+        explicit_approved_ids: set[str],
+    ) -> bool:
+        """Accept explicit in-call approval IDs or persisted hash-bound approval matching skill+params."""
+        if step_id in explicit_approved_ids:
+            return True
+        from .task_state import compute_approval_digest
+
+        want = compute_approval_digest(skill, params)
+        for a in reversed(list(mission.get("approvals") or [])):
+            if str(a.get("step_id") or "") != str(step_id):
+                continue
+            if str(a.get("decision") or "").lower() != "approved":
+                continue
+            stored = str(a.get("params_sha256") or "").strip().lower()
+            if not stored:
+                return False  # Legacy bare step_id approval must NOT satisfy mutated/unverified params.
+            if hmac.compare_digest(stored, want):
+                return True
+        return False
+
+    def _build_mcp_ctx_fields(
+        self,
+        task_id: str,
+        step_id: str,
+        skill_name: str,
+        params_d: dict[str, Any],
+        mission: dict[str, Any],
+        explicit_approved_ids: set[str],
+        mcp_call_count: int,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {"mission_call_count": int(mcp_call_count)}
+        if skill_name == "mcp.call" and isinstance(params_d, dict):
+            if self._is_step_approval_valid(task_id, step_id, skill_name, params_d, mission, explicit_approved_ids):
+                from .mcp_skills import compute_mcp_approval_digest
+
+                args_map = params_d.get("arguments") if isinstance(params_d.get("arguments"), dict) else {}
+                fields["mission_mcp_approved"] = True
+                fields["mission_mcp_approval_digest"] = compute_mcp_approval_digest(
+                    str(params_d.get("server") or ""),
+                    str(params_d.get("tool") or ""),
+                    args_map,
+                )
+        return fields
 
     def _exec_step_with_timeout(
         self,
@@ -1221,11 +1445,8 @@ class MissionEngine:
 
         t0 = time.monotonic()
         replay = bool(dry_run or mission.get("replay_mode"))
-        approved_set = set(approve_step_ids) | {
-            str(a.get("step_id"))
-            for a in (mission.get("approvals") or [])
-            if str(a.get("decision") or "").lower() == "approved"
-        }
+        explicit_approved_ids = set(approve_step_ids)
+        mcp_call_count = self._count_mission_mcp_calls(steps)
 
         # Reuse planner._topo_order() / group_topo_waves() for dependency ordering.
         subtasks = [
@@ -1384,8 +1605,10 @@ class MissionEngine:
                 failed_n += 1
                 continue
 
-            if dec.requires_approval and sid not in approved_set and not replay:
-                self.store.update_step(task_id, sid, status="waiting_approval", attempts=int(st["attempts"]), error="Explicit approval required.")
+            if dec.requires_approval and not replay and not self._is_step_approval_valid(
+                task_id, sid, st["skill"], resolved_params, mission, explicit_approved_ids
+            ):
+                self.store.update_step(task_id, sid, status="waiting_approval", attempts=int(st["attempts"]), error="Explicit hash-bound approval required.")
                 waiting_n += 1
                 continue
 
@@ -1456,12 +1679,29 @@ class MissionEngine:
                 if sid in prefetched_outputs and run_attempts == 1:
                     last_out = prefetched_outputs.pop(sid)
                 else:
+                    step_ctx = {
+                        "memory": self.memory,
+                        "brain": self.brain,
+                        "dry_run": False,
+                        "task_id": task_id,
+                        "artifact_store": self.artifacts,
+                        "budget": eff_budget,
+                    }
+                    step_ctx.update(
+                        self._build_mcp_ctx_fields(
+                            task_id, sid, st["skill"], resolved_params, mission, explicit_approved_ids, mcp_call_count
+                        )
+                    )
+                    pending_undo = self._capture_pre_mutation_undo(task_id, st["skill"], resolved_params)
+                    if st["skill"] == "mcp.call":
+                        mcp_call_count += 1
                     last_out = _exec_with_timeout(
                         st["skill"],
                         resolved_params,
-                        {"memory": self.memory, "brain": self.brain, "dry_run": False, "task_id": task_id, "artifact_store": self.artifacts, "budget": eff_budget},
+                        step_ctx,
                         float(st.get("timeout_s") or spec.timeout_s),
                     )
+                    self._finalize_mutation_undo(task_id, pending_undo, last_out)
                 if _is_pause_requested():
                     paused_hit = True
                 if not paused_hit:
@@ -1687,8 +1927,15 @@ class MissionEngine:
         targets = [step_id] if step_id else [s["step_id"] for s in m["steps"] if s["status"] == "waiting_approval"]
         if not targets:
             return {"ok": False, "error": "No steps awaiting approval."}
+        from .task_state import compute_approval_digest
+
+        steps_by_id = {str(s["step_id"]): s for s in (m.get("steps") or [])}
         for sid in targets:
-            self.store.record_approval(task_id, sid, "approved", actor=actor)
+            st_obj = steps_by_id.get(str(sid)) or {}
+            sk = str(st_obj.get("skill") or "")
+            pr = st_obj.get("params") if isinstance(st_obj.get("params"), dict) else {}
+            digest = compute_approval_digest(sk, pr) if sk else ""
+            self.store.record_approval(task_id, sid, "approved", actor=actor, params_sha256=digest, skill=sk)
         if str(m.get("mode") or "dag") == "agentic":
             return self.run_agentic(
                 str(m.get("goal") or ""),
@@ -1768,10 +2015,24 @@ class MissionEngine:
 
         fg = ""
         try:
-            from .screen_context import get_screen_context
+            from .executor import _foreground_info
+            from .screen_find import get_screen_context
+            from .window_reuse import get_process_exe_path
 
             raw_fg, _ = get_screen_context(max_labels=1)
-            fg = "[sensitive window]" if is_sensitive_window(raw_fg) else scrub_audit_detail(str(raw_fg or ""), max_chars=100)
+            fg_proc = ""
+            try:
+                fg_hwnd, _fg_t = _foreground_info()
+                if fg_hwnd:
+                    exe_p = get_process_exe_path(fg_hwnd) or ""
+                    fg_proc = Path(exe_p).name if exe_p else ""
+            except Exception:
+                fg_proc = ""
+            fg = (
+                "[sensitive window]"
+                if is_sensitive_window(raw_fg, process_name=fg_proc)
+                else scrub_audit_detail(str(raw_fg or ""), max_chars=100)
+            )
         except Exception:
             fg = "(unavailable)"
         parts = [f"Active window: {fg or '(desktop)'}"]
@@ -2061,11 +2322,8 @@ class MissionEngine:
         last_result: dict[str, Any] | None = (
             dict(existing_steps[-1].get("output") or {}) if existing_steps and isinstance(existing_steps[-1].get("output"), dict) else None
         )
-        approved_set = set(approve_step_ids) | {
-            str(a.get("step_id"))
-            for a in (mission.get("approvals") or [])
-            if str(a.get("decision") or "").lower() == "approved"
-        }
+        explicit_approved_ids = set(approve_step_ids)
+        mcp_call_count = self._count_mission_mcp_calls(existing_steps)
         side_effects_attempted = 0
         seq_next = len(existing_steps) + 1
         last_failed_lesson_id: int | None = None
@@ -2098,7 +2356,8 @@ class MissionEngine:
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
 
-        def _exec_agentic_step(skill_name: str, params_d: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+        def _exec_agentic_step(step_id: str, skill_name: str, params_d: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+            nonlocal mcp_call_count
             ctx_run = {
                 "memory": self.memory,
                 "brain": self.brain,
@@ -2107,7 +2366,16 @@ class MissionEngine:
                 "artifact_store": self.artifacts,
                 "budget": eff_budget,
             }
-            return self._exec_step_with_timeout(
+            cur_mission = self.store.load_mission(tid, hydrate_artifacts=False) or mission
+            ctx_run.update(
+                self._build_mcp_ctx_fields(
+                    tid, step_id, skill_name, params_d, cur_mission, explicit_approved_ids, mcp_call_count
+                )
+            )
+            pending_undo = self._capture_pre_mutation_undo(tid, skill_name, params_d)
+            if skill_name == "mcp.call":
+                mcp_call_count += 1
+            out = self._exec_step_with_timeout(
                 skill_name,
                 params_d,
                 ctx_run,
@@ -2115,6 +2383,8 @@ class MissionEngine:
                 budget=eff_budget,
                 killswitch=killswitch,
             )
+            self._finalize_mutation_undo(tid, pending_undo, out)
+            return out
 
         def _add_reflection(step_id: str, skill_name: str, params_d: dict[str, Any], reason: str) -> None:
             nonlocal last_failed_lesson_id
@@ -2279,22 +2549,34 @@ class MissionEngine:
                     decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "skipped_duplicate", "reason": "verified idempotency key"})
                     return "continue", cached_out
 
-            if dec.requires_approval and not replay and step_id not in approved_set:
+            cur_mission_app = self.store.load_mission(tid, hydrate_artifacts=False) or mission
+            if dec.requires_approval and not replay and not self._is_step_approval_valid(
+                tid, step_id, skill_name, params_d, cur_mission_app, explicit_approved_ids
+            ):
                 if approve_fn is not None:
                     try:
                         granted = bool(approve_fn({"task_id": tid, "step_id": step_id, "skill": skill_name, "params": params_d, "permission_tier": dec.tier, "reason": reason_txt}))
                     except Exception:
                         granted = False
                     if granted:
-                        self.store.record_approval(tid, step_id, "approved", actor="approve_fn")
-                        approved_set.add(step_id)
+                        from .task_state import compute_approval_digest
+
+                        self.store.record_approval(
+                            tid,
+                            step_id,
+                            "approved",
+                            actor="approve_fn",
+                            params_sha256=compute_approval_digest(skill_name, params_d),
+                            skill=skill_name,
+                        )
+                        explicit_approved_ids.add(step_id)
                     else:
                         deny_msg = f"Approval denied for {skill_name} ({dec.tier})."
                         self.store.update_step(tid, step_id, status="failed", attempts=0, error=deny_msg)
                         decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "approval_denied", "reason": deny_msg})
                         return "cancelled", {"ok": False, "error": deny_msg}
                 else:
-                    wait_msg = f"Explicit approval required for {skill_name} ({dec.tier})."
+                    wait_msg = f"Explicit hash-bound approval required for {skill_name} ({dec.tier})."
                     self.store.update_step(tid, step_id, status="waiting_approval", attempts=0, error=wait_msg)
                     decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "waiting_approval", "reason": wait_msg})
                     return "waiting_approval", {"ok": False, "error": wait_msg}
@@ -2315,7 +2597,7 @@ class MissionEngine:
             if need_idem:
                 self.store.mark_inflight_key(idem_key, tid, step_id)
             t_m0 = self._clock.now()
-            raw_out = _exec_agentic_step(skill_name, params_d, float(spec.timeout_s))
+            raw_out = _exec_agentic_step(step_id, skill_name, params_d, float(spec.timeout_s))
             t_m1 = self._clock.now()
             is_abandoned = bool(
                 raw_out.get("abandoned")

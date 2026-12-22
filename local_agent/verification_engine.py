@@ -146,8 +146,23 @@ def verify_login_state(output: dict[str, Any], expect: dict[str, Any]) -> tuple[
         return False, "OTP/MFA challenge active — manual verification required.", {"challenge": "mfa"}
     if output.get("has_password_field"):
         return False, "Login form is still visible (authentication not confirmed).", {"has_password_field": True}
-    actual_url = str(output.get("url") or "")
-    exp_host = str(expect.get("expected_host") or "").strip().lower()
+    actual_url = str(output.get("url") or output.get("actual_url") or "").strip()
+    exp_host = str(expect.get("expected_host") or "").strip().lower().rstrip(".")
+    if exp_host:
+        if not actual_url:
+            return False, f"Missing URL evidence for expected_host '{exp_host}'.", {"expected_host": exp_host}
+        parsed = urlparse(actual_url)
+        actual_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if parsed.scheme not in {"http", "https"} or not actual_host:
+            return False, f"Invalid login URL '{actual_url[:200]}' (expected host '{exp_host}').", {
+                "actual_url": actual_url[:200],
+                "expected_host": exp_host,
+            }
+        if actual_host != exp_host and not actual_host.endswith("." + exp_host):
+            return False, f"Login URL host mismatch: got '{actual_host}', expected '{exp_host}'.", {
+                "actual_url": actual_url[:200],
+                "expected_host": exp_host,
+            }
     return True, "Verified authenticated state (login wall cleared).", {
         "actual_url": actual_url[:200],
         "expected_host": exp_host,
@@ -212,20 +227,33 @@ def verify_window_present(output: dict[str, Any], _expect: dict[str, Any]) -> tu
     return True, f"Verified window present: {title or hwnd}", {"window_title": title[:120]}
 
 
-def verify_volume_changed(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+def verify_volume_changed(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     if not isinstance(output, dict) or not output.get("ok"):
         return False, str((output or {}).get("error") or "Volume change failed."), {}
     if output.get("dry_run"):
         return True, "Dry-run volume simulated.", {"dry_run": True}
     lvl = output.get("level")
     muted = output.get("muted")
-    if isinstance(lvl, int) and 0 <= lvl <= 100:
+    has_lvl = isinstance(lvl, int) and not isinstance(lvl, bool) and 0 <= lvl <= 100
+    has_muted = isinstance(muted, bool)
+    if not has_lvl and not has_muted:
+        return False, "No numeric volume level or mute state evidence present.", {}
+    exp = expect if isinstance(expect, dict) else {}
+    if has_lvl:
+        if "expected_level" in exp and isinstance(exp["expected_level"], int) and not isinstance(exp["expected_level"], bool):
+            if lvl != exp["expected_level"]:
+                return False, f"Volume level mismatch: got {lvl}%, expected {exp['expected_level']}%.", {"level": lvl, "muted": muted}
+        if "previous_level" in exp and isinstance(exp["previous_level"], int) and not isinstance(exp["previous_level"], bool):
+            if lvl == exp["previous_level"]:
+                return False, f"Volume level unchanged at {lvl}%.", {"level": lvl, "muted": muted}
+    if has_muted:
+        if "expected_muted" in exp and isinstance(exp["expected_muted"], bool) and muted != exp["expected_muted"]:
+            return False, f"Mute state mismatch: got {muted}, expected {exp['expected_muted']}.", {"muted": muted}
+        if "previous_muted" in exp and isinstance(exp["previous_muted"], bool) and muted == exp["previous_muted"]:
+            return False, f"Mute state unchanged ({muted}).", {"muted": muted}
+    if has_lvl:
         return True, f"Verified volume level: {lvl}%", {"level": lvl, "muted": muted}
-    if isinstance(muted, bool):
-        return True, f"Verified mute state: {muted}", {"muted": muted}
-    if output.get("message"):
-        return True, str(output["message"]), {"backend": str(output.get("backend") or "fallback")}
-    return False, "No volume level or mute evidence present.", {}
+    return True, f"Verified mute state: {muted}", {"muted": muted}
 
 
 def verify_folder_sorted(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -293,8 +321,8 @@ def verify_zip_archive(output: dict[str, Any], _expect: dict[str, Any]) -> tuple
     return True, msg, ev
 
 
-def verify_unzip_output(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-    """Verify extracted destination directory exists and contains at least 'extracted' files."""
+def verify_unzip_output(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Verify extracted destination directory contains the expected extracted files or file-count delta."""
     if not isinstance(output, dict) or not output.get("ok"):
         return False, str((output or {}).get("error") or "Zip extraction failed."), {}
     if output.get("dry_run"):
@@ -308,7 +336,68 @@ def verify_unzip_output(output: dict[str, Any], _expect: dict[str, Any]) -> tupl
     extracted = output.get("extracted")
     if isinstance(extracted, bool) or not isinstance(extracted, int) or extracted < 0:
         return False, "Missing non-negative integer 'extracted' count.", {"dst": str(dst)}
-    if extracted > 0:
+    dst_resolved = dst.resolve(strict=False)
+    exp = expect if isinstance(expect, dict) else {}
+    expected_files = exp.get("expected_files")
+    reported_files = output.get("extracted_files") if output.get("extracted_files") is not None else output.get("files")
+    pre_existing = output.get("pre_existing_count")
+    src_zip = str(output.get("src") or output.get("archive_path") or "").strip()
+
+    def _verify_named_files(names: Any, label: str) -> tuple[bool, str, int]:
+        if not isinstance(names, (list, tuple)):
+            return False, f"Invalid {label} list in unzip verification.", 0
+        verified = 0
+        for rel in names:
+            rel_s = str(rel or "").strip()
+            if not rel_s or "\x00" in rel_s:
+                return False, f"Invalid entry name in {label}.", verified
+            cand = (dst_resolved / rel_s).resolve(strict=False)
+            try:
+                cand.relative_to(dst_resolved)
+            except ValueError:
+                return False, f"Path escape detected in {label}: '{rel_s}'.", verified
+            if not cand.is_file():
+                return False, f"Expected extracted file missing from {dst}: '{rel_s}'.", verified
+            verified += 1
+        return True, "", verified
+
+    if expected_files is not None:
+        ok_n, err_n, ver_cnt = _verify_named_files(expected_files, "expected_files")
+        if not ok_n:
+            return False, err_n, {"dst": str(dst), "verified_files": ver_cnt}
+        if ver_cnt < extracted:
+            return False, f"Verified expected_files ({ver_cnt}) fewer than reported extracted ({extracted}).", {"dst": str(dst), "verified_files": ver_cnt}
+    elif reported_files is not None:
+        ok_n, err_n, ver_cnt = _verify_named_files(reported_files, "extracted_files")
+        if not ok_n:
+            return False, err_n, {"dst": str(dst), "verified_files": ver_cnt}
+        if ver_cnt < extracted:
+            return False, f"Verified extracted_files ({ver_cnt}) fewer than reported extracted ({extracted}).", {"dst": str(dst), "verified_files": ver_cnt}
+    elif isinstance(pre_existing, int) and not isinstance(pre_existing, bool) and pre_existing >= 0:
+        import os
+
+        found_files = 0
+        for _dp, _dn, fns in os.walk(dst, followlinks=False):
+            found_files += len(fns)
+        delta = found_files - pre_existing
+        if delta < extracted:
+            return (
+                False,
+                f"Extraction directory file delta ({delta}) is less than reported extracted count ({extracted}).",
+                {"dst": str(dst), "extracted": extracted, "found_files": found_files, "pre_existing_count": pre_existing},
+            )
+    elif extracted > 0 and src_zip and Path(src_zip).is_file():
+        try:
+            with zipfile.ZipFile(src_zip, "r") as zf:
+                members = [m for m in zf.namelist() if not m.endswith("/")]
+        except Exception as exc:
+            return False, f"Cannot inspect source zip '{src_zip}' ({type(exc).__name__}).", {"dst": str(dst)}
+        ok_n, err_n, ver_cnt = _verify_named_files(members, "archive members")
+        if not ok_n:
+            return False, err_n, {"dst": str(dst), "verified_files": ver_cnt}
+        if ver_cnt < extracted:
+            return False, f"Archive member files verified ({ver_cnt}) fewer than reported extracted ({extracted}).", {"dst": str(dst), "verified_files": ver_cnt}
+    elif extracted > 0:
         import os
 
         found_files = 0

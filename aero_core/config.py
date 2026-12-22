@@ -177,8 +177,8 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = "openrouter:google/gemini-3.1-flash-lite"
-    decider: str = "openai:gpt-6-luna"
+    provider: str = "ollama:qwen3.5:2b"
+    decider: str = "local"
     dry_run: bool = True
 
     # capture
@@ -243,7 +243,7 @@ class Config:
     dexter_allow_cleartext: bool = False
 
     # voice
-    stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    stt: str = "whisper-local"  # local loopback Whisper :8178 (no paid API required)
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
@@ -254,9 +254,9 @@ class Config:
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
 
-    # live mode (README: Live mode)
-    live_provider: str = "gemini-live:gemini-4-live"
-    grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    # live mode (opt-in; README: Live mode)
+    live_provider: str = ""
+    grounder: str = ""  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off

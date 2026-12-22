@@ -22,6 +22,36 @@ regex = '''\bAIza[0-9A-Za-z_\-]{20,}\b'''
 tags = ["secret", "gemini"]
 
 [[rules]]
+id = "generic-sk-api-key"
+description = "OpenAI / generic sk- API key"
+regex = '''\bsk-[A-Za-z0-9_\-]{16,}\b'''
+tags = ["secret", "openai", "api-key"]
+
+[[rules]]
+id = "github-token"
+description = "GitHub personal/OAuth/fine-grained access token"
+regex = '''\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b'''
+tags = ["secret", "github"]
+
+[[rules]]
+id = "google-aq-api-key"
+description = "Google AQ. API key"
+regex = '''(?<![A-Za-z0-9_])AQ\.[0-9A-Za-z\-_.]{16,}'''
+tags = ["secret", "google", "aq"]
+
+[[rules]]
+id = "vercel-vck-token"
+description = "Vercel AI / vck_ API key"
+regex = '''\bvck_[0-9A-Za-z_\-]{16,}\b'''
+tags = ["secret", "vercel"]
+
+[[rules]]
+id = "telegram-bot-token"
+description = "Telegram Bot API token"
+regex = '''\b\d{6,15}:[A-Za-z0-9_\-]{20,80}\b'''
+tags = ["secret", "telegram"]
+
+[[rules]]
 id = "windows-user-path"
 description = "Hardcoded Windows user profile path"
 regex = '''C:\\Users\\(?!User\b|Demo\b|username\b|<user>\b|YourName\b)[A-Za-z0-9._\-]+'''

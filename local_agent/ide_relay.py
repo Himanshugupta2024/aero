@@ -579,7 +579,7 @@ def read_last_response(
     hwnd = int(win.get("hwnd") or 0)
     title = str(win.get("title") or "")
     proc = str(win.get("proc") or "")
-    if is_sensitive_window(title):
+    if is_sensitive_window(title, process_name=proc):
         return {
             "ok": False,
             "state": "sensitive_blocked",
@@ -1188,7 +1188,7 @@ def send_ide_reply(
         win_title, live_proc = _hwnd_title_and_proc(target_hwnd)
         if live_proc not in _ANTIGRAVITY_PROCS:
             return _out(False, "blocked", error="process_mismatch")
-        if is_sensitive_window(win_title):
+        if is_sensitive_window(win_title, process_name=live_proc):
             return _out(False, "blocked", error="sensitive_blocked")
 
     if use_real_win or foreground_fn is not None:

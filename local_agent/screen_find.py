@@ -904,6 +904,34 @@ while ($true) {
                     }
                 } catch {}
             }
+        } elseif ($req.op -eq "ocr_b64") {
+            if ($null -ne $script:FfOcrEngine -and -not [string]::IsNullOrWhiteSpace([string]$req.png_b64)) {
+                $bytes = [Convert]::FromBase64String([string]$req.png_b64)
+                $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+                $writer = New-Object Windows.Storage.Streams.DataWriter($stream)
+                try {
+                    $writer.WriteBytes($bytes)
+                    $null = FfAwait ($writer.StoreAsync()) ([UInt32])
+                    $null = FfAwait ($writer.FlushAsync()) ([Boolean])
+                    $null = $writer.DetachStream()
+                    $stream.Seek(0)
+                    $decoder = FfAwait ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                    $bitmap = FfAwait ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                    $ocr = FfAwait ($script:FfOcrEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+                    $li = 0
+                    foreach ($line in $ocr.Lines) {
+                        foreach ($w in $line.Words) {
+                            $r = $w.BoundingRect
+                            $t = $w.Text -replace "[\r\n\t|]+", " "
+                            Write-Output ("$li|" + [int]$r.X + "|" + [int]$r.Y + "|" + [int]$r.Width + "|" + [int]$r.Height + "|" + $t)
+                        }
+                        $li++
+                    }
+                } finally {
+                    $writer.Dispose()
+                    $stream.Dispose()
+                }
+            }
         } elseif ($req.op -eq "ocr") {
             if ($null -ne $script:FfOcrEngine -and (Test-Path $req.path)) {
                 $file = FfAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
@@ -1354,18 +1382,15 @@ def encode_png_from_image(img, *, max_width: int = 960) -> bytes | None:
 def _ocr_boxes_from_image(img, *, off_x: int = 0, off_y: int = 0, timeout_s: float = 4.5) -> list[ScreenBox]:
     if img is None:
         return []
-    fd, tmp_path = tempfile.mkstemp(prefix="ff_ocr_", suffix=".png")
-    os.close(fd)
+    import io
+
     try:
-        img.save(tmp_path, format="PNG")
-        lines = _PS_BRIDGE.request({"op": "ocr", "path": tmp_path}, timeout_s=timeout_s)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        lines = _PS_BRIDGE.request({"op": "ocr_b64", "png_b64": png_b64}, timeout_s=timeout_s)
     except Exception:
         return []
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
     boxes: list[ScreenBox] = []
     for line in lines:
         parts = line.split("|", 5)
@@ -1829,18 +1854,22 @@ def restore_clipboard_state(snap: dict[str, Any]) -> bool:
 
 
 def _send_vk_combo(vk_keys: tuple[int, ...]) -> None:
-    """Press and release a small key combination via Win32 keybd_event (KEYEVENTF_KEYUP in finally)."""
-    u32 = ctypes.windll.user32
-    _KEYEVENTF_KEYUP = 0x0002
+    """Press and release a small key combination via tagged SendInput (OUR_TAG, KEYUP in finally)."""
+    from aero_core.act.windows import WindowsBackend
+
+    backend = WindowsBackend()
     pressed: list[int] = []
     try:
         for vk in vk_keys:
-            u32.keybd_event(int(vk), 0, 0, 0)
+            backend._dispatch(backend._vk_inputs(int(vk), up=False))
             pressed.append(int(vk))
         time.sleep(0.02)
     finally:
         for vk in reversed(pressed):
-            u32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
+            try:
+                backend._dispatch(backend._vk_inputs(vk, up=True))
+            except Exception:
+                pass
 
 
 def write_ide_chat_input(

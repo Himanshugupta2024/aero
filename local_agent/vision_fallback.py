@@ -234,6 +234,32 @@ def requires_click_approval(label: str, query: str = "", control_type: str = "")
     return False, ""
 
 
+def _resolve_window_proc(
+    process_name: str | None = None,
+    proc_fn: Callable[[], str] | None = None,
+) -> str:
+    if process_name is not None:
+        return str(process_name or "").strip().lower()
+    if proc_fn is not None:
+        try:
+            return str(proc_fn() or "").strip().lower()
+        except Exception:
+            return ""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+        from .screen_find import _hwnd_title_and_proc
+
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if not fg:
+            return ""
+        _t, proc = _hwnd_title_and_proc(fg)
+        return str(proc or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _resolve_window_title(
     window_title: str | None,
     title_fn: Callable[[], str] | None,
@@ -386,16 +412,16 @@ def _default_som_boxes(off_x: int, off_y: int, width: int, height: int) -> list[
 
 
 def _default_click_xy(x: int, y: int) -> tuple[bool, str]:
-    """Best-effort Windows left-click fallback; fails cleanly on non-Windows platforms."""
+    """Best-effort Windows left-click via tagged SendInput (OUR_TAG); fails cleanly on non-Windows."""
     if sys.platform != "win32":
         return False, "click_unavailable_non_windows"
     try:
-        import ctypes
+        from aero_core.act.events import OSEvent
+        from aero_core.act.windows import WindowsBackend
 
-        user32 = ctypes.windll.user32
-        user32.SetCursorPos(int(x), int(y))
-        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
-        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        backend = WindowsBackend()
+        backend.post(OSEvent(kind="mouse_down", button="left", x=int(x), y=int(y)))
+        backend.post(OSEvent(kind="mouse_up", button="left"))
         return True, "clicked"
     except Exception as exc:
         return False, f"click_error:{type(exc).__name__}"
@@ -804,6 +830,7 @@ def capture_window_state(
     title_fn: Callable[[], str] | None = None,
     capture_fn: Callable[[], Any] | None = None,
     window_title: str | None = None,
+    process_name: str | None = None,
 ) -> WindowState:
     """Capture lightweight before/after window state without snapshotting sensitive windows."""
     if state_fn is not None:
@@ -812,7 +839,8 @@ def capture_window_state(
         except Exception:
             return WindowState()
     title = _resolve_window_title(window_title, title_fn)
-    if is_sensitive_window(title):
+    proc = _resolve_window_proc(process_name) if window_title is None or process_name is not None else _resolve_window_proc()
+    if is_sensitive_window(title, process_name=proc):
         return WindowState(title=title)
     cap = capture_fn if capture_fn is not None else _default_capture_image
     try:
@@ -870,6 +898,7 @@ def _locate_via_som_vision(
     query: str,
     *,
     window_title: str,
+    process_name: str = "",
     capture_fn: Callable[[], Any] | None,
     som_boxes_fn: Callable[[], Any] | None,
     vision_fn: Callable[..., Any] | None,
@@ -881,7 +910,7 @@ def _locate_via_som_vision(
     """Run guarded Tier-3 SoM overlay vision lookup with bounded retries."""
     errors: list[str] = []
     flags: list[str] = []
-    if is_sensitive_window(window_title):
+    if is_sensitive_window(window_title, process_name=process_name):
         return None, "blocked_sensitive", "", 0, ["sensitive_window"], flags, []
     if vision_fn is None and brain is None:
         return None, "vision_unavailable", "", 0, ["no_vision_backend"], flags, []
@@ -972,6 +1001,7 @@ def locate_target(
     query: str,
     *,
     window_title: str | None = None,
+    process_name: str | None = None,
     title_fn: Callable[[], str] | None = None,
     uia_fn: Callable[[str], Any] | None = None,
     ocr_fn: Callable[[str], Any] | None = None,
@@ -987,16 +1017,17 @@ def locate_target(
 ) -> LocateResult:
     """Locate a GUI target using ordered tiers: UIA -> Local OCR -> Set-of-Mark Vision.
 
-    Checks visual_target.is_sensitive_window(window_title) BEFORE any tier runs.
+    Checks visual_target.is_sensitive_window(window_title, process_name=...) BEFORE any tier runs.
     """
     clean_query = " ".join(str(query or "").split()).strip()
     win_title = _resolve_window_title(window_title, title_fn)
+    win_proc = _resolve_window_proc(process_name)
     attempts = {"uia": 0, "ocr": 0, "vision": 0}
 
     if not clean_query:
         return LocateResult(False, "invalid_query", window_title=win_title, reason="empty_query", attempts=attempts)
 
-    if is_sensitive_window(win_title):
+    if is_sensitive_window(win_title, process_name=win_proc):
         return LocateResult(
             False,
             "blocked_sensitive",
@@ -1152,6 +1183,7 @@ def locate_and_click(
     query: str,
     *,
     window_title: str | None = None,
+    process_name: str | None = None,
     title_fn: Callable[[], str] | None = None,
     uia_fn: Callable[[str], Any] | None = None,
     ocr_fn: Callable[[str], Any] | None = None,
@@ -1173,7 +1205,8 @@ def locate_and_click(
 ) -> ActionResult:
     """Locate a UI target via UIA -> OCR -> SoM Vision, gate sensitive clicks, click, and verify state change."""
     win_title = _resolve_window_title(window_title, title_fn)
-    if is_sensitive_window(win_title):
+    win_proc = _resolve_window_proc(process_name)
+    if is_sensitive_window(win_title, process_name=win_proc):
         return ActionResult(
             False,
             "blocked_sensitive",
@@ -1195,6 +1228,7 @@ def locate_and_click(
     loc = locate_target(
         query,
         window_title=win_title,
+        process_name=win_proc,
         title_fn=title_fn,
         uia_fn=uia_fn,
         ocr_fn=ocr_fn,
@@ -1243,8 +1277,9 @@ def locate_and_click(
         title_fn=title_fn,
         capture_fn=capture_fn,
         window_title=title_override,
+        process_name=win_proc,
     )
-    if before_state.title and is_sensitive_window(before_state.title):
+    if before_state.title and is_sensitive_window(before_state.title, process_name=win_proc):
         return ActionResult(
             False,
             "blocked_sensitive",

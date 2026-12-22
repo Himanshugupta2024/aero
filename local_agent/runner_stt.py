@@ -156,6 +156,47 @@ def _stt_cooldown_seconds(tag: str, err: str = "") -> float:
     return 0.0
 
 
+def _cloud_stt_allowed(cfg: dict[str, Any]) -> bool:
+    """True when cloud STT egress is permitted by config, env, and optional consent policy.
+
+    - Strictly False when AERO_STT_LOCAL_ONLY=1 (or true/yes/on) or brain mode == 'ollama'.
+    - When AERO_STT_REQUIRE_CONSENT=1 (or explicit opt-in policy), requires an active
+      cloud_consent grant for 'groq_stt' / 'gemini_stt' / 'stt'.
+    - Default keeps explicit API-key auto mode working for existing CLI/test callers,
+      while logging cloud egress explicitly via last_provider.
+    """
+    if str(os.environ.get("AERO_STT_LOCAL_ONLY", "") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    if str((cfg or {}).get("mode") or "").strip().lower() == "ollama":
+        return False
+    if str(os.environ.get("AERO_STT_REQUIRE_CONSENT", "") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            from . import cloud_consent
+
+            return any(
+                bool(cloud_consent.consent_status(name).get("granted"))
+                for name in ("stt", "groq_stt", "gemini_stt")
+            )
+        except Exception:
+            return False
+    return True
+
+
+def _stt_provider_consented(provider: str) -> bool:
+    """Per-provider consent check when AERO_STT_REQUIRE_CONSENT is enabled."""
+    if str(os.environ.get("AERO_STT_REQUIRE_CONSENT", "") or "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return True
+    try:
+        from . import cloud_consent
+
+        return bool(
+            cloud_consent.consent_status("stt").get("granted")
+            or cloud_consent.consent_status(f"{provider}_stt").get("granted")
+        )
+    except Exception:
+        return False
+
+
 class HybridSTT:
     """Bilingual (English/Hindi/Hinglish) Groq + Gemini STT with automatic local Whisper fallback."""
 
@@ -218,8 +259,8 @@ class HybridSTT:
         except Exception:
             default_lang = ""
         now = time.monotonic()
-        if cfg["mode"] != "ollama":
-            if now >= self._groq_cooldown_until and self.brain.get_key("groq"):
+        if _cloud_stt_allowed(cfg):
+            if now >= self._groq_cooldown_until and self.brain.get_key("groq") and _stt_provider_consented("groq"):
                 rep = await self._call_groq_once(pcm, rate, language=default_lang)
                 if rep.ok:
                     self.last_provider = "groq"
@@ -237,7 +278,7 @@ class HybridSTT:
                     self._groq_cooldown_until = now + cd_s
             elif now < self._groq_cooldown_until and self.brain.get_key("groq"):
                 self.last_fallback_reason = "groq:cooldown"
-            if now >= self._gemini_cooldown_until and self.brain.get_key("gemini"):
+            if now >= self._gemini_cooldown_until and self.brain.get_key("gemini") and _stt_provider_consented("gemini"):
                 rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
                 if rep.ok:
                     self.last_provider = "gemini"
@@ -249,6 +290,8 @@ class HybridSTT:
                     self._gemini_cooldown_until = now + cd_s
             elif now < self._gemini_cooldown_until and self.brain.get_key("gemini"):
                 self.last_fallback_reason = self.last_fallback_reason or "gemini:cooldown"
+        elif str(cfg.get("mode") or "").strip().lower() != "ollama":
+            self.last_fallback_reason = "cloud_stt_disabled"
         self.last_provider = "local"
         return await self.fallback.transcribe(pcm, rate)
 

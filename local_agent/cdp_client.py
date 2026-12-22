@@ -198,7 +198,10 @@ def read_page(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, 
         info = json.loads(val) if isinstance(val, str) else {}
     except Exception:
         return {"ok": False, "fallback": "uia_ocr", "error": "Invalid CDP page payload."}
-    info["text"] = scrub_secrets(str(info.get("text") or ""))
+    from .audit import fence_untrusted_text
+
+    scrubbed = scrub_secrets(str(info.get("text") or ""))
+    info["text"] = fence_untrusted_text("CDP_DOM", scrubbed, max_chars=3000)
     return {"ok": True, **info}
 
 
@@ -778,6 +781,7 @@ def read_web_ai_response(
     """Capture latest completed assistant reply from a visible signed-in web-AI tab (zero auth/CAPTCHA bypass)."""
     import time as _time
 
+    from .audit import fence_untrusted_text
     from .brain import scrub_secrets
 
     do_probe = probe_fn or probe_cdp
@@ -838,7 +842,7 @@ def read_web_ai_response(
                     "status": "captured",
                     "actual_url": str(val.get("url") or ""),
                     "title": title,
-                    "response_text": clean,
+                    "response_text": fence_untrusted_text("WEB_AI", clean, max_chars=6000),
                     "char_count": len(clean),
                 }
         if _time.monotonic() >= deadline:
@@ -847,7 +851,12 @@ def read_web_ai_response(
 
     if last_text:
         clean = scrub_secrets(last_text)
-        return {"ok": True, "status": "partial_capture", "response_text": clean, "char_count": len(clean)}
+        return {
+            "ok": True,
+            "status": "partial_capture",
+            "response_text": fence_untrusted_text("WEB_AI", clean, max_chars=6000),
+            "char_count": len(clean),
+        }
     return {"ok": False, "status": "timeout_empty", "error": "Timed out waiting for a visible assistant response."}
 
 

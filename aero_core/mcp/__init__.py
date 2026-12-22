@@ -96,11 +96,15 @@ class Bridge:
             try:
                 writer.write(json.dumps(request).encode() + b"\n")
                 await writer.drain()
-                response = json.loads(await reader.readline())
+                async with asyncio.timeout(30):
+                    raw_line = await reader.readline()
+                if not raw_line:
+                    raise ConnectionError("Empty response from Aero control socket")
+                response = json.loads(raw_line)
             finally:
                 writer.close()
             if token is not None and response.get("error") == "unauthorized":
-                response = {}  # endpoint file from an older run: use the local session
+                raise ValueError("unauthorized: Aero control endpoint rejected token")
             if "error" in response:
                 raise ValueError(response["error"])
             if "value" in response:
@@ -174,7 +178,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs AERO_POINTER
         and a client capturing one target app."""
-        quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+        sanitized = instruction.replace("\r", " ").replace("\n", " ").replace("\x00", "")
+        quoted = sanitized.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
     @m.tool()

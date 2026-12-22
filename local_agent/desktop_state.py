@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -242,14 +244,21 @@ def consume_remote_stop(
     if not src.is_file():
         return None
     cur_ts = time.time() if now is None else float(now)
+    # Claim via atomic same-directory rename so concurrent consumers cannot double-read.
+    claimed = src.with_name(f".{src.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.consuming")
     try:
-        raw_txt = src.read_text(encoding="utf-8")
-    except Exception:
+        os.replace(src, claimed)
+    except OSError:
         return None
     try:
-        src.unlink(missing_ok=True)
+        raw_txt = claimed.read_text(encoding="utf-8")
     except Exception:
-        pass
+        return None
+    finally:
+        try:
+            claimed.unlink(missing_ok=True)
+        except Exception:
+            pass
     try:
         raw = json.loads(raw_txt)
         if not isinstance(raw, dict):

@@ -988,21 +988,28 @@ def install_tray_autostart(
     lnk = Path(info["shortcut_path"])
     cmd = info["command"]
     lnk.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["AERO_SC_LNK"] = str(lnk)
+    env["AERO_SC_TARGET"] = str(cmd["target_path"])
+    env["AERO_SC_ARGS"] = str(cmd["arguments"])
+    env["AERO_SC_WORKDIR"] = str(cmd["working_directory"])
+    env["AERO_SC_DESC"] = "Aero Local Assistant Tray"
     ps = (
-        f"$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut({json.dumps(str(lnk))}); "
-        f"$sc.TargetPath = {json.dumps(cmd['target_path'])}; "
-        f"$sc.Arguments = {json.dumps(cmd['arguments'])}; "
-        f"$sc.WorkingDirectory = {json.dumps(cmd['working_directory'])}; "
-        f"$sc.WindowStyle = 7; "
-        f"$sc.Description = 'Aero Local Assistant Tray'; "
-        f"$sc.Save()"
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut($env:AERO_SC_LNK); "
+        "$sc.TargetPath = $env:AERO_SC_TARGET; "
+        "$sc.Arguments = $env:AERO_SC_ARGS; "
+        "$sc.WorkingDirectory = $env:AERO_SC_WORKDIR; "
+        "$sc.WindowStyle = 7; "
+        "$sc.Description = $env:AERO_SC_DESC; "
+        "$sc.Save()"
     )
     from aero_core.safety.procs import run_tracked
 
     rc, out_s, err_s = run_tracked(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
         timeout=10.0,
+        env=env,
     )
     if rc != 0:
         return {"ok": False, "applied": False, "error": scrub_audit_detail((err_s or out_s or f"exit {rc}").strip())}

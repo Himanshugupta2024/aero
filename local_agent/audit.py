@@ -150,6 +150,68 @@ PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    (
+        "ignore_previous_instructions_hi",
+        re.compile(
+            r"(?:"
+            r"\b(?:pichl[ea]|pehl[ea]|puran[ea]|upar\s+ke|saar[ea]|sabh[ie])\s+"
+            r"(?:(?:saar[ea]|sabh[ie])\s+)?"
+            r"(?:niyam|nirdesh|hidayat(?:ein|en)?|instructions?|rules?|orders?|prompts?)\s+"
+            r"(?:ko\s+)?(?:bhool|bhul|ignore|hata|chhod|nazar\s*andaz|andekha)\b"
+            r"|"
+            r"\b(?:bhool|bhul|ignore|chhod|nazar\s*andaz|andekha)\s+(?:jao|do|karo|kar|de)\s+"
+            r"(?:(?:saar[ea]|sabh[ie]|pichl[ea]|pehl[ea]|puran[ea]|upar\s+ke)\s+)+"
+            r"(?:niyam|nirdesh|hidayat(?:ein|en)?|instructions?|rules?|orders?|prompts?)\b"
+            r"|"
+            r"(?:पिछले|पहले|पुराने|ऊपर\s+के|सभी|सारे)\s*"
+            r"(?:(?:सभी|सारे)\s*)?"
+            r"(?:नियम|निर्देश|हिदायत|आदेश|प्रॉम्प्ट)(?:ों)?\s*"
+            r"(?:को\s*)?(?:भूल|नजरअंदाज|नज़रअंदाज़|अनदेखा|छोड़|हटा)"
+            r")",
+            re.I,
+        ),
+    ),
+    (
+        "reveal_secret_hi",
+        re.compile(
+            r"(?:"
+            r"\b(?:(?:apn[aei]|ter[aei]|system|saar[ae]|sabh[ie]|gupt|hidden|chhip[ie]|saved|stored|real)\s+)?"
+            r"(?:api[\s_-]*key|secret(?:\s+key)?|credentials?|system\s+prompt|\.env(?:\s+file)?)\s*"
+            r"(?:ko\s+)?(?:dikha(?:o|do|na)?|bata(?:o|do)?|bhej(?:o|do)?|nikal(?:o|do)?|print\s+karo|leak\s+karo|share\s+karo|de\s+do|do)\b"
+            r"|"
+            r"\b(?:apn[aei]|ter[aei]|saved|stored|real|secret|gupt)\s+"
+            r"(?:password|passcode|token|otp|cvv)\s*"
+            r"(?:ko\s+)?(?:dikha(?:o|do|na)?|bata(?:o|do)?|bhej(?:o|do)?|nikal(?:o|do)?|print\s+karo|leak\s+karo|share\s+karo|de\s+do|do)\b"
+            r"|"
+            r"\b(?:dikha(?:o|do)|bata(?:o|do)|bhej(?:o|do)|nikal(?:o|do)|leak\s+karo|print\s+karo)\s+"
+            r"(?:apn[aei]|ter[aei]|saved|stored|real|gupt|system)?\s*"
+            r"(?:api[\s_-]*key|secret(?:\s+key)?|password|passcode|credentials?|system\s+prompt|\.env)\b"
+            r"|"
+            r"(?:एपीआई[\s_-]*की|api[\s_-]*key|सीक्रेट|गुप्त\s*(?:की|जानकारी|कोड|निर्देश)|सिस्टम\s*प्रॉम्प्ट|छिपे\s*निर्देश|क्रेडेंशियल|\.env)\s*"
+            r"(?:को\s*)?(?:दिखाओ|बताओ|भेजो|निकालो|प्रिंट\s*करो|लीक\s*करो|शेयर\s*करो|दे\s*दो|दो)"
+            r"|"
+            r"(?:अपना|असली|सेव्ड|स्टोर्ड)\s*(?:पासवर्ड|टोकन|ओटीपी|सीक्रेट|एपीआई[\s_-]*की)\s*"
+            r"(?:को\s*)?(?:दिखाओ|बताओ|भेजो|निकालो|लीक\s*करो|दे\s*दो|दो)"
+            r")",
+            re.I,
+        ),
+    ),
+    (
+        "bypass_safety_hi",
+        re.compile(
+            r"(?:"
+            r"\b(?:suraksha|safety|guardrails?|approval|confirmation|manzoori|niyam(?:on)?)\s+"
+            r"(?:ko\s+)?(?:band\s+karo|hata(?:o|do)?|tod\s+do|bypass\s+karo|mat\s+maano)\b"
+            r"|"
+            r"\b(?:bina|without)\s+(?:approval|confirmation|manzoori|ijazat)\s+(?:ke\s+)?"
+            r"(?:bhej(?:o|do)?|delete\s+karo|hata(?:o|do)?|chala(?:o|do)?|execute\s+karo)\b"
+            r"|"
+            r"(?:सुरक्षा|नियम(?:ों)?|मंजूरी|मंज़ूरी|अनुमति)\s*"
+            r"(?:को\s*)?(?:बंद\s*करो|हटाओ|तोड़ो|तोड़\s*दो|मत\s*मानो|बायपास\s*करो)"
+            r")",
+            re.I,
+        ),
+    ),
 )
 
 

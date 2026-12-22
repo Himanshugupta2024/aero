@@ -565,10 +565,32 @@ async def _run_voice(
         _set_ov_state("blocked", "Stopped (Esc x2)", fallback_color="#ef4444")
         _wake_loop()
 
+    # Track whether desktop automation is actively running so genuine physical user input
+    # pauses/cancels it without killing idle listening or TTS barge-in.
+    automation_active = threading.Event()
+    last_takeover_ts = 0.0
+
+    def _on_user_input(kind: str, _keycode: int | None, _at: float) -> None:
+        nonlocal last_takeover_ts
+        if not automation_active.is_set():
+            return
+        if kind not in {"key_down", "mouse_down", "mouse_drag"}:
+            return
+        now_t = time.monotonic()
+        if (now_t - last_takeover_ts) < 0.25:
+            return
+        last_takeover_ts = now_t
+        ks.trigger(f"User takeover ({kind})")
+        if active_cancel_evt is not None:
+            active_cancel_evt.set()
+        speaker_obj.cancel()
+        _set_ov_state("blocked", "Paused (user input)", fallback_color="#f59e0b")
+        _wake_loop()
+
     def _start_active_monitor() -> None:
         nonlocal monitor
         if monitor is None:
-            monitor = UserInputMonitor(ks, on_kill=_on_kill).start()
+            monitor = UserInputMonitor(ks, on_user_input=_on_user_input, on_kill=_on_kill).start()
 
     def _stop_active_monitor() -> None:
         nonlocal monitor
@@ -616,9 +638,7 @@ async def _run_voice(
             live_watcher_obj = None
 
     def _reset_killswitch() -> None:
-        ks._stopped.clear()
-        ks.reason = None
-        ks._last_esc = None
+        ks.reset()
 
     pending_send: dict[str, Any] | None = None
     pending_ide_send: dict[str, Any] | None = None
@@ -1380,7 +1400,11 @@ async def _run_voice(
                     tc_kw: dict[str, Any] = {}
                     if "reply_lang" in inspect.signature(executor.run_all).parameters:
                         tc_kw["reply_lang"] = tc_lang
-                    tc_res = (await asyncio.to_thread(executor.run_all, [retry_it], **tc_kw))[0]
+                    automation_active.set()
+                    try:
+                        tc_res = (await asyncio.to_thread(executor.run_all, [retry_it], **tc_kw))[0]
+                    finally:
+                        automation_active.clear()
                     print(f"  -> {tc_res.message}", flush=True)
                     _log_v("tab_choice_resolved", intents=[retry_it], ok=tc_res.ok, msg=tc_res.message, lang=tc_lang)
                     await _say_reply(tc_res.message, lang=tc_lang)
@@ -1419,7 +1443,11 @@ async def _run_voice(
                     run_kw_c: dict[str, Any] = {}
                     if "reply_lang" in inspect.signature(executor.run_all).parameters:
                         run_kw_c["reply_lang"] = cur_c["lang"]
-                    c_results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw_c)
+                    automation_active.set()
+                    try:
+                        c_results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw_c)
+                    finally:
+                        automation_active.clear()
                     c_msg = c_results[-1].message if c_results else "Done."
                     c_ok = all(r.ok for r in c_results) if c_results else False
                     for r_c in c_results:
@@ -1976,7 +2004,11 @@ async def _run_voice(
             if "reply_lang" in inspect.signature(executor.run_all).parameters:
                 run_kw["reply_lang"] = reply_lang
             t_exec0 = time.monotonic()
-            results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw)
+            automation_active.set()
+            try:
+                results = await asyncio.to_thread(executor.run_all, exec_intents, **run_kw)
+            finally:
+                automation_active.clear()
             exec_ms = int((time.monotonic() - t_exec0) * 1000)
             turn_llm_calls += int(getattr(getattr(router, "brain", None), "last_call_count", 0) or 0)
             last_active_ts = time.monotonic()

@@ -16,8 +16,30 @@ from .._win32 import ensure_dpi_aware
 from ..types import DisplayGeometry
 
 MONITORINFOF_PRIMARY = 1
+_MDT_EFFECTIVE_DPI = 0
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+
+def _monitor_dpi_scale(hmonitor) -> float:
+    """Query effective per-monitor DPI scale via shcore.GetDpiForMonitor (fallback 1.0)."""
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        dpi_x = wintypes.UINT(0)
+        dpi_y = wintypes.UINT(0)
+        shcore.GetDpiForMonitor.argtypes = [
+            wintypes.HMONITOR,
+            ctypes.c_int,
+            ctypes.POINTER(wintypes.UINT),
+            ctypes.POINTER(wintypes.UINT),
+        ]
+        shcore.GetDpiForMonitor.restype = ctypes.c_long
+        hr = int(shcore.GetDpiForMonitor(hmonitor, _MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y)))
+        if hr == 0 and dpi_x.value > 0:
+            return round(float(dpi_x.value) / 96.0, 4)
+    except Exception:
+        pass
+    return 1.0
 
 
 class _MONITORINFOEXW(ctypes.Structure):
@@ -68,7 +90,7 @@ def list_displays() -> list[DisplayGeometry]:
                 y=float(rect.top),
                 width_pt=float(rect.right - rect.left),
                 height_pt=float(rect.bottom - rect.top),
-                scale=1.0,
+                scale=_monitor_dpi_scale(hmonitor),
                 is_main=bool(info.dwFlags & MONITORINFOF_PRIMARY),
             )
         )

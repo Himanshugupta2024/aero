@@ -551,13 +551,58 @@ def policy_check(
     return "allow", ""
 
 
+def _base_child_env() -> dict[str, str]:
+    """Copy essential Windows runtime vars plus incremented nested-MCP guard."""
+    base_keys = (
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "SYSTEMDRIVE",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "AERO_HOME",
+    )
+    out: dict[str, str] = {}
+    for bk in base_keys:
+        val = os.environ.get(bk)
+        if val is not None:
+            out[bk] = val
+    try:
+        cur_depth = max(0, int(os.environ.get("AERO_MCP_DEPTH") or "0"))
+    except ValueError:
+        cur_depth = 0
+    out["AERO_MCP_DEPTH"] = str(cur_depth + 1)
+    out["AERO_CALLER_MODE"] = "mcp"
+    return out
+
+
 def _resolve_subprocess_env(server_cfg: dict[str, Any]) -> tuple[dict[str, str] | None, tuple[str, ...]]:
+    """Resolve ${VAR} refs merged with essential Windows runtime vars + nested-MCP guard.
+
+    Returns (None, ()) when no valid configured env refs resolved (rejecting literal secrets).
+    """
     raw_env = server_cfg.get("env")
     if not isinstance(raw_env, dict) or not raw_env:
         return None, ()
     dotenv_vals: dict[str, str] = {}
     load_dotenv(environ=dotenv_vals, override=False)
-    resolved: dict[str, str] = {}
+    extra_vars: dict[str, str] = {}
     secrets: list[str] = []
     for k, v in raw_env.items():
         ks = str(k).strip()
@@ -569,11 +614,53 @@ def _resolve_subprocess_env(server_cfg: dict[str, Any]) -> tuple[dict[str, str] 
             ref = m.group(1)
             val = dotenv_vals.get(ref) or os.environ.get(ref) or ""
             if val:
-                resolved[ks] = val
+                extra_vars[ks] = val
                 if len(val) >= 8:
                     secrets.append(val)
         # Reject raw literal env secrets even if manually written into mcp.json.
-    return (resolved or None), tuple(secrets)
+    if not extra_vars:
+        return None, ()
+    merged = _base_child_env()
+    merged.update(extra_vars)
+    return merged, tuple(secrets)
+
+
+def _validate_tool_args_schema(arguments: dict[str, Any], schema: Any) -> tuple[bool, str]:
+    """Validate MCP tool arguments against inputSchema using jsonschema (minimal fallback if unavailable)."""
+    if not isinstance(schema, dict) or not schema:
+        return True, ""
+    try:
+        import jsonschema
+
+        jsonschema.validate(instance=arguments, schema=schema)
+        return True, ""
+    except ImportError:
+        pass
+    except Exception as exc:
+        msg = getattr(exc, "message", str(exc))
+        return False, f"Invalid arguments against tool inputSchema: {scrub_mcp_text(str(msg))}"
+
+    # Minimal fallback validator when jsonschema is absent.
+    req = schema.get("required") or []
+    for k in req:
+        if k not in arguments:
+            return False, f"Missing required argument '{k}'."
+    props = schema.get("properties")
+    if isinstance(props, dict) and schema.get("additionalProperties") is False:
+        extra = [k for k in arguments if k not in props]
+        if extra:
+            return False, f"Unexpected argument(s): {', '.join(sorted(extra))}."
+    return True, ""
+
+
+def _is_nested_mcp_env() -> bool:
+    mode = (os.environ.get("AERO_CALLER_MODE") or "").strip().lower()
+    if mode == "mcp":
+        return True
+    try:
+        return int(os.environ.get("AERO_MCP_DEPTH") or "0") > 0
+    except ValueError:
+        return False
 
 
 def _tool_to_dict(tool: Any) -> dict[str, Any]:
@@ -590,6 +677,7 @@ def _tool_to_dict(tool: Any) -> dict[str, Any]:
         "name": str(getattr(tool, "name", "")),
         "description": scrub_mcp_text(str(getattr(tool, "description", "") or ""))[:240],
         "args": props[:12],
+        "inputSchema": schema if isinstance(schema, dict) else {},
         "annotations": ann_dict,
     }
 
@@ -619,6 +707,8 @@ async def _run_with_session(server_cfg: dict[str, Any], *, timeout_s: float, op_
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     env_map, extra_secrets = _resolve_subprocess_env(server_cfg)
+    if env_map is None:
+        env_map = _base_child_env()
     params = StdioServerParameters(
         command=str(server_cfg.get("command") or ""),
         args=[str(a) for a in (server_cfg.get("args") or [])],
@@ -744,7 +834,7 @@ def call_tool(
         "reason": "",
         "error": "",
     }
-    if caller_mode == "mcp":
+    if caller_mode == "mcp" or _is_nested_mcp_env():
         base["error"] = "Refused nested MCP call from aero-local server."
         return base
 
@@ -760,6 +850,24 @@ def call_tool(
         base["error"] = "MCP tool arguments must be a JSON object."
         return base
     call_args = dict(arguments or {})
+
+    # Validate against cached inputSchema before spawning a subprocess (when schema cached).
+    cached_schema: dict[str, Any] | None = None
+    try:
+        cache_data = load_cache(cache_path)
+        for cached_tool in cache_data.get(server_name) or []:
+            if isinstance(cached_tool, dict) and str(cached_tool.get("name") or "") == tool_name:
+                cs = cached_tool.get("inputSchema")
+                if isinstance(cs, dict) and cs:
+                    cached_schema = cs
+                break
+    except Exception:
+        cached_schema = None
+    if cached_schema is not None:
+        ok_s, schema_err = _validate_tool_args_schema(call_args, cached_schema)
+        if not ok_s:
+            base["error"] = schema_err
+            return base
 
     # Pre-check path blocks before even spawning a subprocess.
     pre_decision, pre_reason = policy_check(
@@ -783,6 +891,11 @@ def call_tool(
         tool_obj = next((t for t in tools if getattr(t, "name", "") == tool_name), None)
         if tool_obj is None:
             return {"_missing": True, "_secrets": extra_secrets}
+        live_schema = getattr(tool_obj, "inputSchema", None)
+        if isinstance(live_schema, dict) and live_schema:
+            ok_live, live_err = _validate_tool_args_schema(call_args, live_schema)
+            if not ok_live:
+                return {"_decision": "deny", "_reason": live_err, "_secrets": extra_secrets}
         ann = getattr(tool_obj, "annotations", None)
         decision, reason = policy_check(cfg, tool_name, tool_annotations=ann, arguments=call_args, server_name=server_name)
         if decision == "deny":

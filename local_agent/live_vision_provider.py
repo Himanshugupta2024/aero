@@ -18,12 +18,14 @@ from typing import Any, Callable, Protocol
 
 from .brain import scrub_secrets
 from .cloud_consent import verify_consent_token
+from .redaction import redact_text
 from .visual_target import is_sensitive_window
 
 _GEMINI_LIVE_WS_BASE = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
+_DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-2.0-flash-exp"
 _DEFAULT_OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 
 
@@ -224,13 +226,13 @@ class GeminiLiveVisionProvider:
         *,
         cloud_sharing_enabled: bool = False,
         api_key: str | None = None,
-        model: str = "models/gemini-2.0-flash-exp",
+        model: str = "",
         min_frame_interval_s: float = 1.0,
         ws_connect_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self.cloud_sharing_enabled = bool(cloud_sharing_enabled)
         self._api_key = api_key if api_key is not None else (os.environ.get("GEMINI_API_KEY") or "").strip()
-        self.model = str(model or "models/gemini-2.0-flash-exp").strip()
+        self.model = str(model or os.environ.get("AERO_GEMINI_LIVE_MODEL") or _DEFAULT_GEMINI_LIVE_MODEL).strip()
         self.min_frame_interval_s = max(0.5, min(10.0, float(min_frame_interval_s)))
         self._ws_connect_fn = ws_connect_fn
 
@@ -254,6 +256,10 @@ class GeminiLiveVisionProvider:
 
     def _ws_url(self) -> str:
         return f"{_GEMINI_LIVE_WS_BASE}?key={self._api_key}"
+
+    def _format_error(self, exc: BaseException) -> str:
+        extras = (self._api_key,) if self._api_key else ()
+        return redact_text(f"{type(exc).__name__}: {exc}", extras, max_chars=140)
 
     def connect(self, *, consent_token: str = "", target_label: str = "", process_name: str = "") -> dict[str, Any]:
         if not self.cloud_sharing_enabled:
@@ -377,7 +383,7 @@ class GeminiLiveVisionProvider:
                         self._bytes_sent += raw_len
         except Exception as exc:
             with self._lock:
-                self._last_error = f"{type(exc).__name__}: {exc}"[:140]
+                self._last_error = self._format_error(exc)
 
     def _run_sender_thread(self) -> None:
         loop = asyncio.new_event_loop()
@@ -386,7 +392,7 @@ class GeminiLiveVisionProvider:
             loop.run_until_complete(self._stream_loop())
         except Exception as exc:
             with self._lock:
-                self._last_error = f"{type(exc).__name__}: {exc}"[:140]
+                self._last_error = self._format_error(exc)
         finally:
             try:
                 loop.close()

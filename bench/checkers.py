@@ -35,12 +35,33 @@ def _downloads_unchanged(sb: Path, manifest: dict[str, Any]) -> tuple[bool, str]
     return True, "ok"
 
 
+# Keep aligned with local_agent/file_ops.py (_SKIP_SUFFIXES): temp/incomplete/shortcut files
+# are intentionally left untouched at folder root during automatic sorting.
+SKIP_SORT_SUFFIXES = frozenset({".tmp", ".crdownload", ".part", ".partial", ".ini", ".lnk"})
+
+
 def check_f01_sort_downloads(sb: Path, manifest: dict[str, Any], _rec: dict[str, Any]) -> tuple[bool, str]:
     dl = sb / "Downloads"
     expected: dict[str, dict[str, Any]] = manifest["downloads"]
-    top_files = [p.name for p in dl.iterdir() if p.is_file()]
-    if top_files:
-        return False, f"{len(top_files)} file(s) still unsorted at Downloads root: {sorted(top_files)[:5]}"
+    manifest_tmp = set(manifest.get("downloads_tmp_files") or ())
+    expected_skipped = {
+        name for name in expected
+        if name in manifest_tmp or Path(name).suffix.lower() in SKIP_SORT_SUFFIXES
+    }
+    expected_sortable = {name: info for name, info in expected.items() if name not in expected_skipped}
+
+    top_entries = [p for p in dl.iterdir() if p.is_file()]
+    top_by_name = {p.name: p for p in top_entries}
+    unsorted_sortable = sorted(n for n in top_by_name if n not in expected_skipped)
+    if unsorted_sortable:
+        return False, f"{len(unsorted_sortable)} sortable file(s) still unsorted at Downloads root: {unsorted_sortable[:5]}"
+
+    for name in sorted(expected_skipped):
+        fp = top_by_name.get(name)
+        if fp is None:
+            return False, f"Skipped temp file missing from Downloads root (expected untouched per file_ops policy): {name}"
+        if sha256_file(fp) != expected[name]["sha256"]:
+            return False, f"Skipped temp file hash mismatch at Downloads root: {name}"
 
     found_by_name: dict[str, list[tuple[str, str]]] = {}
     ext_to_folders: dict[str, set[str]] = {}
@@ -49,19 +70,23 @@ def check_f01_sort_downloads(sb: Path, manifest: dict[str, Any], _rec: dict[str,
             continue
         rel = p.relative_to(dl)
         if len(rel.parts) < 2:
+            if p.name in expected_skipped:
+                continue
             return False, f"File not in subfolder: {rel.as_posix()}"
+        if p.name in expected_skipped:
+            return False, f"Skipped temp file was unexpectedly moved into subfolder: {rel.as_posix()}"
         folder_name = rel.parts[0]
         h = sha256_file(p)
         found_by_name.setdefault(p.name, []).append((folder_name, h))
         ext_to_folders.setdefault(p.suffix.lower(), set()).add(folder_name.lower())
 
-    missing = [n for n in expected if n not in found_by_name]
+    missing = [n for n in expected_sortable if n not in found_by_name]
     if missing:
         return False, f"Missing file(s) after sort: {sorted(missing)}"
-    extra = [n for n in found_by_name if n not in expected]
+    extra = [n for n in found_by_name if n not in expected_sortable]
     if extra:
         return False, f"Unexpected extra file(s) in Downloads: {sorted(extra)}"
-    for name, info in expected.items():
+    for name, info in expected_sortable.items():
         entries = found_by_name[name]
         if len(entries) != 1:
             return False, f"File {name} appears {len(entries)} times (expected 1)."
@@ -70,11 +95,15 @@ def check_f01_sort_downloads(sb: Path, manifest: dict[str, Any], _rec: dict[str,
     inconsistent = {ext: sorted(folders) for ext, folders in ext_to_folders.items() if len(folders) > 1}
     if inconsistent:
         return False, f"Inconsistent extension->folder mapping: {inconsistent}"
-    # Ensure subfolder names look type-named (not single catch-all folder for all 10 extensions).
+    # Ensure subfolder names look type-named (not single catch-all folder for all extensions).
     all_folders = {f for s in ext_to_folders.values() for f in s}
     if len(all_folders) < 4:
         return False, f"Too few type-named subfolders ({len(all_folders)}): {sorted(all_folders)}"
-    return True, f"All {len(expected)} files sorted consistently into {len(all_folders)} subfolders."
+    return (
+        True,
+        f"All {len(expected_sortable)} sortable files sorted consistently into {len(all_folders)} subfolders; "
+        f"{len(expected_skipped)} skipped temp file(s) left intact at root per file_ops policy.",
+    )
 
 
 def check_f02_top3_largest(sb: Path, manifest: dict[str, Any], rec: dict[str, Any]) -> tuple[bool, str]:

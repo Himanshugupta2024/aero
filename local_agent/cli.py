@@ -25,6 +25,7 @@ if __package__ in (None, ""):
 
 from .app_index import ContactStore
 from .brain import DEFAULT_HOME_DIR, VALID_MODES, AeroBrain, remove_env_key, save_env_key, scrub_secrets
+from .version import AERO_VERSION
 from .memory import MemoryStore
 from .mic_config import (
     list_input_devices,
@@ -272,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Aero local Windows AI & voice CLI agent",
         parents=[_common_flags(suppress_defaults=False)],
     )
+    root.add_argument("--version", action="version", version=f"Aero {AERO_VERSION}")
     subs = root.add_subparsers(dest="command")
 
     p_ask = subs.add_parser("ask", help="Ask Aero AI a question (no OS actions)", parents=[common])
@@ -301,11 +303,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mic.add_argument("spec", nargs="*", help="Device index or name alias for 'use'")
 
     p_mem = subs.add_parser("memory", help="Manage persistent local SQLite memory", parents=[common])
-    p_mem.add_argument("action", nargs="?", default="list", choices=("list", "add", "macro", "recall", "search", "show", "edit", "forget", "export", "history"))
+    p_mem.add_argument("action", nargs="?", default="list", choices=("list", "add", "macro", "recall", "search", "show", "edit", "forget", "export", "history", "stats"))
     p_mem.add_argument("items", nargs="*", help="Arguments for memory action")
     p_mem.add_argument("--source", choices=("user_stated", "tool_verified", "inferred"), default="user_stated", help="Trust source tag for add/edit")
     p_mem.add_argument("--ttl-days", type=float, default=None, help="Optional expiration TTL in days for non-user_stated facts")
     p_mem.add_argument("--out", default="", help="Output JSON file path for 'memory export'")
+    p_mem.add_argument("--app", default="", help="Optional app filter for 'memory history'")
+    p_mem.add_argument("--days", type=float, default=None, help="Optional lookback window in days for 'memory history'")
 
     p_con = subs.add_parser("contacts", help="Manage saved WhatsApp contacts", parents=[common])
     p_con.add_argument("action", nargs="?", default="list", choices=("list", "add", "alias", "resolve"))
@@ -316,13 +320,14 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="status",
-        choices=("status", "use", "key", "remove-key", "list-providers", "add-provider", "remove-provider"),
+        choices=("status", "use", "key", "remove-key", "list-providers", "add-provider", "remove-provider", "byo"),
     )
     p_brain.add_argument("items", nargs="*", help="Mode, provider name, or [key]")
-    p_brain.add_argument("--base-url", default="", help="OpenAI-compatible base URL for add-provider")
+    p_brain.add_argument("--base-url", default="", help="OpenAI-compatible or Anthropic base URL for add-provider / byo add")
     p_brain.add_argument("--vision", action="store_true", help="Mark custom provider as multimodal (supports images)")
-    p_brain.add_argument("--env-var", default="", help="Custom .env variable name for add-provider")
-    p_brain.add_argument("--delete-key", action="store_true", help="Also remove .env key on remove-provider")
+    p_brain.add_argument("--env-var", default="", help="Custom .env variable name for add-provider / byo add")
+    p_brain.add_argument("--protocol", default="", help="BYO protocol override (openai-compatible|anthropic)")
+    p_brain.add_argument("--delete-key", action="store_true", help="Also remove .env key on remove-provider / byo remove")
 
     p_sch = subs.add_parser("schedule", help="Manage daily Aero scheduled tasks", parents=[common])
     p_sch.add_argument("action", nargs="?", default="list", choices=("list", "daily", "delete"))
@@ -512,7 +517,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep = subs.add_parser("replay", help="Replay sanitized traces offline (zero desktop side effects)", parents=[common])
     p_rep.add_argument("trace_file", nargs="?", default="", help="Optional JSONL/JSON trace file (defaults to built-in 7-class suite)")
     p_rep.add_argument("--export-from", default="", help="Export scrubbed traces from utterances.jsonl")
-    p_rep.add_argument("--out", default="", help="Destination JSONL path for --export-from")
+    p_rep.add_argument("--mission-id", default="", help="Export scrubbed offline replay fixture from a mission ID")
+    p_rep.add_argument("--out", default="", help="Destination JSON/JSONL path for --export-from or --mission-id")
     p_rep.add_argument("--only-failures", action="store_true", help="Export only ok=False entries")
     p_rep.add_argument("--limit", type=int, default=50, help="Max entries to export")
 
@@ -531,11 +537,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_creds.add_argument("binding_id", nargs="?", default="", help="Binding ID for 'revoke'")
     p_creds.add_argument("--delete-secret", action="store_true", help="With 'revoke', also remove the secret from Windows Credential Manager")
 
-    p_task = subs.add_parser("task", help="Aero 3.0 autonomous mission engine (plan, run, pause, resume, approve, cancel, report, skills, artifacts)", parents=[common])
-    p_task.add_argument("action", nargs="?", default="list", help="Subcommand (status|list|pause|resume|cancel|approve|report|skills|artifacts) or a natural-language goal")
+    p_task = subs.add_parser("task", help="Aero 3.0 autonomous mission engine (plan, run, pause, resume, approve, cancel, report, trace, skills, artifacts)", parents=[common])
+    p_task.add_argument("action", nargs="?", default="list", help="Subcommand (status|list|pause|resume|cancel|approve|report|trace|skills|artifacts) or a natural-language goal")
     p_task.add_argument("items", nargs="*", help="Mission ID or goal words")
     p_task.add_argument("--status", dest="filter_status", default="", help="Optional status filter for 'task list'")
     p_task.add_argument("--step", default="", help="Optional step_id for 'task approve <id>'")
+    p_task.add_argument("--role", default="", help="Optional role filter (decide|brain|motor|verify) for 'task trace'")
+    p_task.add_argument("--errors-only", action="store_true", help="With 'task trace', show only error/failed entries")
     p_task.add_argument("--replay", action="store_true", help="Zero-side-effect replay simulation")
     p_task.add_argument("--agentic", action="store_true", help="Use bounded observe -> decide -> verify -> reflect loop")
     p_task.add_argument("--budget", choices=("quick", "normal", "long"), default="normal", help="Execution budget profile (quick=60s, normal=600s, long=3600s)")
@@ -549,6 +557,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs = subs.add_parser("logs", help="Tail recent scrubbed logs or summarize voice latency", parents=[common])
     p_logs.add_argument("--source", choices=("utterances", "whisper", "ollama", "runs"), default="utterances")
     p_logs.add_argument("-n", "--lines", type=int, default=20)
+    p_logs.add_argument("--mission", default="", help="Filter run logs by mission task_id (with --source runs)")
+    p_logs.add_argument("--role", default="", help="Filter run logs by role (decide|brain|motor|verify)")
+    p_logs.add_argument("--errors-only", action="store_true", help="Filter run logs to errors/failures only")
     p_logs.add_argument("--latency", action="store_true", help="Summarize p50/p95 voice latency from utterances.jsonl")
 
     p_cal = subs.add_parser("calendar", help="Smart local calendar (events, conflict detection, briefing sync)", parents=[common])
@@ -1124,10 +1135,23 @@ def _cmd_memory(args: argparse.Namespace) -> int:
         human = f"[{rec['category']}|{rec['source']}:{rec['confidence']:.2f}] {rec['key']}: {rec['value']}"
         _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=rec, human_text=human)
         return 0
+    if act == "stats":
+        st = mem.memory_stats()
+        counts = st["counts"]
+        kb = st["db_size_bytes"] / 1024.0
+        human = (
+            f"Memory DB: {st['path']} ({kb:.1f} KB | fts5={'yes' if st['fts5_available'] else 'no'} | expired_ttl={st['expired_ttl_facts']})\n"
+            + "\n".join(f"  {k:20s}: {v}" for k, v in counts.items())
+        )
+        _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=st, human_text=human)
+        return 0
     if act == "history":
         limit = int(items[0]) if items and items[0].isdigit() else 10
-        eps = [{"command": c, "outcome": o, "app": a} for c, o, a in mem.recent_episodes(limit=limit)]
-        human = "\n".join(f"  {e['command']} -> {e['outcome']}" for e in eps) if eps else "No history yet."
+        app_f = str(getattr(args, "app", "") or "").strip()
+        days_f = getattr(args, "days", None)
+        eps_raw = mem.recent_episodes(limit=limit, app=app_f, days=days_f, include_ts=True)
+        eps = [{"ts": float(ts), "command": c, "outcome": o, "app": a} for ts, c, o, a in eps_raw]
+        human = "\n".join(f"  [{e['app'] or '-'}] {e['command']} -> {e['outcome']}" for e in eps) if eps else "No matching history."
         _emit(json_mode=args.json, ok=True, command="memory", status="ok", data=eps, human_text=human)
         return 0
     if act == "add":
@@ -1330,6 +1354,72 @@ def _cmd_brain(args: argparse.Namespace) -> int:
         ok, msg = brain.remove_custom_provider(items[0], delete_key=bool(args.delete_key))
         _emit(json_mode=args.json, ok=ok, command="brain", status="ok" if ok else "not_found", data={"message": msg}, human_text=msg if ok else None, error=None if ok else msg)
         return 0 if ok else 1
+    if act == "byo":
+        from . import byo_config
+
+        sub = (items[0].strip().lower() if items else "list")
+        rest = items[1:]
+        if sub == "presets":
+            presets = byo_config.list_byo_presets()
+            human = "\n".join(
+                f"  {p['name']:<18} proto={p['protocol']:<17} url={p['base_url']} model={p['default_model']}"
+                for p in presets
+            )
+            _emit(json_mode=args.json, ok=True, command="brain", status="ok", data=presets, human_text=human)
+            return 0
+        if sub == "list":
+            rows = byo_config.list_byo_providers(brain)
+            human = "\n".join(
+                f"  {r['name']:<18} [{r['source']:<7}] proto={r['protocol']:<17} model={r['model']} [{'SET' if r['key_set'] else 'no-key'}]"
+                for r in rows
+            )
+            _emit(json_mode=args.json, ok=True, command="brain", status="ok", data=rows, human_text=human)
+            return 0
+        if sub == "export-toml":
+            snippet = byo_config.export_aero_core_toml_snippet(brain)
+            _emit(json_mode=args.json, ok=True, command="brain", status="ok", data={"toml": snippet}, human_text=snippet)
+            return 0
+        if sub == "add":
+            if not rest:
+                _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error="Usage: aero brain byo add <name> [--base-url URL] [--model M] [--env-var VAR] [--vision] [--stdin]")
+                return 2
+            pname = rest[0]
+            preset = byo_config.BYO_PRESETS.get(pname.strip().lower(), {})
+            is_local = (args.base_url or str(preset.get("base_url") or "")).lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+            api_key = byo_config.read_key_from_input(pname, use_stdin=bool(args.stdin), is_local=is_local)
+            ok, msg = byo_config.configure_byo_provider(
+                brain,
+                pname,
+                base_url=args.base_url,
+                model=args.model or "",
+                api_key_env=args.env_var,
+                api_key=api_key,
+                vision=True if args.vision else None,
+                protocol=getattr(args, "protocol", "") or "",
+            )
+            _emit(json_mode=args.json, ok=ok, command="brain", status="ok" if ok else "error", data={"message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+            return 0 if ok else 1
+        if sub == "test":
+            if not rest:
+                _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error="Usage: aero brain byo test <name>")
+                return 2
+            res = byo_config.probe_byo_provider(brain, rest[0])
+            human = (
+                f"OK {res['name']} ({res['protocol']}, {res.get('model','')}) in {res['latency_ms']} ms"
+                if res["ok"]
+                else f"FAIL {res['name']}: {res['error']}"
+            )
+            _emit(json_mode=args.json, ok=bool(res["ok"]), command="brain", status="ok" if res["ok"] else "error", data=res, human_text=human if res["ok"] else None, error=None if res["ok"] else res["error"])
+            return 0 if res["ok"] else 1
+        if sub == "remove":
+            if not rest:
+                _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error="Usage: aero brain byo remove <name> [--delete-key]")
+                return 2
+            ok, msg = byo_config.remove_byo_provider(brain, rest[0], delete_key=bool(args.delete_key))
+            _emit(json_mode=args.json, ok=ok, command="brain", status="ok" if ok else "not_found", data={"message": msg}, human_text=msg if ok else None, error=None if ok else msg)
+            return 0 if ok else 1
+        _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error="Usage: aero brain byo <presets|list|add|test|remove|export-toml>")
+        return 2
     return 2
 
 
@@ -1491,6 +1581,22 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
+    mid = str(getattr(args, "mission_id", "") or "").strip()
+    if mid:
+        from .mission_engine import MissionEngine
+        from .mission_trace import export_mission_replay_fixture
+
+        out_raw = str(getattr(args, "out", "") or "").strip()
+        if not out_raw:
+            _emit(json_mode=args.json, ok=False, command="replay", status="usage_error", error="Usage: aero replay --mission-id <id> --out <path.json>")
+            return 2
+        eng = MissionEngine(memory=MemoryStore(), brain=_make_brain(args))
+        secs = eng.brain._active_secrets() if eng.brain is not None and hasattr(eng.brain, "_active_secrets") else ()
+        res = export_mission_replay_fixture(mid, Path(out_raw), store=eng.store, telemetry_path=eng.telemetry_path, secrets=secs)
+        ok = bool(res.get("ok"))
+        human = f"Exported scrubbed replay fixture for {res.get('task_id')} ({res.get('steps')} steps) -> {res.get('path')}" if ok else ""
+        _emit(json_mode=args.json, ok=ok, command="replay", status="ok" if ok else "error", data=res, human_text=human or None, error=None if ok else str(res.get("error") or "export failed"))
+        return 0 if ok else 1
     return _cli_ops._cmd_replay(args, cli_mod=sys.modules[__name__])
 
 
@@ -1587,7 +1693,7 @@ async def _run_slash_repl(args: argparse.Namespace) -> int:
                         print(_REPL_HELP, flush=True)
                         continue
                     if action == "clear":
-                        os.system("cls" if os.name == "nt" else "clear")
+                        print("\x1b[2J\x1b[H", end="", flush=True)
                         print(render_startup_banner(router.brain, resource_line=format_resource_summary()), flush=True)
                         continue
                     if action == "keys":
@@ -2581,6 +2687,26 @@ def _cmd_task(args: argparse.Namespace) -> int:
         _emit(json_mode=args.json, ok=True, command="task", status="ok", data=rows, human_text="\n".join(lines))
         return 0
 
+    if act_low == "trace":
+        from .mission_trace import build_mission_trace, format_mission_trace
+
+        tid = items[0].strip() if items else ""
+        secs = eng.brain._active_secrets() if eng.brain is not None and hasattr(eng.brain, "_active_secrets") else ()
+        trace = build_mission_trace(
+            tid,
+            store=eng.store,
+            telemetry_path=eng.telemetry_path,
+            artifact_store=eng.artifacts,
+            role_filter=str(getattr(args, "role", "") or ""),
+            errors_only=bool(getattr(args, "errors_only", False)),
+            secrets=secs,
+        )
+        if trace is None:
+            _emit(json_mode=args.json, ok=False, command="task", status="not_found", error=f"Mission '{tid or 'latest'}' not found.")
+            return 1
+        _emit(json_mode=args.json, ok=True, command="task", status="ok", data=trace, human_text=format_mission_trace(trace))
+        return 0
+
     if act_low in {"status", "report"}:
         tid = items[0].strip() if items else ""
         if not tid:
@@ -2650,26 +2776,36 @@ def _cmd_task(args: argparse.Namespace) -> int:
     replay = bool(args.dry_run or getattr(args, "replay", False))
     budget_prof = str(getattr(args, "budget", "normal") or "normal")
     force_agentic = bool(getattr(args, "agentic", False))
+    def _task_exit_code(status: str) -> int:
+        if status in {"COMPLETED", "WAITING_APPROVAL"}:
+            return 0
+        if status == "PARTIAL":
+            return 2
+        return 1
+
     if force_agentic:
         out = _run_with_killswitch(lambda ks: eng.run_agentic(goal, dry_run=replay, killswitch=ks, budget_profile=budget_prof))
         human = format_mission_report(out) if not args.json else ""
-        _emit(json_mode=args.json, ok=out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}, command="task", status=str(out.get("status")), data=out, human_text=human)
-        return 0 if out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"} else 1
+        st_a = str(out.get("status") or "")
+        _emit(json_mode=args.json, ok=st_a in {"COMPLETED", "WAITING_APPROVAL"}, command="task", status=st_a, data=out, human_text=human)
+        return _task_exit_code(st_a)
     created = eng.create_and_plan(goal, replay=replay, use_llm=bool(not replay and getattr(eng, "brain", None) is not None))
-    if created.get("status") == "FAILED" and getattr(eng, "brain", None) is not None:
+    if not replay and created.get("status") == "FAILED" and getattr(eng, "brain", None) is not None:
         err_l = str(created.get("error") or "").lower()
         if "no valid plan" in err_l or "could not plan" in err_l or "no matching" in err_l or "unsupported" in err_l:
             out = _run_with_killswitch(lambda ks: eng.run_agentic(goal, dry_run=replay, killswitch=ks, budget_profile=budget_prof))
             human = format_mission_report(out) if not args.json else ""
-            _emit(json_mode=args.json, ok=out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}, command="task", status=str(out.get("status")), data=out, human_text=human)
-            return 0 if out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"} else 1
+            st_f = str(out.get("status") or "")
+            _emit(json_mode=args.json, ok=st_f in {"COMPLETED", "WAITING_APPROVAL"}, command="task", status=st_f, data=out, human_text=human)
+            return _task_exit_code(st_f)
     if created.get("status") in {"CLARIFICATION", "FAILED"}:
         _emit(json_mode=args.json, ok=created.get("status") == "CLARIFICATION", command="task", status=str(created.get("status")), data=created, human_text=f"[{created['status']}] {created['task_id']}: {created.get('result_summary') or created.get('error')}")
         return 0 if created.get("status") == "CLARIFICATION" else 1
     out = _run_with_killswitch(lambda ks: eng.run_mission(str(created["task_id"]), dry_run=replay, killswitch=ks, budget_profile=budget_prof))
     human = format_mission_report(out) if not args.json else ""
-    _emit(json_mode=args.json, ok=out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}, command="task", status=str(out.get("status")), data=out, human_text=human)
-    return 0 if out.get("status") in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"} else 1
+    st_m = str(out.get("status") or "")
+    _emit(json_mode=args.json, ok=st_m in {"COMPLETED", "WAITING_APPROVAL"}, command="task", status=st_m, data=out, human_text=human)
+    return _task_exit_code(st_m)
 
 
 def _cmd_dashboard(args: argparse.Namespace) -> int:
@@ -3450,6 +3586,10 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd = args.command
     try:
+        if cmd in {None, "run", "goal", "task", "voice", "standby"}:
+            from .crash_diagnostics import install_hooks
+
+            install_hooks(context=cmd or "repl")
         if cmd is None:
             return asyncio.run(_run_slash_repl(args))
         if cmd == "run":

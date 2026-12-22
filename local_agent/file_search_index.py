@@ -499,6 +499,9 @@ def index_directories(
         "last_indexed_ts": now,
     }
 
+    def _is_link_or_junction(path: Path) -> bool:
+        return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+
     valid_roots: list[Path] = []
     valid_root_norms: list[str] = []
     for raw_root in roots or ():
@@ -506,7 +509,7 @@ def index_directories(
         if not s:
             continue
         raw_p = Path(s).expanduser()
-        if raw_p.is_symlink():
+        if _is_link_or_junction(raw_p):
             stats["skipped_symlinks"] += 1
             continue
         try:
@@ -540,7 +543,7 @@ def index_directories(
                     if dname.lower() in SKIP_DIRS:
                         continue
                     d_path = Path(dirpath) / dname
-                    if d_path.is_symlink():
+                    if _is_link_or_junction(d_path):
                         stats["skipped_symlinks"] += 1
                         continue
                     prot_d, _ = is_protected_path(d_path)
@@ -555,7 +558,7 @@ def index_directories(
                         stats["truncated"] = True
                         break
                     fpath = Path(dirpath) / fname
-                    if fpath.is_symlink():
+                    if _is_link_or_junction(fpath):
                         stats["skipped_symlinks"] += 1
                         continue
                     prot_f, _ = is_protected_path(fpath)

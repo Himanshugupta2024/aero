@@ -23,19 +23,25 @@ import httpx
 from . import resources
 from .atomic_config import atomic_write_json, atomic_write_text
 
-DEFAULT_HOME_DIR = Path.home() / ".aero"
+def get_home_dir() -> Path:
+    """Resolve Aero home dynamically from AERO_HOME (default ~/.aero)."""
+    raw = (os.environ.get("AERO_HOME") or "").strip()
+    return Path(raw) if raw else (Path.home() / ".aero")
+
+
+DEFAULT_HOME_DIR = get_home_dir()
 DEFAULT_ENV_PATH = DEFAULT_HOME_DIR / ".env"
 DEFAULT_CONFIG_PATH = DEFAULT_HOME_DIR / "brain.json"
 
-VALID_MODES = ("auto", "ollama", "gemini", "openrouter", "groq")
+VALID_MODES = ("auto", "ollama", "gemini", "openrouter", "groq", "openai")
 TASK_PROVIDER_ORDER: dict[str, tuple[str, ...]] = {
-    "simple": ("groq", "gemini", "openrouter", "ollama"),
-    "summarize": ("groq", "gemini", "openrouter", "ollama"),
-    "coding": ("gemini", "groq", "openrouter", "ollama"),
-    "reasoning": ("gemini", "openrouter", "groq", "ollama"),
-    "vision": ("gemini", "openrouter", "ollama"),  # Groq chat is text-only
-    "json": ("groq", "gemini", "openrouter", "ollama"),
-    "general": ("gemini", "groq", "openrouter", "ollama"),
+    "simple": ("groq", "gemini", "openrouter", "openai", "ollama"),
+    "summarize": ("groq", "gemini", "openrouter", "openai", "ollama"),
+    "coding": ("gemini", "groq", "openai", "openrouter", "ollama"),
+    "reasoning": ("gemini", "openai", "openrouter", "groq", "ollama"),
+    "vision": ("gemini", "openai", "openrouter", "ollama"),  # Groq chat is text-only
+    "json": ("groq", "gemini", "openrouter", "openai", "ollama"),
+    "general": ("gemini", "groq", "openrouter", "openai", "ollama"),
 }
 KEY_MAP = {
     "gemini": "GEMINI_API_KEY",
@@ -58,6 +64,7 @@ DEFAULT_CONFIG: dict[str, str] = {
     "openrouter_model": "openrouter/free",
     "groq_model": "qwen/qwen3.8-27b",
     "groq_stt_model": "whisper-large-v3-turbo",
+    "openai_model": "gpt-4o-mini",
     "ollama_url": "http://127.0.0.1:11434/api/chat",
 }
 GROQ_CHAT_FALLBACK_MODELS: tuple[str, ...] = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
@@ -66,23 +73,32 @@ _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 _GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+_OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+
+# Backward-compatible export delegating canonical redaction to local_agent.redaction.
+from .redaction import (
+    _AUTH_HEADER_RE as _REDACT_AUTH_HEADER_RE,
+    _BEARER_RE as _REDACT_BEARER_RE,
+    _PROVIDER_TOKEN_RE as _REDACT_PROVIDER_TOKEN_RE,
+    redact_text as _redact_text,
+)
+
+# Handle bare "--header Name: value" as well as quoted forms (used by memory.py & legacy callers).
+_HEADER_FLAG_PAIR_RE = re.compile(
+    r'(?i)--header(?:=|\s+)(?:"[^"]*"|\'[^\']*\'|[^\s:=]+[:=]\s*\S+|\S+)'
+)
+
+
+def _strip_global_i(pattern: str) -> str:
+    return pattern.replace("(?i)", "")
+
 
 _SECRET_RE = re.compile(
-    r'(?i)(?:--header(?:=|\s+)(?:"[^"]*"|\'[^\']*\'|[^\s:=]+[:=]\s*\S+|\S+)'
-    r'|X-Goog-Api-Key[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)'
-    r'|Bearer\s+(?:"[^"]*"|\'[^\']*\'|[^\s"\',;)]+))'
-    r'|(?:AIza[0-9A-Za-z\-_]{18,}'
-    r'|sk-or-v1-[0-9A-Za-z\-_]{16,}'
-    r'|gsk_[0-9A-Za-z]{20,}'
-    r'|sk-[0-9A-Za-z\-_]{18,}'
-    r'|ghp_[0-9A-Za-z]{20,}'
-    r'|github_pat_[0-9A-Za-z_]{20,}'
-    r'|gho_[0-9A-Za-z]{20,}'
-    r'|AQ\.[0-9A-Za-z\-_.]{12,}'
-    r'|xox[abprs]-[0-9A-Za-z\-]{10,}'
-    r'|tvly-[0-9A-Za-z\-_]{12,}'
-    r'|fc-[0-9A-Za-z\-_]{12,}'
-    r'|pplx-[0-9A-Za-z\-_]{12,})'
+    "|".join(
+        f"(?:{_strip_global_i(p.pattern)})"
+        for p in (_HEADER_FLAG_PAIR_RE, _REDACT_AUTH_HEADER_RE, _REDACT_BEARER_RE, _REDACT_PROVIDER_TOKEN_RE)
+    ),
+    re.I,
 )
 
 
@@ -286,13 +302,9 @@ def remove_env_key(
 
 
 def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
-    """Remove API keys or known token patterns from logs or spoken errors."""
-    out = text or ""
-    for secret in extra:
-        s = (secret or "").strip()
-        if len(s) >= 8:
-            out = out.replace(s, "***")
-    return _SECRET_RE.sub("***", out)
+    """Remove API keys or known token patterns using canonical local_agent.redaction."""
+    out = _HEADER_FLAG_PAIR_RE.sub("***", text or "")
+    return _redact_text(out, extra)
 
 
 def _pcm_to_wav(pcm: bytes, rate: int = 16000) -> bytes:
@@ -360,6 +372,59 @@ def close_http_client() -> None:
 atexit.register(close_http_client)
 
 
+_TRANSIENT_RETRY_CODES = frozenset({429, 503})
+_MAX_TRANSIENT_RETRY_SLEEP_S = 2.0
+
+
+def _compute_ollama_num_ctx(prompt: str, system: str = "", tools: Any = None, *, base: int = 2048) -> int:
+    """Estimate dynamic Ollama num_ctx from prompt+tools size.
+
+    Keeps short prompts at 2048 tokens for low-RAM efficiency while scaling
+    larger prompts/tool payloads into [4096, 16384] (capped at 8192 under low RAM).
+    """
+    chars = len(prompt or "") + len(system or "")
+    if tools:
+        try:
+            chars += len(json.dumps(tools, ensure_ascii=False))
+        except Exception:
+            chars += 2048
+    est_tokens = (chars // 3) + 512
+    if est_tokens <= int(base):
+        return int(base)
+    cap = 16384
+    try:
+        snap = resources.get_resource_snapshot()
+        if snap.ram_total_mb > 0 and snap.ram_avail_mb < 2200:
+            cap = 8192
+    except Exception:
+        pass
+    target = max(4096, est_tokens + 512)
+    rounded = ((target + 1023) // 1024) * 1024
+    return max(4096, min(cap, rounded))
+
+
+def _parse_http_retry_after_header(value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (numeric seconds or HTTP-date)."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        return max(0.0, min(3600.0, secs)) if secs >= 0 else None
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(raw)
+        if dt is None:
+            return None
+        delta = dt.timestamp() - time.time()
+        return max(0.0, min(3600.0, delta))
+    except Exception:
+        return None
+
+
 def _http_post_raw(
     url: str,
     headers: dict[str, str],
@@ -369,13 +434,17 @@ def _http_post_raw(
     secrets: tuple[str, ...] = (),
 ) -> tuple[int, dict[str, Any] | None, str]:
     hdrs = {"User-Agent": "Aero/1.0", **headers}
+    code = 0
     try:
         client = _get_http_client()
         resp = client.post(url, content=body, headers=hdrs, timeout=timeout_s)
         code = int(resp.status_code)
         raw = resp.text
         if code >= 400:
-            msg = scrub_secrets(f"HTTP {code}: {raw[:240] or resp.reason_phrase}", secrets)
+            ra_hdr = resp.headers.get("retry-after") if getattr(resp, "headers", None) else None
+            ra_s = _parse_http_retry_after_header(ra_hdr)
+            ra_note = f" [Retry-After: {ra_s:.1f}s]" if ra_s is not None else ""
+            msg = scrub_secrets(f"HTTP {code}: {raw[:240] or resp.reason_phrase}{ra_note}", secrets)
             return code, None, msg
         return code, json.loads(raw), ""
     except json.JSONDecodeError:
@@ -383,7 +452,10 @@ def _http_post_raw(
     except httpx.HTTPStatusError as exc:
         code = int(exc.response.status_code)
         err_body = (exc.response.text or "")[:240]
-        msg = scrub_secrets(f"HTTP {code}: {err_body or exc.response.reason_phrase}", secrets)
+        ra_hdr = exc.response.headers.get("retry-after") if getattr(exc.response, "headers", None) else None
+        ra_s = _parse_http_retry_after_header(ra_hdr)
+        ra_note = f" [Retry-After: {ra_s:.1f}s]" if ra_s is not None else ""
+        msg = scrub_secrets(f"HTTP {code}: {err_body or exc.response.reason_phrase}{ra_note}", secrets)
         return code, None, msg
     except Exception as exc:
         return 0, None, scrub_secrets(f"{type(exc).__name__}: {exc}".strip(": "), secrets)
@@ -451,9 +523,11 @@ class AeroBrain:
         model_override: str | None = None,
         on_llm_timing: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
-        self.env_path = env_path or DEFAULT_ENV_PATH
-        self.config_path = config_path or DEFAULT_CONFIG_PATH
         self.environ: MutableMapping[str, str] = os.environ if environ is None else environ
+        env_home = (self.environ.get("AERO_HOME") or "").strip()
+        home_dir = Path(env_home) if env_home else DEFAULT_HOME_DIR
+        self.env_path = env_path or (home_dir / ".env" if env_home else DEFAULT_ENV_PATH)
+        self.config_path = config_path or (home_dir / "brain.json" if env_home else DEFAULT_CONFIG_PATH)
         self._fixed_mode = mode if mode in VALID_MODES else None
         self._model_override = (model_override or "").strip() or None
         self._on_llm_timing = on_llm_timing
@@ -465,6 +539,14 @@ class AeroBrain:
         self.last_all_failed: bool = False
         self.last_error_summary: str = ""
         self.last_call_count: int = 0
+        self._telemetry_ledger: Any = None
+        self._usage_stats: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "by_provider": {},
+        }
         load_dotenv(self.env_path, environ=self.environ, override=False)
 
     def _is_cooled_down(self, provider: str, model: str | None = None) -> bool:
@@ -550,6 +632,112 @@ class AeroBrain:
             except Exception:
                 pass
 
+    def attach_telemetry_ledger(self, ledger: Any) -> None:
+        """Attach a ProviderTelemetryLedger for optional latency-aware auto ordering."""
+        with self._state_lock:
+            self._telemetry_ledger = ledger
+
+    @staticmethod
+    def _estimate_cost_usd(provider: str, model: str, prompt_tokens: int, completion_tokens: int) -> float:
+        p = (provider or "").strip().lower()
+        if p == "ollama" or p.startswith("custom:"):
+            return 0.0
+        # Conservative public list rates per 1M tokens (0 for free/local tiers).
+        rates: dict[str, tuple[float, float]] = {
+            "openai": (0.15, 0.60),
+            "gemini": (0.10, 0.40),
+            "groq": (0.05, 0.10),
+            "openrouter": (0.0, 0.0) if "free" in (model or "").lower() else (0.15, 0.60),
+        }
+        in_rate, out_rate = rates.get(p, (0.0, 0.0))
+        return ((max(0, prompt_tokens) * in_rate) + (max(0, completion_tokens) * out_rate)) / 1_000_000.0
+
+    def _record_usage(self, provider: str, model: str, data: dict[str, Any] | None) -> None:
+        if not isinstance(data, dict):
+            return
+        pt = ct = 0
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            pt = int(usage.get("prompt_tokens") or 0)
+            ct = int(usage.get("completion_tokens") or 0)
+        um = data.get("usageMetadata")
+        if isinstance(um, dict):
+            pt = pt or int(um.get("promptTokenCount") or 0)
+            ct = ct or int(um.get("candidatesTokenCount") or 0)
+        if provider == "ollama":
+            pt = pt or int(data.get("prompt_eval_count") or 0)
+            ct = ct or int(data.get("eval_count") or 0)
+        cost = self._estimate_cost_usd(provider, model, pt, ct)
+        with self._state_lock:
+            self._usage_stats["prompt_tokens"] += max(0, pt)
+            self._usage_stats["completion_tokens"] += max(0, ct)
+            self._usage_stats["total_tokens"] += max(0, pt) + max(0, ct)
+            self._usage_stats["estimated_cost_usd"] = round(float(self._usage_stats["estimated_cost_usd"]) + cost, 8)
+            bp = self._usage_stats["by_provider"].setdefault(
+                provider, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
+            )
+            bp["calls"] += 1
+            bp["prompt_tokens"] += max(0, pt)
+            bp["completion_tokens"] += max(0, ct)
+            bp["estimated_cost_usd"] = round(float(bp["estimated_cost_usd"]) + cost, 8)
+
+    def usage_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe copy of per-session token and estimated-cost tracking."""
+        with self._state_lock:
+            return {
+                "prompt_tokens": int(self._usage_stats["prompt_tokens"]),
+                "completion_tokens": int(self._usage_stats["completion_tokens"]),
+                "total_tokens": int(self._usage_stats["total_tokens"]),
+                "estimated_cost_usd": float(self._usage_stats["estimated_cost_usd"]),
+                "by_provider": {k: dict(v) for k, v in self._usage_stats["by_provider"].items()},
+            }
+
+    def _reorder_by_telemetry(self, chain: list[str]) -> list[str]:
+        """Reorder healthy configured providers by EMA latency & error rate when ledger has data."""
+        with self._state_lock:
+            ledger = self._telemetry_ledger
+        if ledger is None or len(chain) <= 1:
+            return chain
+        try:
+            snap = ledger.snapshot()
+            entries = snap.get("entries") or []
+        except Exception:
+            return chain
+        if not entries:
+            return chain
+        stats_by_prov: dict[str, tuple[float, float, int]] = {}
+        for e in entries:
+            pv_raw = str(e.get("provider") or "").lower()
+            pv = pv_raw if pv_raw.startswith("custom:") else pv_raw.split(":", 1)[0]
+            calls = int(e.get("calls") or 0)
+            if calls <= 0:
+                continue
+            err_rate = float(e.get("failures") or 0) / calls
+            ema = float(e.get("ema_ms") or 0.0)
+            prev = stats_by_prov.get(pv)
+            if prev is None or calls > prev[2]:
+                stats_by_prov[pv] = (err_rate, ema, calls)
+        if not any(p in stats_by_prov for p in chain):
+            return chain
+        # Preserve original order for ties or providers with no ledger history; keep ollama last when cloud exists.
+        non_ollama = [p for p in chain if p != "ollama"]
+        has_ollama = "ollama" in chain
+        idx_map = {p: i for i, p in enumerate(non_ollama)}
+
+        def _score(p: str) -> tuple[int, float, int]:
+            st = stats_by_prov.get(p)
+            if st is None:
+                return (1, 0.0, idx_map[p])
+            err_rate, ema, _ = st
+            if err_rate >= 0.5:
+                return (2, ema, idx_map[p])
+            return (0, ema, idx_map[p])
+
+        reordered = sorted(non_ollama, key=_score)
+        if has_ollama:
+            reordered.append("ollama")
+        return reordered
+
     def _post_json_timed(
         self,
         *,
@@ -560,9 +748,17 @@ class AeroBrain:
         payload: dict[str, Any],
         timeout_s: float = 12.0,
         secrets: tuple[str, ...] = (),
+        retry_transient: bool = True,
     ) -> tuple[int, dict[str, Any] | None, str]:
         t0 = time.perf_counter()
         code, data, err = _http_post_json(url, headers, payload, timeout_s=timeout_s, secrets=secrets)
+        if retry_transient and code in _TRANSIENT_RETRY_CODES:
+            ra_s = self._parse_retry_after_s(err)
+            # Only retry synchronously for short transient waits (cap at 2s).
+            if ra_s is None or ra_s <= _MAX_TRANSIENT_RETRY_SLEEP_S:
+                wait_s = min(_MAX_TRANSIENT_RETRY_SLEEP_S, 0.25 if ra_s is None else max(0.05, ra_s))
+                time.sleep(wait_s)
+                code, data, err = _http_post_json(url, headers, payload, timeout_s=timeout_s, secrets=secrets)
         transport_ms = (time.perf_counter() - t0) * 1000.0
         err_cat = "" if (not err and data is not None) else self.classify_provider_error(err or f"HTTP {code}")
         self._record_http_attempt(
@@ -573,6 +769,8 @@ class AeroBrain:
             transport_ms=transport_ms,
             inference_ms=self._extract_inference_ms(provider, data),
         )
+        if not err and data is not None:
+            self._record_usage(provider, model, data)
         return code, data, err
 
     @staticmethod
@@ -585,8 +783,23 @@ class AeroBrain:
         return models
 
     @staticmethod
-    def _parse_retry_after_s(error: str) -> float | None:
-        m = re.search(r"try\s+again\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", error or "", re.I)
+    def _parse_retry_after_s(error: str, retry_after_header: str | None = None) -> float | None:
+        if retry_after_header is not None:
+            hdr_val = _parse_http_retry_after_header(retry_after_header)
+            if hdr_val is not None:
+                return max(0.0, min(3600.0, hdr_val))
+        txt = error or ""
+        m_hdr = re.search(r"retry-after\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*s?\b", txt, re.I)
+        if m_hdr:
+            secs_h = float(m_hdr.group(1))
+            if secs_h >= 0:
+                return max(0.0, min(3600.0, secs_h))
+        m_date = re.search(r"retry-after\s*[:=]\s*([A-Za-z]{3},\s+[^\]\r\n]+GMT)", txt, re.I)
+        if m_date:
+            hdr_dt = _parse_http_retry_after_header(m_date.group(1))
+            if hdr_dt is not None:
+                return max(0.0, min(3600.0, hdr_dt))
+        m = re.search(r"try\s+again\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", txt, re.I)
         if not m or not any(m.groups()):
             return None
         hours = float(m.group(1) or 0)
@@ -701,7 +914,14 @@ class AeroBrain:
             return 60.0
         return 0.0
 
-    def _note_provider_failure(self, provider: str, error: str, *, model: str | None = None) -> None:
+    def _note_provider_failure(
+        self,
+        provider: str,
+        error: str,
+        *,
+        model: str | None = None,
+        exhausted: bool = False,
+    ) -> None:
         dur = self._compute_failure_cooldown_s(provider, error)
         if dur <= 0.0:
             return
@@ -710,7 +930,7 @@ class AeroBrain:
         with self._state_lock:
             if model:
                 self._model_cooldown_until[(provider, model)] = until
-                if cat == "auth_rejected":
+                if cat == "auth_rejected" or exhausted:
                     self._cooldown_until[provider] = until
             else:
                 self._cooldown_until[provider] = until
@@ -745,8 +965,10 @@ class AeroBrain:
                 "groq": {"configured": bool(self.get_key("groq")), "model": cfg["groq_model"], "fallbacks": list(GROQ_CHAT_FALLBACK_MODELS), "cooldown_s": cds.get("groq", 0)},
                 "gemini": {"configured": bool(self.get_key("gemini")), "model": cfg["gemini_model"], "cooldown_s": cds.get("gemini", 0)},
                 "openrouter": {"configured": bool(self.get_key("openrouter")), "model": cfg["openrouter_model"], "cooldown_s": cds.get("openrouter", 0)},
+                "openai": {"configured": bool(self.get_key("openai")), "model": cfg["openai_model"], "cooldown_s": cds.get("openai", 0)},
                 "ollama": {"configured": True, "model": cfg["ollama_model"], "vlm_model": cfg.get("ollama_vlm_model", ""), "url": cfg.get("ollama_url", DEFAULT_CONFIG["ollama_url"])},
             },
+            "usage": self.usage_snapshot(),
         }
 
     def format_unavailable_reason(self, lang: str = "en") -> str:
@@ -830,8 +1052,8 @@ class AeroBrain:
         if not clean_model or any(ch.isspace() for ch in clean_model):
             raise ValueError("Model name cannot be empty or contain spaces.")
         env_var = (api_key_env or f"{re.sub(r'[^A-Z0-9]+', '_', cname.upper())}_API_KEY").strip()
-        if not _CUSTOM_ENV_RE.match(env_var):
-            raise ValueError(f"Invalid env variable name '{env_var}'. Use UPPER_SNAKE_CASE.")
+        if not _is_allowed_custom_env_var(env_var):
+            raise ValueError(f"Disallowed or invalid env variable name '{env_var}'. Use a non-reserved UPPER_SNAKE_CASE *_API_KEY/_KEY/_TOKEN.")
         if api_key is not None and api_key.strip():
             save_env_key(env_var, api_key.strip(), env_path=self.env_path, environ=self.environ, allow_custom=True)
 
@@ -909,11 +1131,14 @@ class AeroBrain:
             target = cfg["mode"]
             if target == "auto":
                 pref = cfg.get("cloud_first", "gemini")
-                order = [pref] + [p for p in ("gemini", "groq", "openrouter") if p != pref]
-                target = next((p for p in order if p in ("gemini", "groq", "openrouter") and self.get_key(p)), "ollama")
+                order = [pref] + [p for p in ("gemini", "groq", "openrouter", "openai") if p != pref]
+                target = next((p for p in order if p in ("gemini", "groq", "openrouter", "openai") and self.get_key(p)), "ollama")
             key = f"{target}_model"
             if key in cfg:
                 cfg[key] = self._model_override
+        env_openai_model = (self.environ.get("OPENAI_MODEL") or "").strip()
+        if env_openai_model and self._model_override is None and not raw.get("openai_model"):
+            cfg["openai_model"] = env_openai_model
         return cfg
 
     def save_config(self, cfg: dict[str, str]) -> dict[str, str]:
@@ -938,14 +1163,14 @@ class AeroBrain:
     def set_mode(self, mode: str, *, model: str | None = None) -> dict[str, str]:
         m = (mode or "").strip().lower()
         if m not in VALID_MODES:
-            raise ValueError(f"Unsupported brain '{mode}'. Choose auto, gemini, groq, openrouter, or ollama.")
+            raise ValueError(f"Unsupported brain '{mode}'. Choose auto, gemini, groq, openrouter, openai, or ollama.")
         self._model_override = None
         cfg = self.load_config()
         cfg["mode"] = m
-        if m in {"gemini", "openrouter", "groq"}:
+        if m in {"gemini", "openrouter", "groq", "openai"}:
             cfg["cloud_first"] = m
         if model and model.strip():
-            key = f"{m}_model" if m in {"ollama", "gemini", "openrouter", "groq"} else ""
+            key = f"{m}_model" if m in {"ollama", "gemini", "openrouter", "groq", "openai"} else ""
             if key:
                 cfg[key] = model.strip()
         self._fixed_mode = None
@@ -979,7 +1204,7 @@ class AeroBrain:
         if mode == "ollama":
             return False
         if mode == "auto":
-            if any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter")):
+            if any(bool(self.get_key(p)) for p in ("gemini", "groq", "openrouter", "openai")):
                 return True
             return any(bool(self.get_key(c)) for c, info in self._custom_providers_map().items() if info.get("enabled", True))
         return bool(self.get_key(mode))
@@ -1021,9 +1246,9 @@ class AeroBrain:
                     chain = [p for p in chain if p != "groq"]
                 chain.extend(custom_chain)
                 chain.append("ollama")
-                return chain
+                return self._reorder_by_telemetry(chain)
             pref = cfg.get("cloud_first", "gemini")
-            base = list(TASK_PROVIDER_ORDER["general"][:3])
+            base = list(TASK_PROVIDER_ORDER["general"][:-1])
             order = [pref] + [p for p in base if p != pref] if pref in base else base
             chain = [p for p in order if self.get_key(p)]
             if vision:
@@ -1031,12 +1256,12 @@ class AeroBrain:
                 chain = [p for p in chain if p != "groq"]
             chain.extend(custom_chain)
             chain.append("ollama")
-            return chain
+            return self._reorder_by_telemetry(chain)
         fb = (mode == "auto") if allow_fallback is None else allow_fallback
         if vision and mode == "groq":
             vis_chain: list[str] = ["groq"]
             if allow_fallback is not False:
-                for alt in ("gemini", "openrouter"):
+                for alt in ("gemini", "openai", "openrouter"):
                     if self.get_key(alt):
                         vis_chain.append(alt)
                 vis_chain.append("ollama")
@@ -1066,6 +1291,8 @@ class AeroBrain:
             head = f"Groq {cfg['groq_model']} (STT: {cfg['groq_stt_model']})"
         elif mode == "openrouter":
             head = f"OpenRouter {cfg['openrouter_model']}"
+        elif mode == "openai":
+            head = f"OpenAI {cfg['openai_model']}"
         else:
             chain = self.provider_chain()
             primary = chain[0]
@@ -1076,6 +1303,8 @@ class AeroBrain:
                 head = f"Auto (Groq {cfg['groq_model']} -> Ollama {cfg['ollama_model']})"
             elif primary == "openrouter":
                 head = f"Auto (OpenRouter {cfg['openrouter_model']} -> Ollama {cfg['ollama_model']})"
+            elif primary == "openai":
+                head = f"Auto (OpenAI {cfg['openai_model']} -> Ollama {cfg['ollama_model']})"
             else:
                 head = f"Auto (Local Ollama {cfg['ollama_model']})"
         extra_custom = ""
@@ -1230,6 +1459,30 @@ class AeroBrain:
             return BrainReply(False, "", provider, model, f"No text returned by {provider}", finish_reason=finish_reason)
         return BrainReply(True, txt, provider, model, truncated=is_trunc, finish_reason=finish_reason)
 
+    def _call_openai(
+        self,
+        prompt: str,
+        *,
+        cfg: dict[str, str],
+        system: str = "",
+        image_png: bytes | None = None,
+        json_mode: bool = False,
+        max_tokens: int = 450,
+        timeout_s: float = 14.0,
+    ) -> BrainReply:
+        return self._call_openai_chat(
+            provider="openai",
+            url=_OPENAI_CHAT_URL,
+            key=self.get_key("openai"),
+            model=cfg.get("openai_model") or DEFAULT_CONFIG["openai_model"],
+            prompt=prompt,
+            system=system,
+            image_png=image_png,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+        )
+
     def _call_openrouter(
         self,
         prompt: str,
@@ -1335,7 +1588,7 @@ class AeroBrain:
         json_mode: bool = False,
         schema: dict[str, Any] | None = None,
         max_tokens: int = 350,
-        num_ctx: int = 2048,
+        num_ctx: int | None = None,
         keep_alive: str = "5m",
         timeout_s: float = 18.0,
     ) -> BrainReply:
@@ -1376,7 +1629,7 @@ class AeroBrain:
             "options": {
                 "temperature": 0.1 if json_mode else 0.2,
                 "num_predict": max_tokens,
-                "num_ctx": int(num_ctx),
+                "num_ctx": int(num_ctx if num_ctx is not None else _compute_ollama_num_ctx(prompt, system)),
             },
         }
         if schema is not None:
@@ -1485,6 +1738,11 @@ class AeroBrain:
                 rep = self._call_openrouter(
                     prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
                 )
+            elif prov == "openai":
+                self.last_call_count += 1
+                rep = self._call_openai(
+                    prompt, cfg=cfg, system=system, image_png=image_png, max_tokens=max_tokens, timeout_s=timeout_s
+                )
             elif prov.startswith("custom:"):
                 self.last_call_count += 1
                 rep = self._call_custom_provider(
@@ -1516,7 +1774,7 @@ class AeroBrain:
                 rep.last_task_type = norm_task
                 rep.last_model_used = f"{rep.provider}:{rep.model}" if (rep.provider and rep.model) else rep.model
                 return rep
-            self._note_provider_failure(prov, rep.error)
+            self._note_provider_failure(prov, rep.error, model=rep.model or None, exhausted=True)
             self._append_attempt(prov, self._short_failure_tag(rep.error))
             last_err = rep.error or f"{prov} failed"
         if cfg["mode"] == "auto" and not self.get_key("openrouter"):
@@ -1640,6 +1898,11 @@ class AeroBrain:
                     max_tokens=max_tokens,
                     timeout_s=timeout_s,
                 )
+            elif prov == "openai":
+                self.last_call_count += 1
+                rep = self._call_openai(
+                    prompt, cfg=cfg, system=system, image_png=image_png, json_mode=True, max_tokens=max_tokens, timeout_s=timeout_s
+                )
             else:
                 self.last_call_count += 1
                 rep = self._call_openrouter(
@@ -1655,7 +1918,7 @@ class AeroBrain:
                 self._append_attempt(prov, "invalid JSON output")
                 last_err = f"{prov} returned non-JSON"
             else:
-                self._note_provider_failure(prov, rep.error)
+                self._note_provider_failure(prov, rep.error, model=rep.model or None, exhausted=True)
                 self._append_attempt(prov, self._short_failure_tag(rep.error))
                 last_err = rep.error or f"{prov} failed"
         if cfg["mode"] == "auto" and not self.get_key("openrouter"):
@@ -1849,7 +2112,7 @@ class AeroBrain:
                 if err or not data:
                     last_err = err or f"HTTP {code}"
                     fail_msg = last_err if (f"http {code}" in last_err.lower() or not code) else f"HTTP {code}: {last_err}"
-                    self._note_provider_failure("groq", fail_msg)
+                    self._note_provider_failure("groq", fail_msg, model=model, exhausted=True)
                     self._append_attempt("groq", self._short_failure_tag(fail_msg))
                     continue
                 self._clear_cooldown("groq", model=won_model or None)
@@ -1931,7 +2194,7 @@ class AeroBrain:
                     "keep_alive": "5m",
                     "messages": o_msgs,
                     "tools": oai_tools,
-                    "options": {"temperature": 0.1, "num_predict": max_tokens, "num_ctx": 2048},
+                    "options": {"temperature": 0.1, "num_predict": max_tokens, "num_ctx": _compute_ollama_num_ctx(prompt, system, oai_tools)},
                 }
                 code, data, err = self._post_json_timed(
                     provider="ollama",
@@ -1955,7 +2218,7 @@ class AeroBrain:
                         raw_bad = fb_cand
                         last_err = fb_err
                         break
-                    self._note_provider_failure("ollama", last_err)
+                    self._note_provider_failure("ollama", last_err, model=o_model)
                     self._append_attempt("ollama", self._short_failure_tag(last_err))
                     continue
                 self._clear_cooldown("ollama", model=o_model)
@@ -1966,13 +2229,20 @@ class AeroBrain:
                     cand = normalize_tool_call_to_decision(str(fn_o.get("name") or ""), fn_o.get("arguments"), allowed_names=allowed_names)
                 elif msg_o.get("content"):
                     cand = extract_json_object(str(msg_o["content"]))
-            elif prov == "openrouter" or prov.startswith("custom:"):
+            elif prov in {"openrouter", "openai"} or prov.startswith("custom:"):
                 if prov == "openrouter":
                     key = self.get_key("openrouter")
                     if not key:
                         continue
                     url = _OPENROUTER_URL
                     model = cfg["openrouter_model"]
+                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                elif prov == "openai":
+                    key = self.get_key("openai")
+                    if not key:
+                        continue
+                    url = _OPENAI_CHAT_URL
+                    model = cfg.get("openai_model") or DEFAULT_CONFIG["openai_model"]
                     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
                 else:
                     cname = prov.split(":", 1)[1]
@@ -2014,7 +2284,7 @@ class AeroBrain:
                 if err or not data:
                     last_err = err or f"HTTP {code}"
                     fail_msg = last_err if (f"http {code}" in last_err.lower() or not code) else f"HTTP {code}: {last_err}"
-                    self._note_provider_failure(prov, fail_msg)
+                    self._note_provider_failure(prov, fail_msg, model=model)
                     self._append_attempt(prov, self._short_failure_tag(fail_msg))
                     continue
                 self._clear_cooldown(prov, model=model)

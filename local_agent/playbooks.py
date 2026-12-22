@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from aero_core.safety import acting as _acting_lock
+
 from .atomic_config import atomic_write_json, restore_last_good
 from .brain import DEFAULT_HOME_DIR, scrub_secrets
 from .memory import MemoryStore
@@ -42,6 +44,40 @@ ALLOWED_ACTIONS = frozenset(
 _ALWAYS_APPROVAL_ACTIONS = frozenset({"send_message", "goal_task"})
 _SAFE_FILE_OPS = frozenset({"sort", "mkdir", "move", "copy", "rename", "trash", "undo"})
 _SENSITIVE_FILE_OPS = frozenset({"trash"})
+_ALLOWED_PLAYBOOK_HOTKEYS = frozenset(
+    {
+        "control+t",
+        "control+shift+t",
+        "control+l",
+        "control+a",
+        "control+c",
+        "control+z",
+        "control+y",
+        "control+s",
+        "control+f",
+        "control+r",
+        "control+tab",
+        "control+shift+tab",
+        "option+tab",
+        "option+left",
+        "option+right",
+        "cmd+down",
+        "cmd+up",
+        "cmd+left",
+        "cmd+right",
+        "f11",
+        "escape",
+        "tab",
+        "pagedown",
+        "pageup",
+        "home",
+        "end",
+        "up",
+        "down",
+        "left",
+        "right",
+    }
+)
 _IRREVERSIBLE_LABEL_RE = re.compile(
     r"\b(?:send|pay|buy|purchase|checkout|confirm|submit|publish|transfer|delete|remove|erase|uninstall|bhejo|hatao|khareedo)\b",
     re.I,
@@ -173,6 +209,10 @@ def validate_playbook(doc: Any) -> tuple[bool, dict[str, Any] | str]:
             op = str(params.get("op") or params.get("target") or "").strip().lower()
             if op not in _SAFE_FILE_OPS:
                 return False, f"Step {idx} file_ops uses unsupported op '{op}'."
+        if act == "hotkey":
+            combo = str(params.get("combo") or "").strip().lower().replace(" ", "")
+            if not combo or combo not in _ALLOWED_PLAYBOOK_HOTKEYS:
+                return False, f"Step {idx} hotkey '{params.get('combo')}' is not in the safe playbook allowlist."
         clean_steps.append(
             {
                 "action": act,
@@ -238,9 +278,11 @@ def step_to_intent(step: dict[str, Any], variables: dict[str, str] | None = None
         key = str(params.get("key") or "play_pause").strip().lower()
         return Intent("media_key", target=key, confirm=req_conf, raw_text=f"media {key}"), ""
     if act == "hotkey":
-        combo = str(params.get("combo") or "").strip().lower()
+        combo = str(params.get("combo") or "").strip().lower().replace(" ", "")
         if not combo:
             return None, "hotkey missing 'combo'."
+        if combo not in _ALLOWED_PLAYBOOK_HOTKEYS:
+            return None, f"Disallowed playbook hotkey '{combo}'."
         return Intent("hotkey", target=combo, confirm=req_conf, raw_text=f"press {combo}"), ""
     if act == "scroll":
         direction = str(params.get("direction") or "down").strip().lower()
@@ -399,14 +441,27 @@ def intent_from_action_dict(payload: dict[str, Any]) -> Intent | None:
     target = str(payload.get("target") or "")
     args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
     raw_text = str(payload.get("raw_text") or f"{kind} {target}")
+    req_confirm = bool(payload.get("requires_confirm") or payload.get("confirm", False))
     if kind == "open_url" and not _safe_http_url(target):
         return None
+    if kind == "hotkey":
+        combo = target.strip().lower().replace(" ", "")
+        if not combo or combo not in _ALLOWED_PLAYBOOK_HOTKEYS:
+            return None
+        return Intent("hotkey", target=combo, args=dict(args), confirm=req_confirm, raw_text=raw_text)
     if kind == "file_ops":
         op = target.strip().lower()
         if op not in _SAFE_FILE_OPS:
             return None
-        return Intent("file_ops", target=op, args=dict(args), confirm=False, raw_text=raw_text)
-    return Intent(kind, target=target, args=dict(args), confirm=False, raw_text=raw_text)
+        conf = req_confirm or (op in _SENSITIVE_FILE_OPS)
+        return Intent("file_ops", target=op, args=dict(args), confirm=conf, raw_text=raw_text)
+    conf = (
+        req_confirm
+        or (kind in _ALWAYS_APPROVAL_ACTIONS)
+        or (kind == "click_target" and bool(_IRREVERSIBLE_LABEL_RE.search(target)))
+        or (kind == "memory" and target.strip().lower() == "forget")
+    )
+    return Intent(kind, target=target, args=dict(args), confirm=conf, raw_text=raw_text)
 
 
 def run_playbook(
@@ -515,7 +570,23 @@ def run_playbook(
                     break
                 continue
 
-            res: ExecutionResult = executor.run_one(it, reply_lang=reply_lang)
+            try:
+                with _acting_lock.acting():
+                    res: ExecutionResult = executor.run_one(it, reply_lang=reply_lang)
+            except _acting_lock.AgentActing as exc:
+                overall_ok = False
+                status = "busy"
+                summary = f"Desktop is busy ({scrub_secrets(str(exc))})."
+                step_logs.append(
+                    {
+                        "step": idx,
+                        "action": step["action"],
+                        "ok": False,
+                        "status": "busy",
+                        "message": scrub_secrets(str(exc))[:160],
+                    }
+                )
+                break
             step_logs.append(
                 {
                     "step": idx,

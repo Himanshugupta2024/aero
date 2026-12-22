@@ -111,6 +111,18 @@ def _api():
     return user32, kernel32
 
 
+_HOOK_INIT_LOCK = threading.Lock()
+
+
+def _hook_state(monitor) -> tuple[threading.Lock, threading.Event]:
+    with _HOOK_INIT_LOCK:
+        state = getattr(monitor, "_hook_state", None)
+        if state is None:
+            state = (threading.Lock(), threading.Event())
+            monitor._hook_state = state
+        return state
+
+
 def run_hook(monitor) -> None:
     """Install both hooks on the calling thread and pump messages until stopped."""
     user32, kernel32 = _api()
@@ -156,10 +168,19 @@ def run_hook(monitor) -> None:
         monitor._ready.set()
         return
     # Both callback objects stay in this stack frame until we unhook.
-    monitor._hook_thread_id = int(kernel32.GetCurrentThreadId())
+    lock, stop_evt = _hook_state(monitor)
+    tid = int(kernel32.GetCurrentThreadId())
+    with lock:
+        if stop_evt.is_set():
+            user32.UnhookWindowsHookEx(h_keyboard)
+            user32.UnhookWindowsHookEx(h_mouse)
+            monitor._hook_thread_id = None
+            monitor._ready.set()
+            return
+        monitor._hook_thread_id = tid
     monitor._ready.set()
     try:
-        while not monitor.error:
+        while not monitor.error and not stop_evt.is_set():
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if ret == -1:
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -168,16 +189,21 @@ def run_hook(monitor) -> None:
     finally:
         user32.UnhookWindowsHookEx(h_keyboard)
         user32.UnhookWindowsHookEx(h_mouse)
-        monitor._hook_thread_id = None
+        with lock:
+            monitor._hook_thread_id = None
 
 
 def stop_hook(monitor) -> None:
-    thread_id = getattr(monitor, "_hook_thread_id", None)
-    if not thread_id:
-        return
-    user32, _kernel32 = _api()
-    user32.PostThreadMessageW(int(thread_id), WM_QUIT, 0, 0)
+    lock, stop_evt = _hook_state(monitor)
+    with lock:
+        stop_evt.set()
+        thread_id = getattr(monitor, "_hook_thread_id", None)
+    if thread_id:
+        user32, _kernel32 = _api()
+        user32.PostThreadMessageW(int(thread_id), WM_QUIT, 0, 0)
     thread = getattr(monitor, "_thread", None)
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=2.0)
-    monitor._hook_thread_id = None
+    with lock:
+        if thread is None or not thread.is_alive():
+            monitor._hook_thread_id = None

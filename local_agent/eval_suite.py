@@ -136,11 +136,13 @@ def run_eval_suite(*, with_logs: bool = False, baseline_path: Path | None = None
             lat = summarize_voice_latency(DEFAULT_HOME_DIR / "utterances.jsonl", limit=100)
             # Store strictly aggregate numbers (never raw transcript strings).
             report["latency_aggregate"] = {
-                "turns": lat.get("turns", 0),
+                "count": int(lat.get("count", 0)),
                 "providers": lat.get("providers", {}),
-                "stt_ms": lat.get("stt_ms", {}),
-                "total_to_audio_ms": lat.get("total_to_audio_ms", {}),
-                "barge_in_count": lat.get("barge_in_count", 0),
+                "stt_p50_ms": int(lat.get("stt_p50_ms", 0)),
+                "stt_p95_ms": int(lat.get("stt_p95_ms", 0)),
+                "total_p50_ms": int(lat.get("total_p50_ms", 0)),
+                "total_p95_ms": int(lat.get("total_p95_ms", 0)),
+                "barge_in_count": int(lat.get("barge_in_count", 0)),
             }
         except Exception as exc:
             report["latency_aggregate"] = {"error": str(exc)[:100]}

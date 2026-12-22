@@ -485,17 +485,61 @@ internal sealed class WgcSession : IDisposable
         byte[] rgb = ArrayPool<byte>.Shared.Rent(len);
         byte* basePtr = (byte*)srcBase.ToPointer();
         int dstIdx = 0;
+        if (outW == srcW && outH == srcH)
+        {
+            for (int y = 0; y < outH; y++)
+            {
+                byte* row = basePtr + (y * rowPitch);
+                for (int x = 0; x < outW; x++)
+                {
+                    byte* px = row + (x * 4); // BGRA8
+                    rgb[dstIdx++] = px[2]; // R
+                    rgb[dstIdx++] = px[1]; // G
+                    rgb[dstIdx++] = px[0]; // B
+                }
+            }
+            return (rgb, len, outW, outH);
+        }
+
+        // Center-aligned bilinear downscale for sharper text/UI icons than nearest-neighbor.
+        double scaleX = srcW / (double)outW;
+        double scaleY = srcH / (double)outH;
+        int maxX = srcW - 1;
+        int maxY = srcH - 1;
         for (int y = 0; y < outH; y++)
         {
-            int sy = (int)((long)y * srcH / outH);
-            byte* row = basePtr + (sy * rowPitch);
+            double fy = (y + 0.5) * scaleY - 0.5;
+            if (fy < 0.0) fy = 0.0;
+            else if (fy > maxY) fy = maxY;
+            int y0 = (int)fy;
+            int y1 = y0 < maxY ? y0 + 1 : y0;
+            double wy1 = fy - y0;
+            double wy0 = 1.0 - wy1;
+            byte* row0 = basePtr + (y0 * rowPitch);
+            byte* row1 = basePtr + (y1 * rowPitch);
             for (int x = 0; x < outW; x++)
             {
-                int sx = (int)((long)x * srcW / outW);
-                byte* px = row + (sx * 4); // BGRA8
-                rgb[dstIdx++] = px[2]; // R
-                rgb[dstIdx++] = px[1]; // G
-                rgb[dstIdx++] = px[0]; // B
+                double fx = (x + 0.5) * scaleX - 0.5;
+                if (fx < 0.0) fx = 0.0;
+                else if (fx > maxX) fx = maxX;
+                int x0 = (int)fx;
+                int x1 = x0 < maxX ? x0 + 1 : x0;
+                double wx1 = fx - x0;
+                double wx0 = 1.0 - wx1;
+
+                byte* p00 = row0 + (x0 * 4);
+                byte* p10 = row0 + (x1 * 4);
+                byte* p01 = row1 + (x0 * 4);
+                byte* p11 = row1 + (x1 * 4);
+
+                double w00 = wx0 * wy0;
+                double w10 = wx1 * wy0;
+                double w01 = wx0 * wy1;
+                double w11 = wx1 * wy1;
+
+                rgb[dstIdx++] = (byte)Math.Clamp((int)Math.Round(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11), 0, 255); // R
+                rgb[dstIdx++] = (byte)Math.Clamp((int)Math.Round(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11), 0, 255); // G
+                rgb[dstIdx++] = (byte)Math.Clamp((int)Math.Round(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11), 0, 255); // B
             }
         }
         return (rgb, len, outW, outH);

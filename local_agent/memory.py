@@ -919,17 +919,78 @@ class MemoryStore:
             except Exception:
                 pass
 
-    def recent_episodes(self, limit: int = 4) -> list[tuple[str, str, str]]:
+    def recent_episodes(
+        self,
+        limit: int = 4,
+        *,
+        app: str = "",
+        days: float | None = None,
+        include_ts: bool = False,
+    ) -> list[tuple[str, ...]]:
+        """Return recent episodes; backward-compatible (command, outcome, app) tuples by default."""
+        clauses: list[str] = []
+        params: list[object] = []
+        app_q = str(app or "").strip().lower()
+        if app_q:
+            clauses.append("LOWER(app) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_like_escape(app_q)}%")
+        if days is not None:
+            cutoff = time.time() - max(0.0, float(days)) * 86400.0
+            clauses.append("ts >= ?")
+            params.append(cutoff)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sel_cols = "ts, command, outcome, app" if include_ts else "command, outcome, app"
+        params.append(max(1, int(limit)))
         with self._lock:
             try:
                 with self._db() as conn:
                     rows = conn.execute(
-                        "SELECT command, outcome, app FROM episodes ORDER BY id DESC LIMIT ?",
-                        (max(1, int(limit)),),
+                        f"SELECT {sel_cols} FROM episodes{where_sql} ORDER BY id DESC LIMIT ?",
+                        tuple(params),
                     ).fetchall()
+                if include_ts:
+                    return [(float(ts), str(c), str(o), str(a)) for ts, c, o, a in reversed(rows)]
                 return [(str(c), str(o), str(a)) for c, o, a in reversed(rows)]
             except Exception:
                 return []
+
+    def memory_stats(self) -> dict[str, object]:
+        """Read-only storage metrics: DB size, table row counts, FTS5 status & expired-TTL facts."""
+        tables = ("facts", "episodes", "mission_summaries", "projects", "learning_failures", "learning_patterns")
+        counts: dict[str, int] = {t: 0 for t in tables}
+        fts5_ok = False
+        expired_ttl = 0
+        size_bytes = self.path.stat().st_size if self.path.is_file() else 0
+        now_ts = time.time()
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    existing = {
+                        str(r[0])
+                        for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+                    }
+                    for t in tables:
+                        if t in existing:
+                            counts[t] = int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+                    fts5_ok = "memory_fts" in existing
+                    if "facts" in existing:
+                        fcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
+                        if {"source", "expires_at"}.issubset(fcols):
+                            expired_ttl = int(
+                                conn.execute(
+                                    "SELECT COUNT(*) FROM facts WHERE source != 'user_stated' AND expires_at IS NOT NULL AND expires_at <= ?",
+                                    (now_ts,),
+                                ).fetchone()[0]
+                            )
+            except Exception:
+                pass
+        return {
+            "path": str(self.path),
+            "db_size_bytes": int(size_bytes),
+            "counts": counts,
+            "fts5_available": fts5_ok,
+            "expired_ttl_facts": expired_ttl,
+        }
 
     def record_watch(
         self,

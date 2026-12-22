@@ -20,6 +20,8 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -649,6 +651,13 @@ def _build_allowlist_status(allowlist_path: Path | str | None = None) -> dict[st
     }
 
 
+def compute_mcp_approval_digest(server: str, tool: str, arguments: Mapping[str, Any] | None) -> str:
+    """Canonical SHA-256 digest binding explicit mission approval to exact MCP server/tool/arguments."""
+    canon = json.dumps(dict(arguments or {}), sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    payload = f"mcp.call|{str(server or '').strip().lower()}|{str(tool or '').strip().lower()}|{canon}"
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
+
+
 def build_mcp_skill_specs(allowlist_path: Path | str | None = None) -> list[SkillSpec]:
     """Return typed SkillSpecs for allowlisted external MCP access (no LLM self-approval)."""
 
@@ -656,16 +665,25 @@ def build_mcp_skill_specs(allowlist_path: Path | str | None = None) -> list[Skil
         return _build_allowlist_status(allowlist_path)
 
     def _adapt_call(params: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-        # Hard safety rule: ALWAYS force approved=False here so untrusted LLM params
-        # can never self-approve high-tier MCP tool calls.
+        # Hard safety rule: NEVER read approval flags from untrusted LLM `params`.
+        # Allow high-tier calls ONLY when MissionEngine supplies explicit hash-bound approval in `ctx`.
+        srv = str(params["server"])
+        tl = str(params["tool"])
+        args_map = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
+        ctx_approved = False
+        if isinstance(ctx, Mapping) and ctx.get("mission_mcp_approved") is True:
+            supplied_digest = str(ctx.get("mission_mcp_approval_digest") or "").strip().lower()
+            expected_digest = compute_mcp_approval_digest(srv, tl, args_map)
+            if supplied_digest and hmac.compare_digest(supplied_digest, expected_digest):
+                ctx_approved = True
         return call_mcp_tool_safe(
-            str(params["server"]),
-            str(params["tool"]),
-            params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {},
+            srv,
+            tl,
+            args_map,
             policy=ctx.get("mcp_policy"),
             allowlist_path=allowlist_path,
             client=ctx.get("mcp_client"),
-            approved=False,
+            approved=ctx_approved,
             dry_run=bool(ctx.get("dry_run", False)),
             timeout_s=float(params.get("timeout_s") or 15.0),
             mission_call_count=int(ctx.get("mission_call_count") or 0),

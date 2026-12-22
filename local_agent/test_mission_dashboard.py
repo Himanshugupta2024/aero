@@ -97,8 +97,12 @@ class TestMissionDashboard(unittest.TestCase):
         # Zero external CDN/script/link/src references.
         self.assertIsNone(re.search(r"https?://", html, re.I))
         self.assertNotIn("cdn.", html.lower())
-        # Escaped token inside JSON config block must never break out of <script>.
+        # Token must never be embedded in HTML at all (read strictly from URL ?t=).
+        self.assertNotIn("tok", html)
         self.assertNotIn("</script><script>alert(1)", html)
+        # Client sends X-Aero-Token and strips ?t= from the URL bar.
+        self.assertIn("X-Aero-Token", html)
+        self.assertIn("history.replaceState", html)
         # All dynamic DOM insertion uses textContent (no innerHTML sinks).
         self.assertNotIn("innerHTML", html)
         self.assertIn("textContent", html)
@@ -139,15 +143,26 @@ class TestMissionDashboard(unittest.TestCase):
                 allowed_roots=[root],
             )
 
-            # Root HTML renders with strict CSP and no CDN URLs.
+            # Root HTML renders with strict CSP, no CDN URLs, and does NOT expose the token.
             code, hdrs, raw_html = _http_req(port, "GET", "/")
             self.assertEqual(code, 200)
             self.assertIn("default-src 'none'", hdrs.get("content-security-policy", ""))
-            self.assertIsNone(re.search(r"https?://", raw_html.decode("utf-8"), re.I))
-            self.assertIn(csrf.replace("<", "\\u003c"), raw_html.decode("utf-8"))
+            html_text = raw_html.decode("utf-8")
+            self.assertIsNone(re.search(r"https?://", html_text, re.I))
+            self.assertNotIn(csrf, html_text)
+            self.assertIn(f"?t={csrf}", _url)
+
+            # Unauthenticated GET /api/* fails closed with 403.
+            for unauth_path in ("/api/missions", f"/api/missions/{tid}", "/api/undo", "/api/gaps"):
+                code_u0, _h, _r = _http_req(port, "GET", unauth_path)
+                self.assertEqual(code_u0, 403, unauth_path)
+                code_ub, _h, _r = _http_req(port, "GET", unauth_path, headers={"X-Aero-Token": "wrong"})
+                self.assertEqual(code_ub, 403, unauth_path)
+
+            auth_hdr = {"X-Aero-Token": csrf}
 
             # /api/missions scrubs secrets and preserves XSS text safely as JSON data.
-            code, _h, raw = _http_req(port, "GET", "/api/missions")
+            code, _h, raw = _http_req(port, "GET", "/api/missions", headers=auth_hdr)
             self.assertEqual(code, 200)
             body_text = raw.decode("utf-8")
             self.assertNotIn(fake_gem, body_text)
@@ -156,39 +171,41 @@ class TestMissionDashboard(unittest.TestCase):
             self.assertEqual(len(data["missions"][0]["waiting_approvals"]), 1)
 
             # /api/missions/<task_id> returns step trace and scrubs Bearer token.
-            code, _h, raw_d = _http_req(port, "GET", f"/api/missions/{tid}")
+            code, _h, raw_d = _http_req(port, "GET", f"/api/missions/{tid}", headers=auth_hdr)
             self.assertEqual(code, 200)
             det_text = raw_d.decode("utf-8")
             self.assertNotIn(fake_sk, det_text)
             det = json.loads(det_text)
             self.assertEqual(det["steps"][0]["step_id"], "s1")
             self.assertEqual(det["checkpoints"][0]["note"], "checkpoint-ok")
+            self.assertTrue(len(det["steps"][0]["param_digest"]) == 64)
 
             # Unknown mission -> 404.
-            code, _h, _r = _http_req(port, "GET", "/api/missions/does-not-exist")
+            code, _h, _r = _http_req(port, "GET", "/api/missions/does-not-exist", headers=auth_hdr)
             self.assertEqual(code, 404)
 
             # /api/undo and /api/gaps return populated lists.
-            code, _h, raw_u = _http_req(port, "GET", "/api/undo")
+            code, _h, raw_u = _http_req(port, "GET", "/api/undo", headers=auth_hdr)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(raw_u)["count"], 1)
 
-            code, _h, raw_g = _http_req(port, "GET", "/api/gaps")
+            code, _h, raw_g = _http_req(port, "GET", "/api/gaps", headers=auth_hdr)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(raw_g)["gaps"][0]["missing_capability"], "files.zip")
 
             # Bad Host header blocked (DNS rebinding guard).
-            code, _h, _r = _http_req(port, "GET", "/api/missions", headers={"Host": "evil.example"})
+            code, _h, _r = _http_req(port, "GET", "/api/missions", headers={"Host": "evil.example", "X-Aero-Token": csrf})
             self.assertEqual(code, 403)
 
     def test_optional_stores_return_empty_lists_gracefully(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = TaskStateStore(path=Path(td) / "missions.sqlite")
-            port, _url, _csrf = self._start_server(store=store)
-            code_u, _h, raw_u = _http_req(port, "GET", "/api/undo")
+            port, _url, csrf = self._start_server(store=store)
+            auth_hdr = {"X-Aero-Token": csrf}
+            code_u, _h, raw_u = _http_req(port, "GET", "/api/undo", headers=auth_hdr)
             self.assertEqual(code_u, 200)
             self.assertEqual(json.loads(raw_u)["restore_points"], [])
-            code_g, _h, raw_g = _http_req(port, "GET", "/api/gaps")
+            code_g, _h, raw_g = _http_req(port, "GET", "/api/gaps", headers=auth_hdr)
             self.assertEqual(code_g, 200)
             self.assertEqual(json.loads(raw_g)["gaps"], [])
 
@@ -213,12 +230,22 @@ class TestMissionDashboard(unittest.TestCase):
             port, _url, csrf = self._start_server(store=store)
             good_origin = f"http://127.0.0.1:{port}"
 
+            # Missing X-Aero-Token on POST -> 403 even with valid Origin + CSRF.
+            code, _h, _r = _http_req(
+                port,
+                "POST",
+                f"/api/missions/{tid}/approve",
+                headers={"Origin": good_origin, "X-Aero-CSRF": csrf},
+                body={"step_id": "s1", "decision": "approved"},
+            )
+            self.assertEqual(code, 403)
+
             # Missing CSRF -> 403.
             code, _h, _r = _http_req(
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"Origin": good_origin},
+                headers={"Origin": good_origin, "X-Aero-Token": csrf},
                 body={"step_id": "s1", "decision": "approved"},
             )
             self.assertEqual(code, 403)
@@ -228,7 +255,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"Origin": good_origin, "X-Aero-CSRF": "wrong"},
+                headers={"Origin": good_origin, "X-Aero-Token": csrf, "X-Aero-CSRF": "wrong"},
                 body={"step_id": "s1", "decision": "approved"},
             )
             self.assertEqual(code, 403)
@@ -238,7 +265,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"Origin": "http://evil.example", "X-Aero-CSRF": csrf},
+                headers={"Origin": "http://evil.example", "X-Aero-Token": csrf, "X-Aero-CSRF": csrf},
                 body={"step_id": "s1", "decision": "approved"},
             )
             self.assertEqual(code, 403)
@@ -248,7 +275,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"X-Aero-CSRF": csrf},
+                headers={"X-Aero-Token": csrf, "X-Aero-CSRF": csrf},
                 body={"step_id": "s1", "decision": "approved"},
             )
             self.assertEqual(code, 403)
@@ -258,7 +285,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"Origin": good_origin, "X-Aero-CSRF": csrf, "Content-Type": "text/plain"},
+                headers={"Origin": good_origin, "X-Aero-Token": csrf, "X-Aero-CSRF": csrf, "Content-Type": "text/plain"},
                 body='{"step_id":"s1","decision":"approved"}',
             )
             self.assertEqual(code, 415)
@@ -269,7 +296,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"Origin": good_origin, "X-Aero-CSRF": csrf, "Content-Type": "application/json"},
+                headers={"Origin": good_origin, "X-Aero-Token": csrf, "X-Aero-CSRF": csrf, "Content-Type": "application/json"},
                 body=big_payload,
             )
             self.assertEqual(code, 413)
@@ -277,13 +304,13 @@ class TestMissionDashboard(unittest.TestCase):
             # No approvals should have been recorded during rejected requests.
             self.assertEqual(store.load_mission(tid)["approvals"], [])
 
-            # Valid CSRF + Origin records approve & deny cleanly.
+            # Valid Token + CSRF + Origin records approve & deny cleanly.
             for dec in ("approved", "denied"):
                 code, _h, raw = _http_req(
                     port,
                     "POST",
                     f"/api/missions/{tid}/approve",
-                    headers={"Origin": good_origin, "X-Aero-CSRF": csrf},
+                    headers={"Origin": good_origin, "X-Aero-Token": csrf, "X-Aero-CSRF": csrf},
                     body={"step_id": "s1", "decision": dec},
                 )
                 self.assertEqual(code, 200)
@@ -296,7 +323,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 "/api/missions/missing/approve",
-                headers={"Origin": good_origin, "X-Aero-CSRF": csrf},
+                headers={"Origin": good_origin, "X-Aero-Token": csrf, "X-Aero-CSRF": csrf},
                 body={"step_id": "s1", "decision": "approved"},
             )
             self.assertEqual(code_m, 404)
@@ -304,7 +331,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port,
                 "POST",
                 f"/api/missions/{tid}/approve",
-                headers={"Origin": good_origin, "X-Aero-CSRF": csrf},
+                headers={"Origin": good_origin, "X-Aero-Token": csrf, "X-Aero-CSRF": csrf},
                 body={"step_id": "s99", "decision": "approved"},
             )
             self.assertEqual(code_s, 404)
@@ -319,7 +346,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port_e,
                 "POST",
                 "/api/undo/rp-001",
-                headers={"Origin": f"http://127.0.0.1:{port_e}", "X-Aero-CSRF": csrf_e},
+                headers={"Origin": f"http://127.0.0.1:{port_e}", "X-Aero-Token": csrf_e, "X-Aero-CSRF": csrf_e},
                 body={"dry_run": True},
             )
             self.assertEqual(code, 403)
@@ -331,7 +358,7 @@ class TestMissionDashboard(unittest.TestCase):
                 port_ok,
                 "POST",
                 "/api/undo/rp-001",
-                headers={"Origin": f"http://127.0.0.1:{port_ok}", "X-Aero-CSRF": csrf_ok},
+                headers={"Origin": f"http://127.0.0.1:{port_ok}", "X-Aero-Token": csrf_ok, "X-Aero-CSRF": csrf_ok},
                 body={"dry_run": False},
             )
             self.assertEqual(code, 200)

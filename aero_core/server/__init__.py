@@ -249,8 +249,21 @@ def ws_logger() -> logging.Logger:
     return log
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = str(host or "").strip().lower().strip("[]")
+    return norm in _LOOPBACK_HOSTS
+
+
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
+    if not _is_loopback_host(host) and not hub.owner_only:
+        raise ValueError(
+            f"Refusing to bind aero_core server to non-loopback host {host!r} "
+            f"without {OWNER_TOKEN_ENV} (>=32 chars) configured for owner-only auth."
+        )
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":

@@ -7,12 +7,15 @@ import contextlib
 import ctypes
 import io
 import json
+import re
 import sys
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+import mcp.types as types
 from mcp.server.fastmcp import FastMCP, Image as McpImage
+from mcp.shared.exceptions import McpError
 from mcp.types import ToolAnnotations
 
 from aero_core.act.interrupt import UserInputMonitor
@@ -44,6 +47,45 @@ mcp = FastMCP(
         "Destructive, irreversible, external-send, secret-writing, bulk-wipe, and nested-MCP actions are refused (-32001)."
     ),
 )
+# FastMCP 1.x does not accept version= in __init__; set on the underlying lowlevel Server.
+if getattr(mcp, "_mcp_server", None) is not None:
+    mcp._mcp_server.version = "1.0.0"
+
+_REFUSAL_CODE_RE = re.compile(r"^Refused over MCP \((-?\d+)\):\s*(.*)$", re.S)
+
+
+def _extract_refusal_mcp_error(result: Any) -> McpError | None:
+    """Parse tool refusal sentinel text into a real JSON-RPC McpError for the MCP wire."""
+    if isinstance(result, str):
+        m = _REFUSAL_CODE_RE.match(result.strip())
+        if m:
+            return McpError(types.ErrorData(code=int(m.group(1)), message=m.group(2).strip() or result.strip()))
+    return None
+
+
+def _install_mcp_error_wrapper() -> None:
+    """Wrap FastMCP's CallToolRequest handler so refusals raise real McpError (-32001/-32003/-32004)."""
+    low = getattr(mcp, "_mcp_server", None)
+    if low is None:
+        return
+    orig_handler = low.request_handlers.get(types.CallToolRequest)
+    if orig_handler is None or getattr(orig_handler, "_aero_error_wrapped", False):
+        return
+
+    async def _wrapped(req: types.CallToolRequest) -> types.ServerResult:
+        res = await orig_handler(req)
+        root = getattr(res, "root", res)
+        content = getattr(root, "content", None) or ()
+        if content and len(content) == 1:
+            txt = getattr(content[0], "text", None)
+            if isinstance(txt, str):
+                err = _extract_refusal_mcp_error(txt)
+                if err is not None:
+                    raise err
+        return res
+
+    _wrapped._aero_error_wrapped = True  # type: ignore[attr-defined]
+    low.request_handlers[types.CallToolRequest] = _wrapped
 
 _ROUTER: IntentRouter | None = None
 _EXECUTOR: WindowsExecutor | None = None
@@ -476,7 +518,7 @@ def desktop_app(action: str = "list", name: str = "", profile: str = "") -> str:
         if act not in {"open", "focus", "close"}:
             return "Supported actions: list, open, focus, close."
         ex = _get_executor()
-        err = _guard_mutating_mcp(ex, action_label=f"desktop_app:{act}", check_sensitive=False)
+        err = _guard_mutating_mcp(ex, action_label=f"desktop_app:{act}", check_sensitive=(act in {"open", "focus"}))
         if err:
             return err
 
@@ -644,7 +686,11 @@ def mcp_config_snippet() -> dict[str, Any]:
     }
 
 
+_install_mcp_error_wrapper()
+
+
 def main() -> int:
+    _install_mcp_error_wrapper()
     mcp.run(transport="stdio")
     return 0
 

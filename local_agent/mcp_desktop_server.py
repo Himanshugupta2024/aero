@@ -1,6 +1,6 @@
 """Unified Aero Desktop MCP Server (MCP 1.x, stdio transport).
 
-Exposes the 10 canonical `aero.*` tools, paginated resources, reusable prompts,
+Exposes the 13 canonical `aero.*` tools, paginated resources, reusable prompts,
 progress notifications, cancellation cleanup, strict JSON-Schema validation
 (`additionalProperties: false`), and real JSON-RPC error codes (-32001..-32006)
 backed by `DesktopAction`, `CentralPolicyEngine`, `KillSwitch`, `acting.lock`,
@@ -54,7 +54,7 @@ from .redaction import redact_obj, redact_text
 from .visual_target import is_sensitive_window
 
 SERVER_NAME = "aero-desktop"
-SERVER_VERSION = "3.0.0-phase2"
+SERVER_VERSION = "1.0.0"
 
 # Explicit JSON-RPC error codes required by Aero 3.0 Phase 2 spec.
 ERR_POLICY_BLOCKED = -32001
@@ -220,6 +220,8 @@ class DesktopRuntime:
     missions_fn: Callable[[], list[dict[str, Any]]] | None = None
     acting_lock_cm: Callable[[], Any] = _acting_lock.acting
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _busy_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _worker_busy: bool = field(default=False, repr=False)
     _last_annotations: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _cancelled_ops: int = 0
     watcher: Any = None
@@ -1025,16 +1027,31 @@ async def _dispatch_tool(
                 code = int(dec_consume.error_code) if dec_consume.error_code.lstrip("-").isdigit() else ERR_APPROVAL_REQUIRED
                 raise _err(code, dec_consume.reason)
 
+        if rt.execute_action_fn is None:
+            raise _err(ERR_POLICY_BLOCKED, "Live desktop executor backend is not attached to this MCP server instance.")
+        with rt._busy_lock:
+            if rt._worker_busy:
+                raise _err(ERR_KILLSWITCH_ACTIVE, "Previous desktop action worker is still running after timeout; wait before sending new input.")
+            rt._worker_busy = True
+
+        exec_fn = rt.execute_action_fn
+        lock_cm = rt.acting_lock_cm
+
+        def _run_locked() -> dict[str, Any]:
+            try:
+                with lock_cm():
+                    return exec_fn(action)
+            finally:
+                with rt._busy_lock:
+                    rt._worker_busy = False
+
         try:
-            with rt.acting_lock_cm():
-                t0 = time.perf_counter()
-                if rt.execute_action_fn is not None:
-                    with anyio.fail_after(action.timeout_s):
-                        exec_out = await asyncio.to_thread(rt.execute_action_fn, action)
-                else:
-                    raise _err(ERR_POLICY_BLOCKED, "Live desktop executor backend is not attached to this MCP server instance.")
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            t0 = time.perf_counter()
+            with anyio.fail_after(action.timeout_s):
+                exec_out = await asyncio.to_thread(_run_locked)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         except TimeoutError as exc:
+            # Do NOT release acting.lock early: _run_locked holds it until the worker thread actually exits.
             raise _err(ERR_UNKNOWN_TIMEOUT, f"Action '{action.action_id}' timed out — outcome UNKNOWN (do not auto-retry).") from exc
         except _acting_lock.AgentActing as exc:
             raise _err(ERR_KILLSWITCH_ACTIVE, str(exc)) from exc

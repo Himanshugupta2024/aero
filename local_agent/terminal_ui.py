@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from .brain import AeroBrain, DEFAULT_CONFIG, remove_env_key, save_env_key
+from .version import AERO_VERSION
 
-AERO_CLI_VERSION = "3.0"
+AERO_CLI_VERSION = AERO_VERSION
 
 PROVIDER_PORTALS: tuple[tuple[str, str, str, str], ...] = (
     ("gemini", "GEMINI_API_KEY", "https://aistudio.google.com/apikey", "free tier"),
@@ -1733,7 +1734,8 @@ def run_home_menu(
                     out.write("\x1b[2J\x1b[H")
                     out.flush()
                 else:
-                    os.system("cls" if os.name == "nt" else "clear")
+                    out.write("\x1b[2J\x1b[H")
+                    out.flush()
             elif prev_lines > 0:
                 out.write(f"\x1b[{prev_lines}A")
             for ln in lines:

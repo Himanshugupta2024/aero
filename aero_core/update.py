@@ -42,7 +42,7 @@ from urllib.parse import urljoin, urlsplit
 
 # The public repo the releases come from. scripts/export_public.py rewrites
 # it to the repo named by --repo-url.
-FEED_REPO = "walidboulanouar/aero_core"
+FEED_REPO = "Himanshugupta2024/aero"
 USER_AGENT = "Aero-update-check"
 TIMEOUT = 10.0  # seconds per connect and per read
 MANIFEST_NAME = "aero_core-update.json"
@@ -56,6 +56,9 @@ GITHUB_HOSTS = frozenset(
     {"github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 )
 PLATFORMS = ("macos-arm64", "windows-x64", "linux-x86_64")
+# Fail-closed by design: update_keys.json ships empty until offline Ed25519
+# release signing keys are provisioned, so self-update remains disabled
+# (status="no_key") rather than trusting unsigned GitHub release assets.
 KEYS_FILE = Path(__file__).with_name("update_keys.json")
 
 # End to end tests only (app/scripts/e2e_update.sh): a fake GitHub on this

@@ -209,8 +209,73 @@ def format_speech_text(text: str, *, max_chars: int = 140) -> str:
     return s
 
 
+def _env_truthy(name: str) -> bool:
+    return str(os.environ.get(name, "") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _neural_tts_allowed(*, local_only: bool = False) -> bool:
+    """True unless local-only mode or missing required cloud TTS consent disables edge_tts."""
+    if local_only or _env_truthy("AERO_TTS_LOCAL_ONLY"):
+        return False
+    if _env_truthy("AERO_TTS_REQUIRE_CONSENT"):
+        try:
+            from . import cloud_consent
+
+            return bool(
+                cloud_consent.consent_status("tts").get("granted")
+                or cloud_consent.consent_status("edge_tts").get("granted")
+            )
+        except Exception:
+            return False
+    return True
+
+
+def select_preferred_sapi_voice(voice: object) -> str:
+    """Prefer Windows OneCore/SAPI en-IN voices (Heera/Ravi) before US David/Zira.
+
+    Returns the selected voice description/name, or '' if unchanged/unavailable.
+    """
+    if voice is None:
+        return ""
+    try:
+        tokens = voice.GetVoices()  # type: ignore[attr-defined]
+        count = int(tokens.Count)
+    except Exception:
+        return ""
+    ranked: list[tuple[int, object, str]] = []
+    for i in range(count):
+        try:
+            tok = tokens.Item(i)
+            desc = str(tok.GetDescription() or "").strip()
+        except Exception:
+            continue
+        low = desc.lower()
+        score = 0
+        if "heera" in low:
+            score = 100
+        elif "ravi" in low:
+            score = 95
+        elif "india" in low or "en-in" in low or "hi-in" in low:
+            score = 80
+        elif "english" in low:
+            score = 20
+        if score > 0:
+            ranked.append((score, tok, desc))
+    if not ranked:
+        return ""
+    ranked.sort(key=lambda item: -item[0])
+    best_score, best_tok, best_desc = ranked[0]
+    if best_score < 80:
+        return ""
+    try:
+        voice.Voice = best_tok  # type: ignore[attr-defined]
+        return best_desc
+    except Exception:
+        return ""
+
+
 class Speaker:
-    """Thread-safe offline Windows SAPI.SpVoice wrapper running on one STA thread."""
+    """Thread-safe offline Windows SAPI.SpVoice wrapper with opt-in Edge Neural TTS."""
 
     def __init__(
         self,
@@ -220,14 +285,20 @@ class Speaker:
         volume: int = 100,
         voice_factory: Callable[[], object] | None = None,
         use_neural: bool = True,
+        local_only: bool = False,
     ) -> None:
         self.enabled = bool(enabled)
         self._rate = int(rate)
         self._volume = max(0, min(100, int(volume)))
         self._voice_factory = voice_factory
-        self._use_neural = bool(use_neural) and (voice_factory is None) and (edge_tts is not None)
+        self._local_only = bool(local_only) or _env_truthy("AERO_TTS_LOCAL_ONLY")
+        self._use_neural = bool(use_neural) and (voice_factory is None) and (edge_tts is not None) and _neural_tts_allowed(local_only=self._local_only)
         self._neural_cooldown_until = 0.0
         self.last_error: str = ""
+        self.last_backend: str = ""
+        self.last_voice: str = ""
+        self.cloud_egress_used: bool = False
+        self.dropped_offline_devanagari: bool = False
         self._q: queue.Queue[tuple[str, float, threading.Event, str, int, threading.Event] | None] = queue.Queue()
         self._cancel_evt = threading.Event()
         self._gen_lock = threading.Lock()
@@ -302,6 +373,9 @@ class Speaker:
         voice = win32com.client.Dispatch("SAPI.SpVoice")
         voice.Rate = self._rate
         voice.Volume = self._volume
+        picked = select_preferred_sapi_voice(voice)
+        if picked:
+            self.last_voice = picked
         return voice
 
     def _begin_utterance(self) -> tuple[int, threading.Event]:
@@ -335,7 +409,7 @@ class Speaker:
         cancel_evt: threading.Event | None = None,
     ) -> str | None:
         """Synthesize text via Edge Neural TTS to a temp MP3 file; return path or None."""
-        if not self._use_neural or edge_tts is None:
+        if not self._use_neural or not _neural_tts_allowed(local_only=self._local_only) or edge_tts is None:
             return None
         if time.monotonic() < self._neural_cooldown_until:
             self.last_error = "edge_tts_cooldown"
@@ -343,6 +417,9 @@ class Speaker:
         if self._is_cancelled(evt=cancel_evt):
             return None
         voice_name = pick_neural_voice(text, lang)
+        self.cloud_egress_used = True
+        self.last_backend = "edge_tts_cloud"
+        self.last_voice = voice_name
         fd, mp3_path = tempfile.mkstemp(prefix="aero_tts_", suffix=".mp3")
         os.close(fd)
         try:
@@ -532,15 +609,23 @@ class Speaker:
                 text, timeout_s, done_evt, lang, gen, cancel_evt = item
                 try:
                     if text and self.enabled and not self._is_cancelled(gen=gen, evt=cancel_evt):
+                        self.dropped_offline_devanagari = False
                         if self._speak_neural_sync(text, timeout_s=timeout_s, lang=lang, cancel_evt=cancel_evt):
+                            self.last_backend = "edge_tts_cloud"
                             continue
                         if voice is None or _DEVANAGARI_RE.search(text) or self._is_cancelled(gen=gen, evt=cancel_evt):
-                            # Local SAPI unavailable, lacks a hi-IN voice, or cancelled; record sanitized reason.
-                            if not self._is_cancelled(gen=gen, evt=cancel_evt) and not self.last_error:
-                                self.last_error = "sapi_unavailable_or_no_hi_voice"
-                            elif not self._is_cancelled(gen=gen, evt=cancel_evt) and _DEVANAGARI_RE.search(text):
-                                self.last_error = f"{self.last_error}; no_local_hi_voice"
+                            # Local SAPI unavailable, lacks a hi-IN voice, or cancelled; emit warning + status flag.
+                            if not self._is_cancelled(gen=gen, evt=cancel_evt):
+                                if _DEVANAGARI_RE.search(text):
+                                    self.dropped_offline_devanagari = True
+                                    self.last_backend = "dropped_offline_hi"
+                                    self.last_error = f"{self.last_error}; no_local_hi_voice" if self.last_error else "no_local_hi_voice"
+                                    print("[TTS warn] Offline Hindi/Devanagari reply cannot be spoken without a local hi-IN voice (text shown only).", flush=True)
+                                elif not self.last_error:
+                                    self.last_error = "sapi_unavailable_or_no_hi_voice"
                             continue
+                        self.last_backend = "sapi_local"
+                        self.cloud_egress_used = False
                         voice.Speak(text, _SVS_ASYNC | _SVS_PURGE)
                         self._speaking = True
                         deadline = time.monotonic() + max(0.5, float(timeout_s))

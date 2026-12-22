@@ -6,6 +6,8 @@ remains completely untouched and rollback is trivial.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import sqlite3
 import threading
@@ -84,6 +86,13 @@ def _safe_json(obj: Any, *, validate: bool = True) -> str:
 
 def _is_artifact_ref(obj: Any) -> bool:
     return isinstance(obj, dict) and obj.get("__aero_artifact__") is True and bool(obj.get("artifact_id"))
+
+
+def compute_approval_digest(skill: str, params: dict[str, Any] | None) -> str:
+    """Bind mission step approvals deterministically to skill + canonical JSON params."""
+    canon = json.dumps(params or {}, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    payload = f"{str(skill or '').strip()}|{canon}"
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _load_json(raw: str, default: Any) -> Any:
@@ -192,6 +201,9 @@ class TaskStateStore:
             ek_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(executed_keys)").fetchall()}
             if "state" not in ek_cols:
                 conn.execute("ALTER TABLE executed_keys ADD COLUMN state TEXT NOT NULL DEFAULT 'verified'")
+            ms_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(mission_steps)").fetchall()}
+            if "approval_digest" not in ms_cols:
+                conn.execute("ALTER TABLE mission_steps ADD COLUMN approval_digest TEXT NOT NULL DEFAULT ''")
 
     def create_mission(
         self,
@@ -606,13 +618,51 @@ class TaskStateStore:
         cps.append({"ts": round(time.time(), 3), "step_id": step_id, "note": scrub_audit_detail(note, max_chars=160)})
         self.update_mission(task_id, checkpoints=cps[-30:])
 
-    def record_approval(self, task_id: str, step_id: str, decision: str, *, actor: str = "cli") -> None:
+    def record_approval(
+        self,
+        task_id: str,
+        step_id: str,
+        decision: str,
+        *,
+        actor: str = "cli",
+        params_sha256: str = "",
+        skill: str = "",
+    ) -> None:
         m = self.load_mission(task_id)
         if m is None:
             return
         apps = list(m.get("approvals") or [])
-        apps.append({"step_id": step_id, "decision": decision, "actor": actor, "ts": round(time.time(), 3)})
+        rec: dict[str, Any] = {
+            "step_id": step_id,
+            "decision": decision,
+            "actor": actor,
+            "ts": round(time.time(), 3),
+        }
+        digest = str(params_sha256 or "").strip().lower()
+        if digest:
+            rec["params_sha256"] = digest
+        if skill:
+            rec["skill"] = str(skill).strip()
+        apps.append(rec)
         self.update_mission(task_id, approvals=apps[-40:])
+
+    def has_bound_approval(self, task_id: str, step_id: str, skill: str, params: dict[str, Any] | None) -> bool:
+        """Return True ONLY when an approved record matches step_id AND sha256(skill|canonical_params)."""
+        m = self.load_mission(task_id, hydrate_artifacts=False)
+        if m is None:
+            return False
+        want = compute_approval_digest(skill, params)
+        for app in reversed(list(m.get("approvals") or [])):
+            if str(app.get("step_id") or "") != str(step_id):
+                continue
+            if str(app.get("decision") or "").lower() != "approved":
+                continue
+            stored = str(app.get("params_sha256") or "").strip().lower()
+            if not stored:
+                return False
+            if hmac.compare_digest(stored, want):
+                return True
+        return False
 
     def load_mission(self, task_id: str, *, artifact_store: Any = None, hydrate_artifacts: bool = True) -> dict[str, Any] | None:
         with self._lock, self._db() as conn:
