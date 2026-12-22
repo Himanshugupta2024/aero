@@ -307,7 +307,8 @@ class TestIdeRelayPhaseA(unittest.TestCase):
         try:
             self.assertNotEqual(hwnd, 0, "Fake Tkinter window failed to appear")
             win = [{"hwnd": hwnd, "title": title, "proc": "antigravity.exe", "minimized": False}]
-            res = ide_relay.read_last_response(windows=win, idle_timeout_s=2.0, allow_clipboard_copy=False)
+            # Use the default 8.0s idle timeout so slower hosted Windows CI UIA probes still complete two polls.
+            res = ide_relay.read_last_response(windows=win, idle_timeout_s=8.0, allow_clipboard_copy=False)
             self.assertTrue(res["ok"], msg=res)
             self.assertEqual(res["source"], "ocr", msg=res)
             self.assertTrue(res["truncated"], msg=res)

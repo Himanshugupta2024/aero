@@ -195,6 +195,8 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
         loud = struct.pack("<" + "h" * 640, *([12000] * 640))
         quiet = struct.pack("<" + "h" * 640, *([0] * 640))
 
+        tts_started = threading.Event()
+
         class _InterruptSpeaker:
             def __init__(self) -> None:
                 self.enabled = True
@@ -209,6 +211,7 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
             def say_streaming(self, text: str, *, clean: bool = True, lang: str = "auto", on_first_audio=None) -> bool:
                 if on_first_audio:
                     on_first_audio()
+                tts_started.set()
                 # Wait up to 2.0s for barge-in cancel
                 return not self.cancelled.wait(timeout=2.0)
 
@@ -227,13 +230,17 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            # Pause past runner's 0.45s TTS startup echo-suppression grace, then speak "ruko"
+            # Wait deterministically until TTS actually starts, then past runner's 0.45s echo-suppression grace.
+            for _ in range(150):
+                if tts_started.is_set():
+                    break
+                await asyncio.sleep(0.02)
             await asyncio.sleep(0.55)
             for _ in range(10):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.5)
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -282,6 +289,8 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
         quiet = struct.pack("<" + "h" * 640, *([0] * 640))
         ran_cmds: list[str] = []
 
+        tts_started = threading.Event()
+
         class _InterruptSpeaker:
             def __init__(self) -> None:
                 self.enabled = True
@@ -297,6 +306,7 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
                 if on_first_audio:
                     on_first_audio()
                 if len(ran_cmds) == 1:
+                    tts_started.set()
                     return not self.cancelled.wait(timeout=2.0)
                 return True
 
@@ -314,13 +324,17 @@ class TestHybridSttAndMidTtsBargeIn(unittest.TestCase):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            # Pause past runner's 0.45s TTS startup echo-suppression grace before barge-in
+            # Wait deterministically until first TTS starts, then past runner's 0.45s echo-suppression grace.
+            for _ in range(150):
+                if tts_started.is_set():
+                    break
+                await asyncio.sleep(0.02)
             await asyncio.sleep(0.55)
             for _ in range(10):
                 yield (loud, rate)
             for _ in range(25):
                 yield (quiet, rate)
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.5)
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

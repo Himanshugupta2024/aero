@@ -108,8 +108,13 @@ class TestPhase6VoiceIntelligence(unittest.TestCase):
         self.assertEqual(len(no_split), 1, no_split)
         self.assertEqual(no_split[0].kind, "job_search")
 
-        # Phonetic IDE launch.
-        ag = self.router.route("Antigravity kolo")
+        # Phonetic IDE launch (inject synthetic entry so headless CI without Antigravity installed tests routing).
+        app_cls = self.router.app_index.entries["notepad"].__class__
+        with mock.patch.dict(
+            self.router.app_index.entries,
+            {**self.router.app_index.entries, "antigravity": app_cls("Antigravity", r"C:\Apps\Antigravity.exe", "start_menu")},
+        ):
+            ag = self.router.route("Antigravity kolo")
         self.assertEqual(len(ag), 1, ag)
         self.assertEqual((ag[0].kind, ag[0].target), ("open_app", "Antigravity"))
 

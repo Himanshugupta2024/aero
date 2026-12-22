@@ -1964,12 +1964,22 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertIn("pehle video", hybrid_par[-1].target.lower())
 
             # 3c) "Okay, and now open my anti-gravity / camera and check why ..." routes deterministically
-            ag_chain = router.route("Okay, and now open my anti-gravity and check why auto-crash.")
-            self.assertEqual([i.kind for i in ag_chain], ["open_app", "wait_ms", "screen_qa"])
-            self.assertEqual(ag_chain[0].target, "Antigravity")
-            cam_chain = router.route("Can you open camera and check why my camera is not working.")
-            self.assertEqual([i.kind for i in cam_chain], ["open_app", "wait_ms", "screen_qa"])
-            self.assertEqual(cam_chain[0].target, "Camera")
+            # (inject synthetic entries so Windows Server CI runners without Store Camera/Antigravity still verify routing).
+            app_cls = self.index.entries["notepad"].__class__
+            with mock.patch.dict(
+                self.index.entries,
+                {
+                    **self.index.entries,
+                    "antigravity": app_cls("Antigravity", r"C:\Apps\Antigravity.exe", "start_menu"),
+                    "camera": app_cls("Camera", r"shell:AppsFolder\Microsoft.WindowsCamera_8wekyb3d8bbwe!App", "start_apps"),
+                },
+            ):
+                ag_chain = router.route("Okay, and now open my anti-gravity and check why auto-crash.")
+                self.assertEqual([i.kind for i in ag_chain], ["open_app", "wait_ms", "screen_qa"])
+                self.assertEqual(ag_chain[0].target, "Antigravity")
+                cam_chain = router.route("Can you open camera and check why my camera is not working.")
+                self.assertEqual([i.kind for i in cam_chain], ["open_app", "wait_ms", "screen_qa"])
+                self.assertEqual(cam_chain[0].target, "Camera")
 
             # 4) Closed-loop _run_goal step-by-step Observe -> Act -> Verify -> Done
             scripted_steps = [
@@ -2408,7 +2418,12 @@ class TestLocalAgentRouter(unittest.TestCase):
             with (
                 mock.patch.dict(
                     self.index.entries,
-                    {**self.index.entries, "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu")},
+                    {
+                        **self.index.entries,
+                        "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu"),
+                        "antigravity": self.index.entries["notepad"].__class__("Antigravity", r"C:\Apps\Antigravity.exe", "start_menu"),
+                        "camera": self.index.entries["notepad"].__class__("Camera", r"shell:AppsFolder\Microsoft.WindowsCamera_8wekyb3d8bbwe!App", "start_apps"),
+                    },
                 ),
                 mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
             ):
@@ -2607,7 +2622,12 @@ class TestLocalAgentRouter(unittest.TestCase):
             with (
                 mock.patch.dict(
                     self.index.entries,
-                    {**self.index.entries, "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu")},
+                    {
+                        **self.index.entries,
+                        "chrome": self.index.entries["notepad"].__class__("Google Chrome", fake_chrome, "start_menu"),
+                        "antigravity": self.index.entries["notepad"].__class__("Antigravity", r"C:\Apps\Antigravity.exe", "start_menu"),
+                        "camera": self.index.entries["notepad"].__class__("Camera", r"shell:AppsFolder\Microsoft.WindowsCamera_8wekyb3d8bbwe!App", "start_apps"),
+                    },
                 ),
                 mock.patch.object(self.index, "resolve_chrome_profile", side_effect=lambda q: orig_resolve_prof(q, local_state_path=ls_path)),
             ):

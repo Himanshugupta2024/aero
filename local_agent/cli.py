@@ -249,9 +249,25 @@ def _common_flags(*, suppress_defaults: bool) -> argparse.ArgumentParser:
     return p
 
 
+class _AeroArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser keeping 'mcp add ... -- <cmd> [args...]' compatible on Python 3.11."""
+
+    def parse_args(self, args=None, namespace=None):  # type: ignore[override]
+        raw = list(sys.argv[1:] if args is None else args)
+        if "--" in raw:
+            dash = raw.index("--")
+            head, tail = raw[:dash], raw[dash + 1 :]
+            if "mcp" in head and "add" in head:
+                ns = super().parse_args(head, namespace=namespace)
+                if getattr(ns, "command", None) == "mcp" and getattr(ns, "mcp_action", None) == "add":
+                    ns.cmd_args = list(getattr(ns, "cmd_args", None) or []) + tail
+                    return ns
+        return super().parse_args(args, namespace=namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = _common_flags(suppress_defaults=True)
-    root = argparse.ArgumentParser(
+    root = _AeroArgumentParser(
         prog="aero",
         description="Aero local Windows AI & voice CLI agent",
         parents=[_common_flags(suppress_defaults=False)],

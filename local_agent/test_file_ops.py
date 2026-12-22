@@ -461,7 +461,7 @@ class TestFileOps(unittest.TestCase):
             grp = res["groups"][0]
             self.assertEqual(grp["size_bytes"], len(b"identical-content"))
             self.assertEqual(len(grp["sha256"]), 64)
-            self.assertEqual(grp["paths"], sorted([str(dup_a), str(dup_b)]))
+            self.assertEqual(grp["paths"], sorted([str(dup_a.resolve()), str(dup_b.resolve())]))
 
             # Non-recursive only sees top-level regular non-secret non-symlink files (4 files, 0 dups)
             self.assertTrue(non_rec["ok"], non_rec)

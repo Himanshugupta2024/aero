@@ -932,7 +932,12 @@ async def _run_voice(
         for it in kept:
             chunk_q.put_nowait(it)
 
-    async def _watch_mid_tts_barge_in(stop_evt: asyncio.Event, *, grace_s: float = 0.45) -> tuple[bool, str]:
+    async def _watch_mid_tts_barge_in(
+        stop_evt: asyncio.Event,
+        *,
+        grace_s: float = 0.45,
+        early_cancel_evt: asyncio.Event | None = None,
+    ) -> tuple[bool, str]:
         """Watch mic stream during TTS playback with startup grace and +8 dB / 320 ms speech gate."""
         if not barge_in_enabled:
             await stop_evt.wait()
@@ -953,7 +958,8 @@ async def _run_voice(
         b_vad.start_ms = max(320, int(getattr(b_vad, "start_ms", 120)))
         has_local_arg = "local_only" in inspect.signature(stt.transcribe).parameters
         cancelled_early = False
-        while not stop_evt.is_set() and not ks.stopped:
+        early_deadline = 0.0
+        while (not stop_evt.is_set() or (cancelled_early and time.monotonic() < early_deadline)) and not ks.stopped:
             try:
                 q_kind, q_pay = await asyncio.wait_for(chunk_q.get(), timeout=0.06)
             except asyncio.TimeoutError:
@@ -966,9 +972,13 @@ async def _run_voice(
             pcm_c, rate_c = q_pay
             for ev_b in b_vad.feed(pcm_c, emit_speech=False):
                 if ev_b.kind == "start" and not cancelled_early:
-                    # Immediately hush active TTS on sustained headset speech (don't wait for 7.4s local Whisper).
+                    # Immediately hush active TTS on sustained headset speech, then keep capturing
+                    # until end-of-utterance so the barge-in command is not lost when TTS exits early.
                     speaker_obj.cancel()
                     cancelled_early = True
+                    early_deadline = time.monotonic() + 2.5
+                    if early_cancel_evt is not None:
+                        early_cancel_evt.set()
                     continue
                 if ev_b.kind != "end":
                     continue
@@ -1024,10 +1034,14 @@ async def _run_voice(
 
         prev_discard = discard_audio
         stop_watch = asyncio.Event()
+        early_cancel_evt = asyncio.Event()
         watch_task: asyncio.Task[tuple[bool, str]] | None = None
         if allow_barge_in and barge_in_enabled:
             discard_audio = False
-            watch_task = asyncio.create_task(_watch_mid_tts_barge_in(stop_watch), name="aero-tts-barge-watch")
+            watch_task = asyncio.create_task(
+                _watch_mid_tts_barge_in(stop_watch, early_cancel_evt=early_cancel_evt),
+                name="aero-tts-barge-watch",
+            )
 
         try:
             spoke = await asyncio.to_thread(call_fn, spoken, **say_kw)
@@ -1035,8 +1049,9 @@ async def _run_voice(
             stop_watch.set()
             barge_hit, new_cmd = False, ""
             if watch_task is not None:
+                wait_t = 3.0 if early_cancel_evt.is_set() else 0.6
                 try:
-                    barge_hit, new_cmd = await asyncio.wait_for(watch_task, timeout=0.6)
+                    barge_hit, new_cmd = await asyncio.wait_for(watch_task, timeout=wait_t)
                 except Exception:
                     watch_task.cancel()
             discard_audio = prev_discard
