@@ -70,9 +70,17 @@ def _strip_tags(text: str) -> str:
     return " ".join(re.sub(r"<[^>]+>", " ", text or "").split()).strip()
 
 
+_XML_UNSAFE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
+
+
 def parse_rss_job_feed(xml_text: str, *, source: str = "company_career_page", company_default: str = "") -> list[dict[str, Any]]:
-    """Parse permitted RSS/Atom job feed XML into normalized raw job dicts."""
-    root = ET.fromstring(xml_text or "")
+    """Parse permitted RSS/Atom job feed XML into normalized raw job dicts (size & XXE guarded)."""
+    raw_bytes = (xml_text or "").encode("utf-8", errors="replace")
+    if len(raw_bytes) > _MAX_FEED_BYTES:
+        raise ValueError("Job feed exceeded 2MB safety cap.")
+    if _XML_UNSAFE_RE.search(raw_bytes):
+        raise ValueError("Unsafe XML declaration (DOCTYPE/ENTITY) rejected.")
+    root = ET.fromstring(raw_bytes)
     jobs: list[dict[str, Any]] = []
     # Support RSS <item> and Atom <entry>
     for node in list(root.findall(".//item")) + list(root.findall(".//{http://www.w3.org/2005/Atom}entry")):

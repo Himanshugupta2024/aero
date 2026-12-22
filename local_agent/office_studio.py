@@ -74,6 +74,11 @@ def _validate_office_path(path: str | Path, *, for_write: bool = False) -> tuple
         return False, "Refused access to Windows\\SysWOW64."
     if "\\.aero\\.env" in norm_full:
         return False, "Refused access to Aero .env file."
+    from .permission_policy import is_protected_path
+
+    prot, prot_why = is_protected_path(raw)
+    if prot:
+        return False, prot_why
 
     if not for_write:
         if not p.exists():

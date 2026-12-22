@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from local_agent import office_studio as os_mod
+from local_agent import permission_policy
 
 
 class _FakeBrain:
@@ -26,8 +27,27 @@ class TestOfficeStudio(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        root_res = self.root.resolve(strict=False)
+        real_check = permission_policy.is_protected_path
+
+        def _guard_allow_test_temp(raw_path: str | Path) -> tuple[bool, str]:
+            prot, why = real_check(raw_path)
+            if prot and why == "Protected directory blocked: appdata":
+                try:
+                    cand_res = Path(raw_path).expanduser().resolve(strict=False)
+                    parts = {pt.lower() for pt in cand_res.parts}
+                    # Still enforce all non-AppData segments (e.g. .ssh, .aero, system32) inside temp dir.
+                    if cand_res.is_relative_to(root_res) and not ((parts & permission_policy.HARD_BLOCKED_SEGMENTS) - {"appdata"}):
+                        return False, ""
+                except Exception:
+                    pass
+            return prot, why
+
+        self._prot_patch = patch("local_agent.permission_policy.is_protected_path", side_effect=_guard_allow_test_temp)
+        self._prot_patch.start()
 
     def tearDown(self) -> None:
+        self._prot_patch.stop()
         self.tmp.cleanup()
 
     def test_write_xlsx_ooxml_roundtrip_formula_injection_safe_and_explicit_formulas(self) -> None:

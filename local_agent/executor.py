@@ -629,7 +629,7 @@ class WindowsExecutor:
                 if intent.confirm and not self._confirm(intent):
                     results.append(ExecutionResult(False, f"Cancelled: {intent.raw_text}", verified=True))
                     continue
-                res = self.run_one(intent, reply_lang=reply_lang)
+                res = self.run_one(intent, reply_lang=reply_lang, confirmed=bool(intent.confirm))
                 results.append(res)
                 if not res.ok:
                     break
@@ -723,7 +723,14 @@ class WindowsExecutor:
             return res
         return ExecutionResult(res.ok, msg, verified=res.verified, action_taken=res.action_taken)
 
-    def run_one(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+    def run_one(self, intent: Intent, *, reply_lang: str = "en", confirmed: bool = False) -> ExecutionResult:
+        if intent.confirm and not confirmed:
+            return ExecutionResult(
+                False,
+                f"Confirmation required before '{intent.describe()}'.",
+                verified=False,
+                action_taken="confirm_required",
+            )
         t0 = time.monotonic()
         raw_res = self._run_one_raw(intent, reply_lang=reply_lang)
         res = self._localize_result(raw_res, intent, reply_lang)
@@ -1184,7 +1191,17 @@ class WindowsExecutor:
         return ExecutionResult(True, f"Playing {media_path}", verified=True, action_taken="play_media")
 
     def _open_url(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        url = intent.target
+        url = str(intent.target or "").strip()
+        if not url or any(ch in url for ch in ("\x00", "\r", "\n")):
+            return ExecutionResult(False, "Blocked empty or invalid URL.", verified=True, action_taken="url_blocked")
+        scheme = url.split(":", 1)[0].lower() if ":" in url else ""
+        if scheme not in {"http", "https", "spotify", "mailto", "ms-settings"}:
+            return ExecutionResult(
+                False,
+                f"Blocked unsupported URL scheme '{scheme or 'none'}'.",
+                verified=True,
+                action_taken="url_blocked",
+            )
         label = intent.args.get("label", url)
         browser = intent.args.get("browser")
         browser_exe = intent.args.get("browser_exe")

@@ -574,9 +574,9 @@ class RecruiterEmailAdapter(BaseChannelAdapter):
                     )
                 sender = self._smtp_sender or _default_smtp_send
                 resp = sender(
-                    host=host or "mock.smtp",
+                    host=host,
                     port=port,
-                    user=user or "candidate@example.com",
+                    user=user,
                     password=pw,
                     to_addr=v_rec["email"],
                     subject=subject,

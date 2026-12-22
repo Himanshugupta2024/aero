@@ -6,6 +6,7 @@ anti-bypass, and security-policy protections are fail-closed.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,8 @@ HARD_BLOCKED_FILENAMES: frozenset[str] = frozenset(
         "id_rsa",
         "id_ed25519",
         "credentials.json",
+        "google_credentials.json",
+        "google_token.json",
         "brain.json",
         "mcp.json",
         "mcp_allowlist.json",
@@ -143,18 +146,29 @@ def is_protected_path(raw_path: str | Path) -> tuple[bool, str]:
     if not s or "\x00" in s:
         return True, "Empty or invalid path."
     try:
-        resolved = Path(s).expanduser().resolve(strict=False)
+        expanded = Path(s).expanduser()
+        # Check both lexical absolute path (preserves symlink/junction segment names like ~/.aero)
+        # and resolved target path (catches links pointing into protected dirs).
+        abs_path = Path(os.path.abspath(str(expanded)))
+        resolved = expanded.resolve(strict=False)
     except Exception:
         return True, f"Unresolvable path: {s}"
-    name_low = resolved.name.lower()
-    if name_low in HARD_BLOCKED_FILENAMES or name_low.startswith(".env."):
-        return True, f"Protected filename blocked: '{resolved.name}'."
-    if resolved.suffix.lower() in HARD_BLOCKED_EXTS:
-        return True, f"Protected key/cert extension blocked: '{resolved.suffix}'."
-    parts_low = {p.lower() for p in resolved.parts}
-    hit = parts_low & HARD_BLOCKED_SEGMENTS
-    if hit:
-        return True, f"Protected directory blocked: {sorted(hit)[0]}"
+    for cand in (abs_path, resolved):
+        name_low = cand.name.lower()
+        if name_low in HARD_BLOCKED_FILENAMES or name_low.startswith(".env."):
+            return True, f"Protected filename blocked: '{cand.name}'."
+        if cand.suffix.lower() in HARD_BLOCKED_EXTS:
+            return True, f"Protected key/cert extension blocked: '{cand.suffix}'."
+        parts_low = {p.lower() for p in cand.parts}
+        hit = parts_low & HARD_BLOCKED_SEGMENTS
+        if hit:
+            return True, f"Protected directory blocked: {sorted(hit)[0]}"
+    try:
+        aero_home_resolved = (Path.home() / ".aero").resolve(strict=False)
+        if resolved == aero_home_resolved or resolved.is_relative_to(aero_home_resolved):
+            return True, "Protected directory blocked: .aero"
+    except Exception:
+        pass
     return False, ""
 
 

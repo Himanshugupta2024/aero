@@ -22,10 +22,18 @@ def build_google_news_url(query: str = "", *, lang: str = "en") -> str:
     return f"https://news.google.com/rss?{params}"
 
 
+_MAX_RSS_BYTES = 2 * 1024 * 1024
+_XML_UNSAFE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
+
+
 def parse_google_news_xml(raw_xml: bytes | str, *, limit: int = 5) -> list[dict[str, str]]:
-    """Parse RSS XML bytes/text into concise headline dicts."""
+    """Parse RSS XML bytes/text into concise headline dicts with size and XXE/DOCTYPE guards."""
     cap = max(1, min(10, int(limit or 5)))
     data = raw_xml.encode("utf-8") if isinstance(raw_xml, str) else raw_xml
+    if len(data) > _MAX_RSS_BYTES:
+        raise ValueError("RSS feed exceeded 2MB safety cap.")
+    if _XML_UNSAFE_RE.search(data):
+        raise ValueError("Unsafe XML declaration (DOCTYPE/ENTITY) rejected.")
     root = ET.fromstring(data)
     items: list[dict[str, str]] = []
     for node in root.findall("./channel/item"):

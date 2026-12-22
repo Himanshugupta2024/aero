@@ -165,17 +165,18 @@ class CentralPolicyEngine:
                 canonical_sha256=digest,
             )
 
-        for key, val in (action.params or {}).items():
-            if isinstance(val, str) and key.lower() in {"path", "file", "filepath", "src", "dst", "dest"}:
-                prot, why = is_protected_path(val)
-                if prot:
-                    return PolicyDecision(
-                        allowed=False,
-                        status="blocked_policy",
-                        error_code="-32001",
-                        reason=f"Protected path blocked: {why}",
-                        canonical_sha256=digest,
-                    )
+        from .permission_policy import _extract_path_candidates
+
+        for cand_path in _extract_path_candidates(dict(action.params or {})):
+            prot, why = is_protected_path(cand_path)
+            if prot:
+                return PolicyDecision(
+                    allowed=False,
+                    status="blocked_policy",
+                    error_code="-32001",
+                    reason=f"Protected path blocked: {why}",
+                    canonical_sha256=digest,
+                )
 
         tier = action.risk_level.value
         if tier in APPROVAL_REQUIRED_TIERS:

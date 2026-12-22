@@ -1273,6 +1273,14 @@ def _adapt_gcal_create_event(params: dict[str, Any], ctx: dict[str, Any]) -> dic
             "start": fields["start_iso"],
             "end": fields["end_iso"],
         }
+    approved = (params.get("approved") is True) and (ctx.get("approved") is not False)
+    if not approved:
+        return {
+            "ok": False,
+            "state": "approval_required",
+            "needs_user": True,
+            "error": "Explicit approval (approved=True) is required before creating a Google Calendar event.",
+        }
     return calendar_create_event(
         str(params["summary"]),
         str(params["start_iso"]),

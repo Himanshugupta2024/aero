@@ -44,7 +44,7 @@ _PATH_ARG_KEYS = frozenset(
     {"path", "paths", "file", "filepath", "file_path", "dir", "directory", "root", "folder", "source", "src", "dest", "dst", "destination", "target"}
 )
 _SECRET_FILE_RE = re.compile(
-    r"(?:^\.env(?:\..*)?$|\.pem$|\.key$|\.p12$|\.pfx$|^id_rsa|^id_ed25519|^credentials(?:\.json)?$|^secrets?\.)",
+    r"(?:^\.env(?:\..*)?$|\.pem$|\.key$|\.p12$|\.pfx$|^id_rsa|^id_ed25519|^credentials(?:\.json)?$|^google_(?:token|credentials)(?:\.json)?$|^secrets?\.)",
     re.I,
 )
 _MUTATING_TOOL_RE = re.compile(
