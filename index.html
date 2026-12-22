@@ -8,8 +8,9 @@
   <meta name="keywords" content="Aero, Windows AI agent, Hinglish voice assistant, Hindi AI assistant, local-first AI agent, MCP client server, Ollama Windows, Groq Gemini OpenRouter router, Python desktop automation, open source AI agent India" />
   <meta name="author" content="Himanshugupta2024" />
   <meta name="robots" content="index, follow" />
-  <meta name="theme-color" content="#070b12" />
+  <meta name="theme-color" content="#050911" />
   <link rel="canonical" href="https://himanshugupta2024.github.io/aero/" />
+  <link rel="icon" type="image/svg+xml" href="assets/aero-logo.svg" />
 
   <!-- Open Graph / Social -->
   <meta property="og:type" content="website" />
@@ -40,11 +41,11 @@
         "name": "Aero",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Windows 10, Windows 11",
-        "softwareVersion": "1.0.0",
+        "softwareVersion": "3.0",
         "description": "An open-source, local-first personal AI voice and desktop agent for Windows 10/11 supporting English, Hindi, and Hinglish, with UIA + OCR desktop control, MCP client/server, bounded Mission Engine, and Groq -> Gemini -> OpenRouter -> Ollama routing.",
         "url": "https://himanshugupta2024.github.io/aero/",
         "codeRepository": "https://github.com/Himanshugupta2024/aero",
-        "downloadUrl": "https://github.com/Himanshugupta2024/aero/releases/tag/v1.0.0",
+        "downloadUrl": "https://github.com/Himanshugupta2024/aero/releases",
         "license": "https://opensource.org/licenses/MIT",
         "programmingLanguage": "Python",
         "author": {
@@ -84,6 +85,14 @@
               "@type": "Answer",
               "text": "Aero never auto-sends emails or WhatsApp messages, never auto-submits job applications or file uploads, runs is_sensitive_window() before cloud OCR, fences untrusted screen text, binds its dashboard to 127.0.0.1:8787 with token checks, and provides an Esc x2 kill switch."
             }
+          },
+          {
+            "@type": "Question",
+            "name": "Can coding agents like Codex, Claude Code, Cursor, or Antigravity use Aero?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Aero exposes a unified stdio MCP server (aero-desktop) with 10 desktop and session tools behind CentralPolicyEngine and single-use human approval tokens, configured preview-first via aero connect."
+            }
           }
         ]
       }
@@ -93,29 +102,50 @@
 
   <style>
     :root {
-      --bg-void: #070b12;
-      --bg-panel: #0c1220;
-      --bg-elevated: #111a2c;
-      --bg-code: #060a10;
-      --border-hairline: #1c273b;
-      --border-strong: #2b3c59;
-      --text-primary: #f1f5f9;
-      --text-secondary: #a8b7ce;
-      --text-muted: #6f82a0;
+      /* Glacial Aurora Design System (matches aero_orb.png, aero_cursor.png & Aero.cmd) */
+      --bg-void: #050911;
+      --bg-deep: #080f1d;
+      --bg-surface: rgba(11, 19, 36, 0.72);
+      --bg-surface-solid: #0b1324;
+      --bg-elevated: rgba(17, 28, 50, 0.85);
+      --bg-code: #050912;
+
+      --border-hairline: rgba(148, 163, 184, 0.14);
+      --border-glass: rgba(125, 211, 252, 0.18);
+      --border-strong: rgba(125, 211, 252, 0.34);
+
+      --text-primary: #f0f9ff;
+      --text-secondary: #b7c8df;
+      --text-muted: #8499b5;
+
+      --ice: #bae6fd;
       --cyan: #38bdf8;
       --cyan-soft: rgba(56, 189, 248, 0.14);
+      --blue: #3b82f6;
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.14);
       --emerald: #22c55e;
       --emerald-soft: rgba(34, 197, 94, 0.13);
       --amber: #f59e0b;
-      --amber-soft: rgba(245, 158, 11, 0.13);
-      --violet: #a78bfa;
-      --font-display: "Space Grotesk", ui-sans-serif, sans-serif;
-      --font-body: "Plus Jakarta Sans", ui-sans-serif, sans-serif;
+      --amber-soft: rgba(245, 158, 11, 0.12);
+
+      --grad-aurora: linear-gradient(110deg, #e0f2fe 0%, #38bdf8 42%, #818cf8 74%, #a78bfa 100%);
+      --grad-cta: linear-gradient(115deg, #7dd3fc 0%, #38bdf8 52%, #60a5fa 100%);
+      --grad-rule: linear-gradient(90deg, rgba(125, 211, 252, 0.75), rgba(56, 189, 248, 0.45), rgba(167, 139, 250, 0.12));
+
+      --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+      --font-body: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
       --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
-      --radius-sm: 6px;
-      --radius-md: 12px;
-      --radius-lg: 18px;
-      --container: 1140px;
+
+      --radius-sm: 8px;
+      --radius-md: 14px;
+      --radius-lg: 20px;
+      --container: 1180px;
+
+      /* Motion curves (ui-animation defaults) */
+      --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-expo: cubic-bezier(0.19, 1, 0.22, 1);
+      --ease-press: cubic-bezier(0.25, 0.46, 0.45, 0.94);
     }
 
     *, *::before, *::after {
@@ -126,6 +156,7 @@
       scroll-behavior: smooth;
       background: var(--bg-void);
       color: var(--text-primary);
+      overflow-x: clip;
     }
 
     body {
@@ -133,14 +164,75 @@
       font-family: var(--font-body);
       font-size: 16px;
       line-height: 1.65;
-      background:
-        radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.11), transparent 36%),
-        radial-gradient(circle at 88% 18%, rgba(167, 139, 250, 0.08), transparent 32%),
-        linear-gradient(rgba(255, 255, 255, 0.024) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255, 255, 255, 0.024) 1px, transparent 1px),
-        var(--bg-void);
-      background-size: auto, auto, 48px 48px, 48px 48px, auto;
+      color: var(--text-primary);
+      background-color: var(--bg-void);
+      overflow-x: clip;
       -webkit-font-smoothing: antialiased;
+    }
+
+    /* Ambient Glacial Aurora backdrop (pure CSS, zero layout cost) */
+    .aurora-bg {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: -1;
+      overflow: hidden;
+    }
+
+    .aurora-bg::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(circle 680px at 14% 8%, rgba(56, 189, 248, 0.14), transparent 62%),
+        radial-gradient(circle 620px at 88% 12%, rgba(167, 139, 250, 0.12), transparent 60%),
+        radial-gradient(circle 540px at 55% 68%, rgba(37, 99, 235, 0.08), transparent 68%);
+    }
+
+    .aurora-grid {
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
+      background-size: 56px 56px;
+      mask-image: radial-gradient(ellipse 80% 58% at 50% 18%, #000 35%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 80% 58% at 50% 18%, #000 35%, transparent 100%);
+    }
+
+    .aurora-orb-glow {
+      position: absolute;
+      top: -120px;
+      right: -80px;
+      width: 520px;
+      height: 520px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.16) 0%, rgba(167, 139, 250, 0.09) 42%, transparent 72%);
+      animation: drift-aura 16s ease-in-out infinite alternate;
+    }
+
+    @keyframes drift-aura {
+      0% { transform: translate3d(0, 0, 0) scale(1); }
+      100% { transform: translate3d(-44px, 34px, 0) scale(1.08); }
+    }
+
+    .skip-link {
+      position: fixed;
+      top: -100px;
+      left: 16px;
+      z-index: 120;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      background: var(--cyan);
+      color: #03111d;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 0.85rem;
+      transition: transform 0.15s var(--ease-enter);
+    }
+
+    .skip-link:focus {
+      transform: translateY(116px);
     }
 
     a {
@@ -148,7 +240,9 @@
       text-decoration: none;
     }
 
-    a:focus-visible, button:focus-visible, summary:focus-visible {
+    a:focus-visible,
+    button:focus-visible,
+    summary:focus-visible {
       outline: 2px solid var(--cyan);
       outline-offset: 3px;
     }
@@ -158,21 +252,34 @@
       margin: 0 auto;
     }
 
-    /* Top Nav */
+    /* Sticky Glass Topbar + Scroll Progress Hairline */
     .topbar {
       position: sticky;
       top: 0;
-      z-index: 50;
-      backdrop-filter: blur(14px);
-      background: rgba(7, 11, 18, 0.84);
+      z-index: 60;
+      background: rgba(5, 9, 17, 0.78);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .scroll-progress {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -1px;
+      height: 2px;
+      background: var(--grad-aurora);
+      transform-origin: 0 50%;
+      transform: scaleX(0);
+      pointer-events: none;
     }
 
     .topbar-inner {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 68px;
+      height: 70px;
       gap: 20px;
     }
 
@@ -182,70 +289,173 @@
       gap: 11px;
       font-family: var(--font-display);
       font-weight: 700;
-      font-size: 1.15rem;
-      letter-spacing: -0.02em;
+      font-size: 1.2rem;
+      letter-spacing: -0.025em;
+      min-height: 44px;
+    }
+
+    .brand-logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: block;
+      transition: transform 0.28s var(--ease-expo);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .brand:hover .brand-logo {
+        transform: scale(1.06) rotate(-2deg);
+      }
     }
 
     .brand-tag {
       font-family: var(--font-mono);
       font-size: 0.72rem;
       font-weight: 600;
-      color: var(--cyan);
+      color: var(--ice);
       background: var(--cyan-soft);
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      padding: 2px 8px;
+      border: 1px solid var(--border-strong);
+      padding: 2px 9px;
       border-radius: 999px;
+      white-space: nowrap;
     }
 
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 24px;
+      gap: 26px;
       font-size: 0.92rem;
+      font-weight: 500;
       color: var(--text-secondary);
     }
 
-    .nav-links a:hover {
-      color: var(--text-primary);
+    .nav-links a {
+      position: relative;
+      padding: 10px 2px;
+      transition: color 0.18s ease;
+    }
+
+    .nav-links a::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 6px;
+      height: 1.5px;
+      background: var(--grad-aurora);
+      transform: scaleX(0);
+      transform-origin: 50% 50%;
+      transition: transform 0.22s var(--ease-enter);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .nav-links a:hover {
+        color: var(--text-primary);
+      }
+      .nav-links a:hover::after {
+        transform: scaleX(1);
+      }
+    }
+
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
     }
 
     .nav-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
       font-family: var(--font-mono);
       font-size: 0.82rem;
       font-weight: 600;
-      color: #04121f;
-      background: var(--cyan);
-      padding: 8px 14px;
-      border-radius: var(--radius-sm);
-      transition: transform 0.16s ease, filter 0.16s ease;
+      color: #03111e;
+      background: var(--grad-cta);
+      box-shadow: 0 8px 24px rgba(56, 189, 248, 0.22);
+      touch-action: manipulation;
+      transition: transform 0.16s var(--ease-enter), box-shadow 0.2s ease, opacity 0.18s ease;
     }
 
-    .nav-cta:hover {
-      filter: brightness(1.08);
-      transform: translateY(-1px);
+    .nav-cta:active {
+      transform: scale(0.97);
     }
 
-    /* Hero — asymmetric precision deck */
-    .hero {
-      padding: 64px 0 48px;
-      display: grid;
-      grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
-      gap: 44px;
+    @media (hover: hover) and (pointer: fine) {
+      .nav-cta:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 12px 28px rgba(56, 189, 248, 0.34);
+      }
+    }
+
+    .menu-btn {
+      display: none;
       align-items: center;
+      justify-content: center;
+      width: 44px;
+      height: 44px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-glass);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    .mobile-drawer {
+      display: none;
+      border-top: 1px solid var(--border-hairline);
+      background: rgba(5, 9, 17, 0.96);
+      padding: 12px 20px 20px;
+    }
+
+    .mobile-drawer.open {
+      display: grid;
+      gap: 4px;
+    }
+
+    .mobile-drawer a {
+      display: flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .mobile-drawer a:hover,
+    .mobile-drawer a:focus-visible {
+      background: var(--cyan-soft);
+      color: var(--text-primary);
+    }
+
+    /* Hero — Asymmetric Studio Deck */
+    .hero {
+      padding: 68px 0 64px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.06fr);
+      gap: 48px;
+      align-items: center;
+      border-top: none;
     }
 
     .eyebrow {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 9px;
       font-family: var(--font-mono);
       font-size: 0.78rem;
-      color: var(--emerald);
+      font-weight: 500;
+      color: #86efac;
       background: var(--emerald-soft);
-      border: 1px solid rgba(34, 197, 94, 0.32);
+      border: 1px solid rgba(34, 197, 94, 0.3);
       border-radius: 999px;
-      padding: 5px 12px;
-      margin-bottom: 20px;
+      padding: 6px 13px;
+      margin-bottom: 22px;
     }
 
     .eyebrow-dot {
@@ -254,33 +464,43 @@
       border-radius: 50%;
       background: var(--emerald);
       box-shadow: 0 0 10px var(--emerald);
+      animation: pulse-dot 2.4s ease-in-out infinite;
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(0.86); }
     }
 
     h1 {
       font-family: var(--font-display);
-      font-size: clamp(2.35rem, 4.4vw, 3.65rem);
-      line-height: 1.06;
-      letter-spacing: -0.035em;
-      margin: 0 0 18px;
+      font-size: clamp(2.4rem, 4.7vw, 3.85rem);
+      line-height: 1.05;
+      letter-spacing: -0.04em;
+      margin: 0 0 20px;
       font-weight: 700;
+      text-wrap: balance;
     }
 
-    h1 .accent {
-      color: var(--cyan);
+    .grad-text {
+      background: var(--grad-aurora);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
     }
 
     .hero-sub {
-      font-size: 1.07rem;
+      font-size: 1.08rem;
       color: var(--text-secondary);
-      max-width: 56ch;
-      margin: 0 0 28px;
+      max-width: 54ch;
+      margin: 0 0 30px;
     }
 
     .hero-actions {
       display: flex;
       flex-wrap: wrap;
       gap: 12px;
-      margin-bottom: 24px;
+      margin-bottom: 28px;
     }
 
     .btn {
@@ -288,33 +508,44 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      font-family: var(--font-mono);
-      font-size: 0.88rem;
-      font-weight: 600;
-      padding: 12px 18px;
+      min-height: 46px;
+      padding: 0 20px;
       border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.87rem;
+      font-weight: 600;
       border: 1px solid transparent;
       cursor: pointer;
-      transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+      touch-action: manipulation;
+      transition: transform 0.16s var(--ease-enter), border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
     }
 
-    .btn:hover {
-      transform: translateY(-1px);
+    .btn:active {
+      transform: scale(0.97);
     }
 
     .btn-primary {
-      background: var(--cyan);
-      color: #03111d;
+      background: var(--grad-cta);
+      color: #03111e;
+      box-shadow: 0 10px 30px rgba(56, 189, 248, 0.24);
     }
 
     .btn-secondary {
       background: var(--bg-elevated);
-      border-color: var(--border-strong);
+      border-color: var(--border-glass);
       color: var(--text-primary);
     }
 
-    .btn-secondary:hover {
-      border-color: var(--cyan);
+    @media (hover: hover) and (pointer: fine) {
+      .btn-primary:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 16px 36px rgba(56, 189, 248, 0.34);
+      }
+      .btn-secondary:hover {
+        transform: translateY(-1px);
+        border-color: var(--border-strong);
+        background: rgba(23, 37, 64, 0.92);
+      }
     }
 
     .meta-strip {
@@ -326,13 +557,62 @@
       color: var(--text-muted);
     }
 
-    /* Interactive Terminal Anchor */
+    .meta-strip span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Hero Brand Companion Stage (Orb + Prism Cursor + Animated Terminal) */
+    .hero-stage {
+      position: relative;
+    }
+
+    .stage-orb {
+      position: absolute;
+      width: 82px;
+      height: 82px;
+      bottom: -54px;
+      right: -36px;
+      z-index: 2;
+      pointer-events: none;
+      filter: drop-shadow(0 16px 30px rgba(56, 189, 248, 0.35));
+      animation: float-orb 6.4s ease-in-out infinite;
+    }
+
+    .stage-cursor {
+      position: absolute;
+      width: 44px;
+      height: 44px;
+      top: -22px;
+      left: -20px;
+      z-index: 2;
+      pointer-events: none;
+      filter: drop-shadow(0 8px 18px rgba(125, 211, 252, 0.42));
+      animation: float-cursor 5.2s ease-in-out infinite;
+    }
+
+    @keyframes float-orb {
+      0%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+      50% { transform: translate3d(-4px, -10px, 0) rotate(4deg); }
+    }
+
+    @keyframes float-cursor {
+      0%, 100% { transform: translate3d(0, 0, 0); }
+      50% { transform: translate3d(8px, -7px, 0); }
+    }
+
+    /* Interactive Glacial Glass Console / Command Center Preview */
     .console {
-      background: var(--bg-code);
-      border: 1px solid var(--border-strong);
+      position: relative;
+      background: linear-gradient(180deg, rgba(10, 18, 34, 0.94) 0%, rgba(5, 9, 18, 0.96) 100%);
+      border: 1px solid var(--border-glass);
       border-radius: var(--radius-lg);
       overflow: hidden;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      box-shadow:
+        inset 0 1px 0 rgba(224, 242, 254, 0.14),
+        0 32px 80px rgba(0, 0, 0, 0.56),
+        0 0 60px rgba(56, 189, 248, 0.08);
     }
 
     .console-bar {
@@ -340,9 +620,9 @@
       align-items: center;
       justify-content: space-between;
       padding: 12px 16px;
-      background: #0d1424;
+      background: rgba(13, 21, 38, 0.92);
       border-bottom: 1px solid var(--border-hairline);
-      gap: 12px;
+      gap: 10px;
     }
 
     .dots {
@@ -357,43 +637,218 @@
       border-radius: 50%;
     }
 
-    .dots .r { background: #ef4444; }
-    .dots .y { background: #f59e0b; }
-    .dots .g { background: #22c55e; }
+    .dots .r { background: #ef4444; opacity: 0.85; }
+    .dots .y { background: #f59e0b; opacity: 0.85; }
+    .dots .g { background: #22c55e; opacity: 0.85; }
 
     .console-tabs {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 4px;
       justify-content: flex-end;
     }
 
     .tab-btn {
       font-family: var(--font-mono);
       font-size: 0.72rem;
+      font-weight: 500;
       color: var(--text-muted);
       background: transparent;
       border: 1px solid transparent;
-      border-radius: 5px;
-      padding: 4px 8px;
+      border-radius: 6px;
+      min-height: 32px;
+      padding: 0 9px;
       cursor: pointer;
+      touch-action: manipulation;
+      transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
     }
 
     .tab-btn.active {
-      color: var(--cyan);
+      color: var(--ice);
       background: var(--cyan-soft);
-      border-color: rgba(56, 189, 248, 0.35);
+      border-color: rgba(56, 189, 248, 0.36);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .tab-btn:hover:not(.active) {
+        color: var(--text-primary);
+        background: rgba(148, 163, 184, 0.08);
+      }
     }
 
     .console-body {
-      padding: 20px 20px 22px;
+      padding: 18px 20px 20px;
       font-family: var(--font-mono);
-      font-size: 0.83rem;
-      line-height: 1.72;
-      min-height: 292px;
+      font-size: 0.8rem;
+      line-height: 1.65;
+      min-height: 332px;
+      color: #dbeafe;
+      transition: opacity 0.16s var(--ease-enter);
+    }
+
+    .console-body.swapping {
+      opacity: 0;
+    }
+
+    .console-pre {
+      margin: 0;
       white-space: pre-wrap;
       word-break: break-word;
-      color: #dbeafe;
+      font-family: inherit;
+    }
+
+    /* Replica of redesigned Aero.cmd Command Center inside Tab 1 */
+    .cc-hdr {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding-bottom: 12px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid transparent;
+      border-image: var(--grad-rule) 1;
+    }
+
+    .cc-logo-anim {
+      width: 44px;
+      height: 44px;
+      flex-shrink: 0;
+    }
+
+    .cc-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-weight: 700;
+      font-size: 0.9rem;
+      color: var(--text-primary);
+    }
+
+    .cc-pill {
+      font-size: 0.68rem;
+      color: var(--ice);
+      background: rgba(16, 42, 67, 0.95);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      padding: 1px 7px;
+      border-radius: 999px;
+    }
+
+    .cc-providers {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      font-size: 0.71rem;
+      margin-top: 4px;
+      color: var(--text-secondary);
+    }
+
+    .dot-g { color: var(--emerald); }
+    .dot-v { color: var(--violet); }
+    .dot-d { color: var(--text-muted); }
+
+    .cc-bars {
+      border: 1px solid rgba(100, 116, 139, 0.28);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: rgba(7, 13, 25, 0.7);
+      display: grid;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .cc-bar-row {
+      display: grid;
+      grid-template-columns: 54px 1fr 48px;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.72rem;
+    }
+
+    .cc-track {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(51, 65, 85, 0.62);
+      overflow: hidden;
+    }
+
+    .cc-fill {
+      height: 100%;
+      border-radius: 999px;
+      transform-origin: 0 50%;
+      transform: scaleX(var(--val, 0.5));
+      transition: transform 0.7s var(--ease-expo);
+    }
+
+    .cc-fill.ok { background: linear-gradient(90deg, #16a34a, #22c55e); }
+    .cc-fill.cyan { background: linear-gradient(90deg, #0ea5e9, #38bdf8); }
+    .cc-fill.warn { background: linear-gradient(90deg, #d97706, #f59e0b); }
+
+    .cc-menu {
+      display: grid;
+      gap: 3px;
+      font-size: 0.74rem;
+      margin-bottom: 12px;
+    }
+
+    .cc-item {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      color: var(--text-muted);
+      border-left: 2px solid transparent;
+    }
+
+    .cc-item.sel {
+      background: rgba(14, 42, 68, 0.85);
+      border-left-color: var(--cyan);
+      color: var(--text-primary);
+    }
+
+    .cc-item .lbl {
+      color: var(--ice);
+      font-weight: 600;
+    }
+
+    .cc-mic-wave {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(8, 17, 32, 0.9);
+      border: 1px solid rgba(56, 189, 248, 0.2);
+      font-size: 0.71rem;
+      color: var(--text-secondary);
+    }
+
+    .wave-bars {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      height: 16px;
+    }
+
+    .wave-bars span {
+      width: 3px;
+      height: 14px;
+      border-radius: 2px;
+      background: linear-gradient(180deg, #7dd3fc, #38bdf8, #a78bfa);
+      transform-origin: 50% 100%;
+      animation: mic-eq 1.15s ease-in-out infinite;
+    }
+
+    .wave-bars span:nth-child(2) { animation-delay: 0.14s; }
+    .wave-bars span:nth-child(3) { animation-delay: 0.28s; }
+    .wave-bars span:nth-child(4) { animation-delay: 0.08s; }
+    .wave-bars span:nth-child(5) { animation-delay: 0.36s; }
+    .wave-bars span:nth-child(6) { animation-delay: 0.2s; }
+    .wave-bars span:nth-child(7) { animation-delay: 0.42s; }
+
+    @keyframes mic-eq {
+      0%, 100% { transform: scaleY(0.28); opacity: 0.65; }
+      50% { transform: scaleY(1); opacity: 1; }
     }
 
     .tok-prompt { color: var(--cyan); }
@@ -406,17 +861,18 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 16px;
-      background: #0a101d;
+      padding: 10px 64px 10px 16px;
+      background: rgba(8, 13, 25, 0.92);
       border-top: 1px solid var(--border-hairline);
       font-family: var(--font-mono);
-      font-size: 0.74rem;
+      font-size: 0.72rem;
       color: var(--text-muted);
+      gap: 10px;
     }
 
     .cursor {
       display: inline-block;
-      width: 8px;
+      width: 7px;
       height: 1em;
       vertical-align: -2px;
       background: var(--cyan);
@@ -429,34 +885,71 @@
 
     /* Section framing */
     section {
-      padding: 58px 0;
+      padding: 72px 0;
       border-top: 1px solid var(--border-hairline);
     }
 
     .section-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
       font-family: var(--font-mono);
-      font-size: 0.78rem;
+      font-size: 0.76rem;
+      font-weight: 600;
       text-transform: uppercase;
-      letter-spacing: 0.11em;
+      letter-spacing: 0.12em;
       color: var(--cyan);
-      margin-bottom: 10px;
+      margin-bottom: 12px;
     }
 
     h2 {
       font-family: var(--font-display);
-      font-size: clamp(1.7rem, 3vw, 2.35rem);
-      line-height: 1.14;
-      letter-spacing: -0.025em;
-      margin: 0 0 12px;
+      font-size: clamp(1.85rem, 3.3vw, 2.55rem);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 14px;
+      text-wrap: balance;
     }
 
     .section-lead {
       color: var(--text-secondary);
-      max-width: 66ch;
-      margin: 0 0 32px;
+      max-width: 64ch;
+      margin: 0 0 36px;
+      font-size: 1.02rem;
     }
 
-    /* Contrast strip (Why Aero) */
+    /* Glass Cards with Pointer Spotlight (desktop fine pointer only) */
+    .glass-card {
+      position: relative;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      box-shadow: inset 0 1px 0 rgba(224, 242, 254, 0.08);
+      transition: transform 0.22s var(--ease-enter), border-color 0.22s ease;
+    }
+
+    .glass-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(360px circle at var(--mx, 50%) var(--my, 50%), rgba(56, 189, 248, 0.11), transparent 62%);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.24s ease;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .glass-card:hover {
+        transform: translateY(-2px);
+        border-color: var(--border-glass);
+      }
+      .glass-card:hover::before {
+        opacity: 1;
+      }
+    }
+
+    /* Contrast strip */
     .contrast-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -464,10 +957,7 @@
     }
 
     .contrast-card {
-      background: var(--bg-panel);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-md);
-      padding: 22px;
+      padding: 26px;
     }
 
     .contrast-old {
@@ -475,14 +965,14 @@
       font-size: 0.78rem;
       color: var(--text-muted);
       text-decoration: line-through;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
     }
 
     .contrast-new {
       font-family: var(--font-display);
-      font-size: 1.12rem;
+      font-size: 1.18rem;
       font-weight: 600;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
       color: var(--text-primary);
     }
 
@@ -492,7 +982,40 @@
       color: var(--text-secondary);
     }
 
-    /* Asymmetric feature deck */
+    /* Live SVG Architecture Flow */
+    .flow-card {
+      margin-top: 26px;
+      padding: 26px;
+      border-radius: var(--radius-lg);
+      background: linear-gradient(135deg, rgba(10, 19, 36, 0.88), rgba(13, 18, 38, 0.88));
+      border: 1px solid var(--border-glass);
+    }
+
+    .flow-title {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--ice);
+      margin: 0 0 18px;
+    }
+
+    .flow-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .flow-pulse {
+      stroke-dasharray: 10 14;
+      animation: flow-dash 1.8s linear infinite;
+    }
+
+    @keyframes flow-dash {
+      to { stroke-dashoffset: -48; }
+    }
+
+    /* Bento Features Grid */
     .features-grid {
       display: grid;
       grid-template-columns: repeat(12, minmax(0, 1fr));
@@ -500,61 +1023,77 @@
     }
 
     .feat {
-      background: var(--bg-panel);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-md);
-      padding: 24px;
-      transition: border-color 0.18s ease, transform 0.18s ease;
-    }
-
-    .feat:hover {
-      border-color: var(--border-strong);
-      transform: translateY(-2px);
+      padding: 26px;
     }
 
     .span-7 { grid-column: span 7; }
     .span-5 { grid-column: span 5; }
-    .span-4 { grid-column: span 4; }
     .span-6 { grid-column: span 6; }
 
+    .feat-top {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .feat-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--cyan-soft);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: var(--cyan);
+      flex-shrink: 0;
+    }
+
+    .feat-icon.violet {
+      background: var(--violet-soft);
+      border-color: rgba(167, 139, 250, 0.3);
+      color: var(--violet);
+    }
+
     .feat-badge {
-      display: inline-block;
       font-family: var(--font-mono);
       font-size: 0.72rem;
-      padding: 3px 8px;
-      border-radius: 5px;
-      margin-bottom: 12px;
-      border: 1px solid var(--border-strong);
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
+      white-space: nowrap;
     }
 
     .feat h3 {
       font-family: var(--font-display);
-      font-size: 1.2rem;
-      margin: 0 0 8px;
+      font-size: 1.24rem;
+      margin: 0 0 10px;
       letter-spacing: -0.015em;
     }
 
     .feat p {
       margin: 0;
       color: var(--text-secondary);
-      font-size: 0.94rem;
+      font-size: 0.95rem;
     }
 
     .inline-code {
       font-family: var(--font-mono);
-      font-size: 0.86em;
-      color: var(--cyan);
-      background: rgba(56, 189, 248, 0.08);
+      font-size: 0.85em;
+      color: var(--ice);
+      background: rgba(56, 189, 248, 0.1);
       padding: 1px 6px;
-      border-radius: 4px;
+      border-radius: 5px;
     }
 
-    /* Safety list */
+    /* Safety Section */
     .safety-wrap {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-      gap: 32px;
+      grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.15fr);
+      gap: 36px;
       align-items: start;
     }
 
@@ -570,8 +1109,8 @@
       display: flex;
       gap: 14px;
       align-items: flex-start;
-      padding: 14px 16px;
-      background: var(--bg-panel);
+      padding: 16px 18px;
+      background: var(--bg-surface);
       border: 1px solid var(--border-hairline);
       border-left: 3px solid var(--amber);
       border-radius: var(--radius-sm);
@@ -583,42 +1122,13 @@
       color: var(--text-primary);
     }
 
-    /* Quickstart */
-    .install-box {
-      background: var(--bg-code);
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius-md);
-      padding: 18px 20px;
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 20px;
-    }
-
-    .install-box pre {
-      margin: 0;
-      font-family: var(--font-mono);
-      font-size: 0.9rem;
-      line-height: 1.7;
-      color: #e2e8f0;
-      overflow-x: auto;
-    }
-
-    .copy-btn {
-      font-family: var(--font-mono);
-      font-size: 0.78rem;
-      color: var(--cyan);
-      background: var(--cyan-soft);
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 5px;
-      padding: 6px 11px;
-      cursor: pointer;
-      white-space: nowrap;
+    .safety-ico {
+      color: var(--amber);
       flex-shrink: 0;
+      margin-top: 2px;
     }
 
-    /* Metrics strip */
+    /* Benchmarks + Showcase */
     .metrics {
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -626,17 +1136,15 @@
     }
 
     .metric {
-      background: var(--bg-panel);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-md);
-      padding: 20px 18px;
+      padding: 22px 18px;
     }
 
     .metric-val {
       font-family: var(--font-mono);
       font-size: 1.55rem;
       font-weight: 700;
-      color: var(--emerald);
+      font-variant-numeric: tabular-nums;
+      color: #4ade80;
       line-height: 1.2;
       margin-bottom: 6px;
     }
@@ -646,12 +1154,13 @@
       color: var(--text-secondary);
     }
 
-    /* Banner preview */
     .banner-frame {
-      margin-top: 26px;
-      border-radius: var(--radius-md);
+      margin-top: 28px;
+      border-radius: var(--radius-lg);
       overflow: hidden;
-      border: 1px solid var(--border-hairline);
+      border: 1px solid var(--border-glass);
+      background: #060a12;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.48);
     }
 
     .banner-frame img {
@@ -660,37 +1169,146 @@
       height: auto;
     }
 
+    /* Quickstart */
+    .install-box {
+      background: var(--bg-code);
+      border: 1px solid var(--border-glass);
+      border-radius: var(--radius-md);
+      padding: 20px 22px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+      box-shadow: inset 0 1px 0 rgba(224, 242, 254, 0.08);
+    }
+
+    .install-box pre {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 0.9rem;
+      line-height: 1.75;
+      color: #e0f2fe;
+      overflow-x: auto;
+    }
+
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 40px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--ice);
+      background: var(--cyan-soft);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      touch-action: manipulation;
+      transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s var(--ease-press);
+    }
+
+    .copy-btn:active {
+      transform: scale(0.96);
+    }
+
+    .copy-btn.copied {
+      color: #86efac;
+      background: var(--emerald-soft);
+      border-color: rgba(34, 197, 94, 0.45);
+    }
+
+    .qs-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 18px;
+    }
+
+    .qs-pill {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+    }
+
     /* FAQ */
     .faq {
       display: grid;
-      gap: 12px;
-      max-width: 820px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      align-items: start;
     }
 
-    details {
-      background: var(--bg-panel);
+    .faq details {
+      background: var(--bg-surface);
       border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-sm);
-      padding: 16px 20px;
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      transition: border-color 0.18s ease;
     }
 
-    summary {
-      font-family: var(--font-display);
+    .faq details[open] {
+      border-color: var(--border-glass);
+    }
+
+    .faq summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 54px;
+      padding: 14px 20px;
       font-weight: 600;
       cursor: pointer;
-      font-size: 1.02rem;
+      color: var(--text-primary);
     }
 
-    details p {
-      margin: 10px 0 0;
+    .faq summary::-webkit-details-marker { display: none; }
+
+    .faq-chev {
+      flex-shrink: 0;
+      color: var(--cyan);
+      transition: transform 0.22s var(--ease-enter);
+    }
+
+    .faq details[open] .faq-chev {
+      transform: rotate(180deg);
+    }
+
+    .faq details p {
+      margin: 0;
+      padding: 0 20px 18px;
       color: var(--text-secondary);
       font-size: 0.94rem;
+    }
+
+    /* Brand Showcase Strip */
+    .brand-banner-preview {
+      margin-bottom: 24px;
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      border: 1px solid var(--border-glass);
+    }
+
+    .brand-banner-preview img {
+      width: 100%;
+      height: auto;
+      display: block;
     }
 
     /* Footer */
     footer {
       border-top: 1px solid var(--border-hairline);
-      padding: 36px 0 48px;
+      padding: 40px 0 52px;
       color: var(--text-muted);
       font-size: 0.88rem;
     }
@@ -700,7 +1318,13 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 20px;
+    }
+
+    .footer-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
     }
 
     .footer-links {
@@ -711,73 +1335,131 @@
       font-size: 0.8rem;
     }
 
-    .footer-links a:hover {
-      color: var(--cyan);
+    .footer-links a {
+      min-height: 36px;
+      display: inline-flex;
+      align-items: center;
+      transition: color 0.16s ease;
     }
 
-    /* Single purposeful entrance */
-    .fade-up {
-      opacity: 0;
-      transform: translateY(14px);
-      animation: rise 0.55s ease forwards;
-    }
-
-    .delay-1 { animation-delay: 0.08s; }
-    .delay-2 { animation-delay: 0.16s; }
-
-    @keyframes rise {
-      to {
-        opacity: 1;
-        transform: translateY(0);
+    @media (hover: hover) and (pointer: fine) {
+      .footer-links a:hover {
+        color: var(--cyan);
       }
     }
 
-    @media (prefers-reduced-motion: reduce) {
-      .fade-up { opacity: 1; transform: none; animation: none; }
-      .cursor { animation: none; }
-      html { scroll-behavior: auto; }
+    /* Hero + Scroll Reveal Motion (SEO/no-JS safe via .js-ready) */
+    .hero-enter {
+      opacity: 0;
+      transform: translate3d(0, 16px, 0);
+      animation: hero-rise 0.65s var(--ease-expo) forwards;
     }
 
-    @media (max-width: 960px) {
-      .hero, .safety-wrap { grid-template-columns: 1fr; }
-      .contrast-grid { grid-template-columns: 1fr; }
-      .span-7, .span-5, .span-4, .span-6 { grid-column: span 12; }
-      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .hero-enter.delay-1 { animation-delay: 0.09s; }
+
+    @keyframes hero-rise {
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
+
+    .js-ready .reveal {
+      opacity: 0;
+      transform: translate3d(0, 14px, 0);
+      transition: opacity 0.48s var(--ease-enter), transform 0.48s var(--ease-enter);
+      transition-delay: var(--d, 0ms);
+    }
+
+    .js-ready .reveal.in {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+
+    /* Pause offscreen looping decorations when flagged */
+    .anim-paused .wave-bars span,
+    .anim-paused .flow-pulse,
+    .anim-paused .stage-orb,
+    .anim-paused .stage-cursor {
+      animation-play-state: paused;
+    }
+
+    /* SVG ambient orbital spin (transform-box: fill-box safe!) */
+    .logo-orbit {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: orbit-spin 18s linear infinite;
+    }
+
+    @keyframes orbit-spin {
+      to { transform: rotate(360deg); }
+    }
+
+    /* Reduced Motion */
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .hero-enter, .js-ready .reveal {
+        opacity: 1;
+        transform: none;
+        animation: none;
+        transition: none;
+      }
+      .aurora-orb-glow,
+      .eyebrow-dot,
+      .stage-orb,
+      .stage-cursor,
+      .wave-bars span,
+      .cursor,
+      .flow-pulse,
+      .logo-orbit {
+        animation-play-state: paused;
+      }
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 1024px) {
+      .hero { gap: 36px; grid-template-columns: 1fr; padding-top: 48px; }
+      .stage-orb { width: 78px; height: 78px; top: auto; bottom: -26px; right: -8px; }
+      .stage-cursor { width: 36px; height: 36px; bottom: auto; top: -18px; left: -6px; }
+      .safety-wrap { grid-template-columns: 1fr; }
+      .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 900px) {
       .nav-links { display: none; }
+      .menu-btn { display: inline-flex; }
+      .contrast-grid { grid-template-columns: 1fr; }
+      .faq { grid-template-columns: 1fr; }
+      .span-7, .span-5, .span-6 { grid-column: span 12; }
+    }
+
+    @media (max-width: 600px) {
+      .wrap { width: min(var(--container), calc(100% - 28px)); }
+      section { padding: 52px 0; }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stage-orb, .stage-cursor { display: none; }
+      .console-bar { flex-direction: column; align-items: flex-start; gap: 10px; }
+      .console-tabs { width: 100%; justify-content: flex-start; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
+      .tab-btn { white-space: nowrap; flex-shrink: 0; }
+      .install-box { flex-direction: column; align-items: stretch; }
+      .copy-btn { align-self: flex-start; }
+      .console-body { padding: 14px; font-size: 0.74rem; }
+      .console-foot { padding: 10px 14px; flex-wrap: wrap; }
+      .nav-cta { padding: 0 12px; font-size: 0.78rem; }
     }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <div class="aurora-bg" aria-hidden="true">
+    <div class="aurora-grid"></div>
+    <div class="aurora-orb-glow"></div>
+  </div>
+
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a class="brand" href="#top" aria-label="Aero home">
-        <!-- Inline pixel-grid 'A' emblem derived from assets/aero-banner.svg -->
-        <svg width="26" height="24" viewBox="0 0 192 160" aria-hidden="true">
-          <rect x="72" y="0" width="22" height="22" rx="4" fill="#fb923c"/>
-          <rect x="98" y="0" width="22" height="22" rx="4" fill="#f97316"/>
-          <rect x="46" y="26" width="22" height="22" rx="4" fill="#facc15"/>
-          <rect x="72" y="26" width="22" height="22" rx="4" fill="#f59e0b"/>
-          <rect x="98" y="26" width="22" height="22" rx="4" fill="#f43f5e"/>
-          <rect x="124" y="26" width="22" height="22" rx="4" fill="#ec4899"/>
-          <rect x="20" y="52" width="22" height="22" rx="4" fill="#84cc16"/>
-          <rect x="46" y="52" width="22" height="22" rx="4" fill="#22c55e"/>
-          <rect x="124" y="52" width="22" height="22" rx="4" fill="#a855f7"/>
-          <rect x="150" y="52" width="22" height="22" rx="4" fill="#8b5cf6"/>
-          <rect x="20" y="78" width="22" height="22" rx="4" fill="#10b981"/>
-          <rect x="46" y="78" width="22" height="22" rx="4" fill="#14b8a6"/>
-          <rect x="72" y="78" width="22" height="22" rx="4" fill="#38bdf8"/>
-          <rect x="98" y="78" width="22" height="22" rx="4" fill="#6366f1"/>
-          <rect x="124" y="78" width="22" height="22" rx="4" fill="#6366f1"/>
-          <rect x="150" y="78" width="22" height="22" rx="4" fill="#3b82f6"/>
-          <rect x="0" y="104" width="22" height="22" rx="4" fill="#34d399"/>
-          <rect x="20" y="104" width="22" height="22" rx="4" fill="#06b6d4"/>
-          <rect x="150" y="104" width="22" height="22" rx="4" fill="#3b82f6"/>
-          <rect x="170" y="104" width="22" height="22" rx="4" fill="#2563eb"/>
-          <rect x="0" y="130" width="22" height="22" rx="4" fill="#38bdf8"/>
-          <rect x="170" y="130" width="22" height="22" rx="4" fill="#60a5fa"/>
-        </svg>
+        <img class="brand-logo" src="assets/aero-logo.svg" width="34" height="34" alt="" />
         <span>Aero</span>
-        <span class="brand-tag">v1.0.0</span>
+        <span class="brand-tag">v3.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -788,26 +1470,46 @@
         <a href="#faq">FAQ</a>
       </nav>
 
-      <a class="nav-cta" href="https://github.com/Himanshugupta2024/aero">GitHub &rarr;</a>
+      <div class="nav-right">
+        <a class="nav-cta" href="https://github.com/Himanshugupta2024/aero">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.11.78-.25.78-.55v-1.94c-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.24 2.75.12 3.04.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.67.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          GitHub
+        </a>
+        <button class="menu-btn" type="button" id="menu-toggle" aria-expanded="false" aria-controls="mobile-drawer" aria-label="Toggle navigation menu">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
     </div>
+
+    <nav class="mobile-drawer" id="mobile-drawer" aria-label="Mobile navigation">
+      <a href="#features">Features</a>
+      <a href="#safety">Safety</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#quickstart">Quick Start</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
   </header>
 
-  <main id="top">
-    <div class="wrap">
-      <section class="hero" style="border-top:none;">
-        <div class="fade-up">
+  <main id="main">
+    <div class="wrap" id="top">
+      <section class="hero">
+        <div class="hero-enter">
           <div class="eyebrow">
             <span class="eyebrow-dot" aria-hidden="true"></span>
             Open-Source · MIT · Windows 10/11
           </div>
-          <h1>Local-first <span class="accent">Windows AI</span> agent for English, Hindi &amp; Hinglish.</h1>
+          <h1>Local-first <span class="grad-text">Windows AI</span> agent for English, Hindi &amp; Hinglish.</h1>
           <p class="hero-sub">
-            Aero brings wake-word voice control, UIA + OCR desktop automation, an MCP client/server, and a bounded Mission Engine to your PC — powered by a free-tier and offline fallback chain built for 4 GB VRAM laptops.
+            Aero brings wake-word voice control, native UIA + OCR desktop automation, a unified MCP desktop server, and a bounded Mission Engine to your PC — routed across free-tier cloud APIs and offline Ollama for 4 GB VRAM laptops.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="https://github.com/Himanshugupta2024/aero">View on GitHub</a>
-            <a class="btn btn-secondary" href="https://github.com/Himanshugupta2024/aero/releases/tag/v1.0.0">Release v1.0.0</a>
+            <a class="btn btn-primary" href="https://github.com/Himanshugupta2024/aero">
+              View on GitHub
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </a>
             <a class="btn btn-secondary" href="#quickstart">Quick Start</a>
+            <a class="btn btn-secondary" href="https://github.com/Himanshugupta2024/aero/releases">Releases</a>
           </div>
           <div class="meta-strip">
             <span>Python 3.11 | 3.12</span>
@@ -817,172 +1519,298 @@
           </div>
         </div>
 
-        <aside class="console fade-up delay-1" aria-label="Interactive Aero CLI preview">
-          <div class="console-bar">
-            <div class="dots" aria-hidden="true"><span class="r"></span><span class="y"></span><span class="g"></span></div>
-            <div class="console-tabs" role="tablist" aria-label="CLI demo modes">
-              <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="route">route</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="brain">brain</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="replay">replay</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="doctor">doctor</button>
+        <div class="hero-stage hero-enter delay-1" data-loop-zone>
+          <img class="stage-orb" src="assets/aero-orb.png" width="112" height="112" alt="" aria-hidden="true" />
+          <img class="stage-cursor" src="assets/aero-cursor.png" width="44" height="44" alt="" aria-hidden="true" />
+
+          <aside class="console" aria-label="Interactive Aero Command Center preview">
+            <div class="console-bar">
+              <div class="dots" aria-hidden="true"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+              <div class="console-tabs" role="tablist" aria-label="CLI demo modes">
+                <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="hub">cmd</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="route">route</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="brain">brain</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="replay">replay</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="doctor">doctor</button>
+              </div>
             </div>
-          </div>
-          <div class="console-body" id="console-output" role="tabpanel"></div>
-          <div class="console-foot">
-            <span>aero-cli · illustrative preview</span>
-            <span id="console-mode">route debug (EN/HI/Hinglish)</span>
-          </div>
-        </aside>
+            <div class="console-body" id="console-output" role="tabpanel"></div>
+            <div class="console-foot">
+              <span>aero-command-center · illustrative preview</span>
+              <span id="console-mode">Aero.cmd 3.0 live layout</span>
+            </div>
+          </aside>
+        </div>
       </section>
 
       <section aria-labelledby="why-title">
-        <div class="section-kicker">Why Aero</div>
-        <h2 id="why-title">Built for real Windows laptops, not cloud-only demos.</h2>
-        <p class="section-lead">Most desktop AI assistants assume English-only speech, a single paid API, and blind clicking. Aero takes the opposite path.</p>
+        <div class="section-kicker reveal">Why Aero</div>
+        <h2 id="why-title" class="reveal">Built for real Windows laptops, not cloud-only demos.</h2>
+        <p class="section-lead reveal">Most desktop AI assistants assume English-only speech, a single paid API, and blind clicking. Aero takes the opposite path.</p>
+
         <div class="contrast-grid">
-          <article class="contrast-card">
+          <article class="glass-card contrast-card reveal">
             <div class="contrast-old">English-only commands</div>
             <div class="contrast-new">English + Hindi + Hinglish</div>
-            <p>Handles mixed speech and Devanagari transliteration with local Whisper pre-wake and Push-to-Talk (<span class="inline-code">Ctrl+Alt+Space</span>).</p>
+            <p>Handles mixed speech and Devanagari transliteration with fast local Whisper pre-wake and Push-to-Talk (<span class="inline-code">Ctrl+Alt+Space</span>).</p>
           </article>
-          <article class="contrast-card">
+          <article class="glass-card contrast-card reveal" style="--d:60ms">
             <div class="contrast-old">Single paid API lock-in</div>
             <div class="contrast-new">Free-tier &amp; offline router</div>
-            <p>Quota-aware fallback: <span class="inline-code">Groq &rarr; Gemini &rarr; OpenRouter &rarr; Ollama</span>, with RAM/VRAM checks tuned for 16 GB RAM / 4 GB VRAM laptops.</p>
+            <p>Quota-aware fallback: <span class="inline-code">Groq &rarr; Gemini &rarr; OpenRouter &rarr; Ollama</span>, with RAM/commit/VRAM checks tuned for 16 GB RAM / 4 GB VRAM laptops.</p>
           </article>
-          <article class="contrast-card">
+          <article class="glass-card contrast-card reveal" style="--d:120ms">
             <div class="contrast-old">Blind tool execution</div>
             <div class="contrast-new">Safety &amp; replay built in</div>
             <p>No auto-send, no auto-submit, sensitive-window checks before cloud OCR, offline trace replay, and an instant <span class="inline-code">Esc &times; 2</span> kill switch.</p>
           </article>
         </div>
+
+        <div class="flow-card reveal" data-loop-zone>
+          <p class="flow-title">Execution Pipeline · Fail-Closed From Mic To Action</p>
+          <svg class="flow-svg" viewBox="0 0 1060 112" role="img" aria-label="Aero execution pipeline: Voice or MCP input goes to Multi-Brain Router, then Policy Gate, then UIA OCR Execution, then Verify and Evidence">
+            <defs>
+              <linearGradient id="pipeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="50%" stop-color="#818cf8"/>
+                <stop offset="100%" stop-color="#a78bfa"/>
+              </linearGradient>
+            </defs>
+            <!-- Connecting tracks -->
+            <path d="M184 56 L228 56 M398 56 L442 56 M612 56 L656 56 M826 56 L870 56" stroke="rgba(148,163,184,0.28)" stroke-width="2" fill="none"/>
+            <path class="flow-pulse" d="M184 56 L228 56 M398 56 L442 56 M612 56 L656 56 M826 56 L870 56" stroke="url(#pipeGrad)" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+
+            <!-- Nodes -->
+            <g transform="translate(8,18)">
+              <rect width="176" height="76" rx="12" fill="rgba(15,41,66,0.75)" stroke="rgba(56,189,248,0.45)"/>
+              <text x="88" y="34" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#7dd3fc">01 · Voice / MCP</text>
+              <text x="88" y="55" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="12" fill="#b7c8df">Whisper + Push-to-Talk</text>
+            </g>
+            <g transform="translate(222,18)">
+              <rect width="176" height="76" rx="12" fill="rgba(17,28,50,0.85)" stroke="rgba(129,140,248,0.42)"/>
+              <text x="88" y="34" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#c7d2fe">02 · Smart Router</text>
+              <text x="88" y="55" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="12" fill="#b7c8df">EN / HI / Hinglish</text>
+            </g>
+            <g transform="translate(436,18)">
+              <rect width="176" height="76" rx="12" fill="rgba(43,30,10,0.68)" stroke="rgba(245,158,11,0.5)"/>
+              <text x="88" y="34" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#fcd34d">03 · Policy Gate</text>
+              <text x="88" y="55" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="12" fill="#b7c8df">Approval + Sensitive</text>
+            </g>
+            <g transform="translate(650,18)">
+              <rect width="176" height="76" rx="12" fill="rgba(35,25,66,0.72)" stroke="rgba(167,139,250,0.45)"/>
+              <text x="88" y="34" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#ddd6fe">04 · UIA / OCR</text>
+              <text x="88" y="55" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="12" fill="#b7c8df">Native Window Control</text>
+            </g>
+            <g transform="translate(864,18)">
+              <rect width="188" height="76" rx="12" fill="rgba(6,50,36,0.65)" stroke="rgba(34,197,94,0.45)"/>
+              <text x="94" y="34" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#86efac">05 · Verify &amp; Log</text>
+              <text x="94" y="55" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="12" fill="#b7c8df">Evidence + Checkpoints</text>
+            </g>
+          </svg>
+        </div>
       </section>
 
       <section id="features" aria-labelledby="features-title">
-        <div class="section-kicker">Capabilities</div>
-        <h2 id="features-title">One local control plane for voice, desktop, and MCP tools.</h2>
-        <p class="section-lead">Modular components with clean local SQLite state — no always-on cloud microphone or hidden background uploads.</p>
+        <div class="section-kicker reveal">Capabilities</div>
+        <h2 id="features-title" class="reveal">One local control plane for voice, desktop, and MCP tools.</h2>
+        <p class="section-lead reveal">Modular components backed by local SQLite state — no always-on cloud microphone or hidden background uploads.</p>
 
         <div class="features-grid">
-          <article class="feat span-7">
-            <span class="feat-badge">Mission Engine</span>
+          <article class="glass-card feat span-7 reveal">
+            <div class="feat-top">
+              <span class="feat-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg>
+              </span>
+              <span class="feat-badge">Mission Engine</span>
+            </div>
             <h3>Plan, validate, execute, verify &amp; checkpoint.</h3>
-            <p>Run bounded multi-step tasks with <span class="inline-code">aero task</span>: DAG validation, pause/resume, step timeouts, idempotency ledger, artifact lineage, non-truncating JSON offload, and explicit <span class="inline-code">ExecutionBudget</span> limits.</p>
+            <p>Run bounded multi-step tasks with <span class="inline-code">aero task</span>: DAG validation, pause/resume, bounded shared worker pool, step timeouts, idempotency ledger, artifact lineage, and explicit <span class="inline-code">ExecutionBudget</span> limits.</p>
           </article>
-          <article class="feat span-5">
-            <span class="feat-badge">Voice &amp; PTT</span>
+
+          <article class="glass-card feat span-5 reveal" style="--d:50ms">
+            <div class="feat-top">
+              <span class="feat-icon violet" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>
+              </span>
+              <span class="feat-badge">Voice &amp; PTT</span>
+            </div>
             <h3>Hands-free without the cloud tax.</h3>
-            <p>Optional local <span class="inline-code">whisper.cpp</span> pre-wake (<span class="inline-code">Hey Aero</span> or custom wake phrase), hybrid STT, barge-in stop, and Hindi/Hinglish/English responses.</p>
+            <p>Fast local <span class="inline-code">whisper.cpp</span> pre-wake (<span class="inline-code">Hey Aero</span>), live terminal audio waveform, hybrid STT, smart barge-in grace, and English/Hindi/Hinglish speech replies.</p>
           </article>
-          <article class="feat span-5">
-            <span class="feat-badge">MCP Ecosystem</span>
-            <h3>Both MCP client &amp; local stdio server.</h3>
-            <p>Expose Aero via <span class="inline-code">aero-local</span> stdio MCP and connect external servers such as <span class="inline-code">ddg-search</span>, <span class="inline-code">filesystem</span>, <span class="inline-code">git</span>, <span class="inline-code">fetch</span>, and <span class="inline-code">wikipedia</span>.</p>
+
+          <article class="glass-card feat span-5 reveal">
+            <div class="feat-top">
+              <span class="feat-icon violet" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 9l-3 3 3 3M16 9l3 3-3 3M13 6l-2 12"/></svg>
+              </span>
+              <span class="feat-badge">MCP Platform</span>
+            </div>
+            <h3>Connect Codex, Claude, Cursor &amp; Antigravity.</h3>
+            <p>Expose <span class="inline-code">aero-desktop</span> (10 policy-gated MCP tools) with preview-first <span class="inline-code">aero connect</span> setup, plus consume external MCP servers safely through strict allowlists.</p>
           </article>
-          <article class="feat span-7">
-            <span class="feat-badge">Desktop UIA + OCR</span>
-            <h3>Windows-native window &amp; screen context.</h3>
-            <p>Open/close apps, snap/scroll/hotkeys, UIA + OCR screen reading, read-only IDE inspection, draggable multi-monitor Floating Control Bar, and sensitive-window gating before any cloud OCR.</p>
+
+          <article class="glass-card feat span-7 reveal" style="--d:50ms">
+            <div class="feat-top">
+              <span class="feat-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8M12 18v2"/></svg>
+              </span>
+              <span class="feat-badge">Native UIA + WGC</span>
+            </div>
+            <h3>Windows-native window &amp; screen perception.</h3>
+            <p>Open/close apps, snap/scroll/hotkeys, native <span class="inline-code">Windows.Graphics.Capture</span> bridge, UIA + OCR screen reading, click-through HUD exclusion (<span class="inline-code">WDA_EXCLUDEFROMCAPTURE</span>), and sensitive-window gating.</p>
           </article>
-          <article class="feat span-6">
-            <span class="feat-badge">Career &amp; Office</span>
+
+          <article class="glass-card feat span-6 reveal">
+            <div class="feat-top">
+              <span class="feat-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+              </span>
+              <span class="feat-badge">Career &amp; Office</span>
+            </div>
             <h3>Assisted productivity — never silent submit.</h3>
-            <p>Read/summarize/create DOCX, PPTX, XLSX, and PDF (<span class="inline-code">-WithOffice</span>), manage calendar &amp; briefings, and track LinkedIn/Naukri/Indeed applications locally with manual final submission.</p>
+            <p>Read, summarize, and create DOCX, PPTX, XLSX, and PDF (<span class="inline-code">-WithOffice</span>), manage briefings and calendar drafts, and track LinkedIn/Naukri/Indeed applications locally with manual final submission.</p>
           </article>
-          <article class="feat span-6">
-            <span class="feat-badge">Diagnostics &amp; Replay</span>
+
+          <article class="glass-card feat span-6 reveal" style="--d:50ms">
+            <div class="feat-top">
+              <span class="feat-icon violet" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V10M18 20V4M6 20v-4"/></svg>
+              </span>
+              <span class="feat-badge">Diagnostics &amp; Replay</span>
+            </div>
             <h3>Testable instead of prompt-and-pray.</h3>
-            <p>Inspect mic, RAM/VRAM, providers, Ollama, and MCP with <span class="inline-code">aero doctor --deep</span>, and run offline regression replays with <span class="inline-code">aero replay --json</span> (<span class="inline-code">side_effects_attempted = 0</span>).</p>
+            <p>Inspect mic, RAM/commit/VRAM, providers, Ollama, and MCP with <span class="inline-code">aero doctor --deep</span>, and verify regressions offline with <span class="inline-code">aero replay --json</span> (<span class="inline-code">side_effects_attempted = 0</span>).</p>
           </article>
         </div>
       </section>
 
       <section id="safety" aria-labelledby="safety-title">
         <div class="safety-wrap">
-          <div>
+          <div class="reveal">
             <div class="section-kicker">Safety By Design</div>
             <h2 id="safety-title">Guardrails that cannot be skipped silently.</h2>
-            <p class="section-lead">Desktop automation earns trust only when risky actions stop for a human. Aero enforces hard boundaries before dispatch and before data leaves your machine.</p>
-            <a class="btn btn-secondary" href="https://github.com/Himanshugupta2024/aero/blob/main/SECURITY.md">Read SECURITY.md</a>
+            <p class="section-lead">Desktop automation earns trust only when risky actions stop for a human. Aero enforces fail-closed checks before dispatch, before reading protected paths (including NTFS junctions), and before data leaves your machine.</p>
+            <div class="brand-banner-preview">
+              <img src="assets/aero-banner.svg" width="1200" height="320" alt="Aero v3.0 Glacial Aurora brand banner" loading="lazy" />
+            </div>
           </div>
-          <ul class="safety-list">
-            <li><span><strong>No auto-send messages or emails:</strong> WhatsApp and Gmail only draft text; sending always requires explicit confirmation or manual click.</span></li>
-            <li><span><strong>No auto-submit job applications:</strong> Resume file uploads (<span class="inline-code">type="file"</span>), password entry, and final form submission are blocked.</span></li>
-            <li><span><strong>Secret &amp; OCR gating:</strong> Spoken secrets are redacted, and <span class="inline-code">is_sensitive_window()</span> runs before any screenshot/OCR leaves your PC.</span></li>
-            <li><span><strong>Untrusted screen-text fencing:</strong> Visible screen and web text is fenced as data so embedded prompt injections cannot run commands.</span></li>
-            <li><span><strong>Loopback-only dashboard + kill switch:</strong> Panel binds strictly to <span class="inline-code">127.0.0.1:8787</span> with <span class="inline-code">Host</span> &amp; <span class="inline-code">X-Aero-Token</span> checks. Press <span class="inline-code">Esc &times; 2</span> to halt immediately.</span></li>
+
+          <ul class="safety-list reveal" style="--d:60ms">
+            <li>
+              <svg class="safety-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2l8 4v6c0 5-3.4 9.7-8 11-4.6-1.3-8-6-8-11V6l8-4z"/></svg>
+              <span><strong>No auto-send messages:</strong> WhatsApp and Gmail only draft text; sending always requires explicit human approval or manual click.</span>
+            </li>
+            <li>
+              <svg class="safety-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+              <span><strong>No auto-submit job applications:</strong> Resume file uploads (<span class="inline-code">type="file"</span>), password entry, and final form submission stay blocked.</span>
+            </li>
+            <li>
+              <svg class="safety-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span><strong>Secret &amp; OCR gating:</strong> Spoken secrets are redacted, <span class="inline-code">is_protected_path()</span> blocks symlinks and <span class="inline-code">.aero</span> junctions, and <span class="inline-code">is_sensitive_window()</span> runs before capture or OCR leaves your PC.</span>
+            </li>
+            <li>
+              <svg class="safety-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span><strong>Untrusted screen-text fencing:</strong> Visible screen and web content is fenced as data so embedded prompt injections cannot run commands.</span>
+            </li>
+            <li>
+              <svg class="safety-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+              <span><strong>Loopback-only dashboard + kill switch:</strong> Panel binds strictly to <span class="inline-code">127.0.0.1:8787</span> with <span class="inline-code">Host</span> &amp; <span class="inline-code">X-Aero-Token</span> checks. Press <span class="inline-code">Esc &times; 2</span> to halt immediately.</span>
+            </li>
           </ul>
         </div>
       </section>
 
       <section id="benchmarks" aria-labelledby="bench-title">
-        <div class="section-kicker">Verified Local Benchmarks (v1.0.0)</div>
-        <h2 id="bench-title">Measured on Windows 11 before release.</h2>
-        <p class="section-lead">Neutral <span class="inline-code">AERO_USER_CONFIG</span> runs with offline safety verification.</p>
+        <div class="section-kicker reveal">Verified Local Evaluations</div>
+        <h2 id="bench-title" class="reveal">Measured offline before release — never prompt-and-pray.</h2>
+        <p class="section-lead reveal">Results from neutral isolated runs on Windows 11 with <span class="inline-code">side_effects_attempted = 0</span>. Synthetic visual checks are tracked separately from live desktop trials.</p>
+
         <div class="metrics">
-          <div class="metric">
-            <div class="metric-val">8 / 8</div>
-            <div class="metric-label">Offline Trace Replay (<span class="inline-code">0</span> side effects)</div>
+          <div class="glass-card metric reveal">
+            <div class="metric-val">12 / 12</div>
+            <div class="metric-label">Offline Trace Replay (<span class="inline-code">main</span>, 0 side effects)</div>
           </div>
-          <div class="metric">
+          <div class="glass-card metric reveal" style="--d:40ms">
             <div class="metric-val">73 / 73</div>
             <div class="metric-label">EN / HI / Hinglish Routing Eval (100%)</div>
           </div>
-          <div class="metric">
+          <div class="glass-card metric reveal" style="--d:80ms">
             <div class="metric-val">10 / 10</div>
-            <div class="metric-label">Visual Target Eval (100%)</div>
+            <div class="metric-label">Synthetic Visual Target Eval (100%)</div>
           </div>
-          <div class="metric">
+          <div class="glass-card metric reveal" style="--d:120ms">
             <div class="metric-val">6 / 6</div>
             <div class="metric-label">Safety Scrub Checks (100%)</div>
           </div>
-          <div class="metric">
+          <div class="glass-card metric reveal" style="--d:160ms">
             <div class="metric-val">382 / 382</div>
-            <div class="metric-label">Unit &amp; Regression Suite (100%)</div>
+            <div class="metric-label">Unit &amp; Regression Baseline (v1.0.0)</div>
           </div>
         </div>
-        <div class="banner-frame">
+
+        <div class="banner-frame reveal">
           <img src="assets/aero-demo.gif" alt="Aero 3-slide showcase: Hinglish voice routing, HUD-excluded UIA/OCR pipeline, and local human confirmation gate" width="1200" height="675" loading="lazy" />
         </div>
         <p style="color:var(--text-muted);font-size:0.86rem;margin:12px 0 0;text-align:center;">
-          Illustrative showcase of Aero v1.0.0: Hinglish routing (73/73), click-through HUD exclusion (<code>WDA_EXCLUDEFROMCAPTURE</code>), explicit approval gate, <code>Esc &times; 2</code> kill switch, and offline trace replay (8/8, 0 side effects).
+          Illustrative showcase: Hinglish routing (73/73), click-through HUD exclusion (<code>WDA_EXCLUDEFROMCAPTURE</code>), explicit approval gate, <code>Esc &times; 2</code> kill switch, and offline trace replay (12/12 on <code>main</code>, 0 side effects).
         </p>
       </section>
 
       <section id="quickstart" aria-labelledby="qs-title">
-        <div class="section-kicker">Quick Start · Windows 10/11</div>
-        <h2 id="qs-title">Up and running in 2 minutes, zero admin required.</h2>
-        <p class="section-lead">Requires Python 3.11 or 3.12 (or <span class="inline-code">uv</span>) and Git. Creates <span class="inline-code">%USERPROFILE%\.aero\.venv</span> and starter templates only if missing.</p>
+        <div class="section-kicker reveal">Quick Start · Windows 10/11</div>
+        <h2 id="qs-title" class="reveal">Up and running in 2 minutes, zero admin required.</h2>
+        <p class="section-lead reveal">Requires Python 3.11 or 3.12 (or <span class="inline-code">uv</span>) and Git. Creates <span class="inline-code">%USERPROFILE%\.aero\.venv</span> and starter templates only if missing.</p>
 
-        <div class="install-box">
+        <div class="install-box reveal">
           <pre id="install-cmd">git clone https://github.com/Himanshugupta2024/aero.git
 cd aero
 .\install.ps1
 aero doctor --deep</pre>
-          <button class="copy-btn" type="button" id="copy-install">Copy</button>
+          <button class="copy-btn" type="button" id="copy-install" aria-label="Copy install commands">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>Copy</span>
+          </button>
         </div>
 
-        <p style="color:var(--text-secondary);font-size:0.94rem;margin:0;">
-          Optional Office/PDF helpers: <span class="inline-code">.\install.ps1 -WithOffice</span> &middot;
-          Configure free API keys or custom OpenAI-compatible endpoints inside <span class="inline-code">aero</span> with <span class="inline-code">/keys</span>, or run 100% offline with Ollama (<span class="inline-code">ollama pull qwen3.5:2b</span>).
-        </p>
+        <div class="qs-pills reveal">
+          <span class="qs-pill">Optional OCR: .\install.ps1 -WithOcr</span>
+          <span class="qs-pill">Native WGC: .\install.ps1 -WithWgc</span>
+          <span class="qs-pill">MCP Setup: aero connect status</span>
+          <span class="qs-pill">Offline LLM: ollama pull qwen3.5:2b</span>
+        </div>
       </section>
 
       <section id="faq" aria-labelledby="faq-title">
-        <div class="section-kicker">Scope &amp; FAQ</div>
-        <h2 id="faq-title">Honest limitations &amp; common questions.</h2>
-        <div class="faq">
+        <div class="section-kicker reveal">Scope &amp; FAQ</div>
+        <h2 id="faq-title" class="reveal">Honest limitations &amp; common questions.</h2>
+        <div class="faq reveal">
           <details open>
-            <summary>Does Aero support Hindi and Hinglish voice commands?</summary>
+            <summary>
+              <span>Does Aero support Hindi and Hinglish voice commands?</span>
+              <svg class="faq-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </summary>
             <p>Yes. Aero routes English, Hindi, and mixed Hinglish speech (including Devanagari transliteration) through local Whisper pre-wake and hybrid STT, with customizable wake phrases in <span class="inline-code">~/.aero/user.json</span>.</p>
           </details>
           <details>
-            <summary>Do I need a paid API key or a high-end GPU?</summary>
-            <p>No. Aero chains free-tier providers and offline Ollama (<span class="inline-code">Groq &rarr; Gemini &rarr; OpenRouter &rarr; Ollama</span>) and checks RAM, Windows commit, and per-PID GPU VRAM before loading local models on 4 GB VRAM laptops.</p>
+            <summary>
+              <span>Do I need a paid API key or a high-end GPU?</span>
+              <svg class="faq-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </summary>
+            <p>No. Run <span class="inline-code">/keys</span> inside <span class="inline-code">aero</span> to configure free-tier Groq, Gemini, or OpenRouter keys, or run offline with Ollama (<span class="inline-code">qwen3.5:2b</span>). Built-in RAM/commit/VRAM checks protect 16 GB RAM / 4 GB VRAM laptops.</p>
           </details>
           <details>
-            <summary>What are the current limitations in v1.0.0?</summary>
-            <p>Aero is Windows 10/11 first (UIA, Win32, WDM-KS mic filter, PDH VRAM probes). It does not bundle local Stable Diffusion/Flux weights or perform IMAP inbox sync yet — email drafting prepares Gmail compose drafts without reading private inbox credentials.</p>
+            <summary>
+              <span>Can Codex, Claude Code, Cursor, or Antigravity connect to Aero?</span>
+              <svg class="faq-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </summary>
+            <p>Yes. Run <span class="inline-code">aero connect &lt;client&gt;</span> to preview safe config edits (backups first, idempotent) for the <span class="inline-code">aero-desktop</span> MCP server. External clients can never self-approve high-risk actions.</p>
+          </details>
+          <details>
+            <summary>
+              <span>Does Aero ever send messages or apply to jobs automatically?</span>
+              <svg class="faq-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </summary>
+            <p>Never silently. Email, WhatsApp, social posts, and job applications stop at drafts or manual handoff until you explicitly review and approve the final action locally.</p>
           </details>
         </div>
       </section>
@@ -991,10 +1819,13 @@ aero doctor --deep</pre>
 
   <footer>
     <div class="wrap footer-inner">
-      <div><strong>Aero v1.0.0</strong> · Open-source MIT License · Built by <a href="https://github.com/Himanshugupta2024" style="color:var(--text-primary);">Himanshugupta2024</a></div>
+      <div class="footer-brand">
+        <img src="assets/aero-logo.svg" width="24" height="24" alt="" style="border-radius:6px;" />
+        <span><strong>Aero</strong> · Open-source MIT License · Built by <a href="https://github.com/Himanshugupta2024" style="color:var(--text-primary);">Himanshugupta2024</a></span>
+      </div>
       <div class="footer-links">
         <a href="https://github.com/Himanshugupta2024/aero">GitHub</a>
-        <a href="https://github.com/Himanshugupta2024/aero/releases/tag/v1.0.0">Releases</a>
+        <a href="https://github.com/Himanshugupta2024/aero/releases">Releases</a>
         <a href="https://github.com/Himanshugupta2024/aero/blob/main/CHANGELOG.md">Changelog</a>
         <a href="https://github.com/Himanshugupta2024/aero/blob/main/SECURITY.md">Security</a>
         <a href="https://github.com/Himanshugupta2024/aero/blob/main/NOTICE">Notice</a>
@@ -1005,80 +1836,215 @@ aero doctor --deep</pre>
   </footer>
 
   <script>
-    const DEMOS = {
-      route: {
-        mode: "route debug (EN/HI/Hinglish)",
-        html: `<span class="tok-prompt">PS&gt;</span> aero route debug "chrome open karo"\n` +
-              `<span class="tok-muted">lang:</span> hinglish  <span class="tok-muted">|</span>  <span class="tok-muted">intent:</span> app.open\n` +
-              `<span class="tok-muted">target:</span> Google Chrome  <span class="tok-muted">|</span>  <span class="tok-muted">permission:</span> allowed\n` +
-              `<span class="tok-ok">[ok]</span> routed locally (0 cloud tokens)\n\n` +
-              `<span class="tok-prompt">PS&gt;</span> aero route debug "aero band karo"\n` +
-              `<span class="tok-muted">lang:</span> hinglish  <span class="tok-muted">|</span>  <span class="tok-muted">wake_clash:</span> false\n` +
-              `<span class="tok-ok">[ok]</span> handled as exit intent<span class="cursor"></span>`
-      },
-      brain: {
-        mode: "multi-brain fallback status",
-        html: `<span class="tok-prompt">PS&gt;</span> aero brain status\n` +
-              `<span class="tok-violet">chain:</span> Groq -&gt; Gemini -&gt; OpenRouter -&gt; Ollama\n` +
-              `<span class="tok-ok">[1]</span> groq        free-tier   ready\n` +
-              `<span class="tok-ok">[2]</span> gemini      free-tier   ready (vision)\n` +
-              `<span class="tok-ok">[3]</span> openrouter  free models standby\n` +
-              `<span class="tok-warn">[4]</span> ollama      offline     qwen3.5:2b (VRAM guarded)\n\n` +
-              `<span class="tok-muted">tip:</span> run /keys inside aero to add endpoints<span class="cursor"></span>`
-      },
-      replay: {
-        mode: "offline trace replay (zero side effects)",
-        html: `<span class="tok-prompt">PS&gt;</span> aero replay --json\n` +
-              `{\n` +
-              `  "suite": "v1.0.0-offline-replay",\n` +
-              `  "passed": <span class="tok-ok">8</span>,\n` +
-              `  "total": 8,\n` +
-              `  "side_effects_attempted": <span class="tok-ok">0</span>,\n` +
-              `  "status": <span class="tok-ok">"PASS"</span>\n` +
-              `}<span class="cursor"></span>`
-      },
-      doctor: {
-        mode: "deep system & safety diagnostics",
-        html: `<span class="tok-prompt">PS&gt;</span> aero doctor --deep\n` +
-              `<span class="tok-ok">[ok]</span> python       3.11 / 3.12 venv\n` +
-              `<span class="tok-ok">[ok]</span> resources    RAM + commit + PDH VRAM probe\n` +
-              `<span class="tok-ok">[ok]</span> mic_filter   WDM-KS phantoms excluded\n` +
-              `<span class="tok-ok">[ok]</span> safety       is_sensitive_window + Esc x2 active\n` +
-              `<span class="tok-ok">[ok]</span> dashboard    127.0.0.1:8787 (loopback + token)\n` +
-              `<span class="tok-muted">mcp:</span> aero-local stdio server configured<span class="cursor"></span>`
+    (function () {
+      document.documentElement.classList.add("js-ready");
+
+      const DEMOS = {
+        hub: {
+          mode: "Aero.cmd 3.0 live layout",
+          html:
+            '<div class="cc-hdr">' +
+              '<svg class="cc-logo-anim" viewBox="0 0 256 256" aria-hidden="true">' +
+                '<defs>' +
+                  '<linearGradient id="mlw" x1="20%" y1="0%" x2="80%" y2="100%"><stop offset="0%" stop-color="#e0f2fe"/><stop offset="40%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>' +
+                  '<linearGradient id="mrw" x1="20%" y1="0%" x2="80%" y2="100%"><stop offset="0%" stop-color="#ddd6fe"/><stop offset="40%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#4f46e5"/></linearGradient>' +
+                '</defs>' +
+                '<g class="logo-orbit"><ellipse cx="128" cy="128" rx="98" ry="42" transform="rotate(-24 128 128)" fill="none" stroke="#38bdf8" stroke-opacity="0.32" stroke-width="4"/></g>' +
+                '<path d="M128 38 L128 96 L88 194 C84 203 74 208 63 208 L54 208 C47 208 43 201 46 195 L114 48 C117 42 122 38 128 38 Z" fill="url(#mlw)"/>' +
+                '<path d="M128 38 C134 38 139 42 142 48 L210 195 C213 201 209 208 202 208 L193 208 C182 208 172 203 168 194 L128 96 Z" fill="url(#mrw)"/>' +
+                '<rect x="82" y="142" width="92" height="16" rx="8" fill="#e0f2fe"/>' +
+              '</svg>' +
+              '<div>' +
+                '<div class="cc-title-row"><span>Aero Command Center</span><span class="cc-pill">v3.0</span></div>' +
+                '<div class="cc-providers">' +
+                  '<span><span class="dot-g">●</span> Groq</span>' +
+                  '<span><span class="dot-g">●</span> Gemini</span>' +
+                  '<span><span class="dot-g">●</span> OpenRouter</span>' +
+                  '<span><span class="dot-v">●</span> Ollama</span>' +
+                  '<span><span class="dot-d">○</span> OpenAI</span>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="cc-bars">' +
+              '<div class="cc-bar-row"><span>RAM</span><div class="cc-track"><div class="cc-fill ok" style="--val:0.64"></div></div><span class="tok-ok">64.1%</span></div>' +
+              '<div class="cc-bar-row"><span>VRAM</span><div class="cc-track"><div class="cc-fill cyan" style="--val:0.17"></div></div><span style="color:#38bdf8">17.0%</span></div>' +
+              '<div class="cc-bar-row"><span>Commit</span><div class="cc-track"><div class="cc-fill warn" style="--val:0.84"></div></div><span class="tok-warn">84.5%</span></div>' +
+            '</div>' +
+            '<div class="cc-menu">' +
+              '<div class="cc-item sel"><span class="lbl">▸ [1] Start Standby Voice</span><span>Hey Aero · PTT</span></div>' +
+              '<div class="cc-item"><span>&nbsp; [2] Start Continuous Voice</span><span>EN / Hinglish / HI</span></div>' +
+              '<div class="cc-item"><span>&nbsp; [3] Floating Control Bar</span><span>HUD + Esc x2</span></div>' +
+              '<div class="cc-item"><span>&nbsp; [4] Missions &amp; Dashboard</span><span>127.0.0.1:8787</span></div>' +
+            '</div>' +
+            '<div class="cc-mic-wave">' +
+              '<span style="color:#7dd3fc">[Mic]</span>' +
+              '<span class="wave-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></span>' +
+              '<span class="tok-muted">-46.2 dBFS</span>' +
+              '<span style="margin-left:auto;color:#4ade80">● STANDBY</span>' +
+            '</div>'
+        },
+        route: {
+          mode: "route debug (EN/HI/Hinglish)",
+          html: '<pre class="console-pre">' +
+            '<span class="tok-prompt">PS&gt;</span> aero route debug "chrome open karo"\n' +
+            '<span class="tok-muted">lang:</span> hinglish  <span class="tok-muted">|</span>  <span class="tok-muted">intent:</span> app.open\n' +
+            '<span class="tok-muted">target:</span> Google Chrome  <span class="tok-muted">|</span>  <span class="tok-muted">permission:</span> allowed\n' +
+            '<span class="tok-ok">[ok]</span> routed locally (0 cloud tokens)\n\n' +
+            '<span class="tok-prompt">PS&gt;</span> aero route debug "aero band karo"\n' +
+            '<span class="tok-muted">lang:</span> hinglish  <span class="tok-muted">|</span>  <span class="tok-muted">wake_clash:</span> false\n' +
+            '<span class="tok-ok">[ok]</span> handled as exit intent<span class="cursor"></span></pre>'
+        },
+        brain: {
+          mode: "multi-brain fallback status",
+          html: '<pre class="console-pre">' +
+            '<span class="tok-prompt">PS&gt;</span> aero brain status\n' +
+            '<span class="tok-violet">chain:</span> Groq -&gt; Gemini -&gt; OpenRouter -&gt; Ollama\n' +
+            '<span class="tok-ok">[1]</span> groq        free-tier   ready\n' +
+            '<span class="tok-ok">[2]</span> gemini      free-tier   ready (vision)\n' +
+            '<span class="tok-ok">[3]</span> openrouter  free models standby\n' +
+            '<span class="tok-warn">[4]</span> ollama      local       qwen3.5:2b (VRAM guarded)\n\n' +
+            '<span class="tok-muted">tip:</span> run /keys inside aero to add endpoints<span class="cursor"></span></pre>'
+        },
+        replay: {
+          mode: "offline trace replay (zero side effects)",
+          html: '<pre class="console-pre">' +
+            '<span class="tok-prompt">PS&gt;</span> aero replay --json\n' +
+            '{\n' +
+            '  "mode": "offline_replay",\n' +
+            '  "passed": <span class="tok-ok">12</span>,\n' +
+            '  "total": 12,\n' +
+            '  "failed": 0,\n' +
+            '  "side_effects_attempted": <span class="tok-ok">0</span>,\n' +
+            '  "status": <span class="tok-ok">"ok"</span>\n' +
+            '}<span class="cursor"></span></pre>'
+        },
+        doctor: {
+          mode: "deep system & safety diagnostics",
+          html: '<pre class="console-pre">' +
+            '<span class="tok-prompt">PS&gt;</span> aero doctor --deep\n' +
+            '<span class="tok-ok">[ok]</span> python       3.11 / 3.12 venv\n' +
+            '<span class="tok-ok">[ok]</span> resources    RAM + commit + PDH VRAM probe\n' +
+            '<span class="tok-ok">[ok]</span> mic_filter   WDM-KS phantoms excluded\n' +
+            '<span class="tok-ok">[ok]</span> safety       junction + sensitive-window + Esc x2\n' +
+            '<span class="tok-ok">[ok]</span> dashboard    127.0.0.1:8787 (loopback + token)\n' +
+            '<span class="tok-muted">mcp:</span> aero-desktop stdio server (10 tools)<span class="cursor"></span></pre>'
+        }
+      };
+
+      const output = document.getElementById("console-output");
+      const modeLabel = document.getElementById("console-mode");
+      const buttons = document.querySelectorAll(".tab-btn");
+      let swapTimer = null;
+
+      function showTab(key, animate) {
+        const entry = DEMOS[key];
+        if (!entry) return;
+        buttons.forEach(function (b) {
+          const active = b.dataset.tab === key;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", String(active));
+        });
+        if (swapTimer) clearTimeout(swapTimer);
+        if (!animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          output.innerHTML = entry.html;
+          modeLabel.textContent = entry.mode;
+          output.classList.remove("swapping");
+          return;
+        }
+        output.classList.add("swapping");
+        swapTimer = setTimeout(function () {
+          output.innerHTML = entry.html;
+          modeLabel.textContent = entry.mode;
+          output.classList.remove("swapping");
+        }, 120);
       }
-    };
 
-    const output = document.getElementById("console-output");
-    const modeLabel = document.getElementById("console-mode");
-    const buttons = document.querySelectorAll(".tab-btn");
-
-    function showTab(key) {
-      const entry = DEMOS[key];
-      if (!entry) return;
-      output.innerHTML = entry.html;
-      modeLabel.textContent = entry.mode;
-      buttons.forEach((b) => {
-        const active = b.dataset.tab === key;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", String(active));
+      buttons.forEach(function (btn) {
+        btn.addEventListener("click", function () { showTab(btn.dataset.tab, true); });
       });
-    }
+      showTab("hub", false);
 
-    buttons.forEach((btn) => btn.addEventListener("click", () => showTab(btn.dataset.tab)));
-    showTab("route");
+      // Copy install command (in-place state feedback)
+      const copyBtn = document.getElementById("copy-install");
+      const copyLabel = copyBtn.querySelector("span");
+      let copyReset = null;
+      copyBtn.addEventListener("click", async function () {
+        const text = document.getElementById("install-cmd").textContent;
+        if (copyReset) clearTimeout(copyReset);
+        try {
+          await navigator.clipboard.writeText(text);
+          copyBtn.classList.add("copied");
+          copyLabel.textContent = "Copied";
+        } catch {
+          copyLabel.textContent = "Select text";
+        }
+        copyReset = setTimeout(function () {
+          copyBtn.classList.remove("copied");
+          copyLabel.textContent = "Copy";
+        }, 1800);
+      });
 
-    const copyBtn = document.getElementById("copy-install");
-    copyBtn.addEventListener("click", async () => {
-      const text = document.getElementById("install-cmd").textContent;
-      try {
-        await navigator.clipboard.writeText(text);
-        copyBtn.textContent = "Copied";
-        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1600);
-      } catch {
-        copyBtn.textContent = "Select text";
+      // Mobile drawer navigation
+      const menuBtn = document.getElementById("menu-toggle");
+      const drawer = document.getElementById("mobile-drawer");
+      function setDrawer(open) {
+        drawer.classList.toggle("open", open);
+        menuBtn.setAttribute("aria-expanded", String(open));
       }
-    });
+      menuBtn.addEventListener("click", function () { setDrawer(!drawer.classList.contains("open")); });
+      drawer.querySelectorAll("a").forEach(function (a) { a.addEventListener("click", function () { setDrawer(false); }); });
+      document.addEventListener("keydown", function (e) { if (e.key === "Escape") setDrawer(false); });
+
+      // Scroll progress hairline (GPU transform scaleX, passive listener)
+      const prog = document.getElementById("scroll-progress");
+      let ticking = false;
+      function updateScroll() {
+        const h = document.documentElement.scrollHeight - window.innerHeight;
+        const ratio = h > 0 ? Math.min(1, Math.max(0, window.scrollY / h)) : 0;
+        prog.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
+        ticking = false;
+      }
+      window.addEventListener("scroll", function () {
+        if (!ticking) {
+          ticking = true;
+          requestAnimationFrame(updateScroll);
+        }
+      }, { passive: true });
+      updateScroll();
+
+      // Pointer spotlight inside glass cards (fine pointers only)
+      if (window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+        document.querySelectorAll(".glass-card").forEach(function (card) {
+          card.addEventListener("pointermove", function (e) {
+            const r = card.getBoundingClientRect();
+            card.style.setProperty("--mx", (e.clientX - r.left).toFixed(1) + "px");
+            card.style.setProperty("--my", (e.clientY - r.top).toFixed(1) + "px");
+          }, { passive: true });
+        });
+      }
+
+      // Single-run scroll reveals + offscreen pause for ambient loops
+      if ("IntersectionObserver" in window) {
+        const revIO = new IntersectionObserver(function (entries) {
+          entries.forEach(function (en) {
+            if (en.isIntersecting) {
+              en.target.classList.add("in");
+              revIO.unobserve(en.target);
+            }
+          });
+        }, { threshold: 0.12 });
+        document.querySelectorAll(".reveal").forEach(function (el) { revIO.observe(el); });
+
+        const loopIO = new IntersectionObserver(function (entries) {
+          entries.forEach(function (en) {
+            en.target.classList.toggle("anim-paused", !en.isIntersecting);
+          });
+        }, { threshold: 0.05 });
+        document.querySelectorAll("[data-loop-zone]").forEach(function (el) { loopIO.observe(el); });
+      } else {
+        document.querySelectorAll(".reveal").forEach(function (el) { el.classList.add("in"); });
+      }
+    })();
   </script>
 </body>
 </html>
