@@ -417,8 +417,12 @@ class WindowsExecutor:
     ) -> list[ExecutionResult]:
         from .resources import DEFAULT_UTTERANCE_MAX_LLM_CALLS, ExecutionBudget
 
-        prev_corr = getattr(self._corr_tls, "ctx", ("", ""))
-        self._corr_tls.ctx = (str(turn_id or prev_corr[0]), str(task_id or prev_corr[1]))
+        tls = getattr(self, "_corr_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._corr_tls = tls
+        prev_corr = getattr(tls, "ctx", ("", ""))
+        tls.ctx = (str(turn_id or prev_corr[0]), str(task_id or prev_corr[1]))
         prev_ub = getattr(self, "_utterance_budget", None)
         if prev_ub is None:
             self._utterance_budget = ExecutionBudget(
@@ -480,7 +484,7 @@ class WindowsExecutor:
                 ensure_cursor_visible()
             except Exception:
                 pass
-            self._corr_tls.ctx = prev_corr
+            tls.ctx = prev_corr
             if prev_ub is None:
                 self._utterance_budget = None
         macro_key = next((str(i.args.get("macro_key") or "").strip() for i in intents if i.args.get("macro_key")), "")
@@ -575,7 +579,8 @@ class WindowsExecutor:
                 verified=False,
                 action_taken="confirm_required",
             )
-        corr_turn, corr_task = getattr(self._corr_tls, "ctx", ("", ""))
+        tls = getattr(self, "_corr_tls", None)
+        corr_turn, corr_task = getattr(tls, "ctx", ("", "")) if tls is not None else ("", "")
         eff_turn = str(turn_id or corr_turn or intent.args.get("turn_id") or "")
         eff_task = str(task_id or corr_task or intent.args.get("task_id") or "")
         t0 = time.monotonic()

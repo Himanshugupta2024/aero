@@ -1,7 +1,7 @@
 # Plan: Direct In-Process Windows COM UIA Backend
 
-> **Status:** Draft (awaiting approval — no production code modified)  
-> **Authoritative path:** `docs/plans/direct-uia-com.md`  
+> **Status:** Draft (awaiting approval — no production code modified)
+> **Authoritative path:** `docs/plans/direct-uia-com.md`
 > **Base commit:** `887dd4b` (`main`, clean tree)
 
 ## Outcome

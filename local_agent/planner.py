@@ -468,6 +468,8 @@ def create_plan(
 
     all_flags = list(dict.fromkeys(goal_flags + ctx_flags + mem_flags))
     if all_flags:
+        # Never take the fast small-model path when prompt-injection signals were flagged.
+        use_fast = False
         _log_audit(
             memory,
             source="planner",
