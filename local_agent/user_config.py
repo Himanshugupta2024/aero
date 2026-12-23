@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_WAKE_PHRASE = "Hey Aero"
-_CACHE: dict[str, tuple[float | None, dict[str, Any]]] = {}
+_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 
 
 def default_user_config_path() -> Path:
@@ -61,16 +61,20 @@ def load_user_config(path: Path | None = None) -> dict[str, Any]:
     cfg_path = Path(path).expanduser() if path is not None else default_user_config_path()
     key = str(cfg_path)
     try:
-        mtime: float | None = cfg_path.stat().st_mtime if cfg_path.is_file() else None
+        if cfg_path.is_file():
+            st = cfg_path.stat()
+            cache_sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        else:
+            cache_sig = None
     except OSError:
-        mtime = None
+        cache_sig = None
 
     cached = _CACHE.get(key)
-    if cached is not None and cached[0] == mtime:
+    if cached is not None and cached[0] == cache_sig:
         return dict(cached[1])
 
     data: dict[str, Any] = {}
-    if mtime is not None:
+    if cache_sig is not None:
         try:
             loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
@@ -87,7 +91,7 @@ def load_user_config(path: Path | None = None) -> dict[str, Any]:
         "extra_media_dirs": _normalize_media_dirs(data.get("extra_media_dirs")),
         "screenshot_auto_send": data.get("screenshot_auto_send") is True,
     }
-    _CACHE[key] = (mtime, cfg)
+    _CACHE[key] = (cache_sig, cfg)
     return dict(cfg)
 
 

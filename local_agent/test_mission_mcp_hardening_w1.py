@@ -311,7 +311,7 @@ class TestWave1Hardening(unittest.TestCase):
                 self.assertEqual(src.read_text(encoding="utf-8"), "MOVED_CONTENT")
 
                 # Junction check refuses target junctions.
-                with mock.patch("os.path.isjunction", return_value=True):
+                with mock.patch("os.path.isjunction", return_value=True, create=True):
                     ok_p, err_p = undo_manager._validate_target_path(ws / "junc", allowed_roots=[ws])
                 self.assertIsNone(ok_p)
                 self.assertIn("junction", err_p.lower())

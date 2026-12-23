@@ -413,7 +413,7 @@ class TestSecurityHardeningW1(unittest.TestCase):
 
             db = root / "idx.sqlite"
             with (
-                mock.patch("os.path.isjunction", side_effect=_fake_isjunction),
+                mock.patch("os.path.isjunction", side_effect=_fake_isjunction, create=True),
                 mock.patch("local_agent.file_search_index.is_protected_path", side_effect=_allow_tmp),
             ):
                 stats = file_search_index.index_directories(db, [root])
