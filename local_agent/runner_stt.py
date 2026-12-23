@@ -249,10 +249,16 @@ class HybridSTT:
             print(f"[STT fallback] {provider} -> {tag}{suffix}; trying next backend.", flush=True)
         return tag
 
+    _LOANWORD_DIACRITIC_RE = re.compile(
+        r"\b(?:r[eé]sum[eé]s?|caf[eé]s?|na[iï]ve|fianc[eé]e?|clich[eé]s?|d[eé]cor|fa[cç]ade|touch[eé]|entr[eé]es?|jalape[nñ]o)\b",
+        re.I,
+    )
+
     @staticmethod
     def _has_foreign_script(text: str) -> bool:
-        """True if text contains non-Latin/non-Devanagari letters or accented Latin (wrong-language Whisper leak)."""
-        for ch in text or "":
+        """True if text contains non-Latin/non-Devanagari letters or accented Latin (excluding common loanwords)."""
+        cleaned = HybridSTT._LOANWORD_DIACRITIC_RE.sub("", text or "")
+        for ch in cleaned:
             cp = ord(ch)
             if 0x0900 <= cp <= 0x097F:
                 continue

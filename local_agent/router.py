@@ -1854,11 +1854,17 @@ class IntentRouter:
         brain_cfg = _match_brain_config(text)
         if brain_cfg is not None:
             return [brain_cfg]
+        active_app = self.last_app if getattr(self, "_last_app_fresh", False) else ""
+        instant_hits = match_instant_grammar(text, app_index=self.app_index, active_app=active_app)
+        if instant_hits is not None:
+            self.last_resolve_ms = 0.0
+            return instant_hits
         if is_unclear_transcript(text):
             return []
         cleaned = normalize_spoken(text)
         if not cleaned or is_unclear_transcript(cleaned):
             return []
+        norm_rom = normalize_spoken(text, romanize_unknown=True)
         ctrl_prio = _match_compound_control_priority(self._split_compound(cleaned), orig_text)
         if ctrl_prio is not None:
             return ctrl_prio
@@ -1923,7 +1929,7 @@ class IntentRouter:
         sq_raw = _match_screen_qa(text)
         if sq_raw is not None:
             return [sq_raw]
-        ss_clar_it = _match_clarify_slot(normalize_spoken(text, romanize_unknown=True), reply_lang=self.last_reply_lang)
+        ss_clar_it = _match_clarify_slot(norm_rom, reply_lang=self.last_reply_lang)
         if ss_clar_it is not None and ss_clar_it.args.get("slot") == "screenshot_dest":
             return [ss_clar_it]
         sb_llm_it = self._match_open_site_in_browser(text)

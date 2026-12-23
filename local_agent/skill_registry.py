@@ -1230,9 +1230,18 @@ def build_default_registry() -> SkillRegistry:
     """Register validated Aero 3.0 skills across all 12 required capability groups."""
     reg = SkillRegistry()
     specs = (
-        SkillSpec("desktop.system_status", "desktop", "Read host RAM/VRAM headroom", {"metric": "str"}, {"summary": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_desktop_info),
-        SkillSpec("desktop.send_message", "desktop", "Send message (approval-gated draft)", {"to": "str", "text": "str"}, {"message": "str"}, "external_comms", True, "light", 15.0, False, "result_ok", lambda p, _c: {"ok": False, "status": "manual_handoff", "needs_user": True, "manual_only": True, "message": f"Draft queued for {p.get('to')} (manual send required)."}, ("to", "text"), adapter_mode="gated_manual_handoff"),
-        SkillSpec("desktop.media_play", "desktop", "Play local movie/video file or open YouTube search", {"query": "str", "source": "str"}, {"mode": "str", "summary": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_find_play, ("query",)),
+        SkillSpec(
+            "desktop.system_status", "desktop", "Read host RAM/VRAM headroom", {"metric": "str"}, {"summary": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_desktop_info,
+            param_descriptions={"metric": "Optional metric focus ('ram', 'vram', 'cpu', or 'all')."},
+        ),
+        SkillSpec(
+            "desktop.send_message", "desktop", "Send message (approval-gated draft)", {"to": "str", "text": "str"}, {"message": "str"}, "external_comms", True, "light", 15.0, False, "result_ok", lambda p, _c: {"ok": False, "status": "manual_handoff", "needs_user": True, "manual_only": True, "message": f"Draft queued for {p.get('to')} (manual send required)."}, ("to", "text"), adapter_mode="gated_manual_handoff",
+            param_descriptions={"to": "Recipient name or contact.", "text": "Message body text to draft for manual confirmation."},
+        ),
+        SkillSpec(
+            "desktop.media_play", "desktop", "Play local movie/video file or open YouTube search", {"query": "str", "source": "str"}, {"mode": "str", "summary": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_find_play, ("query",),
+            param_descriptions={"query": "Song, movie, or video title to play.", "source": "Optional source ('local' or 'youtube')."},
+        ),
         SkillSpec("screen.read_message", "desktop", "Read visible message block locally via WinRT OCR", {}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 8.0, True, "result_ok", _adapt_screen_read_message),
         SkillSpec("ide.activity_inspect", "coding", "Read-only Antigravity IDE activity, latest message, and terminal inspector", {"mode": "str", "reply_lang": "str"}, {"summary": "str", "full_text": "str", "execution_status": "str"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_ide_activity_inspect),
         SkillSpec("ide.read_last_response", "coding", "Read-only IDE Prompt Relay reader returning latest idle assistant response (waits for idle, splits hard/soft gates, enforces window binding, redacts secrets)", {"project_title_pattern": "str", "pinned_hwnd": "int", "idle_timeout_s": "float", "allow_clipboard_copy": "bool", "max_chars": "int"}, {"state": "str", "text": "str", "truncated": "bool", "source": "str", "confidence": "float", "ts": "float", "summary": "str", "soft_flags": "list", "hard_flags": "list"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_ide_read_last_response),
@@ -1242,10 +1251,22 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("screen.explain_message", "desktop", "Explain visible screen response (sensitive-window guarded)", {"question": "str", "reply_lang": "str"}, {"message": "str", "evidence": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_explain_message),
         SkillSpec("screen.draft_reply", "desktop", "Draft contextual reply to visible message (never sends)", {"request": "str", "reply_lang": "str"}, {"draft_text": "str", "message": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_screen_draft_reply, adapter_mode="draft_only"),
         SkillSpec("screen.prepare_paste", "desktop", "Prepare paste preview requiring explicit confirmation", {"draft_text": "str", "active_window": "str"}, {"message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_screen_prepare_paste, ("draft_text",), adapter_mode="gated_manual_handoff"),
-        SkillSpec("desktop.media_search", "desktop", "Exact+fuzzy local media search with ambiguity detection", {"query": "str", "directories": "list"}, {"status": "str", "candidates": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_media_search, ("query",)),
-        SkillSpec("desktop.media_control", "desktop", "Safe OS media playback keys (play/pause/resume/stop/next/prev/mute)", {"action": "str", "seek_sec": "int"}, {"action": "str", "message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_media_control, ("action",)),
-        SkillSpec("desktop.local_player_control", "desktop", "Focus and control running local player (VLC/WMP/mpv/PotPlayer) with frame-diff verification", {"action": "str", "player": "str"}, {"status": "str", "verified": "bool", "message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", _adapt_local_player_control, ("action",)),
-        SkillSpec("desktop.media_resume", "desktop", "Resume last watched local movie/video via watch history", {"query": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_resume),
+        SkillSpec(
+            "desktop.media_search", "desktop", "Exact+fuzzy local media search with ambiguity detection", {"query": "str", "directories": "list"}, {"status": "str", "candidates": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_media_search, ("query",),
+            param_descriptions={"query": "Movie, song, or video filename/title query.", "directories": "Optional list of folder paths to search."},
+        ),
+        SkillSpec(
+            "desktop.media_control", "desktop", "Safe OS media playback keys (play/pause/resume/stop/next/prev/mute)", {"action": "str", "seek_sec": "int"}, {"action": "str", "message": "str"}, "reversible_local", False, "light", 5.0, True, "result_ok", _adapt_media_control, ("action",),
+            param_descriptions={"action": "Playback action: play, pause, resume, stop, next, prev, or mute.", "seek_sec": "Optional seek offset in seconds."},
+        ),
+        SkillSpec(
+            "desktop.local_player_control", "desktop", "Focus and control running local player (VLC/WMP/mpv/PotPlayer) with frame-diff verification", {"action": "str", "player": "str"}, {"status": "str", "verified": "bool", "message": "str"}, "reversible_local", False, "light", 8.0, True, "result_ok", _adapt_local_player_control, ("action",),
+            param_descriptions={"action": "Playback action (play/pause/stop/next/prev/mute).", "player": "Optional player name ('vlc', 'wmp', 'mpv', 'potplayer')."},
+        ),
+        SkillSpec(
+            "desktop.media_resume", "desktop", "Resume last watched local movie/video via watch history", {"query": "str"}, {"message": "str"}, "reversible_local", False, "light", 10.0, True, "result_ok", _adapt_media_resume,
+            param_descriptions={"query": "Optional title substring to pick from watch history."},
+        ),
         SkillSpec("browser.read_url", "browser", "Inspect actual URL via Chrome CDP", {"url_hint": "str"}, {"actual_url": "str"}, "readonly", True, "light", 10.0, True, "browser_url", _adapt_browser_probe),
         SkillSpec("research.headlines", "research", "Fetch topic headlines via Google News RSS", {"query": "str", "lang": "str", "limit": "int"}, {"items": "list", "count": "int"}, "readonly", True, "light", 12.0, True, "result_ok", _adapt_research_news),
         SkillSpec("jobs.search", "jobs", "Search permitted job portals & sync tracker", {"role": "str", "location": "str", "experience_level": "str", "platforms": "list", "open_browser": "bool"}, {"urls": "list", "listings": "list", "report_path": "str", "tracked_count": "int"}, "readonly", True, "light", 20.0, True, "job_shortlist", _adapt_jobs_search, ("role",)),
@@ -1274,7 +1295,10 @@ def build_default_registry() -> SkillRegistry:
         SkillSpec("email.verify_sent", "email", "Verify Sent-folder evidence for a message_id", {"user_approved": "bool", "message_id": "str", "sent_folder_ids": "list", "sent_log_text": "str"}, {"verified_sent": "bool", "state": "str"}, "readonly", False, "light", 5.0, True, "result_ok", _adapt_email_verify_sent),
         SkillSpec("email.sync_followups", "email", "Create local calendar reminders from actionable email follow-ups", {"messages": "list", "when": "str"}, {"added_count": "int"}, "reversible_local", False, "light", 10.0, False, "result_ok", _adapt_email_sync_followups, ("messages",)),
         SkillSpec("email.send", "email", "Send email (always manual/approval-gated)", {"to": "str", "subject": "str", "body": "str"}, {"message": "str"}, "external_comms", True, "light", 15.0, False, "result_ok", lambda p, _c: {"ok": False, "status": "manual_handoff", "needs_user": True, "manual_only": True, "message": f"Email send gated for {p.get('to')} (manual send required)."}, ("to",), adapter_mode="gated_manual_handoff"),
-        SkillSpec("files.plan_sort", "files", "Preview safe folder sort plan (dry-run)", {"folder": "str"}, {"moves": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_files_sort_preview),
+        SkillSpec(
+            "files.plan_sort", "files", "Preview safe folder sort plan (dry-run)", {"folder": "str"}, {"moves": "list"}, "readonly", False, "light", 10.0, True, "result_ok", _adapt_files_sort_preview,
+            param_descriptions={"folder": "Folder alias ('downloads', 'documents', 'desktop') or full Windows path to preview."},
+        ),
         SkillSpec("office.read_doc", "office", "Read DOCX/PPTX/PDF/text safely", {"path": "path"}, {"text": "str"}, "readonly", False, "light", 15.0, True, "result_ok", _adapt_office_read, ("path",)),
         SkillSpec("office.xlsx_analysis", "office", "Create Excel analysis workbook with formulas & native chart", {"title": "str", "headers": "list", "rows": "list", "source_text": "str", "chart_type": "str", "filename": "str", "out_dir": "path"}, {"path": "str", "formula_count": "int", "chart_count": "int"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_xlsx_analysis, ("title",)),
         SkillSpec("office.pptx_from_data", "office", "Create 16:9 PPTX from Excel/research/image artifacts", {"title": "str", "xlsx_path": "path", "source_text": "str", "slides": "list", "image_paths": "list", "filename": "str", "out_dir": "path"}, {"path": "str", "slides": "int"}, "reversible_local", False, "light", 20.0, False, "file_exists", _adapt_office_pptx_from_data, ("title",)),

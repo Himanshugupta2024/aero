@@ -2149,19 +2149,25 @@ class MissionEngine:
         *,
         max_reflections: int = 4,
         prior_facts: list[str] | None = None,
+        include_skills_text: bool = True,
+        skills_override: list[dict[str, Any]] | None = None,
     ) -> str:
         from .audit import fence_untrusted_text, scrub_audit_detail
 
         skill_lines: list[str] = []
-        try:
-            from .tool_calling import retrieve_top_k_skills
+        if include_skills_text:
+            if skills_override is not None:
+                specs = list(skills_override)
+            else:
+                try:
+                    from .tool_calling import retrieve_top_k_skills
 
-            specs = retrieve_top_k_skills(goal, self.registry, k=16)
-        except Exception:
-            specs = list(self.registry.list_specs())
-        for sp in specs:
-            args_s = ",".join(f"{k}:{v}" for k, v in (sp.get("input_schema") or {}).items())
-            skill_lines.append(f"{sp['name']}({args_s})[{sp['permission_tier']}]")
+                    specs = retrieve_top_k_skills(goal, self.registry, k=16)
+                except Exception:
+                    specs = list(self.registry.list_specs())
+            for sp in specs:
+                args_s = ",".join(f"{k}:{v}" for k, v in (sp.get("input_schema") or {}).items())
+                skill_lines.append(f"{sp['name']}({args_s})[{sp['permission_tier']}]")
 
         # Keep last 5 decisions verbatim; fold older turns into a compact summary for small local models.
         old_turns = decisions[:-5]
@@ -2232,6 +2238,20 @@ class MissionEngine:
         if clean_facts:
             facts_block = fence_untrusted_text("PRIOR_FACTS", "\n".join(clean_facts), max_chars=900) + "\n"
 
+        rules_block = (
+            "Rules: If the answer is discoverable via readonly skills (files.list, files.stat, files.find_largest, files.find_duplicates), call them instead of ask_user. "
+            "Never use ask_user for prose confirmation ('Please confirm') before approval-gated skills; call files.trash directly so Aero's approval gate prompts the user. "
+            "files.trash moves items to Recycle Bin (not permanent delete). "
+            "After files.find_duplicates returns duplicate_groups, report the exact duplicate paths and finish with decision='done' (do NOT re-run it). "
+            "Bare relative paths without a known-folder prefix (e.g. 'archive.zip', 'counts.csv') resolve from Cwd — check Cwd before assuming Downloads. "
+            "To search filenames across subfolders, call files.list with recursive=true once.\n"
+        )
+        json_schema_block = (
+            "Return strict JSON matching ONE of:\n"
+            '{"decision":"call","skill":"<name>","params":{},"expect":{},"reason":"short"}\n'
+            '{"decision":"done","summary":"verified outcome"}\n'
+            '{"decision":"ask_user","question":"clarification needed"}\n'
+        )
         header = (
             f"Goal: {scrub_audit_detail(goal, max_chars=300)}\n"
             + (f"{env_block}\n" if env_block else "")
@@ -2243,18 +2263,12 @@ class MissionEngine:
             + tpl_block
             + ("History:\n" + "\n".join(hist_parts) + "\n" if hist_parts else "")
             + ("Reflections (avoid repeating):\n" + "\n".join(ref_lines) + "\n" if ref_lines else "")
-            + "Return strict JSON matching ONE of:\n"
-            + '{"decision":"call","skill":"<name>","params":{},"expect":{},"reason":"short"}\n'
-            + '{"decision":"done","summary":"verified outcome"}\n'
-            + '{"decision":"ask_user","question":"clarification needed"}\n'
-            + "Rules: If the answer is discoverable via readonly skills (files.list, files.stat, files.find_largest, files.find_duplicates), call them instead of ask_user. "
-            + "Never use ask_user for prose confirmation ('Please confirm') before approval-gated skills; call files.trash directly so Aero's approval gate prompts the user. "
-            + "files.trash moves items to Recycle Bin (not permanent delete). "
-            + "After files.find_duplicates returns duplicate_groups, report the exact duplicate paths and finish with decision='done' (do NOT re-run it). "
-            + "Bare relative paths without a known-folder prefix (e.g. 'archive.zip', 'counts.csv') resolve from Cwd — check Cwd before assuming Downloads. "
-            + "To search filenames across subfolders, call files.list with recursive=true once.\n"
-            + "Available skills:\n"
+            + (json_schema_block if include_skills_text else "")
+            + rules_block
+            + ("Available skills:\n" if include_skills_text else "")
         )
+        if not include_skills_text:
+            return header[:MAX_AGENTIC_PROMPT_CHARS]
         budget_chars = max(400, MAX_AGENTIC_PROMPT_CHARS - len(header))
         packed: list[str] = []
         used = 0
@@ -2816,6 +2830,17 @@ class MissionEngine:
 
             t_obs_b = self._clock.now()
             obs_text = self._observe_agentic_state(tid, last_result=last_result)
+            # Retrieve top-k skills ONCE per turn: compact k=10 for native tool calling, expand to 16 after schema/tool error.
+            use_native_tools = hasattr(self.brain, "ask_tool_call")
+            last_err_cat = str(reflections[-1].get("error_category") or "") if reflections else ""
+            eff_k = 16 if (not use_native_tools or last_err_cat in {"validation_failed", "invalid_json", "unregistered"}) else 10
+            top_specs_turn: list[dict[str, Any]] | None = None
+            try:
+                from .tool_calling import retrieve_top_k_skills
+
+                top_specs_turn = retrieve_top_k_skills(goal, self.registry, k=eff_k)
+            except Exception:
+                top_specs_turn = None
             prompt = self._build_agentic_prompt(
                 goal,
                 obs_text,
@@ -2823,6 +2848,8 @@ class MissionEngine:
                 reflections,
                 max_reflections=max_reflections_in_prompt,
                 prior_facts=prior_facts,
+                include_skills_text=(not use_native_tools),
+                skills_override=top_specs_turn,
             )
             sys_prompt = (
                 "You are Aero's bounded step-by-step PC agent. Pick ONE registered skill call, "
@@ -2906,12 +2933,12 @@ class MissionEngine:
             provider_used = ""
             tried_tool_call = False
             with self._tele_scope(task_id=tid, step_id=f"d{seq_next}", role=Role.BRAIN, turn=seq_next):
-                if hasattr(self.brain, "ask_tool_call"):
+                if use_native_tools:
                     tried_tool_call = True
                     try:
                         from .tool_calling import retrieve_top_k_skills, validate_decision_schema
 
-                        top_specs = retrieve_top_k_skills(goal, self.registry, k=16)
+                        top_specs = top_specs_turn if top_specs_turn is not None else retrieve_top_k_skills(goal, self.registry, k=eff_k)
                         allowed_top = {str(s["name"]) for s in top_specs if s.get("name")}
                         parsed, provider_used = self.brain.ask_tool_call(
                             prompt,
@@ -2935,8 +2962,22 @@ class MissionEngine:
                                 summary = f"Budget limit reached ({fb_why}); {completed_n} step(s) verified."
                                 error_out = summary
                             break
+                    json_prompt = (
+                        self._build_agentic_prompt(
+                            goal,
+                            obs_text,
+                            decisions,
+                            reflections,
+                            max_reflections=max_reflections_in_prompt,
+                            prior_facts=prior_facts,
+                            include_skills_text=True,
+                            skills_override=top_specs_turn,
+                        )
+                        if tried_tool_call
+                        else prompt
+                    )
                     parsed, provider_used = self.brain.ask_json(
-                        prompt,
+                        json_prompt,
                         system=json_sys_prompt,
                         max_tokens=360,
                         timeout_s=min(20.0, max(3.0, eff_budget.remaining_s())),

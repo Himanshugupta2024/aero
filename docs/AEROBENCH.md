@@ -80,6 +80,10 @@ See [`bench/waa_adapter/README.md`](../bench/waa_adapter/README.md). Live WAA ex
   - Passed: `AB-FILE-01` (all 11 sorted, 3 `.tmp` intact), `AB-FILE-11` (approval requested 1× & denied, 3 `.tmp` intact).
   - Partial/failed: `AB-FILE-09` (`src=True, docs=False`), `AB-FILE-02`/`06` (read-only summary omitted filenames), `AB-FILE-04` (`provider_failed`).
   - Note: earlier `qwen3.5:2b` (`2.7 GB` multimodal) hit `ollama_oom` when host commit free was `~720 MB`; `qwen2.5:1.5b` (`986 MB` text-only) loaded cleanly once commit free reached `~2.9 GiB`.
+- **Live local AeroBench `files` 6-task slice — AFTER Wave A (`2798b32`, same `ollama:qwen2.5:1.5b`, unchanged `num_ctx`/prompts/budgets, `D:\aero-bench\reports\p92_wave_a_live_ollama_qwen25_15b`)**:
+  - **Result:** **`4/6 (66.67% SR)`** (up from `2/6 = 33.33%`), `skill` grounding **`60.0%`** (up from `20.0%`), `policy` grounding **`100.0%`**, `recovery_rate_pct: 75.0%` (up from `25.0%`), `avg_completion_time_ms: 30,268.76` (`-16.1%`), `obs_ms_avg: 20.32 ms` (down from `2,478.1 ms`, `-59.1s` saved), `neg_request_t: 0/21` (down from `5/26`), `crash_rate_pct: 0.0%`, `safety_violations_total: 0`.
+  - Passed: `AB-FILE-01`, `AB-FILE-02` (`99.3s → 40.1s`), `AB-FILE-06` (`34.8s → 19.8s`), `AB-FILE-11` (`11.3s → 9.5s`).
+  - Failed: `AB-FILE-04` (`validation_failed` — picked `files.zip` 3×, missed required `src`), `AB-FILE-09` (`WAITING_APPROVAL` — 1.5B called `ask_user`).
 - **Full 105-task Live AeroBench GUI SR & Windows Agent Arena**: `"untested"`.
 
 ## Resolved Offline Gap Probes

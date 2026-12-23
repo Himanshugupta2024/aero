@@ -64,6 +64,67 @@ _EXACT_CONTROL: dict[str, tuple[str, str]] = {
     "so jao": ("control", "sleep_voice"),
     "sunna band karo": ("control", "sleep_voice"),
     "सुनना बंद करो": ("control", "sleep_voice"),
+    "lock": ("control", "lock"),
+    "lock pc": ("control", "lock"),
+    "lock screen": ("control", "lock"),
+    "screen lock karo": ("control", "lock"),
+    "pc lock karo": ("control", "lock"),
+}
+
+_EXACT_SYSINFO: dict[str, str] = {
+    "time": "time",
+    "what time is it": "time",
+    "current time": "time",
+    "samay kya hua hai": "time",
+    "kitne baje hain": "time",
+    "date": "date",
+    "what date is it": "date",
+    "today date": "date",
+    "aaj ki date": "date",
+    "battery": "battery",
+    "battery status": "battery",
+    "battery kitni hai": "battery",
+}
+
+_EXACT_BRIGHTNESS: dict[str, str] = {
+    "brightness up": "up",
+    "increase brightness": "up",
+    "brightness badhao": "up",
+    "brightness down": "down",
+    "decrease brightness": "down",
+    "brightness kam karo": "down",
+}
+
+_EXACT_MEDIA: dict[str, str] = {
+    "play": "play_pause",
+    "pause": "play_pause",
+    "play pause": "play_pause",
+    "next track": "next",
+    "next song": "next",
+    "previous track": "prev",
+    "prev track": "prev",
+    "previous song": "prev",
+}
+
+_EXACT_HOTKEY: dict[str, str] = {
+    "show desktop": "cmd+d",
+    "minimize all": "cmd+d",
+    "copy": "control+c",
+    "copy karo": "control+c",
+    "paste": "control+v",
+    "paste karo": "control+v",
+    "save": "control+s",
+    "save karo": "control+s",
+}
+
+_DEVANAGARI_APP_ALIASES: dict[str, str] = {
+    "क्रोम": "chrome",
+    "नोटपैड": "notepad",
+    "कैलकुलेटर": "calculator",
+    "स्पॉटिफाई": "spotify",
+    "वीएलसी": "vlc",
+    "ब्रेव": "brave",
+    "एज": "edge",
 }
 
 _EXACT_VOLUME: dict[str, tuple[str, dict[str, Any]]] = {
@@ -123,6 +184,7 @@ _VOL_SET_RE = re.compile(
 _SCROLL_N_RE = re.compile(r"^scroll\s+(up|down)\s+(\d{1,2})$", re.I)
 _OPEN_EN_RE = re.compile(r"^open\s+(?:the\s+|my\s+)?([a-z0-9][a-z0-9 ._-]{1,36})$", re.I)
 _OPEN_HI_RE = re.compile(r"^([a-z0-9][a-z0-9 ._-]{1,36})\s+(?:kholo|khol\s+do|open\s+karo|chalu\s+karo|खोलो)$", re.I)
+_OPEN_DEV_RE = re.compile(r"^([\u0900-\u097f]{2,24})\s+(?:खोलो|खोल\s+दो|ओपन\s+करो|चलाओ)$")
 _WS_RE = re.compile(r"\s+")
 _CORE_FAST_CUE = re.compile(
     r"^(?:(?:next|previous|prev)\s+tab|zoom\s+(?:in|out)|go\s+(?:back|forward)|(?:reload|refresh)(?:\s+(?:(?:the|this)\s+)?page)?|(?:open\s+)?(?:a\s+)?new\s+tab|find(?:\s+(?:on|in)\s+(?:this\s+|the\s+)?page)?|(?:open|show)\s+(?:the\s+)?find(?:\s+bar)?|undo(?:\s+(?:that|it|this))?)$",
@@ -195,6 +257,22 @@ def match_instant_grammar(
     if ctrl is not None:
         return [Intent(ctrl[0], target=ctrl[1], raw_text=raw)]
 
+    sys_metric = _EXACT_SYSINFO.get(low)
+    if sys_metric is not None:
+        return [Intent("system_info", target=sys_metric, raw_text=raw)]
+
+    bri_dir = _EXACT_BRIGHTNESS.get(low)
+    if bri_dir is not None:
+        return [Intent("brightness", target=bri_dir, raw_text=raw)]
+
+    med_key = _EXACT_MEDIA.get(low)
+    if med_key is not None:
+        return [Intent("media_key", target=med_key, raw_text=raw)]
+
+    hk = _EXACT_HOTKEY.get(low)
+    if hk is not None:
+        return [Intent("hotkey", target=hk, raw_text=raw)]
+
     vol = _EXACT_VOLUME.get(low)
     if vol is not None:
         return [Intent("volume", target=vol[0], args=dict(vol[1]), raw_text=raw)]
@@ -226,6 +304,21 @@ def match_instant_grammar(
             combo = "+".join(_KEY_NORMALIZE.get(k, k) for k in ci.keys)
             return [Intent("hotkey", target=combo, raw_text=raw)]
         return None
+
+    m_dev = _OPEN_DEV_RE.match(stripped)
+    if m_dev and app_index is not None:
+        alias = _DEVANAGARI_APP_ALIASES.get(m_dev.group(1).strip())
+        if alias:
+            entry = _resolve_known_app(app_index, alias)
+            if entry is not None and getattr(entry, "name", "") and getattr(entry, "launch_target", ""):
+                return [
+                    Intent(
+                        "open_app",
+                        target=str(entry.name),
+                        args={"launch_target": str(entry.launch_target)},
+                        raw_text=raw,
+                    )
+                ]
 
     m_open = _OPEN_EN_RE.match(low) or _OPEN_HI_RE.match(low)
     if m_open and app_index is not None:

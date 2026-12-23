@@ -39,19 +39,81 @@ _GROUP_KEYWORDS: dict[str, frozenset[str]] = {
         "zip", "unzip", "extract", "archive", "duplicate", "duplicates",
         "modified", "newest", "oldest", "recent", "count", "extension",
         "screenshot", "screenshots", "pdf", "csv", "invoice",
+        "banao", "mkdir", "badi", "bada", "sabse", "dhoondho", "dhundho",
+        "hatao", "mitao", "sajao", "phail", "fail", "fayal", "pholdar",
     }),
-    "desktop": frozenset({"open", "app", "close", "focus", "window", "windows", "notepad", "chrome", "vscode", "type", "click", "scroll", "hotkey", "shortcut", "volume", "mute", "unmute", "brightness", "clipboard", "screen"}),
+    "desktop": frozenset({
+        "open", "app", "close", "focus", "window", "windows", "notepad", "chrome", "vscode",
+        "type", "click", "scroll", "hotkey", "shortcut", "volume", "mute", "unmute",
+        "brightness", "clipboard", "screen", "media", "play", "pause", "next", "prev",
+        "awaaz", "aawaz", "awaz", "sound", "kholo", "khol", "band", "kam", "badhao", "tez",
+    }),
     "coding": frozenset({"code", "coding", "bug", "fix", "test", "tests", "repo", "project", "branch", "worktree", "diff", "commit", "ide", "antigravity", "lint", "python"}),
     "git": frozenset({"git", "repo", "commit", "branch", "diff", "status", "log"}),
     "browser": frozenset({"browser", "url", "web", "website", "page", "login", "auth", "chrome", "tab"}),
-    "jobs": frozenset({"job", "jobs", "resume", "ats", "linkedin", "naukri", "indeed", "apply", "autoapply", "recruiter", "cover", "shortlist", "career"}),
+    "jobs": frozenset({"job", "jobs", "resume", "ats", "linkedin", "naukri", "indeed", "apply", "autoapply", "recruiter", "cover", "shortlist", "career", "naukri"}),
     "email": frozenset({"email", "mail", "gmail", "inbox", "reply", "recipient", "draft"}),
     "office": frozenset({"pdf", "doc", "docx", "word", "ppt", "pptx", "slide", "excel", "xlsx", "report", "image", "banner", "canva"}),
     "research": frozenset({"research", "news", "headline", "social", "post", "chatgpt", "topic", "summary"}),
-    "calendar": frozenset({"calendar", "event", "meeting", "schedule", "today", "tomorrow"}),
+    "calendar": frozenset({"calendar", "event", "meeting", "schedule", "today", "tomorrow", "aaj", "kal"}),
     "data": frozenset({"csv", "xlsx", "table", "data", "summary", "stats"}),
     "mcp": frozenset({"mcp", "server", "servers"}),
+    "undo": frozenset({"undo", "revert", "rollback", "restore", "wapas"}),
 }
+
+_HINGLISH_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "awaz": ("volume", "audio", "sound"),
+    "aawaz": ("volume", "audio", "sound"),
+    "awaaz": ("volume", "audio", "sound"),
+    "sound": ("volume", "audio"),
+    "kam": ("down", "decrease", "lower"),
+    "dheere": ("down", "decrease"),
+    "ghatao": ("down", "decrease"),
+    "badhao": ("up", "increase"),
+    "tez": ("up", "increase"),
+    "band": ("close", "mute"),
+    "kholo": ("open", "launch"),
+    "khol": ("open", "launch"),
+    "chalao": ("open", "play"),
+    "banao": ("mkdir", "create", "new"),
+    "bana": ("mkdir", "create"),
+    "banado": ("mkdir", "create"),
+    "badi": ("largest", "biggest"),
+    "bari": ("largest", "biggest"),
+    "bada": ("largest", "biggest"),
+    "bade": ("largest", "biggest"),
+    "sabse": ("largest", "top"),
+    "dhoondho": ("find", "search", "list"),
+    "dhundho": ("find", "search", "list"),
+    "khojo": ("find", "search"),
+    "dikhao": ("list", "find", "show"),
+    "batao": ("list", "show", "status"),
+    "hatao": ("trash", "delete", "remove"),
+    "mitao": ("trash", "delete"),
+    "saaf": ("trash", "delete", "sort"),
+    "sajao": ("sort", "organize"),
+    "vyavasthit": ("sort", "organize"),
+    "wapas": ("undo", "revert", "restore"),
+    "fayal": ("file", "files"),
+    "fail": ("file", "files"),
+    "phail": ("file", "files"),
+    "pholdar": ("folder", "directory"),
+    "daunalod": ("downloads", "download"),
+    "daunlod": ("downloads", "download"),
+    "duplikeet": ("duplicate", "duplicates"),
+    "jodo": ("zip", "archive"),
+    "sankuchit": ("zip", "compress"),
+    "sort": ("sort", "organize"),
+    "organize": ("sort", "organize"),
+    "delete": ("trash", "delete"),
+    "create": ("mkdir", "create"),
+    "folders": ("folder", "mkdir"),
+    "folder": ("folder", "directory"),
+    "ss": ("screenshot",),
+    "timer": ("timer", "reminder", "alarm"),
+}
+
+_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 
 
 def encode_tool_name(skill_name: str) -> str:
@@ -77,7 +139,7 @@ def skill_to_json_schema(spec: dict[str, Any]) -> dict[str, Any]:
         base = dict(_SCHEMA_TYPE_MAP.get(str(tname).lower(), {"type": "string"}))
         desc = str(p_desc.get(str(k)) or "").strip()
         if desc:
-            base["description"] = desc[:220]
+            base["description"] = desc[:160]
         props[str(k)] = base
     req = [str(r) for r in (spec.get("required_inputs") or []) if str(r) in props]
     schema: dict[str, Any] = {"type": "object", "properties": props}
@@ -141,6 +203,26 @@ def build_gemini_tools(specs: list[dict[str, Any]], *, include_control: bool = T
     return [{"functionDeclarations": decls}] if decls else []
 
 
+def _expand_query_tokens(query: str) -> set[str]:
+    """Normalize EN / Romanized Hinglish / Devanagari queries into expanded ASCII retrieval tokens."""
+    raw = str(query or "")
+    norm = raw.lower()
+    if any("\u0900" <= ch <= "\u097f" for ch in raw):
+        try:
+            from .router_lexicon import hindi_to_hinglish
+
+            norm = f"{norm} {hindi_to_hinglish(raw, romanize_unknown=True).lower()}"
+        except Exception:
+            pass
+    base_toks = set(_TOKEN_RE.findall(norm))
+    expanded = set(base_toks)
+    for tok in base_toks:
+        syns = _HINGLISH_SYNONYMS.get(tok)
+        if syns:
+            expanded.update(syns)
+    return expanded
+
+
 def retrieve_top_k_skills(
     query: str,
     registry: Any,
@@ -153,7 +235,7 @@ def retrieve_top_k_skills(
     all_specs = list(registry.list_specs()) if registry is not None else []
     if len(all_specs) <= threshold:
         return all_specs
-    q_toks = set(re.findall(r"[a-z0-9_]{2,}", (query or "").lower()))
+    q_toks = _expand_query_tokens(query)
     boosted_groups = {
         grp
         for grp, words in _GROUP_KEYWORDS.items()
@@ -165,15 +247,20 @@ def retrieve_top_k_skills(
         grp = str(sp.get("group") or "")
         desc = str(sp.get("description") or "")
         arg_keys = " ".join((sp.get("input_schema") or {}).keys())
-        bag = set(re.findall(r"[a-z0-9_]{2,}", f"{name.replace('.', ' ')} {grp} {desc} {arg_keys}".lower()))
+        name_toks = set(_TOKEN_RE.findall(name.replace(".", " ").replace("_", " ").lower()))
+        bag = set(_TOKEN_RE.findall(f"{name.replace('.', ' ')} {grp} {desc} {arg_keys}".lower()))
         score = float(len(q_toks & bag)) * 2.0
+        # Exact skill-verb match tie-break ensures e.g. files.mkdir / desktop.volume / files.apply_sort rank first.
+        exact_name_hits = len(q_toks & (name_toks - {grp.lower()}))
+        if exact_name_hits:
+            score += 1.5 * float(exact_name_hits)
         if grp in boosted_groups:
             score += 2.5
             # Prefer native '<group>.*' skills over helper namespaces parked in the same group.
             if name.startswith(f"{grp}."):
                 score += 0.2
         if name in always_include:
-            score += 0.6
+            score += 0.35
         if sp.get("permission_tier") == "readonly":
             score += 0.1
         scored.append((score, sp))
