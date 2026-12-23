@@ -1058,11 +1058,15 @@ class _PsBridge:
     def request(self, payload: dict, *, timeout_s: float = 4.5, killswitch: object = None) -> list[str]:
         if killswitch is not None and getattr(killswitch, "stopped", False) is True:
             return []
+        t_start = time.monotonic()
         from . import uia_com
 
         com_lines = uia_com.dispatch(payload, timeout_s=timeout_s, killswitch=killswitch)
         if com_lines is not None:
             return com_lines
+        rem_budget = float(timeout_s) - (time.monotonic() - t_start)
+        if rem_budget < 0.15:
+            return []
         with self._lock:
             if killswitch is not None and getattr(killswitch, "stopped", False) is True:
                 return []
@@ -1085,7 +1089,7 @@ class _PsBridge:
                 return []
 
             lines: list[str] = []
-            t_end = time.monotonic() + timeout_s
+            t_end = t_start + float(timeout_s)
             while time.monotonic() < t_end:
                 if killswitch is not None and getattr(killswitch, "stopped", False) is True:
                     self.close_locked()

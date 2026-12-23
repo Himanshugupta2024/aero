@@ -286,6 +286,8 @@ def _coerce_plan_step(item: object) -> dict[str, str] | None:
         elif action == "ide_relay":
             arg = _p("mode", "target") or "draft"
             extra = _p("project_hint", "project", "extra")
+        elif action == "take_screenshot":
+            arg, extra = _p("destination", "target") or "local", ""
         elif action == "screenshot_to_ai":
             arg = _p("site", "app", "destination", "target") or "chatgpt"
             extra = _p("prompt", "question", "extra")

@@ -320,11 +320,14 @@ def _extract_step_fact(skill_name: str, params_d: dict[str, Any], out: dict[str,
     if sk in {"files.find_largest", "files.find_duplicates"} and isinstance(out.get("items"), list):
         items_all = out["items"]
         total = max(len(items_all), int(out["count"])) if isinstance(out.get("count"), int) and not isinstance(out.get("count"), bool) else len(items_all)
-        top_lbl = ""
-        if items_all and isinstance(items_all[0], dict):
-            top_lbl = _base_name(items_all[0].get("name") or items_all[0].get("path"))
+        top_names = [
+            _base_name(x.get("name") or x.get("path"))
+            for x in items_all[:3]
+            if isinstance(x, dict) and _base_name(x.get("name") or x.get("path"))
+        ]
         trunc = " truncated=true" if out.get("truncated") else ""
-        return scrub_audit_detail(f"{sk}: count={total}" + (f" top={top_lbl}" if top_lbl else "") + trunc, max_chars=150)
+        top_s = f" top=[{', '.join(top_names)}]" if top_names else ""
+        return scrub_audit_detail(f"{sk}: count={total}{top_s}{trunc}", max_chars=150)
     if sk in _FILE_LIST_RESET_MUTATORS:
         if sk == "files.trash":
             nm = _base_name(out.get("src") or params_d.get("path") or "")
@@ -679,12 +682,13 @@ class MissionEngine:
         context: str = "",
         check_imperative: bool = False,
         gate: str = "",
+        is_goal: bool = False,
     ) -> tuple[dict[str, Any], bool | None]:
         t0 = self._clock.now()
         if self.enable_hybrid_decide and self.model_router is not None:
-            risk = self.model_router.decide_risk_hybrid(label, context, enable_llm=True)
+            risk = self.model_router.decide_risk_hybrid(label, context, enable_llm=True, is_goal=is_goal)
         else:
-            risk = decide_risk(label, context)
+            risk = decide_risk(label, context, is_goal=is_goal)
             risk = {**risk, "tier": "local", "provider": "local:decide.local"}
         imperative = is_imperative_command(label) if check_imperative else None
         t1 = self._clock.now()
@@ -809,8 +813,11 @@ class MissionEngine:
             error=error_cat,
         )
         t_end = self._clock.now()
-        headers_t = t_end - (inference_ms / 1000.0)
-        request_t = headers_t - (transport_ms / 1000.0)
+        # transport_ms (network/TTFT wait) and inference_ms (decode) are disjoint; brain.py subtracts inf_ms from wall_ms.
+        inf_s = max(0.0, inference_ms) / 1000.0
+        trans_s = max(0.0, transport_ms) / 1000.0
+        headers_t = t_end - inf_s
+        request_t = headers_t - trans_s
         timing = ActionTiming(
             turn=int(turn),
             index=self._next_telemetry_index(),
@@ -2016,10 +2023,11 @@ class MissionEngine:
         fg = ""
         try:
             from .executor import _foreground_info
-            from .screen_find import get_screen_context
+            from .screen_find import get_foreground_title
             from .window_reuse import get_process_exe_path
 
-            raw_fg, _ = get_screen_context(max_labels=1)
+            # Title-only Win32 read avoids 1.2s+ UIA/COM timeouts on non-GUI turns (labels were unused).
+            raw_fg = get_foreground_title()
             fg_proc = ""
             try:
                 fg_hwnd, _fg_t = _foreground_info()
@@ -2163,8 +2171,10 @@ class MissionEngine:
             folded = ", ".join(f"{d.get('step_id')}:{d.get('skill') or d.get('decision')}={d.get('status')}" for d in old_turns[-20:])
             hist_parts.append(f"Earlier summary ({len(old_turns)}): {folded}")
         for d in recent_turns:
+            p_prev = scrub_audit_detail(str(d.get("params") or ""), max_chars=70)
+            p_sfx = f"({p_prev})" if p_prev else ""
             hist_parts.append(
-                f"- {d.get('step_id')}: {d.get('skill') or d.get('decision')} -> {d.get('status')} ({scrub_audit_detail(str(d.get('reason') or ''), max_chars=90)})"
+                f"- {d.get('step_id')}: {d.get('skill') or d.get('decision')}{p_sfx} -> {d.get('status')} ({scrub_audit_detail(str(d.get('reason') or ''), max_chars=90)})"
             )
 
         ref_lines = [
@@ -2694,14 +2704,16 @@ class MissionEngine:
                     except Exception:
                         pass
                     last_failed_lesson_id = None
-                decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "completed", "reason": reason_txt})
+                p_brief = scrub_audit_detail(json.dumps(params_d or {}, sort_keys=True, ensure_ascii=False, default=str), max_chars=90) if params_d else ""
+                decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "params": p_brief, "status": "completed", "reason": reason_txt})
                 return "continue", raw_out
 
             if need_idem:
                 self.store.clear_inflight_key(idem_key)
             _add_reflection(step_id, skill_name, params_d, v_msg)
             self.store.update_step(tid, step_id, status="failed", attempts=1, output=raw_out, verification=ver_obj, error=v_msg, artifact_store=self.artifacts)
-            decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "status": "failed", "reason": v_msg})
+            p_brief_f = scrub_audit_detail(json.dumps(params_d or {}, sort_keys=True, ensure_ascii=False, default=str), max_chars=90) if params_d else ""
+            decisions.append({"step_id": step_id, "decision": "call", "skill": skill_name, "params": p_brief_f, "status": "failed", "reason": v_msg})
             consec_fail += 1
             return "continue", raw_out
 
@@ -2886,6 +2898,7 @@ class MissionEngine:
                 label=goal,
                 check_imperative=True,
                 gate="agentic_decide",
+                is_goal=True,
             )
             eff_budget.llm_calls_used += 1
             t_req_b = self._clock.now()
@@ -2931,8 +2944,12 @@ class MissionEngine:
             t_done_b = self._clock.now()
             b_prov, b_mod = _split_provider_model(provider_used)
             b_err_cat = ""
+            is_val_fail = str(provider_used or "").startswith("validation_failed:")
             if not isinstance(parsed, dict):
-                b_err_cat = "provider_failed" if getattr(self.brain, "last_all_failed", False) else "invalid_json"
+                if is_val_fail:
+                    b_err_cat = "validation_failed"
+                else:
+                    b_err_cat = "provider_failed" if getattr(self.brain, "last_all_failed", False) else "invalid_json"
             self._emit_timing(
                 task_id=tid,
                 step_id=f"d{seq_next}",
@@ -2952,7 +2969,7 @@ class MissionEngine:
                 error_cat=b_err_cat,
             )
             if not isinstance(parsed, dict):
-                if getattr(self.brain, "last_all_failed", False):
+                if not is_val_fail and getattr(self.brain, "last_all_failed", False):
                     if _is_cooldown_only_failure(self.brain):
                         eff_budget.llm_calls_used = max(0, eff_budget.llm_calls_used - 1)
                     err_sum = scrub_audit_detail(
@@ -3016,14 +3033,18 @@ class MissionEngine:
             sig = self._call_sig(skill_name, params_d)
             if sig_counts.get(sig, 0) >= 2:
                 final_status = "PARTIAL" if completed_n > 0 else "FAILED"
-                summary = f"Loop guard stopped repeated call: {skill_name}"
+                facts_tail = "; ".join(prior_facts[-3:])
+                summary = f"Loop guard stopped repeated call: {skill_name}" + (f" | Captured facts: {facts_tail}" if facts_tail else "")
+                summary = scrub_audit_detail(summary, max_chars=360)
                 error_out = summary
                 _add_reflection(f"a{seq_next}", skill_name, params_d, summary)
                 decisions.append({"step_id": f"loop-{seq_next}", "decision": "call", "skill": skill_name, "status": "loop_stopped", "reason": summary})
                 break
             if len(recent_sigs) >= 3 and recent_sigs[-2] == sig and recent_sigs[-1] == recent_sigs[-3] and recent_sigs[-1] != sig:
                 final_status = "PARTIAL" if completed_n > 0 else "FAILED"
-                summary = f"Loop guard stopped alternating oscillation involving {skill_name}"
+                facts_tail = "; ".join(prior_facts[-3:])
+                summary = f"Loop guard stopped alternating oscillation involving {skill_name}" + (f" | Captured facts: {facts_tail}" if facts_tail else "")
+                summary = scrub_audit_detail(summary, max_chars=360)
                 error_out = summary
                 _add_reflection(f"a{seq_next}", skill_name, params_d, summary)
                 decisions.append({"step_id": f"osc-{seq_next}", "decision": "call", "skill": skill_name, "status": "loop_stopped", "reason": summary})

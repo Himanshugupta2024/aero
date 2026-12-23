@@ -765,7 +765,10 @@ class AeroBrain:
                 wait_s = min(_MAX_TRANSIENT_RETRY_SLEEP_S, 0.25 if ra_s is None else max(0.05, ra_s))
                 time.sleep(wait_s)
                 code, data, err = _http_post_json(url, headers, payload, timeout_s=timeout_s, secrets=secrets)
-        transport_ms = (time.perf_counter() - t0) * 1000.0
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        inf_ms = self._extract_inference_ms(provider, data)
+        # Emit disjoint transport (network/TTFT wait) vs server inference ms to match MissionEngine clocks.
+        transport_ms = max(0.0, wall_ms - inf_ms)
         err_cat = "" if (not err and data is not None) else self.classify_provider_error(err or f"HTTP {code}")
         self._record_http_attempt(
             provider=provider,
@@ -773,7 +776,7 @@ class AeroBrain:
             status_code=code if code and int(code) > 0 else None,
             error_cat=err_cat,
             transport_ms=transport_ms,
-            inference_ms=self._extract_inference_ms(provider, data),
+            inference_ms=inf_ms,
         )
         if not err and data is not None:
             self._record_usage(provider, model, data)
@@ -2411,7 +2414,7 @@ class AeroBrain:
             ok_r, _r_err = _validate_candidate(repaired)
             if ok_r and repaired is not None:
                 return repaired, f"{rep_prov}:repaired"
-            self.last_all_failed = True
+            self.last_all_failed = False
             self.last_error_summary = scrub_secrets(f"validation_failed:{last_err}", self._active_secrets())
             return None, f"validation_failed:{last_err}"
         self.last_all_failed = True

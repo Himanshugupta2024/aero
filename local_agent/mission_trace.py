@@ -22,12 +22,17 @@ _DEFAULT_KEEP_BACKUPS = 3
 
 
 def _scrub_any(val: Any, secrets: tuple[str, ...] | list[str] = ()) -> Any:
+    from .redaction import redact_obj
+
+    secs = tuple(secrets or ())
     if isinstance(val, str):
-        return scrub_secrets(redact_text(val, max_chars=240), secrets)
+        return scrub_secrets(redact_text(val, extra_secrets=secs, max_chars=240), list(secs))
     if isinstance(val, dict):
-        return {str(k): _scrub_any(v, secrets) for k, v in list(val.items())[:24]}
+        items = list(val.items())[:24]
+        red = redact_obj(dict(items), extra_secrets=secs)
+        return {str(k): _scrub_any(v, secs) for k, v in red.items()}
     if isinstance(val, list):
-        return [_scrub_any(x, secrets) for x in val[:24]]
+        return [_scrub_any(x, secs) for x in val[:24]]
     return val
 
 
@@ -74,15 +79,26 @@ def _is_error_event(rec: dict[str, Any]) -> bool:
 
 def _event_elapsed_ms(rec: dict[str, Any]) -> float | None:
     clocks = rec.get("clocks") if isinstance(rec.get("clocks"), dict) else {}
-    for k_start, k_end in (
+    total_ms = clocks.get("total")
+    if isinstance(total_ms, (int, float)) and not isinstance(total_ms, bool) and total_ms >= 0:
+        return round(float(total_ms), 2)
+    # Real ActionTiming.to_dict() emits raw marks at top level; legacy fixtures nest them in clocks.
+    pairs = (
         ("request_t", "feedback_t"),
         ("request_t", "line_done_t"),
         ("frame_t", "feedback_t"),
-    ):
-        a = clocks.get(k_start)
-        b = clocks.get(k_end)
-        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b >= a:
-            return round((float(b) - float(a)) * 1000.0, 2)
+        ("frame_t", "dispatched_t"),
+    )
+    for src in (rec, clocks):
+        for k_start, k_end in pairs:
+            a = src.get(k_start)
+            b = src.get(k_end)
+            if (
+                isinstance(a, (int, float)) and not isinstance(a, bool)
+                and isinstance(b, (int, float)) and not isinstance(b, bool)
+                and b >= a
+            ):
+                return round((float(b) - float(a)) * 1000.0, 2)
     return None
 
 

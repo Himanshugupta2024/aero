@@ -362,7 +362,12 @@ _SECRET_FIELD_RE = re.compile(
     re.I,
 )
 _SPOKEN_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|passcode|pin|otp|cvv|api[\s_-]*key|token)\s+(?:is|hai|equals?|=|:)\s*\S+"
+    r"(?i)(?:"
+    r"\b(password|passwd|passcode|pin|otp|cvv|api[\s_-]*key|token)\s+(?:is|hai|equals?|=|:)\s*\S+"
+    r"|\b(password|passwd|passcode|pin|otp|cvv|api[\s_-]*key|token)\s+([A-Za-z0-9@#$_-]*\d[A-Za-z0-9@#$_-]{2,}|[^\s.,;!?]{4,})\s+(?:hai|he|h)\b"
+    r"|\b(otp|pin|cvv|passcode)\s+(\d{3,8})\b"
+    r"|(पासवर्ड|ओटीपी|पिन|सीवीवी|टोकन)\s+(?:है\s+)?([A-Za-z0-9०-९@#$_-]{3,})(?:\s+है)?"
+    r")"
 )
 _ENTER_SECRET_CMD_RE = re.compile(
     r"(?i)\b(?:enter|type|fill|put|use|input)\s+(?:a\s+|my\s+|the\s+)?(?:password|passwd|passcode|pin|otp|cvv)\b"

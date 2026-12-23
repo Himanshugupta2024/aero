@@ -280,10 +280,26 @@ def is_borderline_action(label: str, context: str = "") -> bool:
     return bool(_AMBIGUOUS_RISK_CUE_RE.search(f"{label or ''} {context or ''}"))
 
 
-def decide_risk(label: str, context: str = "") -> dict[str, Any]:
+_GOAL_NEG_VERB_PATTERN = (
+    r"(?:moving|renaming|modifying|deleting|trashing|removing|saving|writing|creating|exporting|"
+    r"sorting|move|rename|modify|delete|trash|remove|save|write|create|export|sort)"
+)
+_GOAL_NEGATED_CLAUSE_RE = re.compile(
+    rf"\b(?:without|do\s+not|don['’]?t|never)\s+{_GOAL_NEG_VERB_PATTERN}"
+    rf"(?:\s*(?:,\s*(?:or|and)\b|,|/|or|and)\s*{_GOAL_NEG_VERB_PATTERN})*"
+    rf"(?:\s+(?:anything|any\s+files?|files?|them|it|records?|data))?",
+    re.I,
+)
+
+
+def decide_risk(label: str, context: str = "", *, is_goal: bool = False) -> dict[str, Any]:
     """Fast zero-network risk classifier reusing aero_core.decide.local multilingual regexes."""
     btn = (label or "").strip()
     ctx = (context or "").strip()
+    if is_goal:
+        # Only strip explicitly negated clauses on goal-level checks; never weaken button/dialog/skill checks.
+        btn = _GOAL_NEGATED_CLAUSE_RE.sub(" ", btn).strip()
+        ctx = _GOAL_NEGATED_CLAUSE_RE.sub(" ", ctx).strip()
     norm_btn = _local_decide._INVISIBLE.sub("", btn)
     norm_ctx = _local_decide._INVISIBLE.sub("", ctx)
     conf_btn = norm_btn.lower().translate(_local_decide._LOOKALIKES)
@@ -415,13 +431,14 @@ class RoleModelRouter:
         *,
         enable_llm: bool = False,
         timeout_s: float = 4.0,
+        is_goal: bool = False,
     ) -> dict[str, Any]:
         """Monotonic fail-closed risk gate: Tier-0 local first, optional Tier-1 LLM escalation only.
 
         Security invariant: an LLM may ONLY escalate (risky=False -> True), NEVER downgrade
         risky=True to False or bypass permission_policy.
         """
-        base = decide_risk(label, context)
+        base = decide_risk(label, context, is_goal=is_goal)
         if base.get("risky") or not enable_llm or not is_borderline_action(label, context):
             return {**base, "tier": "local", "provider": "local:decide.local"}
 

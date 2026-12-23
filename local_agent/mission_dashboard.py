@@ -754,7 +754,18 @@ def create_missions_dashboard_server(
                             {"ok": False, "error": "Approval param_digest mismatch (step parameters changed)."},
                         )
                         return
-                t_store.record_approval(tid, step_id, decision, actor="mission_dashboard")
+                from .task_state import compute_approval_digest
+
+                skill_name = str(target_step.get("skill") or "")
+                bound_digest = compute_approval_digest(skill_name, target_step.get("params"))
+                t_store.record_approval(
+                    tid,
+                    step_id,
+                    decision,
+                    actor="mission_dashboard",
+                    params_sha256=bound_digest,
+                    skill=skill_name,
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     {

@@ -255,7 +255,7 @@ class TestWave1Hardening(unittest.TestCase):
 
             # _observe_agentic_state passes process_name into is_sensitive_window.
             with (
-                mock.patch("local_agent.screen_find.get_screen_context", return_value=("Vault", [])),
+                mock.patch("local_agent.screen_find.get_foreground_title", return_value="Vault"),
                 mock.patch("local_agent.executor._foreground_info", return_value=(77, "Vault")),
                 mock.patch("local_agent.window_reuse.get_process_exe_path", return_value=r"C:\Apps\KeePass.exe"),
             ):

@@ -39,7 +39,16 @@ def redact_spoken_secrets(text: str) -> str:
     """Redact natural-speech credentials and inline API tokens before logging or cloud routing."""
     from .brain import scrub_secrets
 
-    out = _SPOKEN_SECRET_RE.sub(lambda m: f"{m.group(1)} is ***", text or "")
+    def _mask_match(m: re.Match[str]) -> str:
+        if m.group(1):
+            return f"{m.group(1)} is ***"
+        if m.group(2):
+            return f"{m.group(2)} *** hai"
+        if m.group(4):
+            return f"{m.group(4)} ***"
+        return f"{m.group(6)} ***"
+
+    out = _SPOKEN_SECRET_RE.sub(_mask_match, text or "")
     out = re.sub(r"(?i)\b((?:enter|type|fill|put|input)\s+(?:a\s+|my\s+|the\s+)?(?:password|passwd|passcode|pin|otp|cvv))\s+\S+", r"\1 ***", out)
     return scrub_secrets(out)
 

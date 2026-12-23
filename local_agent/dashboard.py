@@ -59,20 +59,24 @@ def is_valid_host_header(host_header: str, port: int) -> bool:
 
 
 def _scrub_obj(obj: Any, extra_secrets: list[str]) -> Any:
-    if isinstance(obj, str):
-        return scrub_secrets(obj, extra_secrets)
-    if isinstance(obj, list):
-        return [_scrub_obj(x, extra_secrets) for x in obj]
-    if isinstance(obj, dict):
+    from .redaction import redact_obj
+
+    secs = tuple(extra_secrets or ())
+    clean = redact_obj(obj, extra_secrets=secs)
+    if isinstance(clean, str):
+        return scrub_secrets(clean, extra_secrets)
+    if isinstance(clean, list):
+        return [_scrub_obj(x, extra_secrets) for x in clean]
+    if isinstance(clean, dict):
         out: dict[str, Any] = {}
-        for k, v in obj.items():
+        for k, v in clean.items():
             ks = str(k)
             if ks.lower() in {"api_key", "key_value", "secret", "password", "token", "authorization"}:
                 out[ks] = "***"
             else:
                 out[ks] = _scrub_obj(v, extra_secrets)
         return out
-    return obj
+    return clean
 
 
 def collect_dashboard_status(

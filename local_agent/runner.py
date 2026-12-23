@@ -125,9 +125,25 @@ _SECRET_CMD_MASK_RE = re.compile(
 
 
 def _scrub_log_text(text: str, *, brain: AeroBrain | None = None) -> str:
-    secrets = brain._active_secrets() if brain is not None else []
+    from .redaction import redact_text
+
+    secrets = tuple(brain._active_secrets() if brain is not None else ())
     masked = _SECRET_CMD_MASK_RE.sub(r"\1 ***", redact_spoken_secrets(text or ""))
-    return scrub_secrets(masked, secrets)
+    return scrub_secrets(redact_text(masked, extra_secrets=secrets), list(secrets))
+
+
+def _scrub_log_obj(value: Any, *, brain: AeroBrain | None = None) -> Any:
+    from .redaction import redact_obj
+
+    secrets = tuple(brain._active_secrets() if brain is not None else ())
+    clean = redact_obj(value, extra_secrets=secrets)
+    if isinstance(clean, str):
+        return _scrub_log_text(clean, brain=brain)
+    if isinstance(clean, dict):
+        return {str(k): _scrub_log_obj(v, brain=brain) for k, v in clean.items()}
+    if isinstance(clean, list):
+        return [_scrub_log_obj(v, brain=brain) for v in clean]
+    return clean
 
 
 def log_utterance(
@@ -174,7 +190,7 @@ def log_utterance(
         "routed": routed,
         "ok": bool(ok),
         "status": status,
-        "app": " ".join((app or "").split())[:80],
+        "app": _scrub_log_text(" ".join((app or "").split()), brain=brain)[:80],
         "message": _scrub_log_text(" ".join((message or "").split()), brain=brain)[:200],
     }
     if turn_id:
@@ -196,7 +212,7 @@ def log_utterance(
     if permission:
         rec["permission"] = str(permission)[:24]
     if isinstance(metrics, dict) and metrics:
-        rec["metrics"] = metrics
+        rec["metrics"] = _scrub_log_obj(metrics, brain=brain)
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with open(target_path, "a", encoding="utf-8", errors="ignore") as f:

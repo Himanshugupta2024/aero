@@ -414,8 +414,9 @@ def _split_youtube_action_clauses(parts: list[str]) -> list[str]:
 
 _SCREEN_CONTEXT_CUE_RE = re.compile(
     r"\b(?:this|that|here|current(?:ly)?|screen|page|window|error|bug|issue|crash(?:ing)?|fail(?:ing)?|"
-    r"fix|debug|check|explain|summarize|read|what(?:'s|\s+is)\s+on|continue|resume|working\s+on|"
-    r"isko|ise|isme|ye|yeh|yahan|dekho|dekh|padho|samjhao|batao)\b|"
+    r"fix|debug|check|explain|summarize|read|what(?:'s|\s+is)\s+on|continue|"
+    r"resume\s+(?:where|from|working|the\s+(?:task|session|video|download|call)|my\s+(?:task|session|video|download|work))|"
+    r"working\s+on|isko|ise|isme|ye|yeh|yahan|dekho|dekh|padho|samjhao|batao)\b|"
     r"(?:देखो|पढ़ो|समझाओ|स्क्रीन|इसको|यह|ये|यहाँ|एरर)",
     re.I,
 )
@@ -2391,6 +2392,8 @@ class IntentRouter:
                     raw_text=raw_text,
                 )
             ]
+        if tool == "take_screenshot":
+            return [Intent("take_screenshot", target="local", args={"destination": "local"}, raw_text=raw_text)]
         if tool == "screenshot_to_ai":
             from .router_matchers import _resolve_ai_site
 

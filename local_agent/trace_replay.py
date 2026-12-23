@@ -224,6 +224,13 @@ def load_trace_file(path: Path) -> list[dict[str, Any]]:
     if text.startswith("["):
         data = json.loads(text)
         return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return [obj]
+        except Exception:
+            pass
     out: list[dict[str, Any]] = []
     for ln in text.splitlines():
         s = ln.strip()
@@ -393,6 +400,28 @@ def replay_traces(
             if case.get("synthetic_check"):
                 ok_s, detail_s = _run_synthetic_check(str(case["synthetic_check"]))
                 results.append({"id": cid, "category": cat, "ok": ok_s, "status": "ok" if ok_s else "failed", "detail": detail_s})
+                continue
+
+            if case.get("schema") == "aero_replay_fixture_v1":
+                results.append({
+                    "id": cid,
+                    "category": cat,
+                    "ok": False,
+                    "status": "unsupported_fixture_schema",
+                    "actual_kinds": [],
+                    "detail": "Mission replay reference (aero_replay_fixture_v1) is not a single-turn utterance replay case.",
+                })
+                continue
+
+            if not utt.strip():
+                results.append({
+                    "id": cid,
+                    "category": cat,
+                    "ok": False,
+                    "status": "invalid_case",
+                    "actual_kinds": [],
+                    "detail": "Replay case is missing 'utterance' and 'synthetic_check'.",
+                })
                 continue
 
             r = mk_router()
