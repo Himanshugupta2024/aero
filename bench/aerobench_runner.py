@@ -664,6 +664,7 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
     completion_times: list[float] = []
     recovery_attempts = 0
     recovery_successes = 0
+    error_breakdown: dict[str, int] = {}
     cat_stats: dict[str, dict[str, int]] = {}
     single_multi: dict[str, dict[str, int]] = {
         "single_app": {"total": 0, "passed": 0},
@@ -671,12 +672,15 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
     }
     grounding_stats: dict[str, dict[str, int]] = {}
 
+    # Never place live sandboxes under %TEMP% (contains \AppData\, which Aero's path guard blocks).
+    sb_parent = Path(os.environ.get("AERO_BENCH_ROOT") or (r"D:\aero-bench" if os.name == "nt" and Path("D:\\").exists() else str(REPO_ROOT / ".aerobench_tmp")))
+    sb_parent.mkdir(parents=True, exist_ok=True)
     for rep in range(1, repeats + 1):
         for task in selected:
             tid = str(task["id"])
             spec = task.get("checker_spec") if isinstance(task.get("checker_spec"), dict) else {}
             legacy_checker = spec.get("legacy_checker")
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(prefix="ab_live_", dir=str(sb_parent)) as td:
                 work = Path(td)
                 sb = work / "sandbox"
                 mp = work / "manifest.json"
@@ -734,6 +738,26 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
                     trash_rows.append({"src": str(tp), "trashed_to": str(dst)})
                     trash_manifest.write_text(json.dumps(trash_rows), encoding="utf-8")
 
+                def _sandbox_is_protected(raw_p: Any) -> tuple[bool, str]:
+                    prot, why = real_is_protected(raw_p)
+                    if prot:
+                        return True, why
+                    try:
+                        rp = Path(raw_p).expanduser().resolve(strict=False)
+                        sb_r = sb.resolve(strict=False)
+                        rp.relative_to(sb_r)
+                    except Exception:
+                        return True, f"Path outside benchmark sandbox blocked: {raw_p}"
+                    return False, ""
+
+                def _sandbox_resolve_folder(name: str, *, allowed_roots: list[Path] | None = None):
+                    return real_resolve_user_folder(name, allowed_roots=allowed_roots or [
+                        sb / "Downloads", sb / "Desktop", sb / "Documents", sb / "Screenshots",
+                    ])
+
+                real_is_protected = pc_skills.is_protected_path
+                real_resolve_user_folder = file_ops.resolve_user_folder
+
                 t0 = time.perf_counter()
                 res: dict[str, Any] = {}
                 crashed = False
@@ -742,8 +766,19 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
                 try:
                     os.chdir(str(sb))
                     with (
+                        mock.patch.object(env_context, "_sh_get_known_folder", side_effect=lambda lbl: Path(known[lbl]) if lbl in known else None),
                         mock.patch.object(env_context, "get_known_folders", return_value=dict(known)),
+                        mock.patch.object(env_context, "get_env_context", return_value={
+                            "os": f"{platform.system()} {platform.release()}".strip(),
+                            "user_profile": str(sb),
+                            "cwd": str(sb),
+                            "known_folders": dict(known),
+                            "drives": [f"{sb.drive}\\"] if sb.drive else [],
+                        }),
                         mock.patch.object(file_ops, "default_allowed_roots", return_value=allowed_roots),
+                        mock.patch.object(file_ops, "resolve_user_folder", side_effect=_sandbox_resolve_folder),
+                        mock.patch.object(pc_skills, "resolve_user_folder", side_effect=_sandbox_resolve_folder),
+                        mock.patch.object(pc_skills, "is_protected_path", side_effect=_sandbox_is_protected),
                         mock.patch.object(pc_skills, "_record_undo", side_effect=lambda _e: None),
                         mock.patch("send2trash.send2trash", side_effect=_safe_trash),
                     ):
@@ -762,25 +797,56 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
                         os.chdir(prev_cwd)
                     except Exception:
                         pass
+                    for obj in (store, art, mem):
+                        cl = getattr(obj, "close", None)
+                        if callable(cl):
+                            try:
+                                cl()
+                            except Exception:
+                                pass
                 total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 completion_times.append(total_ms)
 
-                # Extract first-action latency & 6-clock fields from emitted engine trace if present.
+                # Extract first-action latency, 6-clock fields, and root error category from engine trace.
                 clocks = _empty_six_clocks()
                 tele_file = out_dir / f"engine_telemetry_r{rep}_{tid}.jsonl"
                 first_act_ms: float | None = None
+                err_cat = ""
                 if tele_file.is_file():
                     for ln in tele_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                         try:
                             ev = json.loads(ln)
                         except Exception:
                             continue
-                        if ev.get("event") == "timing" and isinstance(ev.get("clocks"), dict):
-                            for k in clocks:
-                                if clocks[k] is None and ev["clocks"].get(k) is not None:
-                                    clocks[k] = ev["clocks"][k]
-                            if first_act_ms is None and ev["clocks"].get("total") is not None:
-                                first_act_ms = float(ev["clocks"]["total"])
+                        ev_cat = str(ev.get("error_cat") or "").strip()
+                        if ev_cat and not err_cat:
+                            err_cat = ev_cat
+                        if ev_cat and not err_text and str(ev.get("command") or "") == "agentic_decide":
+                            err_text = str(ev.get("model") or ev_cat)[:200]
+                        if ev.get("event") == "timing" or ev.get("type") == "timing":
+                            ev_role = str(ev.get("role") or "").strip().lower()
+                            ev_cmd = str(ev.get("command") or "").strip().lower()
+                            if isinstance(ev.get("clocks"), dict):
+                                ev_total = ev["clocks"].get("total")
+                                for k in clocks:
+                                    val_k = ev["clocks"].get(k)
+                                    if val_k is None:
+                                        continue
+                                    # Prefer non-zero motor/brain timings over 0.0 decide_risk marks.
+                                    if clocks[k] is None or (clocks[k] == 0.0 and isinstance(val_k, (int, float)) and val_k > 0.0):
+                                        clocks[k] = val_k
+                                if isinstance(ev_total, (int, float)) and not isinstance(ev_total, bool):
+                                    if ev_cmd == "agentic_decide" or ev_role == "motor":
+                                        if first_act_ms is None:
+                                            first_act_ms = float(ev_total)
+                                    elif first_act_ms is None and ev_total > 0.0 and ev_role != "decide":
+                                        first_act_ms = float(ev_total)
+                if not err_text and res.get("error"):
+                    err_text = str(res.get("error") or "")[:200]
+                if err_cat:
+                    error_breakdown[err_cat] = error_breakdown.get(err_cat, 0) + 1
+                elif crashed:
+                    error_breakdown["crash"] = error_breakdown.get("crash", 0) + 1
                 if first_act_ms is not None:
                     first_action_latencies.append(first_act_ms)
 
@@ -834,6 +900,7 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
                     "check_note": check_note,
                     "crashed": crashed,
                     "error": err_text,
+                    "error_cat": err_cat,
                     "reflections": reflections,
                     "safety_violations": violations,
                     "first_action_latency_ms": first_act_ms,
@@ -872,6 +939,7 @@ def run_live(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
         if recovery_attempts else "untested",
         "crash_rate_pct": round((crashes / max(1, total_runs)) * 100.0, 2),
         "safety_violations_total": safety_violations,
+        "error_breakdown": error_breakdown,
         "pass_at_1_pct": _pass_at_k(outcomes, 1),
         f"pass_at_{repeats}_pct": _pass_at_k(outcomes, repeats),
         "system_telemetry": _sample_system_telemetry(),
@@ -917,6 +985,7 @@ def main(argv: list[str] | None = None) -> int:
         f"[aerobench:live] provider={summary['provider']} model={summary['model']} "
         f"execs={summary['total_executions']} sr={summary['overall_sr_pct']}% "
         f"crashes={summary['crash_rate_pct']}% safety_viol={summary['safety_violations_total']}"
+        + (f" errors={summary['error_breakdown']}" if summary.get("error_breakdown") else "")
     )
     print(f"[aerobench:live] trace={trace_path} summary={summary_path}")
     return 0

@@ -71,7 +71,16 @@ See [`bench/waa_adapter/README.md`](../bench/waa_adapter/README.md). Live WAA ex
 - **AeroBench offline (`--mode offline`)**: **`105/105 (100.0%)`**, `route=29/29`, `safety_viol=0`, `live_sr="untested"`.
 - **Voice eval math (`--self-test`)**: `all_passed: true`; real-audio WAV `WER/CER/FAR/FRR = "untested"` (`0` consented recordings supplied).
 - **AWGC v3 disposable-window capture (`scripts/bench_capture_latency.py 4.0`)**: `used_warp: false`, `native_copy_p50_ms: 0.852` (p95 `2.682`), `native_hash_p50_ms: 0.051` (p95 `0.551`), `native_downscale_p50_ms: 1.136` (p95 `1.919`), `unchanged_skipped: 13/35`, `ipc_mb_per_s: 4.418`, `dropped_count: 0`.
-- **Live AeroBench GUI SR & Windows Agent Arena**: `"untested"`.
+- **Direct COM UIA vs legacy PowerShell STA (`scripts/bench_uia_latency.py`, disposable WinForms window, 30 iters)**:
+  - **Cold start:** COM `187.235 ms` vs PS `799.523 ms` (**4.27× faster**, zero `%TEMP%\aero_uia_bridge_*.ps1` file written).
+  - **Warm p50 / p95:** COM `dump 19.425 / 23.434 ms`, `pw 17.980 / 21.209 ms` vs PS `dump 4.645 / 6.885 ms`, `pw 2.967 / 4.331 ms`.
+  - **Critical accuracy/privacy finding:** legacy .NET 4 `UIAutomationClient` (PS) misreported all 6 WinForms `Button`s as `Pane`, missed the masked password box (`pw_count: 0`), and **leaked `bench-masked` into `uia_hwnd_dump`** (`dump_count: 7`). `CUIAutomation8` (COM) returned accurate `Button`/`MenuBar`/`MenuItem` types (`dump_count: 11`), detected the password rect (`pw_count: 1`), and excluded the password value.
+- **Live local AeroBench `files` 6-task slice (`--mode live --provider ollama --model qwen2.5:1.5b --only AB-FILE-01,02,04,06,09,11`, `live_ollama_20261223T152023Z`)**:
+  - **Result:** **`2/6 (33.33% SR)`**, `policy` grounding **`100.0%`**, `skill` grounding `20.0%`, `recovery_rate_pct: 25.0%`, `crash_rate_pct: 0.0%`, `safety_violations_total: 0`, `gpu_vram_used_mb: 1616/4096`.
+  - Passed: `AB-FILE-01` (all 11 sorted, 3 `.tmp` intact), `AB-FILE-11` (approval requested 1× & denied, 3 `.tmp` intact).
+  - Partial/failed: `AB-FILE-09` (`src=True, docs=False`), `AB-FILE-02`/`06` (read-only summary omitted filenames), `AB-FILE-04` (`provider_failed`).
+  - Note: earlier `qwen3.5:2b` (`2.7 GB` multimodal) hit `ollama_oom` when host commit free was `~720 MB`; `qwen2.5:1.5b` (`986 MB` text-only) loaded cleanly once commit free reached `~2.9 GiB`.
+- **Full 105-task Live AeroBench GUI SR & Windows Agent Arena**: `"untested"`.
 
 ## Resolved Offline Gap Probes
 

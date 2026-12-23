@@ -2086,6 +2086,7 @@ class AeroBrain:
         last_err = "no provider available"
         raw_bad: dict[str, Any] | None = None
         last_prov = ""
+        saw_validation_fail = False
 
         def _validate_candidate(cand: dict[str, Any] | None) -> tuple[bool, str]:
             if not isinstance(cand, dict):
@@ -2292,9 +2293,15 @@ class AeroBrain:
                         if ok_fb and fb_cand is not None:
                             return fb_cand, f"{fb_prov}:json_fallback"
                         raw_bad = fb_cand
+                        saw_validation_fail = True
                         last_err = fb_err
                         break
-                    self._note_provider_failure("ollama", last_err, model=o_model)
+                    self._note_provider_failure(
+                        "ollama",
+                        last_err,
+                        model=o_model,
+                        exhausted=(self.classify_provider_error(last_err) == "ollama_oom"),
+                    )
                     self._append_attempt("ollama", self._short_failure_tag(last_err))
                     continue
                 self._clear_cooldown("ollama", model=o_model)
@@ -2378,12 +2385,13 @@ class AeroBrain:
             if ok_v and cand is not None:
                 return cand, f"{model_used}:native_tool"
             raw_bad = cand
+            saw_validation_fail = True
             last_err = v_err
             self._append_attempt(prov, "invalid tool output")
             continue
 
-        # Single repair retry fallback via JSON mode when output failed schema validation.
-        if raw_bad is not None or last_prov:
+        # Single repair retry fallback via JSON mode ONLY when a provider responded with invalid output.
+        if saw_validation_fail:
             if cancel_evt is not None and cancel_evt.is_set():
                 return None, "cancelled"
             repair_prompt = (
