@@ -590,7 +590,7 @@ tasks:
     needs_gui: true
     needs_audio: false
     difficulty: easy
-    prompt: "Open Google Gemini in the browser"
+    prompt: "Open Google Gemini in Chrome"
     expected_grounding: skill
     checker_type: route_intent
     checker_spec:

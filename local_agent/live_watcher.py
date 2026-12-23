@@ -84,6 +84,9 @@ class LiveVisionDaemon:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_alert: Callable[[dict[str, Any]], None] | None = None,
         publish_state: bool = False,
+        changed_only: bool = False,
+        heartbeat_ms: int = 2000,
+        change_threshold: float = 0.03,
         tuning: VisionTuning | None = None,
     ) -> None:
         self._killswitch = killswitch
@@ -97,6 +100,9 @@ class LiveVisionDaemon:
         self._on_event = on_event
         self._on_alert = on_alert
         self._publish_state = bool(publish_state)
+        self._changed_only = bool(changed_only)
+        self._heartbeat_ms = max(250, min(30000, int(heartbeat_ms)))
+        self._change_threshold = max(0.002, min(0.5, float(change_threshold)))
         self._tuning = tuning or VisionTuning()
 
         self._lock = threading.Lock()
@@ -152,7 +158,13 @@ class LiveVisionDaemon:
         req = (self._backend_choice or "auto").strip().lower()
         wgc_exe = live_capture.default_wgc_bridge_exe()
         if req == "wgc" or (req == "auto" and wgc_exe):
-            return live_capture.WgcBridgeBackend(bridge_exe=wgc_exe, buffer=buf)
+            return live_capture.WgcBridgeBackend(
+                bridge_exe=wgc_exe,
+                buffer=buf,
+                changed_only=self._changed_only,
+                heartbeat_ms=self._heartbeat_ms,
+                change_threshold=self._change_threshold,
+            )
         return live_capture.MssCaptureBackend(buffer=buf)
 
     def _resolve_perception_hooks(

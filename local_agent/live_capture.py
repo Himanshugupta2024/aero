@@ -749,6 +749,12 @@ class WgcBridgeBackend:
         buffer: LatestFrameBuffer | None = None,
         *,
         max_width: int = 1280,
+        changed_only: bool = False,
+        heartbeat_ms: int = 2000,
+        change_threshold: float = 0.03,
+        enable_input: bool = False,
+        kill_switch: Any = None,
+        acting_lock: Any = None,
         private_mode: bool = False,
         frame_guard: Any = None,
         password_rects_fn: Callable[[int], list[dict[str, int]] | None] | None = None,
@@ -772,6 +778,28 @@ class WgcBridgeBackend:
         self._native_frames_received = 0
         self._last_native_seq = 0
         self._dropped_native = 0
+        self._unchanged_skipped = 0
+        self._changed_only = bool(changed_only)
+        self._heartbeat_ms = max(250, min(30000, int(heartbeat_ms)))
+        self._change_threshold = max(0.002, min(0.5, float(change_threshold)))
+        self._enable_input = bool(enable_input)
+        self._kill_switch = kill_switch
+        self._acting_lock = acting_lock
+        self.input_client: Any = None
+        if self._enable_input:
+            from .native_input import NativeInputClient
+
+            self.input_client = NativeInputClient(
+                send_fn=self._send_cmd,
+                enabled=True,
+                kill_switch=self._kill_switch,
+                acting_lock=self._acting_lock,
+            )
+        self._ipc_version = 3 if self._changed_only else 2
+        self._used_warp: bool | None = None
+        self._native_copy_ms: deque[float] = deque(maxlen=120)
+        self._native_hash_ms: deque[float] = deque(maxlen=120)
+        self._native_downscale_ms: deque[float] = deque(maxlen=120)
         self._ipc_packets_received = 0
         self._ipc_header_bytes = 0
         self._ipc_payload_bytes = 0
@@ -850,15 +878,22 @@ class WgcBridgeBackend:
         self._native_frames_received = 0
         self._last_native_seq = 0
         self._dropped_native = 0
+        self._unchanged_skipped = 0
+        self._ipc_version = 3 if self._changed_only else 2
+        self._used_warp = None
+        self._native_copy_ms.clear()
+        self._native_hash_ms.clear()
+        self._native_downscale_ms.clear()
         self._ipc_packets_received = 0
         self._ipc_header_bytes = 0
         self._ipc_payload_bytes = 0
         self._started_mono = time.monotonic()
         self._paused = False
         self._guard_paused = False
+        cmd_argv = [self.bridge_exe, "--enable-input"] if self._enable_input else [self.bridge_exe]
         try:
             self._proc = subprocess.Popen(
-                [self.bridge_exe],
+                cmd_argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -877,17 +912,20 @@ class WgcBridgeBackend:
         self._reader_thread.start()
         self._guard_thread.start()
         self._stderr_thread.start()
-        ok_cmd = self._send_cmd(
-            {
-                "cmd": "start",
-                "kind": target.kind,
-                "hwnd": int(target.hwnd or 0),
-                "monitor_index": int(target.monitor_index or 1),
-                "fps": round(self._fps, 2),
-                "max_width": self.max_width,
-                "max_height": self.max_width,
-            }
-        )
+        start_cmd: dict[str, Any] = {
+            "cmd": "start",
+            "kind": target.kind,
+            "hwnd": int(target.hwnd or 0),
+            "monitor_index": int(target.monitor_index or 1),
+            "fps": round(self._fps, 2),
+            "max_width": self.max_width,
+            "max_height": self.max_width,
+        }
+        if self._changed_only:
+            start_cmd["changed_only"] = True
+            start_cmd["heartbeat_ms"] = self._heartbeat_ms
+            start_cmd["change_threshold"] = round(self._change_threshold, 4)
+        ok_cmd = self._send_cmd(start_cmd)
         if not ok_cmd:
             self.stop()
             self._state = "error"
@@ -991,8 +1029,29 @@ class WgcBridgeBackend:
                 if ptype == "event":
                     ev = str(header.get("ev") or "")
                     detail = str(header.get("detail") or "")
+                    if "ipc_version" in header:
+                        try:
+                            self._ipc_version = int(header["ipc_version"])
+                        except Exception:
+                            pass
                     if ev == "ready":
                         self._wgc_supported = "true" in detail.lower()
+                    elif ev == "started":
+                        if "driver=warp" in detail.lower():
+                            self._used_warp = True
+                        elif "driver=hw" in detail.lower():
+                            self._used_warp = False
+                    elif ev == "frame_unchanged":
+                        self._unchanged_skipped += 1
+                        hdr_seq = int(header.get("seq") or 0)
+                        if hdr_seq > self._last_native_seq:
+                            self._last_native_seq = hdr_seq
+                        if "used_warp" in header:
+                            self._used_warp = bool(header["used_warp"])
+                        if isinstance(header.get("copy_ms"), (int, float)):
+                            self._native_copy_ms.append(float(header["copy_ms"]))
+                        if isinstance(header.get("hash_ms"), (int, float)):
+                            self._native_hash_ms.append(float(header["hash_ms"]))
                     elif ev == "resize":
                         self._resize_count += 1
                     elif ev == "target_closed":
@@ -1009,6 +1068,19 @@ class WgcBridgeBackend:
                 # Always return 1 credit so max 2 frames stay in flight.
                 self._send_cmd({"cmd": "credit", "count": 1})
                 self._native_frames_received += 1
+                if "ipc_version" in header:
+                    try:
+                        self._ipc_version = int(header["ipc_version"])
+                    except Exception:
+                        pass
+                if "used_warp" in header:
+                    self._used_warp = bool(header["used_warp"])
+                if isinstance(header.get("copy_ms"), (int, float)):
+                    self._native_copy_ms.append(float(header["copy_ms"]))
+                if isinstance(header.get("hash_ms"), (int, float)):
+                    self._native_hash_ms.append(float(header["hash_ms"]))
+                if isinstance(header.get("downscale_ms"), (int, float)):
+                    self._native_downscale_ms.append(float(header["downscale_ms"]))
                 hdr_seq = int(header.get("seq") or 0)
                 if hdr_seq > self._last_native_seq:
                     self._last_native_seq = hdr_seq
@@ -1136,6 +1208,12 @@ class WgcBridgeBackend:
         if proc is not None:
             try:
                 if proc.stdin is not None:
+                    if self.input_client is not None:
+                        try:
+                            proc.stdin.write(b'{"cmd":"release_all"}\n')
+                            proc.stdin.flush()
+                        except Exception:
+                            pass
                     try:
                         proc.stdin.write(b'{"cmd":"stop"}\n')
                         proc.stdin.flush()
@@ -1180,16 +1258,36 @@ class WgcBridgeBackend:
         cap_fps = round(self._native_frames_received / elapsed, 2) if elapsed > 0 else 0.0
         ipc_total = self._ipc_header_bytes + self._ipc_payload_bytes
         ipc_mb_s = round((ipc_total / (1024.0 * 1024.0)) / elapsed, 3) if elapsed > 0 else 0.0
+        def _pct(vals: deque[float]) -> tuple[float, float]:
+            if not vals:
+                return 0.0, 0.0
+            s = sorted(vals)
+            return round(s[len(s) // 2], 3), round(s[min(len(s) - 1, int(len(s) * 0.95))], 3)
+
+        copy_p50, copy_p95 = _pct(self._native_copy_ms)
+        hash_p50, hash_p95 = _pct(self._native_hash_ms)
+        ds_p50, ds_p95 = _pct(self._native_downscale_ms)
         return {
             "backend": "wgc_bridge",
             "state": self._state,
+            "ipc_version": self._ipc_version,
+            "changed_only": self._changed_only,
+            "input_enabled": self._enable_input,
+            "used_warp": self._used_warp,
             "fps_target": round(self._fps, 2),
             "capture_fps": cap_fps,
             "wgc_supported": self._wgc_supported,
             "native_frames_sent": self._last_native_seq,
             "native_frames_received": self._native_frames_received,
+            "unchanged_skipped": self._unchanged_skipped,
             "native_frames_dropped": self._dropped_native,
             "dropped_native": self._dropped_native,
+            "native_copy_p50_ms": copy_p50,
+            "native_copy_p95_ms": copy_p95,
+            "native_hash_p50_ms": hash_p50,
+            "native_hash_p95_ms": hash_p95,
+            "native_downscale_p50_ms": ds_p50,
+            "native_downscale_p95_ms": ds_p95,
             "ipc_packets_received": self._ipc_packets_received,
             "ipc_header_bytes": self._ipc_header_bytes,
             "ipc_payload_bytes": self._ipc_payload_bytes,

@@ -16,6 +16,7 @@ from aero_core.act.keys import parse_combo
 from .app_index import AppIndex
 from .brain import AeroBrain
 from .context_state import ConversationContext
+from .instant_grammar import match_instant_grammar
 from .screen_context_resolver import (
     ObservationCategory,
     ObservationPolicy,
@@ -1189,6 +1190,12 @@ class IntentRouter:
         brain_cfg = _match_brain_config(text)
         if brain_cfg is not None:
             return [brain_cfg]
+
+        active_app = self.last_app if getattr(self, "_last_app_fresh", False) else ""
+        instant_hits = match_instant_grammar(text, app_index=self.app_index, active_app=active_app)
+        if instant_hits is not None:
+            self.last_resolve_ms = 0.0
+            return instant_hits
 
         self.last_resolve_ms = 0.0
         self.last_observation_policy = classify_observation_policy(
@@ -2718,7 +2725,7 @@ class IntentRouter:
 
         # Volume controls
         m_vset = re.match(
-            r"^(?:set|adjust|change|make|put|keep)?\s*(?:the\s+|system\s+)?(?:volume|sound|audio|awaz)(?:\s+level)?\s*(?:to|at|on|par|=)?\s*(\d{1,3})\s*(?:%|percent|per\s+cent)?(?:\s*(?:kar\s+do|karo|set\s+karo|rakh\s+do|rakh\s+lo|rakho))?$",
+            r"^(?:set|adjust|change|make|put|keep)?\s*(?:the\s+|system\s+)?(?:volume|sound|audio|aawaz|awaaz|awaz)(?:\s+level)?\s*(?:to|at|on|par|=)?\s*(\d{1,3})\s*(?:%|percent|per\s+cent)?(?:\s*(?:kar\s+do|karo|set\s+karo|rakh\s+do|rakh\s+lo|rakho))?$",
             low,
         )
         if m_vset:
@@ -2726,20 +2733,21 @@ class IntentRouter:
         if low in {
             "mute", "unmute", "mute audio", "mute sound", "mute volume", "toggle mute",
             "turn off sound", "sound off", "awaz mute karo", "awaz band karo",
+            "aawaz mute karo", "aawaz band karo", "awaaz mute karo", "awaaz band karo",
             "volume mute karo", "volume band karo", "sound band karo", "mute kar do",
         }:
             return [Intent("volume", target="mute", raw_text=text)]
         if re.match(
             r"^(?:volume\s+up|increase\s+(?:the\s+)?volume|raise\s+(?:the\s+)?volume|"
             r"turn\s+up\s+(?:the\s+)?volume|sound\s+up|louder|"
-            r"(?:awaz|volume|sound)\s+(?:(?:thodi|thoda|zara|jara|slightly|a\s+bit|little)\s+)?(?:badhao|badha\s+do|up\s+karo|zyada\s+karo))$",
+            r"(?:aawaz|awaaz|awaz|volume|sound)\s+(?:(?:thodi|thoda|zara|jara|slightly|a\s+bit|little)\s+)?(?:badhao|badha\s+do|up\s+karo|zyada\s+karo))$",
             low,
         ):
             return [Intent("volume", target="up", args={"steps": 4}, raw_text=text)]
         if re.match(
             r"^(?:volume\s+down|decrease\s+(?:the\s+)?volume|lower\s+(?:the\s+)?volume|"
             r"reduce\s+(?:the\s+)?volume|turn\s+down\s+(?:the\s+)?volume|sound\s+down|quieter|"
-            r"(?:awaz|volume|sound)\s+(?:(?:thodi|thoda|zara|jara|slightly|a\s+bit|little)\s+)?(?:kam\s+karo|kam\s+kar\s+do|down\s+karo))$",
+            r"(?:aawaz|awaaz|awaz|volume|sound)\s+(?:(?:thodi|thoda|zara|jara|slightly|a\s+bit|little)\s+)?(?:kam\s+karo|kam\s+kar\s+do|down\s+karo))$",
             low,
         ):
             return [Intent("volume", target="down", args={"steps": 4}, raw_text=text)]

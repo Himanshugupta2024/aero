@@ -43,9 +43,9 @@ Version identifiers across the repository are intentionally reported verbatim ra
 | --- | --- | --- |
 | **CLI & Command Center UI** | `3.0` | `local_agent/terminal_ui.py` (`AERO_CLI_VERSION`) |
 | **Unified `aero-desktop` MCP Server** | `3.0.0-phase2` | `local_agent/mcp_desktop_server.py` (`SERVER_VERSION`) |
-| **Native WGC Capture Bridge** | `2.0.0` (`ipc_version=2`) | `native/AeroCaptureBridge` runtime `ready` handshake |
-| **Python Package / Latest Git Tag** | `1.0.0` (`v1.0.0`) | `pyproject.toml`, `CHANGELOG.md`, git tag `v1.0.0` |
-| **Core Platform Helpers** | `0.2.0` | `aero_core/__init__.py` (`__version__`) |
+| **Native WGC Capture Bridge** | `3.0.0` (`ipc_version=2` default, `3` negotiated) | `native/AeroCaptureBridge` runtime `ready` handshake (`--changed-only` / opt-in `--enable-input`) |
+| **Python Package / Latest Git Tag** | `1.0.0` (`v1.0.0`) | `pyproject.toml`, `local_agent/version.py`, `CHANGELOG.md`, git tag `v1.0.0` |
+| **Core Platform Helpers** | `1.0.0` | `aero_core/__init__.py` (`__version__`) |
 
 Aligning `pyproject.toml` and cutting a new Git tag (`v3.0.0`) is pending explicit release approval.
 
@@ -69,9 +69,9 @@ Aligning `pyproject.toml` and cutting a new Git tag (`v3.0.0`) is pending explic
 | # | Module | Key Capabilities | Primary Source Files |
 | --- | --- | --- | --- |
 | **1** | **Voice & Audio** | Wake word (`Hey Aero` or custom), Push-to-Talk (`Ctrl+Alt+Space`), standby/continuous modes, English/Hindi/Hinglish routing, hybrid STT (local Whisper + Groq STT), live mic waveform/dBFS meter, barge-in & `Esc x2` cancellation | `runner.py`, `wake_engine.py`, `speaker.py`, `audio_pipeline.py`, `mic_config.py`, `hinglish.py`, `multilingual_aliases.py` |
-| **2** | **Multi-Brain AI Router** | Quota-aware fallback chain (`Groq -> Gemini -> OpenRouter -> Ollama`), custom OpenAI-compatible multimodal endpoints via `/keys`, role-based model routing (speech/brain/vision/decide/motor/verify) | `brain.py`, `model_router.py`, `aero_core/providers/` |
-| **3** | **Desktop Automation & Visual Overlay** | App/window launch & reuse, hotkeys, scroll/click/typing, clipboard history, priority perception (UIA -> Win32 -> OCR -> optional VLM), click-through HUD (`WDA_EXCLUDEFROMCAPTURE` prism pointer, numbered badges, status/egress pills), Floating Control Bar, Chrome profile launch & CDP client, read-only Antigravity IDE inspection & draft review | `desktop_action.py`, `screen_find.py`, `screen_context.py`, `overlay.py`, `quick_bar.py`, `tray.py`, `cdp_client.py`, `ide_inspector.py`, `ide_relay*.py` |
-| **4** | **Native Screen Capture & Live Vision** | Optional `.NET 8` `AeroCaptureBridge.exe` (`Windows.Graphics.Capture`, `AWGC v2` binary pipe IPC) with `mss` fallback, `ChangeGate` (`8×5` tile grid + 64-bit dHash noise suppression & hysteresis), bounded frame buffer, opt-in cloud consent guard (`cloud_consent.py` — **cloud streaming unavailable**) | `native/AeroCaptureBridge/`, `live_capture.py`, `live_vision.py`, `frame_change_gate.py`, `live_watcher.py`, `cloud_consent.py` |
+| **2** | **Multi-Brain AI Router & BYO API** | Quota-aware fallback chain (`Groq -> Gemini -> OpenRouter -> Ollama`), unified `aero brain byo` presets (`openai`, `anthropic`, `deepseek`, `gemini`, `groq`, `openrouter`, `ollama`, `lmstudio`, `vllm`, `openai-compatible`), `httpx` Anthropic `/messages` & OpenAI-compatible probing, non-secret TOML export, role-based routing (speech/brain/vision/decide/motor/verify) | `brain.py`, `byo_config.py`, `model_router.py`, `aero_core/providers/` |
+| **3** | **Desktop Automation & Visual Overlay** | App/window launch & reuse, hotkeys, scroll/click/typing, opt-in isolated `InputLoop` (`--enable-input`, single-use policy tokens, unconditional `release_all()`), clipboard history, priority perception (UIA -> Win32 -> OCR -> optional VLM), click-through HUD (`WDA_EXCLUDEFROMCAPTURE` prism pointer, numbered badges, status/egress pills), Floating Control Bar, Chrome profile launch & CDP client, read-only Antigravity IDE inspection & draft review | `desktop_action.py`, `native_input.py`, `screen_find.py`, `screen_context.py`, `overlay.py`, `quick_bar.py`, `tray.py`, `cdp_client.py`, `ide_inspector.py`, `ide_relay*.py` |
+| **4** | **Native Screen Capture & Live Vision** | Optional `.NET 8` `AeroCaptureBridge.exe` (`Windows.Graphics.Capture`, `AWGC v2` default + negotiated `AWGC v3` C#-side `8×5` tile `FrameChangeHasher` via `--changed-only`), `mss` fallback, macOS 14+ `SCKStreamBackend` (`SCStream` dirty-rect filtering — mock-tested on Windows), `ChangeGate`, bounded frame buffer, opt-in cloud consent guard (`cloud_consent.py` — **cloud streaming unavailable**) | `native/AeroCaptureBridge/`, `live_capture.py`, `live_vision.py`, `frame_change_gate.py`, `live_watcher.py`, `cloud_consent.py`, `aero_core/capture/backends.py` |
 | **5** | **Autonomous Mission Engine** | `Understand -> Plan (DAG) -> Validate -> Permission Check -> Execute -> Verify -> Checkpoint -> Report` with pause/resume, step timeouts, idempotency, artifact store, undo restore points, execution budgets, and loopback CSRF-protected Missions Dashboard (`127.0.0.1:8788`) | `mission_engine.py`, `planner.py`, `verification_engine.py`, `undo_manager.py`, `artifact_store.py`, `mission_dashboard.py` |
 | **6** | **MCP Platform & Connectors** | Unified `aero-desktop` stdio server (`13` `aero.*` tools, `6` paginated resources, `3` prompts, JSON-RPC `-32001..-32006`), legacy `aero-local` server (`14` tools), external MCP client (`ddg-search`, `filesystem`, `git`, `fetch`, `wikipedia`, `youtube-transcript`), and idempotent coding-agent connectors (`codex`, `claude-code`, `cursor`, `antigravity`, `opencode`) | `mcp_desktop_server.py`, `mcp_server.py`, `mcp_client.py`, `mcp_connect.py` |
 | **7** | **Productivity, Career & Daily Workflows** | Job search/shortlist/profile match & cover-letter drafts (manual submit only), DOCX/PPTX/XLSX/PDF reading & creation (`-WithOffice`), Gmail/WhatsApp drafting (no auto-send), SQLite calendar, reminders, morning briefings, and RSS news research | `job_assistant.py`, `job_discovery.py`, `auto_apply_*.py`, `office_ops.py`, `office_studio.py`, `doc_edit_skills.py`, `email_drafter.py`, `executor_whatsapp.py`, `calendar_ops.py`, `briefing.py`, `news*.py`, `scheduler.py`, `triggers.py` |
@@ -86,12 +86,15 @@ Aligning `pyproject.toml` and cutting a new Git tag (`v3.0.0`) is pending explic
 
 | Area | Implemented in Code | Verification Status | Notes |
 | --- | --- | --- | --- |
-| **Hinglish/Hindi/English Router** | Yes | Automated eval verified (working tree, 2026-12-22) | `73/73 (100%)` via `eval_suite --json` (`0` regressions) |
-| **Offline Trace Replay** | Yes | Automated verified (working tree, 2026-12-22) | `12/12` traces, `side_effects_attempted = 0`, `false_vision_count = 0`, `contamination_count = 0` |
-| **Safety Checks & Redaction** | Yes | Automated verified (working tree, 2026-12-22) | `6/6` safety checks in `eval_suite --json`; NTFS-junction protected-path fixes committed in `0abadae` |
+| **Hinglish/Hindi/English Router & Instant Grammar** | Yes | Automated eval verified (2026-12-23) | `73/73 (100%)` via `eval_suite --json` (`0` regressions); `instant_grammar` warm `p50=0.0084 ms` / `p95=0.0235 ms` (`n=400`) |
+| **AeroBench v1.0 & Voice Eval** | Yes | Offline verified (`live_sr=untested`) | `105/105 (100%)` offline checks (`route=29/29`, `safety_viol=0`); `voice_eval --self-test` `8/8` (`22` manifest entries, `0` committed audio) — see [docs/AEROBENCH.md](docs/AEROBENCH.md) |
+| **Unified BYO API (`aero brain byo`)** | Yes | Unit & CLI verified (mocked HTTP) | `test_byo_api` `6/6` (OpenAI-compatible, Anthropic `/messages`, Gemini, `CWD_CONFIG_UNTRUSTED` parity, non-secret TOML export) |
+| **Offline Trace Replay** | Yes | Automated verified (2026-12-23) | `12/12` traces, `side_effects_attempted = 0`, `false_vision_count = 0`, `contamination_count = 0` |
+| **Safety Checks & Redaction** | Yes | Automated verified (2026-12-23) | `6/6` safety checks in `eval_suite --json`; NTFS-junction protected-path fixes committed in `0abadae` |
 | **MCP Servers & `aero connect`** | Yes | Config & protocol tested (`live_client_tested=false`) | `connect status --json` detects `5/5` clients with `stale_cwd=false`; live per-client execution verification pending |
-| **Unit & Regression Suite** | Yes | Baseline verified (`0abadae`) | `761/761` recorded post-Wave-4 on `0abadae` (2026-12-22); re-run `unittest discover` before tagging a release |
-| **`AeroCaptureBridge.exe` IPC** | Yes | Read-only probe verified | `AWGC v2` `ready` handshake (`bridge_version=2.0.0; wgc_supported=True`) probed locally |
+| **Unit & Regression Suite** | Yes | Baseline verified (`2026-12-23`) | Full discovery `900/903` initial (`scroll down N` fixed + CSRF socket reset passed on re-run; `test_06` live Tk foreground probe blocked by desktop focus lock) |
+| **`AeroCaptureBridge.exe` (`AWGC v2/v3` & Opt-In Input)** | Yes | Live disposable-window bench verified | `bridge_version=3.0.0`; `6.0 s` disposable Tkinter `--changed-only` bench: `used_warp=false`, `55` native / `31` RGB / `24` skipped (`43.6%`), `copy_p50=1.342 ms`, `hash_p50=0.052 ms`, `downscale_p50=1.223 ms`. Default rejects `input` (`input_disabled`); `--enable-input` tested via `release_all` only |
+| **macOS `SCKStreamBackend`** | Yes | Mock-tested on Windows only | Dirty-rect filtering & `win32` refusal guard verified via mocks; live testing requires macOS 14+ hardware |
 | **`ChangeGate` Frame Filtering** | Yes | Synthetic / constrained test | `60.47%` frame suppression reported over `30.7 s` in a **constrained-mode synthetic test**; **normal-mode `10–15 FPS` capture is NOT yet verified** |
 | **Live Voice / Headset Acceptance** | Yes | Partial / hardware-gated | Full 6-phrase live Bluetooth headset acceptance across EN/HI/Hinglish remains pending |
 | **Antigravity IDE Live Relay** | Read-and-draft implemented | Read-only / draft-gated | Live message send is never run without explicit approval of the exact draft text |
@@ -290,6 +293,11 @@ aero jobs track stats            # Check job application tracker stats
 aero mcp health --live           # Probe configured external MCP servers
 aero learn status                # Review failure & habit learning suggestions
 aero route debug "open chrome"   # Trace multilingual routing without executing
+aero brain byo presets           # List BYO presets (OpenAI, Anthropic, DeepSeek, LM Studio, vLLM, etc.)
+aero brain byo list              # Unified masked status across built-in, custom & aero_core env keys
+aero brain byo export-toml       # Print non-secret aero_core TOML snippet (env-var names only)
+aero task trace <id>             # Unified Planner/Decide/Brain/Executor/Verifier timeline
+aero vision start --window <hwnd> --changed-only  # AWGC v3 native changed-frame gating
 aero eval --with-logs --json     # Run routing, safety, visual & replay eval suite
 aero vision targets              # List non-sensitive capture windows
 aero vision status               # Check local capture & resource pressure (cloud=OFF)

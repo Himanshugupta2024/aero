@@ -110,6 +110,83 @@ class SCKBackend:
         return _cgimage_to_pil(image)
 
 
+class SCKStreamBackend:
+    """macOS 14+ ScreenCaptureKit continuous stream emitting changed frames only via dirty rects.
+
+    Note: mock-tested on Windows; live runtime verification requires macOS 14+ hardware with
+    Screen Recording permission.
+    """
+
+    name = "screencapturekit_stream"
+
+    def __init__(
+        self,
+        exclude_bundle_ids: list[str] | None = None,
+        shows_cursor: bool = True,
+        heartbeat_s: float = 2.0,
+        on_changed_frame=None,
+    ) -> None:
+        if sys.platform == "win32":
+            raise CaptureError("sck-stream is macOS-only; use AeroCaptureBridge WGC or mss on Windows")
+        import ScreenCaptureKit  # noqa: F401  (lazy import check)
+
+        self.exclude = set(exclude_bundle_ids or [])
+        self.shows_cursor = bool(shows_cursor)
+        self.heartbeat_s = max(0.25, float(heartbeat_s))
+        self.on_changed_frame = on_changed_frame
+        self._has_baseline = False
+        self._last_emit_mono = 0.0
+        self._stream = None
+        self.stats: dict[str, int] = {
+            "received": 0,
+            "emitted": 0,
+            "skipped_unchanged": 0,
+            "skipped_non_complete": 0,
+            "heartbeats": 0,
+        }
+
+    def process_frame_info(self, frame_info: dict, *, frame_factory) -> bool:
+        """Filter one SCStream frame using SCFrameStatus.Complete, dirty rects, and heartbeat_s."""
+        import ScreenCaptureKit as SCK
+
+        self.stats["received"] += 1
+        complete_val = getattr(SCK, "SCFrameStatusComplete", 0)
+        status_key = getattr(SCK, "SCStreamFrameInfoStatus", "status")
+        dirty_key = getattr(SCK, "SCStreamFrameInfoDirtyRects", "dirty_rects")
+
+        status = frame_info.get(status_key, complete_val)
+        if status != complete_val:
+            self.stats["skipped_non_complete"] += 1
+            return False
+
+        dirty_rects = frame_info.get(dirty_key) or []
+        now = time.monotonic()
+        is_first = not self._has_baseline
+        is_heartbeat = self._has_baseline and not dirty_rects and (now - self._last_emit_mono) >= self.heartbeat_s
+        if not is_first and not dirty_rects and not is_heartbeat:
+            self.stats["skipped_unchanged"] += 1
+            return False
+
+        frame = frame_factory()
+        self._has_baseline = True
+        self._last_emit_mono = now
+        self.stats["emitted"] += 1
+        if is_heartbeat:
+            self.stats["heartbeats"] += 1
+        if self.on_changed_frame is not None:
+            self.on_changed_frame(frame, is_heartbeat)
+        return True
+
+    def stop(self) -> None:
+        stream = self._stream
+        self._stream = None
+        if stream is not None and hasattr(stream, "stopCaptureWithCompletionHandler_"):
+            try:
+                _wait(lambda h: stream.stopCaptureWithCompletionHandler_(h), timeout=2.0)
+            except Exception:
+                pass
+
+
 class MSSBackend:
     name = "mss"
 
@@ -143,10 +220,15 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
     if sys.platform == "win32":
         if exclude_bundle_ids:
             raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")
-        if prefer in ("sck", "screencapturekit"):
+        if prefer in ("sck", "sck-stream", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
             prefer = "mss"
+    if prefer in ("sck-stream", "screencapturekit_stream"):
+        try:
+            return SCKStreamBackend(exclude_bundle_ids)
+        except Exception as exc:
+            errors.append(f"sck-stream: {exc}")
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)

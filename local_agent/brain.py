@@ -168,7 +168,7 @@ def save_env_key(
     """Persist an API key safely into ~/.aero/.env and update environ."""
     raw_name = (provider_or_var or "").strip()
     var_name = KEY_MAP.get(raw_name, "") or KEY_MAP.get(raw_name.lower(), "")
-    if not var_name and allow_custom and re.match(r"^[A-Z][A-Z0-9_]{1,63}_(?:API_)?KEY$", raw_name):
+    if not var_name and allow_custom and _is_allowed_custom_env_var(raw_name):
         var_name = raw_name
     if not var_name:
         raise ValueError(f"Unknown key provider '{provider_or_var}'. Use gemini, groq, openrouter, or openai.")
@@ -247,7 +247,7 @@ def _is_allowed_custom_env_var(env_var: str) -> bool:
 _BUILTIN_PROVIDERS = frozenset({"auto", "ollama", "gemini", "groq", "openrouter", "openai"})
 
 
-def _normalize_custom_base_url(url: str) -> str:
+def _normalize_custom_base_url(url: str, *, protocol: str = "openai-compatible") -> str:
     clean = (url or "").strip().rstrip("/")
     low = clean.lower()
     if low.startswith("https://"):
@@ -258,7 +258,11 @@ def _normalize_custom_base_url(url: str) -> str:
         raise ValueError("Custom API base URL must use https:// (or http://localhost / http://127.0.0.1 for local models).")
     if any(ch.isspace() for ch in clean):
         raise ValueError("Custom API base URL cannot contain whitespace.")
-    if not low.endswith("/chat/completions"):
+    proto = (protocol or "openai-compatible").strip().lower()
+    if proto == "anthropic":
+        if not low.endswith("/messages"):
+            clean = f"{clean}/messages"
+    elif not low.endswith("/chat/completions"):
         clean = f"{clean}/chat/completions"
     return clean
 
@@ -1003,15 +1007,18 @@ class AeroBrain:
             cname = str(name or "").strip().lower()
             if not _CUSTOM_NAME_RE.match(cname) or cname in _BUILTIN_PROVIDERS or not isinstance(item, dict):
                 continue
+            proto = str(item.get("protocol") or "openai-compatible").strip().lower()
+            if proto not in {"openai-compatible", "anthropic"}:
+                proto = "openai-compatible"
             try:
-                base_url = _normalize_custom_base_url(str(item.get("base_url") or ""))
+                base_url = _normalize_custom_base_url(str(item.get("base_url") or ""), protocol=proto)
             except ValueError:
                 continue
             model = str(item.get("model") or "").strip()
             env_var = str(item.get("api_key_env") or "").strip()
             if not model or not _is_allowed_custom_env_var(env_var):
                 continue
-            out[cname] = {
+            entry_out: dict[str, Any] = {
                 "name": cname,
                 "base_url": base_url,
                 "model": model,
@@ -1019,6 +1026,9 @@ class AeroBrain:
                 "supports_vision": bool(item.get("supports_vision", False)),
                 "enabled": bool(item.get("enabled", True)),
             }
+            if proto != "openai-compatible":
+                entry_out["protocol"] = proto
+            out[cname] = entry_out
         return out
 
     def list_custom_providers(self) -> list[dict[str, Any]]:
@@ -1042,12 +1052,16 @@ class AeroBrain:
         api_key_env: str = "",
         supports_vision: bool = False,
         api_key: str | None = None,
+        protocol: str = "openai-compatible",
     ) -> dict[str, Any]:
-        """Register an OpenAI-compatible custom or multimodal API endpoint (key stored in .env only)."""
+        """Register an OpenAI-compatible or Anthropic BYO API endpoint (key stored in .env only)."""
         cname = (name or "").strip().lower()
         if not _CUSTOM_NAME_RE.match(cname) or cname in _BUILTIN_PROVIDERS:
             raise ValueError(f"Invalid custom provider name '{name}'. Use lowercase letters/digits/-/_ (not a built-in name).")
-        clean_url = _normalize_custom_base_url(base_url)
+        proto = (protocol or "openai-compatible").strip().lower()
+        if proto not in {"openai-compatible", "anthropic"}:
+            raise ValueError(f"Unsupported protocol '{protocol}'. Choose 'openai-compatible' or 'anthropic'.")
+        clean_url = _normalize_custom_base_url(base_url, protocol=proto)
         clean_model = (model or "").strip()
         if not clean_model or any(ch.isspace() for ch in clean_model):
             raise ValueError("Model name cannot be empty or contain spaces.")
@@ -1065,7 +1079,7 @@ class AeroBrain:
         if clean_cfg["mode"] not in VALID_MODES:
             clean_cfg["mode"] = "auto"
         custom_map = self._sanitize_custom_providers(raw.get("custom_providers"))
-        entry = {
+        entry: dict[str, Any] = {
             "name": cname,
             "base_url": clean_url,
             "model": clean_model,
@@ -1073,6 +1087,8 @@ class AeroBrain:
             "supports_vision": bool(supports_vision),
             "enabled": True,
         }
+        if proto != "openai-compatible":
+            entry["protocol"] = proto
         custom_map[cname] = entry
         out_payload: dict[str, Any] = {**clean_cfg, "custom_providers": custom_map}
         ok_w, err_w = atomic_write_json(
@@ -1671,8 +1687,54 @@ class AeroBrain:
         if image_png and not info.get("supports_vision", False):
             return BrainReply(False, "", f"custom:{cname}", info["model"], f"{cname} is text-only")
         url = str(info["base_url"])
+        proto = str(info.get("protocol") or "openai-compatible").lower()
         is_local = url.lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
         key = self.get_key(cname) or ("local" if is_local else "")
+        if proto == "anthropic":
+            if not key or key == "local":
+                return BrainReply(False, "", f"custom:{cname}", str(info["model"]), f"{cname.upper()} API key not set")
+            content_blocks: list[dict[str, Any]] = []
+            if image_png and info.get("supports_vision", False):
+                content_blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": base64.b64encode(image_png).decode("ascii"),
+                        },
+                    }
+                )
+            content_blocks.append({"type": "text", "text": prompt})
+            payload: dict[str, Any] = {
+                "model": str(info["model"]),
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": content_blocks}],
+            }
+            if system.strip():
+                payload["system"] = system.strip()
+            headers = {
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            code, data, err = self._post_json_timed(
+                provider=f"custom:{cname}",
+                model=str(info["model"]),
+                url=url,
+                headers=headers,
+                payload=payload,
+                timeout_s=timeout_s,
+                secrets=self._active_secrets(),
+            )
+            if err or not data:
+                return BrainReply(False, "", f"custom:{cname}", str(info["model"]), err or f"HTTP {code}")
+            blocks = data.get("content") or []
+            txt = "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+            stop_reason = str(data.get("stop_reason") or "")
+            if not txt:
+                return BrainReply(False, "", f"custom:{cname}", str(info["model"]), "Empty Anthropic response", finish_reason=stop_reason)
+            return BrainReply(True, txt, f"custom:{cname}", str(info["model"]), truncated=stop_reason == "max_tokens", finish_reason=stop_reason)
         return self._call_openai_chat(
             provider=f"custom:{cname}",
             url=url,

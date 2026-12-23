@@ -16,8 +16,9 @@ namespace AeroCaptureBridge;
 
 internal sealed class WgcSession : IDisposable
 {
-    public const int IpcVersion = 2;
-    public const string BridgeVersion = "2.0.0";
+    public const int IpcVersion = 3;
+    public const int DefaultIpcVersion = 2;
+    public const string BridgeVersion = "3.0.0";
     private const uint MonitorInfoPrimary = 0x00000001;
     private static readonly Guid GraphicsCaptureItemIid = new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
     private static readonly Guid D3D11Texture2DIid = new("6F15AAF2-D208-4E89-9AB4-489535D34F9C");
@@ -97,6 +98,11 @@ internal sealed class WgcSession : IDisposable
     private int _maxWidth = 1280;
     private int _maxHeight = 1280;
     private bool _usedWarp;
+    private bool _changedOnly;
+    private int _heartbeatMs = 2000;
+    private double _changeThreshold = 0.03;
+    private int _activeIpcVersion = DefaultIpcVersion;
+    private readonly FrameChangeHasher _changeHasher = new();
     private long _hwnd;
     private volatile bool _paused;
     private volatile bool _disposed;
@@ -105,6 +111,8 @@ internal sealed class WgcSession : IDisposable
     {
         _stdout = stdout;
     }
+
+    public int ActiveIpcVersion => _activeIpcVersion;
 
     public bool IsSupported() => GraphicsCaptureSession.IsSupported();
 
@@ -128,7 +136,16 @@ internal sealed class WgcSession : IDisposable
     public void Pause() => _paused = true;
     public void Resume() => _paused = false;
 
-    public void Start(string kind, long hwnd, int monitorIndex, double fps, int maxWidth, int maxHeight = 1280)
+    public void Start(
+        string kind,
+        long hwnd,
+        int monitorIndex,
+        double fps,
+        int maxWidth,
+        int maxHeight = 1280,
+        bool changedOnly = false,
+        int heartbeatMs = 2000,
+        double changeThreshold = 0.03)
     {
         Stop();
         if (!GraphicsCaptureSession.IsSupported())
@@ -139,6 +156,11 @@ internal sealed class WgcSession : IDisposable
         SetFps(fps);
         _maxWidth = Math.Clamp(maxWidth, 160, 1920);
         _maxHeight = Math.Clamp(maxHeight, 160, 1920);
+        _changedOnly = changedOnly;
+        _heartbeatMs = Math.Clamp(heartbeatMs, 250, 30000);
+        _changeThreshold = Math.Clamp(changeThreshold, 0.002, 0.5);
+        _activeIpcVersion = changedOnly ? IpcVersion : DefaultIpcVersion;
+        _changeHasher.Reset();
         _hwnd = hwnd;
         _paused = false;
         _droppedNative = 0;
@@ -350,6 +372,7 @@ internal sealed class WgcSession : IDisposable
                 if (resized && contentSize.Width > 0 && contentSize.Height > 0 && _winrtDevice is not null)
                 {
                     _lastSize = contentSize;
+                    _changeHasher.Reset();
                     sender.Recreate(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
                     EmitEvent("resize", $"size={contentSize.Width}x{contentSize.Height}", contentSize.Width, contentSize.Height);
                     // Skip reading the pre-recreate frame; next event carries the resized surface.
@@ -402,13 +425,47 @@ internal sealed class WgcSession : IDisposable
                     return;
                 }
 
+                long tCopy0 = Stopwatch.GetTimestamp();
                 _d3dContext.CopyResource(_staging, srcTex);
                 var map = _d3dContext.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
-                int outW, outH, payloadLen;
+                long tCopy1 = Stopwatch.GetTimestamp();
+                double copyMs = Math.Round(((tCopy1 - tCopy0) * 1000.0) / _qpcFreq, 3);
+                double hashMs = 0.0;
+                double downscaleMs = 0.0;
+                int activeTiles = 0;
+                bool isHeartbeat = false;
+                int outW = 0, outH = 0, payloadLen = 0;
+                bool skipUnchanged = false;
                 try
                 {
-                    (pooled, payloadLen, outW, outH) = DownscaleToRgbPooled(
-                        map.DataPointer, (int)map.RowPitch, (int)desc.Width, (int)desc.Height, _maxWidth, _maxHeight);
+                    if (_changedOnly)
+                    {
+                        long tHash0 = Stopwatch.GetTimestamp();
+                        var chk = _changeHasher.Evaluate(
+                            map.DataPointer,
+                            (int)map.RowPitch,
+                            (int)desc.Width,
+                            (int)desc.Height,
+                            nowQpc,
+                            _qpcFreq,
+                            _changeThreshold,
+                            _heartbeatMs);
+                        long tHash1 = Stopwatch.GetTimestamp();
+                        hashMs = Math.Round(((tHash1 - tHash0) * 1000.0) / _qpcFreq, 3);
+                        activeTiles = chk.ActiveTiles;
+                        isHeartbeat = chk.IsHeartbeat;
+                        if (!chk.ShouldEmit)
+                            skipUnchanged = true;
+                    }
+
+                    if (!skipUnchanged)
+                    {
+                        long tDs0 = Stopwatch.GetTimestamp();
+                        (pooled, payloadLen, outW, outH) = DownscaleToRgbPooled(
+                            map.DataPointer, (int)map.RowPitch, (int)desc.Width, (int)desc.Height, _maxWidth, _maxHeight);
+                        long tDs1 = Stopwatch.GetTimestamp();
+                        downscaleMs = Math.Round(((tDs1 - tDs0) * 1000.0) / _qpcFreq, 3);
+                    }
                 }
                 finally
                 {
@@ -417,10 +474,31 @@ internal sealed class WgcSession : IDisposable
 
                 long seq = Interlocked.Increment(ref _seq);
                 double tsMs = (nowQpc * 1000.0) / _qpcFreq;
+                if (skipUnchanged)
+                {
+                    // Header-only unchanged notification does not consume a Python frame credit.
+                    AddCredits(1);
+                    var evHdr = new
+                    {
+                        type = "event",
+                        ipc_version = _activeIpcVersion,
+                        ev = "frame_unchanged",
+                        seq,
+                        ts_qpc_ms = Math.Round(tsMs, 2),
+                        copy_ms = copyMs,
+                        hash_ms = hashMs,
+                        used_warp = _usedWarp,
+                        active_tiles = 0,
+                        dropped_native = Interlocked.Read(ref _droppedNative),
+                    };
+                    WritePacket(evHdr, ReadOnlySpan<byte>.Empty);
+                    return;
+                }
+
                 var header = new
                 {
                     type = "frame",
-                    ipc_version = IpcVersion,
+                    ipc_version = _activeIpcVersion,
                     seq,
                     ts_qpc_ms = Math.Round(tsMs, 2),
                     width = outW,
@@ -428,9 +506,15 @@ internal sealed class WgcSession : IDisposable
                     fmt = "rgb24",
                     hwnd = _hwnd,
                     resize = resized,
+                    heartbeat = isHeartbeat,
+                    active_tiles = activeTiles,
+                    copy_ms = copyMs,
+                    hash_ms = hashMs,
+                    downscale_ms = downscaleMs,
+                    used_warp = _usedWarp,
                     dropped_native = Interlocked.Read(ref _droppedNative),
                 };
-                WritePacket(header, pooled.AsSpan(0, payloadLen));
+                WritePacket(header, pooled!.AsSpan(0, payloadLen));
             }
             catch (Exception ex)
             {
@@ -550,7 +634,7 @@ internal sealed class WgcSession : IDisposable
         var header = new
         {
             type = "event",
-            ipc_version = IpcVersion,
+            ipc_version = _activeIpcVersion,
             ev,
             detail,
             width,

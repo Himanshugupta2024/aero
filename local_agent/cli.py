@@ -623,6 +623,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--provider", default="", help="Cloud vision provider ID for 'aero vision consent' (e.g. gemini_live_ws, openai_gpt_live_1_2)")
     p_vis.add_argument("--ttl-hours", type=float, default=24.0, help="Consent token TTL in hours for 'aero vision consent grant' (default: 24)")
     p_vis.add_argument("--backend", default="auto", choices=("auto", "mss", "wgc"), help="Capture backend (auto prefers WGC bridge when built)")
+    p_vis.add_argument("--changed-only", action="store_true", help="Negotiate AWGC v3 native changed-frame gating (default keeps AWGC v2 compatibility)")
+    p_vis.add_argument("--heartbeat-ms", type=int, default=2000, help="AWGC v3 heartbeat frame interval in ms (250-30000, default 2000)")
+    p_vis.add_argument("--change-threshold", type=float, default=0.03, help="AWGC v3 tile luma delta threshold (0.002-0.5, default 0.03)")
     p_vis.add_argument("--perceive", action="store_true", help="Enable UIA-first + local WinRT OCR fallback on ROI change")
     p_vis.add_argument("--remember", action="store_true", help="Opt-in: save scrubbed, non-sensitive UIA/OCR summaries to local SQLite memory (requires --perceive)")
     p_vis.add_argument("--query", default="", help="Optional search query for 'aero vision recall'")
@@ -3235,6 +3238,9 @@ def _cmd_vision(args: argparse.Namespace) -> int:
         daemon = LiveVisionDaemon(
             memory_store=mem_store,
             publish_state=True,
+            changed_only=bool(getattr(args, "changed_only", False)),
+            heartbeat_ms=int(getattr(args, "heartbeat_ms", 2000) or 2000),
+            change_threshold=float(getattr(args, "change_threshold", 0.03) or 0.03),
             on_alert=(lambda a: print(f"[WatchAlert:{a.get('rule')}] {a.get('summary')}", flush=True)) if not args.json else None,
         )
         res = daemon.start(
@@ -3297,7 +3303,13 @@ def _cmd_vision(args: argparse.Namespace) -> int:
     buf = live_capture.LatestFrameBuffer(max_frames=2)
     wgc_exe = live_capture.default_wgc_bridge_exe()
     if req_backend == "wgc" or (req_backend == "auto" and wgc_exe):
-        backend: Any = live_capture.WgcBridgeBackend(bridge_exe=wgc_exe, buffer=buf)
+        backend: Any = live_capture.WgcBridgeBackend(
+            bridge_exe=wgc_exe,
+            buffer=buf,
+            changed_only=bool(getattr(args, "changed_only", False)),
+            heartbeat_ms=int(getattr(args, "heartbeat_ms", 2000) or 2000),
+            change_threshold=float(getattr(args, "change_threshold", 0.03) or 0.03),
+        )
     else:
         backend = live_capture.MssCaptureBackend(buffer=buf)
     sess = live_capture.LiveCaptureSession(backend=backend)

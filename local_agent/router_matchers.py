@@ -203,7 +203,7 @@ def _match_screen_qa(text: str) -> Intent | None:
         return Intent("screen_qa", target=tgt, args={"prompt": s}, raw_text=s)
 
     if re.match(
-        r"^(?:(?:read|scan|see|view|look\s+at|check|review)\s+(?:(?:the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen(?:\s+(?:and|aur)\s+(?:review|check|explain|summarize|analyze|analyse)\s+.+)?|"
+        r"^(?:(?:read|scan|see|view|look\s+at|check|review)\s+(?:(?:the|my|this)\s+)?(?:(?:text|content)\s+(?:(?:currently|now)\s+)?(?:(?:displayed|shown|visible)\s+)?on\s+(?:(?:the|my|this)\s+)?)?(?:(?:current|active|visible)\s+)?screen(?:\s+(?:and|aur)\s+(?:review|check|explain|summarize|analyze|analyse)\s+.+)?|"
         r"(?:review|check|analyze|analyse)\s+(?:(?:the|my|this)\s+)?(?:code|coding)(?:\s+on\s+(?:the|my|this)\s+screen)?|"
         r"(?:(?:is|ye|yeh|the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen\s+(?:ko\s+)?(?:read|scan|review|check)(?:\s+(?:karo|kar\s+do))?|"
         r"what(?:'s|\s+is)\s+(?:happening|going\s+on|shown|showing|visible|displayed)?\s*(?:on\s+)?(?:(?:the|my|this)\s+)?(?:(?:current|active|visible)\s+)?screen|"
@@ -512,6 +512,12 @@ def _match_job_search(text: str) -> Intent | None:
         r"(?:\s+(?:jobs?|openings?|roles?|internships?)\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?\s*$",
         "",
         s_job,
+        flags=re.I,
+    ).strip(" ,.")
+    s_clean = re.sub(
+        r",?\s*(?:and\s+)?(?:(?:filter|shortlist)(?:\s+them)?\s+)?without\s+(?:auto[\s-]?)?applying(?:\s+automatically)?\s*$",
+        "",
+        s_clean,
         flags=re.I,
     ).strip(" ,.")
     if re.search(r"\b(?:jobs?|openings?|roles?|internships?)\s+(?:for|of)\b", s_clean, re.I):

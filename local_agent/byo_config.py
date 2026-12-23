@@ -316,7 +316,7 @@ def configure_byo_provider(
     except ValueError as exc:
         return False, str(exc)
     key_state = "key saved in .env" if (api_key and api_key.strip()) else ("local/no-key" if _is_loopback_url(entry["base_url"]) else f"expects {entry['api_key_env']}")
-    return True, f"Configured BYO provider '{entry['name']}' ({entry['model']}, {entry['protocol']}, {key_state})."
+    return True, f"Configured BYO provider '{entry['name']}' ({entry['model']}, {entry.get('protocol', eff_protocol)}, {key_state})."
 
 
 def remove_byo_provider(brain: AeroBrain, name: str, *, delete_key: bool = False) -> tuple[bool, str]:
