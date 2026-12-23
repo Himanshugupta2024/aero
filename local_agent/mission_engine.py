@@ -346,10 +346,126 @@ def _extract_step_fact(skill_name: str, params_d: dict[str, Any], out: dict[str,
     return ""
 
 
+_FILES_PREPLAN_BAIL_RE = re.compile(
+    r"(?:;|\b(?:then|after|before|email|mail|whatsapp|send|upload|post|share|commit|push|notify|"
+    r"and\s+(?:delete|trash|remove|rename|move|copy|zip|unzip|sort))\b)",
+    re.I,
+)
+_PREPLAN_PATH_TOK = r"[A-Za-z0-9_.\-/\\:~]+"
+
+
+def _clean_preplan_path(raw_p: str) -> str:
+    return (raw_p or "").strip().strip(".,;:'\"`").rstrip("/\\") or (raw_p or "").strip().strip(".,;:'\"`")
+
+
+def _build_files_preplan(goal: str) -> list[tuple[str, dict[str, Any], str]] | None:
+    """Map unambiguous single-intent files.* goals into verified zero-LLM steps (all safety gates still run)."""
+    raw = " ".join((goal or "").split()).strip()
+    if not raw or len(raw) > 200 or _FILES_PREPLAN_BAIL_RE.search(raw):
+        return None
+    low = raw.lower().rstrip(".!?")
+
+    # 1) Sort folder by file type.
+    m_sort = re.match(
+        rf"^(?:please\s+)?sort\s+(?:my\s+|the\s+)?({_PREPLAN_PATH_TOK})(?:\s+folder)?(?:\s+into\s+subfolders?)?(?:\s+by\s+file\s+type)?$",
+        low,
+    ) or re.match(rf"^({_PREPLAN_PATH_TOK})\s+(?:folder\s+)?sort\s+karo$", low)
+    if m_sort:
+        folder = _clean_preplan_path(m_sort.group(1))
+        if folder:
+            return [("files.apply_sort", {"folder": folder}, f"Sort {folder} by file type")]
+
+    # 2) Top-N largest files in <folder>.
+    m_large = re.match(
+        rf"^(?:please\s+)?(?:list|show|find)\s+(?:the\s+)?(?:top\s+)?(\d{{1,2}})\s+largest\s+files?\s+in\s+(?:my\s+|the\s+)?({_PREPLAN_PATH_TOK})(?:\s+(?:without\s+deleting|do\s+not\s+delete|read[- ]?only).*)?$",
+        raw.rstrip(".!?"),
+        re.I,
+    ) or re.match(
+        rf"^({_PREPLAN_PATH_TOK})\s+(?:mein|me|in)\s+sabse\s+badi\s+(\d{{1,2}})\s+files?\s+(?:dikhao|batao)$",
+        raw.rstrip(".!?"),
+        re.I,
+    )
+    if m_large:
+        g1, g2 = m_large.group(1), m_large.group(2)
+        n_s, folder_raw = (g1, g2) if g1.isdigit() else (g2, g1)
+        n_val = max(1, min(50, int(n_s)))
+        folder = _clean_preplan_path(folder_raw)
+        if folder:
+            return [("files.find_largest", {"path": folder, "top_n": n_val}, f"Find top {n_val} largest files in {folder}")]
+
+    # 3) Find duplicate files in <folder> (read-only).
+    m_dup = re.match(
+        rf"^(?:please\s+)?(?:find|list|check|report)\s+(?:all\s+)?duplicate\s+files?\s+in\s+(?:my\s+|the\s+)?({_PREPLAN_PATH_TOK})(?:\s+and\s+report\s+them)?(?:[\s,]+(?:do\s+not|don['’]?t|without)\s+(?:delete|deleting|remove|removing)(?:\s+anything)?)?$",
+        raw.rstrip(".!?"),
+        re.I,
+    )
+    if m_dup:
+        folder = _clean_preplan_path(m_dup.group(1))
+        if folder:
+            return [("files.find_duplicates", {"path": folder}, f"Find duplicate files in {folder}")]
+
+    # 4) Zip <src> to/into <dst>.
+    m_zip = re.match(
+        rf"^(?:please\s+)?zip\s+(?:the\s+)?({_PREPLAN_PATH_TOK})\s+(?:to|into|as)\s+({_PREPLAN_PATH_TOK})$",
+        raw.rstrip(".!?"),
+        re.I,
+    )
+    if m_zip:
+        src = _clean_preplan_path(m_zip.group(1))
+        dst = _clean_preplan_path(m_zip.group(2))
+        if src and dst and dst.lower().endswith(".zip"):
+            return [("files.zip", {"src": src, "dst": dst}, f"Zip {src} to {dst}")]
+
+    # 5) Unzip <src> to/into <dst>.
+    m_unzip = re.match(
+        rf"^(?:please\s+)?unzip\s+(?:the\s+)?({_PREPLAN_PATH_TOK})\s+(?:to|into)\s+({_PREPLAN_PATH_TOK})$",
+        raw.rstrip(".!?"),
+        re.I,
+    )
+    if m_unzip:
+        src = _clean_preplan_path(m_unzip.group(1))
+        dst = _clean_preplan_path(m_unzip.group(2))
+        if src and dst and src.lower().endswith(".zip"):
+            return [("files.unzip", {"src": src, "dst": dst}, f"Unzip {src} into {dst}")]
+
+    # 6) Create 1–4 folders (e.g. "Create folders Projects/Alpha/src and Projects/Alpha/docs").
+    m_mkdir = re.match(
+        r"^(?:please\s+)?(?:create|make)\s+(?:the\s+)?folders?\s+(.+)$",
+        raw.rstrip(".!?"),
+        re.I,
+    )
+    if m_mkdir:
+        parts = [
+            _clean_preplan_path(tok)
+            for tok in re.split(r"\s*(?:,|\band\b|\baur\b)\s*", m_mkdir.group(1), flags=re.I)
+            if tok.strip()
+        ]
+        if 1 <= len(parts) <= 4 and all(re.fullmatch(_PREPLAN_PATH_TOK, p) for p in parts):
+            return [("files.mkdir", {"path": p}, f"Create folder {p}") for p in parts]
+
+    return None
+
+
 def _build_deterministic_steps(goal: str) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
     """Map common high-value goals into validated multi-skill step plans without needing LLM."""
     raw = " ".join((goal or "").split()).strip()
     low = raw.lower()
+
+    file_plan = _build_files_preplan(raw)
+    if file_plan:
+        steps: list[dict[str, Any]] = []
+        prev_id = ""
+        for idx, (sk, prm, ttl) in enumerate(file_plan, 1):
+            sid = f"f{idx}"
+            steps.append({
+                "step_id": sid,
+                "title": ttl,
+                "skill": sk,
+                "params": prm,
+                "depends_on": [prev_id] if prev_id else [],
+            })
+            prev_id = sid
+        return {"domain": "files"}, [], steps
 
     if any(tok in low for tok in ("application tracker", "job tracker", "tracker summary", "daily job summary")):
         steps = [
@@ -2758,6 +2874,45 @@ class MissionEngine:
                     summary = str((last_result or {}).get("error") or "Fast path failed.")
                     error_out = summary
                 _persist_state()
+
+        # 3h: Safe deterministic files.* pre-plan (0 LLM calls; every step still passes policy/approval/undo/verifier).
+        if not final_status and not resuming and not existing_steps:
+            pre_files = _build_files_preplan(goal)
+            if pre_files and all(self.registry.get(sk) is not None for sk, _p, _t in pre_files):
+                pre_ok = True
+                for idx_p, (p_skill, p_params, p_title) in enumerate(pre_files, 1):
+                    if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+                        final_status = "CANCELLED"
+                        summary = f"Cancelled by user (Esc x2); {completed_n} step(s) verified."
+                        pre_ok = False
+                        break
+                    sig_p = self._call_sig(p_skill, p_params)
+                    sig_counts[sig_p] = sig_counts.get(sig_p, 0) + 1
+                    recent_sigs.append(sig_p)
+                    outcome, last_result = _run_candidate(f"a{idx_p}", p_skill, p_params, {}, p_title)
+                    if outcome == "waiting_approval":
+                        final_status = "WAITING_APPROVAL"
+                        summary = str((last_result or {}).get("error") or "Approval required.")
+                        pre_ok = False
+                        break
+                    if outcome == "cancelled":
+                        final_status = "CANCELLED"
+                        summary = str((last_result or {}).get("error") or "Cancelled.")
+                        pre_ok = False
+                        break
+                    if outcome != "continue" or not bool((last_result or {}).get("ok")):
+                        final_status = "PARTIAL" if completed_n > 0 else "FAILED"
+                        summary = str((last_result or {}).get("error") or f"Pre-plan step {p_skill} failed.")
+                        error_out = summary
+                        pre_ok = False
+                        break
+                if pre_ok and completed_n == len(pre_files):
+                    final_status = "COMPLETED"
+                    if prior_facts:
+                        summary = scrub_audit_detail("; ".join(prior_facts[-len(pre_files):]), max_chars=360)
+                    else:
+                        summary = str((last_result or {}).get("summary") or f"Completed {completed_n} verified step(s).")
+                _persist_state()
                 self.store.transition(tid, final_status, summary=summary, error=error_out)
                 loaded = self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid, "status": final_status}
                 loaded["side_effects_attempted"] = side_effects_attempted
@@ -2779,6 +2934,7 @@ class MissionEngine:
                     )
                     last_result = res_w
                     _persist_state()
+
                     if outcome_w == "waiting_approval":
                         final_status = "WAITING_APPROVAL"
                         summary = str(res_w.get("error") or "Approval still required.")
@@ -3045,6 +3201,7 @@ class MissionEngine:
                     _add_reflection(f"d{seq_next}", "planner", {}, "Refused done with 0 verified steps")
                     decisions.append({"step_id": f"d{seq_next}", "decision": "done", "status": "rejected", "reason": "no verified evidence"})
                     _persist_state()
+
                     continue
                 final_status = "COMPLETED"
                 summary = scrub_audit_detail(str(parsed.get("summary") or f"Completed {completed_n} verified step(s)."), max_chars=280)

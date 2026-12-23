@@ -445,7 +445,7 @@ class Phase3AgenticTests(unittest.TestCase):
                 {"decision": "call", "skill": "files.apply_sort", "params": {"folder": "Downloads"}, "reason": "s3"},
             ])
             eng3, _, _ = _make_engine(Path(td) / "sort", reg=reg, brain=brain_sort)
-            res3 = eng3.run_agentic("sort Downloads", budget=resources.ExecutionBudget(max_steps=10, max_seconds=30.0, max_llm_calls=10))
+            res3 = eng3.run_agentic("organize Downloads carefully", budget=resources.ExecutionBudget(max_steps=10, max_seconds=30.0, max_llm_calls=10))
             self.assertFalse(res3["ok"])
             self.assertIn("loop guard", res3["result_summary"].lower())
 
