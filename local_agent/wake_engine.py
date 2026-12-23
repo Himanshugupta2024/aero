@@ -19,7 +19,12 @@ from typing import Any, Callable
 
 from .audio_pipeline import AudioChunk, PreRollRingBuffer
 
-DEFAULT_HOME_DIR = Path.home() / ".aero"
+def _resolve_home_dir() -> Path:
+    raw = (os.environ.get("AERO_HOME") or "").strip()
+    return Path(raw) if raw else (Path.home() / ".aero")
+
+
+DEFAULT_HOME_DIR = _resolve_home_dir()
 
 
 class WakeState(str, Enum):

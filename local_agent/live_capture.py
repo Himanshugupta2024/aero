@@ -86,7 +86,9 @@ def _fetch_password_rects(
         else:
             from . import screen_find
 
-            res = screen_find.uia_password_rects(hwnd=int(hwnd or 0))
+            res, ok, _err = screen_find.uia_password_rects_checked(hwnd=int(hwnd or 0))
+            if not ok:
+                return None
     except Exception:
         return None
     if res is None or not isinstance(res, list):

@@ -633,6 +633,14 @@ def _match_job_search(text: str) -> Intent | None:
         explicit_loc = ""
     if not role or role.lower() in {"a", "the", "me", "my", "some", "good", "job", "jobs", "related"}:
         return None
+    if re.search(r"\b(?:step\s+by\s+step|all\s+theory|explain|tutorial|how\s+to)\b", role, re.I):
+        p_lbl = ", ".join(p.title() for p in plats)
+        return Intent(
+            "ask_user",
+            target=f"Which job role should I search on {p_lbl}?",
+            args={"slot": "job_role", "original_text": f"find jobs on {','.join(plats)}"},
+            raw_text=s,
+        )
     suggested_loc = False
     if explicit_loc:
         loc = explicit_loc
@@ -944,7 +952,7 @@ _IDE_RELAY_EXTERNAL_EXCLUDE_RE = re.compile(
 )
 
 _IDE_RELAY_AG_RE = re.compile(
-    r"(?:\banti\s*gravity\b|\bantigravity\b|\bide\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)",
+    r"(?:\banti\s*gravit(?:y|a)\b|\bantigravit(?:y|a)\b|\bide\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)",
     re.I,
 )
 
@@ -1103,7 +1111,9 @@ def _match_ide_inspect(text: str) -> Intent | None:
 
     # Ignore 'antigravity' when it appears solely inside a filesystem path (e.g. .gemini\antigravity\...).
     low_no_paths = re.sub(r"(?:[a-z]:)?[\\/][^\s,;]+", " ", low)
-    has_ag = bool(re.search(r"(?:\banti\s*gravity\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी)", raw, re.I) and re.search(r"\banti\s*gravity\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी", re.sub(r"(?:[a-zA-Z]:)?[\\/][^\s,;]+", " ", raw), re.I) or re.search(r"\banti\s*gravity\b", low_no_paths))
+    ag_pat = r"\banti\s*gravit(?:y|a)\b|अंटी\s*क्रेविटी|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी|आंटी\s*ग्रेविटी"
+    raw_no_paths = re.sub(r"(?:[a-zA-Z]:)?[\\/][^\s,;]+", " ", raw)
+    has_ag = bool(re.search(ag_pat, raw_no_paths, re.I) or re.search(r"\banti\s*gravit(?:y|a)\b", low_no_paths))
     has_terminal = bool(re.search(r"\b(?:terminal|console|shell)\b", low) and re.search(r"\b(?:output|error|log|result|aaya|aya|kya|show|read|check|batao|bata|dikhao)\b", low))
     has_last_msg = bool(
         re.search(
