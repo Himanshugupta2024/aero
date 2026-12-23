@@ -83,6 +83,7 @@ def generate_recommendations(
     *,
     memory: MemoryStore | None = None,
     utterances_path: Path | None = None,
+    gap_store: Any = None,
     limit: int = 3,
     min_habit_count: int = 3,
     now: float | None = None,
@@ -127,6 +128,27 @@ def generate_recommendations(
             "title": f"Unrecognized phrase repeated ({count}x)",
             "reason": f"'{phrase[:48]}' was not understood {count} times recently.",
             "command_hint": "aero learn corrections",
+            "approval_required": True,
+        })
+
+    try:
+        from .capability_gaps import list_capability_gaps
+
+        gaps = list_capability_gaps(gap_store if gap_store is not None else mem, status="open", limit=10)
+    except Exception:
+        gaps = []
+    for g in gaps:
+        occ = int(g.get("occurrences") or 0)
+        if occ < 2:
+            continue
+        cap_slug = str(g.get("missing_capability") or "general.unknown")
+        cards.append({
+            "id": f"gap:{cap_slug[:32]}",
+            "kind": "capability_gap",
+            "score": 35 + occ * 3,
+            "title": f"Recurring missing skill: {cap_slug} ({occ}x)",
+            "reason": f"Open capability gap hit {occ} times; review before proposing a skill.",
+            "command_hint": "aero gaps list",
             "approval_required": True,
         })
 

@@ -838,6 +838,13 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(json.loads(out_c2)["status"], "usage_error")
             tested.add("connect")
 
+            # 52. record (opt-in semantic demo recorder status; isolated session path)
+            with mock.patch("local_agent.workflow_recorder.default_recording_session_path", return_value=root / "rec_sess.json"):
+                rc_r1, out_r1, err_r1 = _run_cli(["record", "status", "--json"])
+            self.assertEqual(rc_r1, 0, err_r1)
+            self.assertEqual(json.loads(out_r1)["status"], "idle")
+            tested.add("record")
+
         self.assertEqual(
             tested,
             set(subs),

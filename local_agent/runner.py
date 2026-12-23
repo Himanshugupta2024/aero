@@ -146,6 +146,20 @@ def _scrub_log_obj(value: Any, *, brain: AeroBrain | None = None) -> Any:
     return clean
 
 
+_NEGATIVE_CORRECTION_RE = re.compile(
+    r"^(?:that\s+was\s+wrong|wrong(?:\s+action|\s+result)?|no[,\s]+wrong|redo(?:\s+that|\s+it)?|"
+    r"galat(?:\s+tha|\s+hai|\s+kiya)?|nahi\s+yeh\s+nahi|dobara\s+karo|"
+    r"गलत(?:\s+था|\s+है|\s+किया)?|नहीं\s+यह\s+नहीं)$",
+    re.I,
+)
+
+
+def is_negative_correction(text: str) -> bool:
+    """True for explicit short negative feedback follow-ups ('galat', 'wrong', 'redo')."""
+    clean = " ".join((text or "").split()).strip(" .!?,।")
+    return bool(clean and _NEGATIVE_CORRECTION_RE.match(clean))
+
+
 def log_utterance(
     text: str,
     *,
@@ -160,6 +174,7 @@ def log_utterance(
     brain: AeroBrain | None = None,
     metrics: dict[str, Any] | None = None,
     turn_id: str = "",
+    task_id: str = "",
     raw_text: str = "",
     normalized_text: str = "",
     stt_provider: str = "",
@@ -195,6 +210,8 @@ def log_utterance(
     }
     if turn_id:
         rec["turn_id"] = str(turn_id)[:32]
+    if task_id:
+        rec["task_id"] = _scrub_log_text(str(task_id), brain=brain)[:64]
     clean_raw = " ".join((raw_text or "").split()).strip()
     if clean_raw and clean_raw != clean_text:
         rec["raw_text"] = _scrub_log_text(clean_raw, brain=brain)[:300]
@@ -215,6 +232,10 @@ def log_utterance(
         rec["metrics"] = _scrub_log_obj(metrics, brain=brain)
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        if target_path.is_file() and target_path.stat().st_size >= 5_000_000:
+            from .mission_trace import rotate_jsonl_if_needed
+
+            rotate_jsonl_if_needed(target_path, max_bytes=5_000_000, keep_backups=3)
         with open(target_path, "a", encoding="utf-8", errors="ignore") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
@@ -367,7 +388,11 @@ async def _run_text(
             memory=router.memory,
         )
         print(f"Plan: {', '.join(i.describe() for i in intents)}")
-        results = await asyncio.to_thread(executor.run_all, intents, reply_lang=router.last_reply_lang)
+        cli_turn_id = f"cli-{int(time.time() * 1000)}"
+        run_kw_cli: dict[str, Any] = {"reply_lang": router.last_reply_lang}
+        if "turn_id" in inspect.signature(executor.run_all).parameters:
+            run_kw_cli["turn_id"] = cli_turn_id
+        results = await asyncio.to_thread(executor.run_all, intents, **run_kw_cli)
         for res in results:
             tag = "OK" if res.ok else "FAIL"
             print(f"  [{tag}] {res.message}")
@@ -403,6 +428,7 @@ async def _run_text(
             app=fg_now,
             path=utterance_log,
             brain=router.brain,
+            turn_id=cli_turn_id,
         )
         if own_overlay and overlay_obj.enabled:
             await asyncio.sleep(0.75)
@@ -1397,6 +1423,26 @@ async def _run_voice(
             if pending_tab_choice is not None and time.monotonic() > float(pending_tab_choice.get("expires", 0.0)):
                 pending_tab_choice = None
 
+            if is_negative_correction(text) and getattr(router, "_history", None):
+                try:
+                    from .learning import LearningEngine
+
+                    last_cmd, last_out = router._history[-1]
+                    LearningEngine(router.memory).record_user_correction(
+                        text,
+                        last_command=last_cmd,
+                        last_outcome=last_out,
+                        app=get_foreground_title(),
+                        turn_id=turn_id,
+                        actor="voice",
+                    )
+                except Exception:
+                    pass
+                print("[Feedback] Noted correction for review (no rule auto-changed).", flush=True)
+                _log_v("user_correction", intents=[], ok=True, msg="Recorded pending negative feedback.", lang=detect_reply_language(text))
+                rearm_listening = True
+                return "user_correction"
+
             if pending_tab_choice is not None and active and pending_send is None and pending_ide_send is None and pending_confirm is None:
                 choice = match_tab_choice(text)
                 if choice is not None:
@@ -2017,8 +2063,11 @@ async def _run_voice(
             ]
             _print_plan(exec_intents)
             run_kw: dict[str, Any] = {}
-            if "reply_lang" in inspect.signature(executor.run_all).parameters:
+            _ra_params = inspect.signature(executor.run_all).parameters
+            if "reply_lang" in _ra_params:
                 run_kw["reply_lang"] = reply_lang
+            if "turn_id" in _ra_params:
+                run_kw["turn_id"] = turn_id
             t_exec0 = time.monotonic()
             automation_active.set()
             try:

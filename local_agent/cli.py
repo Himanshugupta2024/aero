@@ -637,7 +637,108 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("client", nargs="?", default="", help="Client name when target is 'remove'")
     p_conn.add_argument("--apply", action="store_true", help="Write backup + updated config (default is read-only preview)")
     p_conn.add_argument("--project", default="", help="Optional project directory for project-local MCP configs")
+
+    p_rec = subs.add_parser("record", help="Opt-in semantic UIA workflow recorder (never records raw pixels or passwords)", parents=[common])
+    p_rec.add_argument("action", nargs="?", default="status", choices=("start", "stop", "status", "review", "save", "discard"))
+    p_rec.add_argument("name", nargs="?", default="", help="Draft playbook name for 'review'/'save'")
+    p_rec.add_argument("--description", default="", help="Optional description for draft playbook")
+    p_rec.add_argument("--trigger", action="append", default=[], help="Optional trigger phrase (repeatable)")
+    p_rec.add_argument("--approve", action="store_true", help="Explicitly approve saving the draft playbook to disk")
     return root
+
+
+def _cmd_record(args: argparse.Namespace) -> int:
+    from .workflow_recorder import (
+        WorkflowRecorder,
+        approve_and_save_playbook,
+        clear_recording_session,
+        load_recording_session,
+        save_recording_session,
+    )
+
+    act = str(getattr(args, "action", "status") or "status").lower()
+    if act == "start":
+        rec = WorkflowRecorder()
+        rec.start()
+        ok_w, err_w = save_recording_session(rec)
+        _emit(
+            json_mode=args.json,
+            ok=ok_w,
+            command="record",
+            status="recording" if ok_w else "io_error",
+            data=rec.to_session_dict(),
+            human_text="Semantic recording started (IsPassword & sensitive windows blocked; zero pixels saved)." if ok_w else err_w,
+            error=None if ok_w else err_w,
+        )
+        return 0 if ok_w else 1
+
+    if act == "discard":
+        clear_recording_session()
+        _emit(json_mode=args.json, ok=True, command="record", status="discarded", data={"discarded": True}, human_text="Recording session discarded.")
+        return 0
+
+    rec = load_recording_session()
+    if act == "stop":
+        steps = rec.stop()
+        ok_w, err_w = save_recording_session(rec)
+        _emit(
+            json_mode=args.json,
+            ok=ok_w,
+            command="record",
+            status="stopped" if ok_w else "io_error",
+            data=rec.to_session_dict(),
+            human_text=f"Recording stopped ({len(steps)} semantic step(s), {rec.blocked_events} sensitive event(s) blocked).",
+            error=None if ok_w else err_w,
+        )
+        return 0 if ok_w else 1
+
+    if act == "status":
+        d = rec.to_session_dict()
+        _emit(
+            json_mode=args.json,
+            ok=True,
+            command="record",
+            status="recording" if d["recording"] else "idle",
+            data=d,
+            human_text=f"Recorder: {'recording' if d['recording'] else 'idle'} steps={len(d['steps'])} blocked={d['blocked_events']}",
+        )
+        return 0
+
+    pb_name = str(getattr(args, "name", "") or "").strip() or "recorded_workflow"
+    try:
+        draft = rec.build_draft_playbook(
+            pb_name,
+            description=str(getattr(args, "description", "") or ""),
+            triggers=list(getattr(args, "trigger", None) or []),
+        )
+    except ValueError as exc:
+        _emit(json_mode=args.json, ok=False, command="record", status="empty", error=str(exc))
+        return 2
+
+    if act == "review":
+        _emit(
+            json_mode=args.json,
+            ok=True,
+            command="record",
+            status="pending_user_review",
+            data=draft,
+            human_text=f"Draft playbook '{draft['name']}' ({len(draft['steps'])} step(s), requires_confirm={draft['requires_confirm']}). Run with 'save --approve' to persist.",
+        )
+        return 0
+
+    ok_s, msg_s, path_s = approve_and_save_playbook(draft, approved_by_user=bool(getattr(args, "approve", False)))
+    if ok_s:
+        clear_recording_session()
+    _emit(
+        json_mode=args.json,
+        ok=ok_s,
+        command="record",
+        status="saved" if ok_s else "approval_required",
+        data={"path": str(path_s) if path_s else "", "draft": draft},
+        human_text=msg_s,
+        error=None if ok_s else msg_s,
+    )
+    return 0 if ok_s else 2
 
 
 def _cmd_ask(args: argparse.Namespace) -> int:
@@ -3574,6 +3675,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_vision(args)
     if cmd == "connect":
         return _cmd_connect(args)
+    if cmd == "record":
+        return _cmd_record(args)
     if cmd == "credentials":
         return _cmd_credentials(args)
     if cmd == "task":

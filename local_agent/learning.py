@@ -1940,6 +1940,88 @@ class LearningEngine:
                 self._log_event(ref_t, clean_ref, "needs_review", actor=actor, detail=f"Linked negative feedback {fid_str}: {clean_t[:60]}", mirror_audit=False)
         return {"ok": True, "item_id": fid_str, "review_warning": review_warning, "item": after}
 
+    def record_user_correction(
+        self,
+        phrase: str,
+        *,
+        last_command: str = "",
+        last_outcome: str = "",
+        app: str = "",
+        turn_id: str = "",
+        actor: str = "voice",
+    ) -> dict[str, Any]:
+        """Record a negative voice/CLI follow-up ('galat', 'wrong', 'redo') as pending feedback (never auto-mutates)."""
+        task_txt = (last_command or phrase or "").strip()[:160]
+        note_bits = [f"user_correction='{str(phrase or '').strip()[:80]}'"]
+        if turn_id:
+            note_bits.append(f"turn_id={str(turn_id).strip()[:32]}")
+        return self.record_feedback(
+            -1,
+            task_txt,
+            outcome=last_outcome,
+            note=" ".join(note_bits),
+            app=app,
+            category="accuracy",
+            actor=actor,
+        )
+
+    def export_pattern_playbook_draft(
+        self,
+        item_id: str,
+        *,
+        playbooks_dir: Path | None = None,
+        approve: bool = False,
+    ) -> dict[str, Any]:
+        """Convert a safe PT-N habit into a reviewable WorkflowRecorder-compatible draft playbook JSON."""
+        from .workflow_recorder import WorkflowRecorder, approve_and_save_playbook
+
+        itype, row_id = parse_item_id(item_id)
+        if itype != "pattern" or row_id is None:
+            return {"ok": False, "error": f"Expected pattern ID 'PT-N' (got '{item_id}')."}
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                row = self._row_dict(conn, "pattern", row_id)
+        if row is None:
+            return {"ok": False, "error": f"Pattern '{item_id}' not found."}
+        seq = json.loads(str(row.get("sequence_json") or "[]"))
+        rec = WorkflowRecorder()
+        rec.start()
+        for raw_step in seq:
+            step_s = str(raw_step or "").strip()
+            ok_s, clean_s, err_s = _is_safe_habit_step(step_s)
+            if not ok_s:
+                return {"ok": False, "error": err_s, "blocked": True}
+            low_s = clean_s.lower()
+            if low_s.startswith("open "):
+                rec.record_action("open_app", {"app": clean_s[5:].strip()})
+            elif "scroll down" in low_s:
+                rec.record_action("scroll", {"dy": -4})
+            elif "scroll up" in low_s:
+                rec.record_action("scroll", {"dy": 4})
+            else:
+                rec.record_action("goal_task", {"goal": clean_s})
+        rec.stop()
+        pb_name = str(row.get("source_macro_key") or row.get("suggested_macro") or f"habit_{row_id}")
+        draft = rec.build_draft_playbook(
+            pb_name,
+            description=str(row.get("description") or f"Promoted from {item_id}"),
+            triggers=[pb_name.replace("_", " ")],
+        )
+        if not approve:
+            return {"ok": True, "saved": False, "draft": draft, "message": "Draft ready (user approval required to save)."}
+        ok_save, msg_save, path_save = approve_and_save_playbook(
+            draft,
+            approved_by_user=True,
+            playbooks_dir=playbooks_dir,
+        )
+        return {
+            "ok": ok_save,
+            "saved": ok_save,
+            "draft": draft,
+            "path": str(path_save) if path_save else "",
+            "message": msg_save,
+        }
+
     def list_feedback(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         params: list[Any] = []
         where = ""

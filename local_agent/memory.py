@@ -124,6 +124,14 @@ class MemoryStore:
                     ):
                         if col_name not in fact_cols:
                             conn.execute(f"ALTER TABLE facts ADD COLUMN {col_name} {col_def}")
+                    # Wave D additive correlation columns on episodes.
+                    ep_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(episodes)").fetchall()}
+                    for col_name, col_def in (
+                        ("turn_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("task_id", "TEXT NOT NULL DEFAULT ''"),
+                    ):
+                        if col_name not in ep_cols:
+                            conn.execute(f"ALTER TABLE episodes ADD COLUMN {col_name} {col_def}")
                     # Optional SQLite FTS5 index across facts, episodes, and mission summaries.
                     try:
                         conn.execute(
@@ -189,6 +197,14 @@ class MemoryStore:
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_action_audit_ts ON action_audit(ts DESC)"
                     )
+                    # Wave D additive correlation columns on action_audit.
+                    aud_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(action_audit)").fetchall()}
+                    for col_name, col_def in (
+                        ("turn_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("task_id", "TEXT NOT NULL DEFAULT ''"),
+                    ):
+                        if col_name not in aud_cols:
+                            conn.execute(f"ALTER TABLE action_audit ADD COLUMN {col_name} {col_def}")
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS projects ("
                         "name TEXT PRIMARY KEY, "
@@ -884,12 +900,22 @@ class MemoryStore:
         ok, msg, _counts = forget_with_derived(self, target, actor="memory")
         return ok, msg
 
-    def log_episode(self, command: str, outcome: str, *, app: str = "") -> None:
+    def log_episode(
+        self,
+        command: str,
+        outcome: str,
+        *,
+        app: str = "",
+        turn_id: str = "",
+        task_id: str = "",
+    ) -> None:
         raw_cmd = _NORM_WS.sub(" ", (command or "").strip())[:140]
         raw_out = _NORM_WS.sub(" ", (outcome or "").strip())[:160]
         cmd = scrub_secrets(raw_cmd)[:140]
         out = scrub_secrets(raw_out)[:160]
         app_clean = _NORM_WS.sub(" ", (app or "").strip())[:60]
+        tid_turn = scrub_secrets(str(turn_id or "").strip())[:32]
+        tid_task = scrub_secrets(str(task_id or "").strip())[:64]
         if not cmd or not out:
             return
         low = cmd.lower()
@@ -900,8 +926,8 @@ class MemoryStore:
             try:
                 with self._db() as conn:
                     cur = conn.execute(
-                        "INSERT INTO episodes(ts, command, outcome, app) VALUES(?, ?, ?, ?)",
-                        (now, cmd, out, app_clean),
+                        "INSERT INTO episodes(ts, command, outcome, app, turn_id, task_id) VALUES(?, ?, ?, ?, ?, ?)",
+                        (now, cmd, out, app_clean, tid_turn, tid_task),
                     )
                     eid = int(cur.lastrowid or 0)
                     try:
@@ -1144,6 +1170,9 @@ class MemoryStore:
         detail: str = "",
         *,
         ts: float | None = None,
+        turn_id: str = "",
+        task_id: str = "",
+        max_audit_rows: int = 2000,
     ) -> int:
         """Append a secret-scrubbed entry to action_audit and return its row id."""
         act = scrub_audit_detail(_NORM_WS.sub(" ", (action or "").strip()), max_chars=80) or "unknown"
@@ -1155,17 +1184,28 @@ class MemoryStore:
         ver = scrub_audit_detail(_NORM_WS.sub(" ", (verifier or "").strip()), max_chars=120)
         mod = scrub_audit_detail(_NORM_WS.sub(" ", (model_used or "").strip()), max_chars=80)
         det = scrub_audit_detail(detail, max_chars=500)
+        tid_turn = scrub_audit_detail(str(turn_id or "").strip(), max_chars=32)
+        tid_task = scrub_audit_detail(str(task_id or "").strip(), max_chars=64)
         dur = max(0, int(duration_ms or 0))
         now = time.time() if ts is None else float(ts)
         with self._lock:
             try:
                 with self._db() as conn:
                     cur = conn.execute(
-                        "INSERT INTO action_audit(ts, source, action, target, permission, ok, verifier, model_used, duration_ms, detail) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (now, src, act, tgt, perm, 1 if ok else 0, ver, mod, dur, det),
+                        "INSERT INTO action_audit(ts, source, action, target, permission, ok, verifier, model_used, duration_ms, detail, turn_id, task_id) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (now, src, act, tgt, perm, 1 if ok else 0, ver, mod, dur, det, tid_turn, tid_task),
                     )
-                    return int(cur.lastrowid or 0)
+                    row_id = int(cur.lastrowid or 0)
+                    keep = max(0, int(max_audit_rows))
+                    if keep > 0 and row_id > keep and (row_id % 200 == 0):
+                        conn.execute(
+                            "DELETE FROM action_audit WHERE id NOT IN ("
+                            "SELECT id FROM action_audit ORDER BY id DESC LIMIT ?"
+                            ")",
+                            (keep,),
+                        )
+                    return row_id
             except Exception:
                 return 0
 
@@ -1194,7 +1234,7 @@ class MemoryStore:
         lim = max(1, min(500, int(limit)))
         off = max(0, int(offset))
         sql = (
-            "SELECT id, ts, source, action, target, permission, ok, verifier, model_used, duration_ms, detail "
+            "SELECT id, ts, source, action, target, permission, ok, verifier, model_used, duration_ms, detail, turn_id, task_id "
             f"FROM action_audit{where} ORDER BY id DESC LIMIT ? OFFSET ?"
         )
         params.extend([lim, off])
@@ -1215,6 +1255,8 @@ class MemoryStore:
                         "model_used": str(r[8]),
                         "duration_ms": int(r[9]),
                         "detail": str(r[10]),
+                        "turn_id": str(r[11] or ""),
+                        "task_id": str(r[12] or ""),
                     }
                     for r in rows
                 ]

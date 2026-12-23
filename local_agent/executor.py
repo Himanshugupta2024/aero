@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from ctypes import wintypes
@@ -332,6 +333,7 @@ class WindowsExecutor:
         self._last_truncated_qa: dict[str, Any] | None = None
         self._app_index: AppIndex | None = None
         self._ui_numbers: dict[str, Any] = {"hwnd": 0, "expires": 0.0, "items": {}}
+        self._corr_tls = threading.local()
 
     def _post_safe(self, event: OSEvent) -> str | None:
         """Dispatch one SendInput event, returning an error string if UIPI/OS blocks it."""
@@ -405,9 +407,18 @@ class WindowsExecutor:
             self._pointer(nx, ny, pulse=False, label=label)
             time.sleep(0.012)
 
-    def run_all(self, intents: list[Intent], *, reply_lang: str = "en") -> list[ExecutionResult]:
+    def run_all(
+        self,
+        intents: list[Intent],
+        *,
+        reply_lang: str = "en",
+        turn_id: str = "",
+        task_id: str = "",
+    ) -> list[ExecutionResult]:
         from .resources import DEFAULT_UTTERANCE_MAX_LLM_CALLS, ExecutionBudget
 
+        prev_corr = getattr(self._corr_tls, "ctx", ("", ""))
+        self._corr_tls.ctx = (str(turn_id or prev_corr[0]), str(task_id or prev_corr[1]))
         prev_ub = getattr(self, "_utterance_budget", None)
         if prev_ub is None:
             self._utterance_budget = ExecutionBudget(
@@ -469,6 +480,7 @@ class WindowsExecutor:
                 ensure_cursor_visible()
             except Exception:
                 pass
+            self._corr_tls.ctx = prev_corr
             if prev_ub is None:
                 self._utterance_budget = None
         macro_key = next((str(i.args.get("macro_key") or "").strip() for i in intents if i.args.get("macro_key")), "")
@@ -547,7 +559,15 @@ class WindowsExecutor:
             return res
         return ExecutionResult(res.ok, msg, verified=res.verified, action_taken=res.action_taken)
 
-    def run_one(self, intent: Intent, *, reply_lang: str = "en", confirmed: bool = False) -> ExecutionResult:
+    def run_one(
+        self,
+        intent: Intent,
+        *,
+        reply_lang: str = "en",
+        confirmed: bool = False,
+        turn_id: str = "",
+        task_id: str = "",
+    ) -> ExecutionResult:
         if intent.confirm and not confirmed:
             return ExecutionResult(
                 False,
@@ -555,6 +575,9 @@ class WindowsExecutor:
                 verified=False,
                 action_taken="confirm_required",
             )
+        corr_turn, corr_task = getattr(self._corr_tls, "ctx", ("", ""))
+        eff_turn = str(turn_id or corr_turn or intent.args.get("turn_id") or "")
+        eff_task = str(task_id or corr_task or intent.args.get("task_id") or "")
         t0 = time.monotonic()
         raw_res = self._run_one_raw(intent, reply_lang=reply_lang)
         res = self._localize_result(raw_res, intent, reply_lang)
@@ -570,6 +593,8 @@ class WindowsExecutor:
                     verifier="verified" if res.verified else "unverified",
                     duration_ms=duration_ms,
                     detail=res.message,
+                    turn_id=eff_turn,
+                    task_id=eff_task,
                 )
                 if not res.ok and intent.kind not in {"wait_ms", "answer", "control", "learn"}:
                     from .audit import classify_action_permission

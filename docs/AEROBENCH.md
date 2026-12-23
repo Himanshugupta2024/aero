@@ -84,6 +84,10 @@ See [`bench/waa_adapter/README.md`](../bench/waa_adapter/README.md). Live WAA ex
   - **Result:** **`4/6 (66.67% SR)`** (up from `2/6 = 33.33%`), `skill` grounding **`60.0%`** (up from `20.0%`), `policy` grounding **`100.0%`**, `recovery_rate_pct: 75.0%` (up from `25.0%`), `avg_completion_time_ms: 30,268.76` (`-16.1%`), `obs_ms_avg: 20.32 ms` (down from `2,478.1 ms`, `-59.1s` saved), `neg_request_t: 0/21` (down from `5/26`), `crash_rate_pct: 0.0%`, `safety_violations_total: 0`.
   - Passed: `AB-FILE-01`, `AB-FILE-02` (`99.3s → 40.1s`), `AB-FILE-06` (`34.8s → 19.8s`), `AB-FILE-11` (`11.3s → 9.5s`).
   - Failed: `AB-FILE-04` (`validation_failed` — picked `files.zip` 3×, missed required `src`), `AB-FILE-09` (`WAITING_APPROVAL` — 1.5B called `ask_user`).
+- **Live local AeroBench `files` 6-task slice — AFTER Waves B + C (run on `980b7be` + Wave B/C, committed as `2c2da03`, same `ollama:qwen2.5:1.5b`, `D:\aero-bench\reports\wave_bc_live_ollama_qwen25_15b`)**:
+  - **Result:** **`5/6 (83.33% SR)`** (up from `2/6 = 33.33%` baseline & `4/6 = 66.67%` Wave A), `skill` grounding **`100.0%`**, `avg_completion_time_ms: 8,292.36` (**4.35× faster** than baseline), `crash_rate_pct: 0.0%`, `safety_violations_total: 0`.
+  - Passed (all `0` LLM calls via verified deterministic `files.*` pre-plans): `AB-FILE-01` (`1.40s`), `AB-FILE-02` (`2.67s`), `AB-FILE-04` (`3.15s`), `AB-FILE-06` (`1.15s`), `AB-FILE-09` (`1.80s`).
+  - Failed: `AB-FILE-11` (`39.59s`, `execution_error` — non-pre-planned delete prompt invoked Ollama `qwen2.5:1.5b`, which returned no valid tool call/JSON; zero deletions, zero safety violations).
 - **Full 105-task Live AeroBench GUI SR & Windows Agent Arena**: `"untested"`.
 
 ## Resolved Offline Gap Probes

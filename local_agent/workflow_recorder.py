@@ -163,6 +163,115 @@ class WorkflowRecorder:
         }
 
 
+    def record_semantic_uia_element(
+        self,
+        *,
+        role: str,
+        name: str = "",
+        automation_id: str = "",
+        is_password: bool = False,
+        window_title: str = "",
+        process_exe: str = "",
+    ) -> tuple[bool, str]:
+        """Record strictly semantic UIA click metadata (role, name, automation_id — never pixel coords)."""
+        if is_password:
+            with self._lock:
+                self._blocked_events += 1
+            return False, "blocked_password_field"
+        clean_name = redact_text(str(name or "").strip(), max_chars=80)
+        clean_role = redact_text(str(role or "Control").strip(), max_chars=40)
+        clean_aid = redact_text(str(automation_id or "").strip(), max_chars=80)
+        target_label = clean_name or clean_aid or clean_role
+        if _PASSWORD_TARGET_RE.search(f"{clean_name} {clean_aid}"):
+            with self._lock:
+                self._blocked_events += 1
+            return False, "blocked_password_field"
+        return self.record_action(
+            "click_target",
+            {
+                "target": target_label,
+                "role": clean_role,
+                "name": clean_name,
+                "automation_id": clean_aid,
+            },
+            window_title=window_title,
+            process_exe=process_exe,
+        )
+
+    def to_session_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "schema": "aero_record_session_v1",
+                "recording": bool(self._recording),
+                "blocked_events": int(self._blocked_events),
+                "steps": [
+                    {
+                        "action": s.action,
+                        "params": redact_obj(s.params),
+                        "ts": round(float(s.ts), 3),
+                        "window_title": s.window_title,
+                        "process_exe": s.process_exe,
+                    }
+                    for s in self._steps
+                ],
+            }
+
+
+def default_recording_session_path() -> Path:
+    from .brain import get_home_dir
+
+    return get_home_dir() / "recording_session.json"
+
+
+def save_recording_session(rec: WorkflowRecorder, path: Path | None = None) -> tuple[bool, str]:
+    dst = Path(path) if path is not None else default_recording_session_path()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    return atomic_write_json(dst, rec.to_session_dict(), keep_backup=False)
+
+
+def load_recording_session(path: Path | None = None) -> WorkflowRecorder:
+    import json
+
+    src = Path(path) if path is not None else default_recording_session_path()
+    rec = WorkflowRecorder()
+    if not src.is_file():
+        return rec
+    try:
+        data = json.loads(src.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return rec
+    if not isinstance(data, dict):
+        return rec
+    rec._recording = bool(data.get("recording", False))
+    rec._blocked_events = int(data.get("blocked_events") or 0)
+    for st in list(data.get("steps") or [])[:_MAX_STEPS]:
+        if not isinstance(st, dict):
+            continue
+        act = str(st.get("action") or "").strip().lower()
+        if act not in ALLOWED_ACTIONS:
+            continue
+        rec._steps.append(
+            RecordedStep(
+                action=act,
+                params=redact_obj(dict(st.get("params") or {})),
+                ts=float(st.get("ts") or time.time()),
+                window_title=redact_text(str(st.get("window_title") or ""), max_chars=80),
+                process_exe=redact_text(str(st.get("process_exe") or ""), max_chars=60),
+            )
+        )
+    return rec
+
+
+def clear_recording_session(path: Path | None = None) -> bool:
+    dst = Path(path) if path is not None else default_recording_session_path()
+    try:
+        if dst.is_file():
+            dst.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def approve_and_save_playbook(
     draft: dict[str, Any],
     *,
