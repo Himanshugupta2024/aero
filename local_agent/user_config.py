@@ -85,6 +85,7 @@ def load_user_config(path: Path | None = None) -> dict[str, Any]:
         "wake_aliases": _normalize_aliases(data.get("wake_aliases")),
         "chrome_profile": " ".join(str(data.get("chrome_profile") or "").split()).strip(),
         "extra_media_dirs": _normalize_media_dirs(data.get("extra_media_dirs")),
+        "screenshot_auto_send": data.get("screenshot_auto_send") is True,
     }
     _CACHE[key] = (mtime, cfg)
     return dict(cfg)
@@ -104,6 +105,11 @@ def wake_aliases(path: Path | None = None) -> list[str]:
 
 def chrome_profile(path: Path | None = None) -> str:
     return str(load_user_config(path).get("chrome_profile") or "")
+
+
+def screenshot_auto_send(path: Path | None = None) -> bool:
+    """Strict opt-in flag for CDP-verified screenshot auto-send (default False)."""
+    return load_user_config(path).get("screenshot_auto_send") is True
 
 
 def extra_media_dirs(path: Path | None = None) -> list[Path]:
@@ -170,7 +176,8 @@ def stt_vocab_prompt(path: Path | None = None) -> str:
     parts.append(
         "Antigravity IDE, Chrome, VS Code, WhatsApp, Brave, Edge, Spotify, Telegram, "
         "Notepad, VLC, YouTube, LinkedIn, Naukri, Indeed, AutoCAD, Excel, Power BI, Python, SQL, "
-        "AutoApply, Gemini, ChatGPT, open karo, band karo, scroll karo, message bhejo."
+        "AutoApply, Gemini, ChatGPT, screenshot, screen shot, स्क्रीनशॉट, save locally, send mat karo, "
+        "open karo, band karo, scroll karo, message bhejo."
     )
     return ". ".join(parts)
 

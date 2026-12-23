@@ -1302,6 +1302,113 @@ def create_mss() -> Any:
     return mss_cls()
 
 
+def capture_and_save_screenshot(
+    *,
+    out_dir: Path | None = None,
+    allow_sensitive: bool = False,
+    prefer_wgc: bool = True,
+    filename_prefix: str = "aero_screenshot",
+) -> dict[str, Any]:
+    """Capture current non-sensitive screen directly via WGC (fallback MSS) and save locally.
+
+    Completely decoupled from UIA element search. Verifies saved PNG exists, is non-empty,
+    and is readable via PIL before returning the local artifact path. Never uploads/shares.
+    """
+    from datetime import datetime
+    from pathlib import Path
+    from .artifact_store import default_artifacts_dir
+    from .permission_policy import is_protected_path
+    from .visual_target import is_sensitive_window
+
+    if not allow_sensitive:
+        if _is_capture_blocked():
+            return {"ok": False, "blocked": True, "reason": "sensitive_window", "path": "", "backend": "none"}
+        try:
+            fg_title = get_foreground_title()
+            from .screen_context import _get_foreground_process_name
+
+            fg_proc = _get_foreground_process_name()
+            if (fg_title or fg_proc) and is_sensitive_window(fg_title, process_name=fg_proc):
+                return {"ok": False, "blocked": True, "reason": "sensitive_window", "path": "", "backend": "none"}
+        except Exception:
+            pass
+
+    target_dir = Path(out_dir) if out_dir is not None else (default_artifacts_dir() / "screenshots")
+    prot, prot_why = is_protected_path(target_dir)
+    if prot:
+        return {"ok": False, "blocked": True, "reason": prot_why or "protected_path", "path": "", "backend": "none"}
+
+    img = None
+    backend_used = ""
+    if prefer_wgc and os.name == "nt":
+        try:
+            from .live_capture import CaptureTarget, WgcBridgeBackend, default_wgc_bridge_exe
+
+            wgc_exe = default_wgc_bridge_exe()
+            if wgc_exe:
+                wgc = WgcBridgeBackend(bridge_exe=wgc_exe, max_width=1920)
+                try:
+                    if wgc.start(CaptureTarget(kind="monitor", monitor_index=1), fps=6.0):
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            frm = wgc.buffer.pop_latest(max_age_ms=2000.0)
+                            if frm is not None and frm.image is not None:
+                                img = frm.image.copy()
+                                frm.release()
+                                backend_used = "wgc"
+                                break
+                            time.sleep(0.05)
+                finally:
+                    wgc.stop()
+        except Exception:
+            img = None
+
+    if img is None:
+        snap = capture_screen_frame(allow_sensitive=allow_sensitive)
+        if snap is None:
+            return {"ok": False, "blocked": not allow_sensitive and _is_capture_blocked(), "reason": "capture_unavailable", "path": "", "backend": "none"}
+        img = snap[0]
+        backend_used = "mss"
+
+    try:
+        from PIL import Image
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safe_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", filename_prefix or "aero_screenshot").strip("_") or "aero_screenshot"
+        out_path = target_dir / f"{safe_prefix}_{stamp}.png"
+        tmp_path = out_path.with_suffix(".png.tmp")
+        img.save(tmp_path, format="PNG")
+        os.replace(tmp_path, out_path)
+        size_bytes = int(out_path.stat().st_size) if out_path.is_file() else 0
+        if size_bytes <= 0:
+            return {"ok": False, "blocked": False, "reason": "empty_screenshot", "path": "", "backend": backend_used}
+        with Image.open(out_path) as check_img:
+            check_img.verify()
+        return {
+            "ok": True,
+            "blocked": False,
+            "reason": "",
+            "path": str(out_path),
+            "width": int(img.width),
+            "height": int(img.height),
+            "size_bytes": size_bytes,
+            "backend": backend_used,
+            "destination": "local",
+            "share": False,
+            "upload": False,
+            "send_external": False,
+        }
+    except Exception as exc:
+        return {"ok": False, "blocked": False, "reason": f"save_failed:{type(exc).__name__}", "path": "", "backend": backend_used}
+    finally:
+        if img is not None and hasattr(img, "close"):
+            try:
+                img.close()
+            except Exception:
+                pass
+
+
 def capture_screen_frame(*, allow_sensitive: bool = False):
     """Capture one RGB PIL.Image of the monitor containing the foreground window (returns (img, off_x, off_y) or None)."""
     if not allow_sensitive and _is_capture_blocked():

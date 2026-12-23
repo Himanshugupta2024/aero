@@ -976,7 +976,7 @@ class TestLocalAgentRouter(unittest.TestCase):
         cap = self.router.route("capture this")
         self.assertEqual((cap[0].kind, cap[0].target), ("hotkey", "cmd+shift+s"))
         cap2 = self.router.route("take screenshot")
-        self.assertEqual((cap2[0].kind, cap2[0].target), ("hotkey", "cmd+shift+s"))
+        self.assertEqual((cap2[0].kind, cap2[0].target), ("take_screenshot", "local"))
 
         sp_play = self.router.route("play kesariya on spotify")
         self.assertEqual(sp_play[0].kind, "open_url")
@@ -1022,7 +1022,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             return_value={"tool": "hotkey", "arg": "cmd+shift+s", "extra": ""},
         ):
             self.assertEqual(self.router.route_with_llm("close everything please"), [])
-        self.assertEqual(self.router.route("screenshot lo")[0].target, "cmd+shift+s")
+        self.assertEqual((self.router.route("screenshot lo")[0].kind, self.router.route("screenshot lo")[0].target), ("take_screenshot", "local"))
 
         with mock.patch.object(
             self.router,

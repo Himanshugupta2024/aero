@@ -1037,3 +1037,166 @@ def fill_verified_login_via_vault(
         "password_filled": bool(out.get("password_filled")),
         "submitted": bool(out.get("submitted")),
     }
+
+
+def _host_matches_expected(actual_url: str, expected_host: str) -> bool:
+    """Strict HTTPS host match (exact host or subdomain) to prevent lookalike URL confusion."""
+    try:
+        parsed = urllib.parse.urlparse(str(actual_url or ""))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        exp = (expected_host or "").lower().rstrip(".")
+    except Exception:
+        return False
+    if parsed.scheme != "https" or not host or not exp:
+        return False
+    return host == exp or host.endswith(f".{exp}")
+
+
+def verify_and_send_ai_screenshot(
+    expected_host: str,
+    *,
+    paste_fn: Any,
+    killswitch: Any = None,
+    port: int = DEFAULT_CDP_PORT,
+    max_wait_s: float = 6.0,
+) -> dict[str, Any]:
+    """Verify AI tab via loopback CDP before pasting clipboard screenshot and clicking Send.
+
+    Fail-closed at every step: never sends blindly on wrong host, login/auth wall,
+    password fields, missing composer, unverified attachment upload, or KillSwitch.
+    """
+    import time as _time
+
+    targets = probe_cdp(port=port)
+    if targets is None:
+        return {
+            "ok": False,
+            "stage": "cdp_unavailable",
+            "pasted": False,
+            "sent": False,
+            "verified_upload": False,
+            "error": f"CDP unavailable on {DEFAULT_CDP_HOST}:{int(port)}",
+        }
+    target = _pick_target(targets, expected_host)
+    if target is None:
+        return {
+            "ok": False,
+            "stage": "wrong_host",
+            "pasted": False,
+            "sent": False,
+            "verified_upload": False,
+            "error": f"No open CDP tab matching '{expected_host}'.",
+        }
+
+    ws_url = str(target["webSocketDebuggerUrl"])
+    inspect_js = (
+        "(() => {"
+        "const url = String(location.href || '');"
+        "const title = String(document.title || '');"
+        "const hasPw = Boolean(document.querySelector('input[type=\"password\"]'));"
+        "const bodyLow = String((document.body && document.body.innerText) || '').slice(0, 1200).toLowerCase();"
+        "const titleLow = title.toLowerCase();"
+        "const authWall = /(sign in|log in|login|verify you are human|captcha|two-factor|2fa|one-time password|\\botp\\b)/i.test(titleLow + ' ' + url.toLowerCase())"
+        "  || (hasPw && /(password|sign in|log in)/i.test(bodyLow));"
+        "const comp = document.querySelector('#prompt-textarea, textarea:not([disabled]), [contenteditable=\"true\"][role=\"textbox\"], div[contenteditable=\"true\"]');"
+        "const attCount = document.querySelectorAll('img[src^=\"blob:\"], img[src^=\"data:\"], [data-testid*=\"attachment\"], [aria-label*=\"Remove\" i], [aria-label*=\"attachment\" i]').length;"
+        "return JSON.stringify({url, title, has_pw: hasPw, auth_wall: authWall, composer_ok: Boolean(comp), attachments: attCount});"
+        "})()"
+    )
+    ok_i, val_i, err_i = _cdp_eval(ws_url, inspect_js, timeout_s=3.0)
+    if not ok_i:
+        return {"ok": False, "stage": "cdp_unavailable", "pasted": False, "sent": False, "verified_upload": False, "error": scrub_secrets(err_i)}
+    try:
+        info = json.loads(val_i) if isinstance(val_i, str) else {}
+    except Exception:
+        return {"ok": False, "stage": "cdp_unavailable", "pasted": False, "sent": False, "verified_upload": False, "error": "Invalid CDP inspect payload."}
+
+    if not _host_matches_expected(str(info.get("url") or ""), expected_host):
+        return {"ok": False, "stage": "wrong_host", "pasted": False, "sent": False, "verified_upload": False, "error": f"Active tab host did not match '{expected_host}'."}
+    if info.get("has_pw") or info.get("auth_wall"):
+        return {"ok": False, "stage": "blocked_auth", "pasted": False, "sent": False, "verified_upload": False, "error": "Auth/login wall or password field detected on AI tab."}
+    if not info.get("composer_ok"):
+        return {"ok": False, "stage": "composer_not_found", "pasted": False, "sent": False, "verified_upload": False, "error": "AI chat composer not found."}
+
+    if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+        return {"ok": False, "stage": "cancelled", "pasted": False, "sent": False, "verified_upload": False, "error": "Stopped by KillSwitch."}
+
+    before_att = int(info.get("attachments") or 0)
+    focus_js = (
+        "(() => {"
+        "const comp = document.querySelector('#prompt-textarea, textarea:not([disabled]), [contenteditable=\"true\"][role=\"textbox\"], div[contenteditable=\"true\"]');"
+        "if (!comp) return false;"
+        "comp.focus();"
+        "return document.activeElement === comp || comp.contains(document.activeElement);"
+        "})()"
+    )
+    ok_f, focused, _ = _cdp_eval(ws_url, focus_js, timeout_s=2.0)
+    if not ok_f or not focused:
+        return {"ok": False, "stage": "composer_not_found", "pasted": False, "sent": False, "verified_upload": False, "error": "Could not verify focus inside AI composer."}
+
+    pasted = bool(paste_fn())
+    if not pasted:
+        return {"ok": False, "stage": "paste_failed", "pasted": False, "sent": False, "verified_upload": False, "error": "Ctrl+V paste failed."}
+
+    poll_js = (
+        "(() => {"
+        "const attachments = document.querySelectorAll('img[src^=\"blob:\"], img[src^=\"data:\"], [data-testid*=\"attachment\"], [aria-label*=\"Remove\" i], [aria-label*=\"attachment\" i]').length;"
+        "const btn = document.querySelector('button[data-testid=\"send-button\"]:not([disabled]), button[aria-label*=\"Send\" i]:not([disabled])');"
+        "return JSON.stringify({attachments, send_ready: Boolean(btn)});"
+        "})()"
+    )
+    deadline = _time.monotonic() + max(0.1, min(15.0, float(max_wait_s)))
+    ready_to_send = False
+    while _time.monotonic() < deadline:
+        if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+            return {"ok": False, "stage": "cancelled", "pasted": True, "sent": False, "verified_upload": False, "error": "Stopped by KillSwitch."}
+        ok_p, val_p, _ = _cdp_eval(ws_url, poll_js, timeout_s=2.0)
+        if ok_p and isinstance(val_p, str):
+            try:
+                p_info = json.loads(val_p)
+                if int(p_info.get("attachments") or 0) > before_att and bool(p_info.get("send_ready")):
+                    ready_to_send = True
+                    break
+            except Exception:
+                pass
+        _time.sleep(0.2)
+
+    if not ready_to_send:
+        return {
+            "ok": False,
+            "stage": "pasted_only",
+            "pasted": True,
+            "sent": False,
+            "verified_upload": False,
+            "error": "Attachment upload or enabled Send button was not verified before timeout.",
+        }
+
+    if killswitch is not None and bool(getattr(killswitch, "stopped", False)):
+        return {"ok": False, "stage": "cancelled", "pasted": True, "sent": False, "verified_upload": True, "error": "Stopped by KillSwitch."}
+
+    click_send_js = (
+        "(() => {"
+        "const btn = document.querySelector('button[data-testid=\"send-button\"]:not([disabled]), button[aria-label*=\"Send\" i]:not([disabled])');"
+        "if (!btn) return false;"
+        "btn.click();"
+        "return true;"
+        "})()"
+    )
+    ok_s, sent_ok, err_s = _cdp_eval(ws_url, click_send_js, timeout_s=2.0)
+    if not ok_s or not sent_ok:
+        return {
+            "ok": False,
+            "stage": "pasted_only",
+            "pasted": True,
+            "sent": False,
+            "verified_upload": True,
+            "error": scrub_secrets(err_s or "Send button click failed."),
+        }
+    return {
+        "ok": True,
+        "stage": "sent",
+        "url": str(info.get("url") or ""),
+        "pasted": True,
+        "sent": True,
+        "verified_upload": True,
+    }

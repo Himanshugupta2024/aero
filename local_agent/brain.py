@@ -510,7 +510,8 @@ STT_VOCAB_PROMPT = (
     "Close WhatsApp, Brave, Edge, Spotify, Telegram, Notepad, VLC, YouTube, LinkedIn, Naukri, Indeed, "
     "AutoCAD, Excel, Power BI, Python, SQL, AutoApply, data analyst, Gemini, ChatGPT, Claude, Perplexity, "
     "Camera, recording, brightness 50%, volume 60%, go to sleep, stop listening, open karo, band karo, "
-    "awaz kam karo, niche scroll karo, message bhejo, Excel report banao, Hindi mein jawab do, screen padho."
+    "awaz kam karo, niche scroll karo, message bhejo, screenshot, screen shot, स्क्रीनशॉट, send mat karo, local save, "
+    "Excel report banao, Hindi mein jawab do, screen padho."
 )
 
 

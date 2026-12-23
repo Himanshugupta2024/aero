@@ -366,7 +366,7 @@ def _match_clarify_slot(text: str, reply_lang: str = "en") -> Intent | None:
         r"(?:send|share)\s+(?:a\s+)?(?:screenshot|screen\s+shot|ss)|"
         r"(?:screenshot|ss)\s+(?:lekar\s+|leke\s+)?(?:bhejo|bhej\s+do|send\s+karo|share\s+karo))$",
         low,
-    ):
+    ) and not re.search(r"\b(?:mat|nahi|don'?t|without|local|locally|bas|sirf|only|just)\b", low):
         return _q(
             "स्क्रीनशॉट कहाँ भेजना है — ChatGPT, Gemini, WhatsApp, या ईमेल?",
             "Screenshot kahan bhejna hai — ChatGPT, Gemini, WhatsApp, ya email?",
@@ -432,8 +432,18 @@ def combine_clarification_reply(
             return f"open {rep}"
         return f"open {app_cand or rep}"
     if slot == "screenshot_dest":
-        from .router_matchers import _resolve_ai_site
+        from .router_matchers import _is_local_screenshot_negation, _resolve_ai_site
 
+        if (
+            _is_local_screenshot_negation(rep)
+            or re.search(
+                r"(?:\b(?:nahi|nahin|mat|no|not|none|nowhere|don'?t|dont|without|only|just|bas|sirf|local|locally|save|skip|cancel)\b|"
+                r"नहीं|मत|कहीं\s*नहीं|बस|सिर्फ|लोकल|सेव)",
+                rep,
+                re.I,
+            )
+        ):
+            return "save screenshot locally"
         ai_hit = _resolve_ai_site(re.sub(r"^(?:to|on|in|par|pe|ko)\s+", "", low_rep).strip())
         if ai_hit is not None:
             return f"take screenshot and send to {ai_hit[0]}"

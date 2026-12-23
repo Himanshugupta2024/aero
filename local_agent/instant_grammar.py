@@ -24,9 +24,36 @@ _BAILOUT_RE = re.compile(
     r"pay|payment|transfer|buy|order|submit|checkout|book|"
     r"password|passcode|otp|pin|cvv|secret|token|api[_\s]?key|"
     r"install|uninstall|run|exec|command|powershell|cmd|bash|sudo|admin|"
-    r"chatgpt|gemini|claude|youtube|google|search|find\s+file|screenshot|record|draft"
+    r"chatgpt|gemini|claude|youtube|google|search|find\s+file|record|draft"
     r")\b",
     re.I,
+)
+
+_EXACT_LOCAL_SCREENSHOT: frozenset[str] = frozenset(
+    {
+        "screenshot",
+        "screenshot lo",
+        "screen shot lo",
+        "screenshot le lo",
+        "screen shot le lo",
+        "take screenshot",
+        "take a screenshot",
+        "grab screenshot",
+        "grab a screenshot",
+        "capture screen",
+        "capture current screen",
+        "current screen capture karo",
+        "save screenshot locally",
+        "save screenshot local",
+        "bas screenshot lena hai",
+        "sirf screenshot lena hai",
+        "स्क्रीनशॉट लो",
+        "स्क्रीनशॉट ले लो",
+        "स्क्रीनशॉट लेना है",
+        "स्क्रीन शॉट लो",
+        "स्क्रीन शॉट ले लो",
+        "स्क्रीन शॉट लेना है",
+    }
 )
 
 _EXACT_CONTROL: dict[str, tuple[str, str]] = {
@@ -147,6 +174,22 @@ def match_instant_grammar(
         return None
 
     low = _WS_RE.sub(" ", stripped.lower()).strip()
+
+    if low in _EXACT_LOCAL_SCREENSHOT:
+        return [
+            Intent(
+                "take_screenshot",
+                target="local",
+                args={"destination": "local", "share": False, "upload": False, "send_external": False},
+                raw_text=raw,
+            )
+        ]
+
+    if low in {"open camera", "camera kholo", "camera open karo"}:
+        entry = _resolve_known_app(app_index, "camera") if app_index is not None else None
+        launch = str(entry.launch_target) if (entry is not None and getattr(entry, "launch_target", "")) else "microsoft.windows.camera:"
+        name = str(entry.name) if (entry is not None and getattr(entry, "name", "")) else "Camera"
+        return [Intent("open_app", target=name, args={"launch_target": launch}, raw_text=raw)]
 
     ctrl = _EXACT_CONTROL.get(low)
     if ctrl is not None:

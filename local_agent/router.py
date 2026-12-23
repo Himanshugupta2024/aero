@@ -108,6 +108,7 @@ from .router_matchers import (
     _match_job_search,
     _match_job_workflow,
     _match_local_media_control,
+    _match_local_screenshot,
     _match_memory_intent,
     _match_mic_config,
     _match_mission_op,
@@ -1114,7 +1115,14 @@ class IntentRouter:
                 from .visual_target import is_sensitive_window
 
                 fg_proc = _get_foreground_process_name()
-                fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9)
+                q_low = (query or "").lower()
+                is_local_ss_q = any(
+                    tok in q_low
+                    for tok in ("screenshot", "screen shot", "screen sot", "skreem sot", "स्क्रीनशॉट", "स्क्रीन शॉट", "स्क्रीम सोट", "स्क्रीम शॉट", "स्क्रीन सोट", "स्क्रीन सॉट")
+                )
+                has_task = bool(getattr(self, "context", None) is not None and self.context.get_active_task() is not None)
+                use_uia = (not is_local_ss_q) and needs_screen_uia_context(query, has_active_task=has_task)
+                fg_title, labels = get_screen_context(max_labels=12, timeout_s=0.9) if use_uia else (get_foreground_title(), [])
                 if (fg_title or fg_proc) and is_sensitive_window(fg_title, process_name=fg_proc):
                     fg_is_sensitive = True
                     parts.append("Active window: [sensitive window redacted]")
@@ -1248,14 +1256,20 @@ class IntentRouter:
         if dc_raw is not None:
             return [dc_raw]
 
+        # Check explicit screenshot intents BEFORE screen_qa so "jo screen par dikh raha hai uska screenshot le lo"
+        # captures locally instead of being treated as screen_qa("read").
+        ss_ai_raw = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
+        if ss_ai_raw is not None:
+            return [ss_ai_raw]
+
+        ss_local_raw = _match_local_screenshot(text, reply_lang=self.last_reply_lang)
+        if ss_local_raw is not None:
+            return [ss_local_raw]
+
         # Match conversational screen-message & reply-draft requests on RAW text so Devanagari stays intact.
         sq_raw = _match_screen_qa(text)
         if sq_raw is not None:
             return [sq_raw]
-
-        ss_ai_raw = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
-        if ss_ai_raw is not None:
-            return [ss_ai_raw]
 
         # Keep "take screenshot and send" intact before compound-splitting on " and ".
         ss_clar_raw = _match_clarify_slot(normalize_spoken(text, romanize_unknown=True), reply_lang=self.last_reply_lang)
@@ -1883,12 +1897,15 @@ class IntentRouter:
         ide_it = _match_ide_inspect(text)
         if ide_it is not None:
             return [ide_it]
-        sq_raw = _match_screen_qa(text)
-        if sq_raw is not None:
-            return [sq_raw]
         ss_ai_it = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
         if ss_ai_it is not None:
             return [ss_ai_it]
+        ss_local_it = _match_local_screenshot(text, reply_lang=self.last_reply_lang)
+        if ss_local_it is not None:
+            return [ss_local_it]
+        sq_raw = _match_screen_qa(text)
+        if sq_raw is not None:
+            return [sq_raw]
         ss_clar_it = _match_clarify_slot(normalize_spoken(text, romanize_unknown=True), reply_lang=self.last_reply_lang)
         if ss_clar_it is not None and ss_clar_it.args.get("slot") == "screenshot_dest":
             return [ss_clar_it]
@@ -2123,7 +2140,8 @@ class IntentRouter:
             "Return a structured JSON plan: {\"steps\":[{\"action\":\"<action>\",\"params\":{...}}]} (1-10 steps). "
             "Allowed actions ONLY: open_app, close_app, focus_app, open_folder, play_media, open_url, "
             "youtube_search, google_search, media_key, volume, brightness, click_target, fill_field, scroll, hotkey, "
-            "type_text, send_message, screen_qa, screenshot_to_ai, ide_inspect, ide_relay, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
+            "type_text, send_message, screen_qa, take_screenshot, screenshot_to_ai, ide_inspect, ide_relay, clipboard_ai, find_file, system_info, memory, goal_task, mcp_call, answer, ask_user, lock, none. "
+            "Use take_screenshot (params={\"destination\":\"local\"}) whenever the user wants to capture/save the current screen locally without sending/sharing. "
             "Use ask_user (params={\"question\":\"<1 short clarifying question>\",\"slot\":\"message|screenshot_dest|timer|search|folder|file|detail\"}) whenever a request is missing a required target/detail or is ambiguous — NEVER guess blindly. "
             "Use screenshot_to_ai when the user asks to take a screenshot and send/share it to ChatGPT, Gemini, or Claude (params={\"site\":\"chatgpt|gemini|claude\",\"prompt\":\"\"}); NEVER use send_message for AI websites. "
             "Use ide_inspect for read-only inspection of Antigravity IDE activity, latest agent response/result, or terminal output (params={\"mode\":\"activity|last_message|terminal|changes\"}). "
@@ -2808,7 +2826,14 @@ class IntentRouter:
         if low in {"save karo", "save kar do"}:
             return [Intent("hotkey", target="control+s", raw_text=text)]
         if low in {"screenshot lo", "screenshot le lo"}:
-            return [Intent("hotkey", target="cmd+shift+s", raw_text=text)]
+            return [
+                Intent(
+                    "take_screenshot",
+                    target="local",
+                    args={"destination": "local", "share": False, "upload": False, "send_external": False},
+                    raw_text=text,
+                )
+            ]
 
         # Hotkeys table
         for pattern, combo, confirm in _HOTKEY_MAP:

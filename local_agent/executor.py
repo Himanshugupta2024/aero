@@ -766,6 +766,9 @@ class WindowsExecutor:
         if k == "app_action":
             return self._app_action(intent, reply_lang=reply_lang)
 
+        if k == "take_screenshot":
+            return self._take_screenshot(intent, reply_lang=reply_lang)
+
         if k == "screenshot_to_ai":
             return self._screenshot_to_ai(intent, reply_lang=reply_lang)
 
@@ -889,10 +892,57 @@ class WindowsExecutor:
             data=cl_res.to_dict(),
         )
 
+    def _take_screenshot(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Capture current non-sensitive screen and save locally (never uploads, emails, or shares)."""
+        from .screen_find import capture_and_save_screenshot
+
+        lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+        out_dir_arg = str(intent.args.get("out_dir") or "").strip()
+        out_dir = Path(out_dir_arg) if out_dir_arg else None
+        res = capture_and_save_screenshot(out_dir=out_dir, allow_sensitive=False, prefer_wgc=True)
+        if not res.get("ok"):
+            reason = str(res.get("reason") or "capture_unavailable")
+            blocked = bool(res.get("blocked"))
+            if blocked:
+                msg = {
+                    "hi": "स्क्रीनशॉट सुरक्षा कारण से ब्लॉक किया गया (सेंसिटिव विंडो)।",
+                    "hinglish": "Screenshot security reason se block kiya gaya (sensitive window).",
+                    "en": "Screenshot blocked by sensitive-window policy.",
+                }[lang]
+                self._status("Screenshot blocked", "#f59e0b")
+                return ExecutionResult(False, msg, verified=True, action_taken="take_screenshot_blocked", data=res)
+            msg = {
+                "hi": f"स्क्रीनशॉट सेव नहीं हो सका ({reason})।",
+                "hinglish": f"Screenshot save nahi ho saka ({reason}).",
+                "en": f"Could not save screenshot ({reason}).",
+            }[lang]
+            self._status("Screenshot failed", "#ef4444")
+            return ExecutionResult(False, msg, verified=False, action_taken="take_screenshot_failed", data=res)
+
+        saved_path = str(res["path"])
+        name = Path(saved_path).name
+        msg = {
+            "hi": f"स्क्रीनशॉट लोकल रूप से सेव हो गया: {name} (कहीं भेजा नहीं गया)।",
+            "hinglish": f"Screenshot local save ho gaya: {name} (kahin send nahi kiya gaya).",
+            "en": f"Screenshot saved locally: {name} (not shared or uploaded).",
+        }[lang]
+        self._status(f"Saved {name[:20]}", "#22c55e")
+        return ExecutionResult(True, msg, verified=True, action_taken="take_screenshot_local", data=res)
+
     def _screenshot_to_ai(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
-        """Capture non-sensitive screen to clipboard (memory only) and focus AI chat tab for manual paste & send."""
+        """Capture non-sensitive screen to clipboard (memory only) and focus AI chat tab.
+
+        Default (`screenshot_auto_send=False`): manual Ctrl+V & Send handoff.
+        Strict opt-in (`screenshot_auto_send=True` in user.json): checks ALL visible windows
+        on the monitor, masks detected UIA password rects, and auto-sends ONLY after loopback
+        CDP verifies exact host, no auth wall/password field, composer focus, attachment upload,
+        enabled Send button, and KillSwitch state.
+        """
+        from urllib.parse import urlparse
+
         from .router_matchers import _resolve_ai_site
-        from .screen_find import capture_screen_frame, write_clipboard_image_png
+        from .screen_find import capture_screen_frame, uia_password_rects_checked, write_clipboard_image_png
+        from .user_config import screenshot_auto_send
         from .window_reuse import find_matching_browser_tab, focus_and_restore
 
         hit = _resolve_ai_site(intent.target)
@@ -900,6 +950,20 @@ class WindowsExecutor:
             return ExecutionResult(False, f"Unsupported AI destination: '{intent.target}'.", verified=True, action_taken="screenshot_to_ai_blocked")
         _norm_k, url, label = hit
         lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+        auto_send = bool(screenshot_auto_send())
+
+        if auto_send:
+            from .live_capture import has_sensitive_window_on_monitor
+
+            sens_hit, sens_why = has_sensitive_window_on_monitor(1)
+            if sens_hit:
+                msg = {
+                    "hi": "ऑटो-सेंड स्क्रीनशॉट ब्लॉक किया गया (मॉनिटर पर सेंसिटिव विंडो खुली है)।",
+                    "hinglish": "Auto-send screenshot block kiya gaya (monitor par sensitive window visible hai).",
+                    "en": f"Auto-send screenshot blocked ({sens_why or 'sensitive window visible on monitor'}).",
+                }[lang]
+                self._status("Screenshot blocked", "#f59e0b")
+                return ExecutionResult(False, msg, verified=True, action_taken="screenshot_to_ai_blocked")
 
         snap = capture_screen_frame(allow_sensitive=False)
         if snap is None:
@@ -911,7 +975,21 @@ class WindowsExecutor:
             self._status("Screenshot blocked", "#f59e0b")
             return ExecutionResult(False, msg, verified=True, action_taken="screenshot_to_ai_blocked")
 
-        if not write_clipboard_image_png(snap[0]):
+        img_to_copy = snap[0]
+        ox = int(snap[1]) if len(snap) >= 3 and isinstance(snap[1], (int, float)) else 0
+        oy = int(snap[2]) if len(snap) >= 3 and isinstance(snap[2], (int, float)) else 0
+        if auto_send:
+            try:
+                fg_hwnd, _fg_title = _foreground_info()
+                pw_rects, pw_ok, _pw_err = uia_password_rects_checked(hwnd=int(fg_hwnd or 0))
+                if pw_ok and pw_rects:
+                    from .visual_target import mask_password_rects
+
+                    img_to_copy = mask_password_rects(img_to_copy, pw_rects, origin=(ox, oy), scale=1.0, pad=4)
+            except Exception:
+                pass
+
+        if not write_clipboard_image_png(img_to_copy):
             msg = {
                 "hi": "स्क्रीनशॉट क्लिपबोर्ड पर कॉपी नहीं हो सका।",
                 "hinglish": "Screenshot clipboard par copy nahi ho saka.",
@@ -930,6 +1008,51 @@ class WindowsExecutor:
                 reply_lang=lang,
             )
             focused = bool(open_res.ok)
+
+        if auto_send and focused:
+            from .cdp_client import verify_and_send_ai_screenshot
+
+            expected_host = (urlparse(url).hostname or "").lower()
+            send_res = verify_and_send_ai_screenshot(
+                expected_host,
+                paste_fn=lambda: bool(self._press_combo("control+v").ok),
+                killswitch=self.killswitch,
+            )
+            stage = str(send_res.get("stage") or "")
+            if stage == "sent":
+                msg = {
+                    "hi": f"स्क्रीनशॉट वेरिफ़ाई करके {label} पर भेज दिया गया है।",
+                    "hinglish": f"Screenshot verify karke {label} par send kar diya gaya hai.",
+                    "en": f"Screenshot verified and sent to {label}.",
+                }[lang]
+                self._status(f"Sent to {label[:18]}", "#22c55e")
+                return ExecutionResult(True, msg, verified=True, action_taken="screenshot_to_ai_sent", data=send_res)
+            if stage == "blocked_auth" or stage == "wrong_host":
+                msg = {
+                    "hi": f"ऑटो-सेंड रोका गया ({send_res.get('error', stage)})। क्लिपबोर्ड तैयार है — Ctrl+V खुद करें।",
+                    "hinglish": f"Auto-send roka gaya ({send_res.get('error', stage)}). Clipboard ready hai — Ctrl+V manually karo.",
+                    "en": f"Auto-send blocked ({send_res.get('error', stage)}). Clipboard ready — paste manually.",
+                }[lang]
+                self._status("Auto-send blocked", "#f59e0b")
+                return ExecutionResult(False, msg, verified=True, action_taken="screenshot_to_ai_blocked_auth", data=send_res)
+            if stage == "pasted_only":
+                msg = {
+                    "hi": f"स्क्रीनशॉट {label} में पेस्ट किया गया, लेकिन अपलोड वेरिफ़ाई न होने से Send रोका गया।",
+                    "hinglish": f"Screenshot {label} mein paste ho gaya, par upload verify nahi hua — Send roka gaya.",
+                    "en": f"Screenshot pasted in {label}, stopped before Send (upload unverified).",
+                }[lang]
+                self._status("Paused before Send", "#f59e0b")
+                return ExecutionResult(False, msg, verified=False, action_taken="screenshot_to_ai_pasted_unverified", data=send_res)
+            if stage == "cancelled":
+                return ExecutionResult(False, "Stopped by user (Esc x2).", verified=True, action_taken="screenshot_to_ai_cancelled", data=send_res)
+            # CDP unavailable (normal Chrome): honest clipboard-only handoff, NEVER blind Ctrl+V / Enter.
+            msg = {
+                "hi": f"स्क्रीनशॉट कॉपी होकर {label} खुल गया। सेफ़ ऑटो-सेंड के लिए डिबग Chrome (127.0.0.1:9222) चाहिए — अभी Ctrl+V करके खुद भेजें।",
+                "hinglish": f"Screenshot copy karke {label} focus kar diya. Safe auto-send ke liye debug Chrome (127.0.0.1:9222) chahiye — abhi Ctrl+V karke manually bhej do.",
+                "en": f"Screenshot copied and focused {label}. Safe auto-send requires debug Chrome CDP (127.0.0.1:9222) — press Ctrl+V and send manually.",
+            }[lang]
+            self._status(f"Ready — Ctrl+V in {label[:16]}", "#f59e0b")
+            return ExecutionResult(True, msg, verified=False, action_taken="screenshot_to_ai_handoff", data=send_res)
 
         msg = {
             "hi": f"स्क्रीनशॉट क्लिपबोर्ड पर कॉपी करके {label} खोल दिया है। Ctrl+V दबाकर खुद भेज दें।",

@@ -1561,6 +1561,91 @@ def _match_ai_web_task(text: str, reply_lang: str = "en") -> list[Intent] | None
     return None
 
 
+_LOCAL_SS_NEGATE_RE = re.compile(
+    r"(?:\b(?:send|share|upload|bhej\w*)\s+(?:mat|nahi|nahin|na|no|not)(?:\s+(?:karna|karo|kar))?\b|"
+    r"\b(?:mat|nahi|nahin)\s+(?:karna|karo|bhej\w*|send|share|upload)\b|"
+    r"\b(?:don'?t|do\s+not|no|without)\s+(?:send|share|sharing|upload|uploading|email|whatsapp)\b|"
+    r"\b(?:kahi|kahin)\s+(?:nahi|mat)\b|"
+    r"\b(?:save|store|rakh\w*)\s+local(?:ly)?\b|\blocal(?:ly)?\s+(?:save|rakh\w*)\b|"
+    r"\b(?:bas|sirf|only|just)\s+(?:a\s+|ek\s+)?(?:screenshot|screen\s+shot|ss|capture)\b|"
+    r"(?:नहीं\s*(?:करना|भेजना|शेयर)|मत\s*(?:भेज|कर|शेयर)|कहीं\s*नहीं|(?:बस|सिर्फ)\s*(?:स्क्रीन|स्क्रीम|सक्रीन|सक्रिम)\s*(?:शॉट|सोट|सॉट)|लोकल(?:ली)?\s*सेव))",
+    re.I,
+)
+_LOCAL_SS_MENTION_RE = re.compile(
+    r"(?:\b(?:screenshot|screen\s*shot|screnshot|screen\s*sot|skreem\s*sot|ss)\b|(?:स्क्रीन|स्क्रीम|सक्रीन|सक्रिम)\s*(?:शॉट|सोट|सॉट)|\bcurrent\s+screen\s+capture\b|\bcapture\s+(?:the\s+|my\s+|this\s+)?(?:current\s+)?screen\b)",
+    re.I,
+)
+_LOCAL_SS_VERB_RE = re.compile(
+    r"(?:\b(?:take|grab|capture|save|snap|lo|le\s*lo|lelo|lena|leni|le\s*lena|le\s*lay\w*|lelay\w*|karo|kar\s+do|kheench\w*|nikal\w*)\b|"
+    r"(?:ले\s*लो|लेलो|लो|लेना|लेनी|खींच\w*|कैप्चर|सेव))",
+    re.I,
+)
+_LOCAL_SS_POS_DEST_RE = re.compile(
+    r"\b(?:whatsapp|email|gmail|mail|telegram|slack|discord|teams|chatgpt|gemini|claude)\b",
+    re.I,
+)
+_LOCAL_SS_POS_SEND_RE = re.compile(
+    r"\b(?:send|share|upload|bhejo|bhej\s+do|dalo|daal\s+do|forward)\b",
+    re.I,
+)
+
+
+def _is_local_screenshot_negation(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    norm = normalize_spoken(raw, romanize_unknown=True)
+    return bool(_LOCAL_SS_NEGATE_RE.search(raw) or _LOCAL_SS_NEGATE_RE.search(norm))
+
+
+def _match_local_screenshot(
+    text: str,
+    *,
+    reply_lang: str = "en",
+    allow_bare_local: bool = False,
+) -> Intent | None:
+    """Match local-only current-screen capture (never sends, shares, or uploads externally)."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    norm = normalize_spoken(raw, romanize_unknown=True)
+    low = re.sub(r"\s+", " ", norm.lower()).strip(" .!?,।")
+    negated = _is_local_screenshot_negation(raw)
+
+    if allow_bare_local and re.fullmatch(
+        r"(?:save\s+locally|save\s+local|locally\s+save|local\s+save|send\s+mat\s+karna|share\s+mat\s+karna|don'?t\s+send|nahi\s+bhejna|nahi\s+karna)",
+        low,
+    ):
+        return Intent(
+            "take_screenshot",
+            target="local",
+            args={"destination": "local", "share": False, "upload": False, "send_external": False},
+            confirm=False,
+            raw_text=raw,
+        )
+
+    has_ss = bool(_LOCAL_SS_MENTION_RE.search(raw) or _LOCAL_SS_MENTION_RE.search(low))
+    if not has_ss:
+        return None
+    # Never hijack explicit find/open saved screenshots queries.
+    if re.search(r"\b(?:latest|last|recent|find|search|dikhao|kholo|open\s+(?:the\s+|my\s+)?(?:latest|last|saved)?)\b", low) and not negated:
+        if re.search(r"\b(?:latest|last|recent|saved|purana|purani|find|folder|screenshots)\b", low):
+            return None
+    has_verb = bool(_LOCAL_SS_VERB_RE.search(raw) or _LOCAL_SS_VERB_RE.search(low))
+    if not has_verb and not negated:
+        return None
+    # Preserve explicit outbound send/share requests UNLESS negated (e.g. "send mat karna", "nahi karna").
+    if not negated and (_LOCAL_SS_POS_DEST_RE.search(low) or _LOCAL_SS_POS_SEND_RE.search(low)):
+        return None
+    return Intent(
+        "take_screenshot",
+        target="local",
+        args={"destination": "local", "share": False, "upload": False, "send_external": False},
+        confirm=False,
+        raw_text=raw,
+    )
+
+
 def _match_screenshot_to_ai(
     text: str,
     *,

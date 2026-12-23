@@ -224,6 +224,7 @@ INTENT_SPECS: tuple[IntentSpec, ...] = (
     IntentSpec("ide.activity_inspect", "ide_inspect", "readonly", "result_ok", True, False, True, "Read-only inspection of Antigravity IDE activity, latest agent message, or terminal output"),
     IntentSpec("ide.relay", "ide_relay", "reversible_local", "result_ok", True, True, False, "Read latest Antigravity IDE output, draft contextual reply, and send only when explicitly requested"),
     IntentSpec("app.action", "app_action", "reversible_local", "result_ok", True, True, False, "Context-aware action executed through app adapter & closed-loop verifier"),
+    IntentSpec("screen.capture_local", "take_screenshot", "reversible_local", "file_exists", True, True, True, "Capture current non-sensitive screen and save locally (no send/upload)"),
     IntentSpec("screen.share_to_ai", "screenshot_to_ai", "external_confirmed", "result_ok", True, False, False, "Capture non-sensitive screen to clipboard and focus ChatGPT/Gemini/Claude tab for manual paste & send (confirm required)"),
 )
 
