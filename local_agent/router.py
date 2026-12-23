@@ -465,9 +465,26 @@ def combine_clarification_reply(
     )
 
 
+_SCREEN_UIA_CUE_RE = re.compile(
+    r"(?:\b(?:screen|window|tab|button|click|tap|press|link|menu|dialog|popup|modal|field|input|box|form|"
+    r"select|scroll|fill|type|submit|save\s+button|error|bug|warning|traceback|visible|shown|showing|"
+    r"displayed|page|read|explain|summarize|summarise|describe|review|inspect|check\s+this|"
+    r"this|that|it|here|there|above|below|currently)\b|"
+    r"स्क्रीन|विंडो|टैब|बटन|क्लिक|यह|ये|इसको|उसको|यहाँ|वहाँ|एरर|दिख)",
+    re.I,
+)
+
+
 def needs_screen_ocr_context(text: str) -> bool:
     """Return True when the utterance references visible work/errors/screen elements."""
     return bool(_SCREEN_CONTEXT_CUE_RE.search(text or ""))
+
+
+def needs_screen_uia_context(text: str, *, has_active_task: bool = False) -> bool:
+    """Return True only when UIA element labels could plausibly help route `text`."""
+    if has_active_task or needs_screen_ocr_context(text):
+        return True
+    return bool(_SCREEN_UIA_CUE_RE.search(text or ""))
 
 
 class IntentRouter:

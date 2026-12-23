@@ -44,6 +44,8 @@ class EnergyVAD:
     min_db: float = -45.0  # absolute floor for speech
     start_ms: int = 90  # speech needed to open
     hangover_ms: int = 500  # silence needed to close
+    short_hangover_ms: int = 0  # optional opt-in faster hangover for short commands (0 = disabled)
+    short_utterance_s: float = 2.5  # utterances shorter than this use short_hangover_ms when enabled
     noise_escape_ms: int = 750  # steady noise this long after speech closes too (0: off)
     noise_escape_db: float = 10.0  # at least this far below the loudest speech
     noise_steady_db: float = 6.0  # and within this range of levels the whole time
@@ -99,10 +101,16 @@ class EnergyVAD:
             # That steady sound is the room now: the next request has to rise
             # above it, and the noise alone opens nothing.
             self.noise_db = max(self.noise_db, self._steady_hi)
+        active_dur_s = len(self._buf) / 2 / self.rate
+        eff_hangover_ms = (
+            self.short_hangover_ms
+            if (self.short_hangover_ms > 0 and active_dur_s < self.short_utterance_s)
+            else self.hangover_ms
+        )
         if (
-            self._silent_samples * 1000 >= self.hangover_ms * self.rate
+            self._silent_samples * 1000 >= eff_hangover_ms * self.rate
             or escaped
-            or len(self._buf) / 2 / self.rate >= self.max_utterance_s
+            or active_dur_s >= self.max_utterance_s
         ):
             out.append(VADEvent("end", bytes(self._buf), self._t))
             self._active = False

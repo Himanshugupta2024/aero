@@ -227,7 +227,8 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(lc[0].args["count"], 1)
 
         self.assertEqual(self.router.route("vision task:"), [])
-        self.assertEqual(make_voice_vad().max_utterance_s, 25.0)
+        self.assertEqual(make_voice_vad().max_utterance_s, 12.0)
+        self.assertEqual(make_voice_vad(max_utterance_s=25.0).max_utterance_s, 25.0)
 
     def test_folders_local_movies_media_messaging_and_llm_fallback(self) -> None:
         # 1) Folder resolution & movie playback

@@ -69,6 +69,7 @@ class VoiceTurnMetrics:
     wake_inference_ms: float = 0.0
     wake_detection_latency_ms: float = 0.0
     vad_silence_end_ms: int = 0
+    plan_ms: int = 0
     wake_to_ready_ms: int = 0
     device_reconnect_count: int = 0
     dropped_audio_chunks: int = 0
@@ -107,6 +108,8 @@ class VoiceTurnMetrics:
             out["wake_detection_latency_ms"] = round(float(self.wake_detection_latency_ms), 2)
         if self.vad_silence_end_ms > 0:
             out["vad_silence_end_ms"] = max(0, int(self.vad_silence_end_ms))
+        if self.plan_ms > 0:
+            out["plan_ms"] = max(0, int(self.plan_ms))
         if self.wake_to_ready_ms > 0:
             out["wake_to_ready_ms"] = max(0, int(self.wake_to_ready_ms))
         if self.device_reconnect_count > 0:

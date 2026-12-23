@@ -26,6 +26,9 @@ _VAD_START_MS = 120
 _VAD_HANGOVER_MS = 500
 _VAD_NOISE_DB = -60.0
 _VAD_MAX_UTTERANCE_S = 25.0
+_VAD_COMMAND_MAX_S = 12.0
+_VAD_SHORT_HANGOVER_MS = 350
+_VAD_LONG_HANGOVER_MS = 550
 
 
 def _active_noise_mode() -> str:
@@ -64,16 +67,37 @@ def is_likely_primary_speech(
     return True, "ok"
 
 
-def make_voice_vad(rate: int = 16000) -> EnergyVAD:
+def make_voice_vad(
+    rate: int = 16000,
+    *,
+    max_utterance_s: float | None = None,
+    adaptive_hangover: bool | None = None,
+) -> EnergyVAD:
     """Create EnergyVAD tuned to reject ambient hum/distant voices while keeping close-mic speech fast."""
     strict = _active_noise_mode() == "strict"
+    if max_utterance_s is None:
+        raw_cap = (os.environ.get("AERO_VAD_MAX_S") or "").strip()
+        try:
+            cap_val = float(raw_cap) if raw_cap else _VAD_COMMAND_MAX_S
+        except ValueError:
+            cap_val = _VAD_COMMAND_MAX_S
+    else:
+        cap_val = float(max_utterance_s)
+    eff_max_s = max(5.0, min(_VAD_MAX_UTTERANCE_S, cap_val))
+    use_adaptive = (
+        os.environ.get("AERO_ADAPTIVE_HANGOVER", "0").strip().lower() in {"1", "on", "true", "yes"}
+        if adaptive_hangover is None
+        else bool(adaptive_hangover)
+    )
     return EnergyVAD(
         rate=rate,
         margin_db=13.0 if strict else _VAD_MARGIN_DB,
         min_db=-44.0 if strict else _VAD_MIN_DB,
         start_ms=150 if strict else _VAD_START_MS,
-        hangover_ms=_VAD_HANGOVER_MS,
-        max_utterance_s=_VAD_MAX_UTTERANCE_S,
+        hangover_ms=_VAD_LONG_HANGOVER_MS if use_adaptive else _VAD_HANGOVER_MS,
+        short_hangover_ms=_VAD_SHORT_HANGOVER_MS if use_adaptive else 0,
+        short_utterance_s=2.5,
+        max_utterance_s=eff_max_s,
         noise_db=_VAD_NOISE_DB,
     )
 
@@ -226,18 +250,27 @@ class HybridSTT:
         return tag
 
     @staticmethod
+    def _has_foreign_script(text: str) -> bool:
+        """True if text contains non-Latin/non-Devanagari letters or accented Latin (wrong-language Whisper leak)."""
+        for ch in text or "":
+            cp = ord(ch)
+            if 0x0900 <= cp <= 0x097F:
+                continue
+            if 0x00C0 <= cp <= 0x024F and ch.isalpha():
+                return True
+            if cp > 127 and ch.isalpha():
+                return True
+        return False
+
+    @staticmethod
     def _needs_hi_retry(text: str, pcm: bytes, rate: int) -> bool:
         s = (text or "").strip()
         if not s or (len(pcm) / 2 / max(1, rate)) < 0.8:
             return False
-        other_non_latin = sum(
-            1 for ch in s if ord(ch) > 127 and ch.isalpha() and not ("\u0900" <= ch <= "\u097f")
-        )
-        ascii_n = sum(1 for ch in s if "a" <= ch.lower() <= "z")
         hi_n = sum(1 for ch in s if "\u0900" <= ch <= "\u097f" and ch.isalpha())
-        if other_non_latin >= 2 and other_non_latin >= ascii_n and hi_n == 0:
+        if hi_n == 0 and HybridSTT._has_foreign_script(s):
             return True
-        if is_unclear_transcript(s) and (other_non_latin > 0 or len(s.split()) >= 2):
+        if is_unclear_transcript(s) and (HybridSTT._has_foreign_script(s) or len(s.split()) >= 2):
             return True
         return False
 
@@ -269,8 +302,20 @@ class HybridSTT:
                     if self._needs_hi_retry(txt, pcm, rate) and "language" in inspect.signature(self.brain.transcribe_audio_groq).parameters:
                         self.last_retry_used = True
                         rep2 = await self._call_groq_once(pcm, rate, language="hi")
-                        if rep2.ok and rep2.text and not is_unclear_transcript(rep2.text):
-                            return rep2.text
+                        if rep2.ok and rep2.text and not is_unclear_transcript(rep2.text) and not self._has_foreign_script(rep2.text):
+                            txt = rep2.text
+                    # If Groq still returned unclear/foreign-script garbage, try Gemini audio STT once if consented.
+                    if (
+                        (is_unclear_transcript(txt) or self._has_foreign_script(txt))
+                        and now >= self._gemini_cooldown_until
+                        and self.brain.get_key("gemini")
+                        and _stt_provider_consented("gemini")
+                    ):
+                        rep_g = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
+                        if rep_g.ok and rep_g.text and not is_unclear_transcript(rep_g.text) and not self._has_foreign_script(rep_g.text):
+                            self.last_provider = "gemini"
+                            self.last_error_by_provider.pop("gemini", None)
+                            return rep_g.text
                     return txt
                 tag = self._note_stt_fallback("groq", rep.error)
                 cd_s = _stt_cooldown_seconds(tag, rep.error)

@@ -2023,8 +2023,9 @@ class AeroBrain:
         if cfg["mode"] == "ollama" or not key:
             return BrainReply(False, "", "groq", primary_model, "Groq STT unavailable")
         models_to_try = [primary_model]
-        if primary_model != "whisper-large-v3":
-            models_to_try.append("whisper-large-v3")
+        alt_model = "whisper-large-v3-turbo" if primary_model == "whisper-large-v3" else "whisper-large-v3"
+        if alt_model != primary_model:
+            models_to_try.append(alt_model)
         wav_bytes = _pcm_to_wav(pcm[: max(3200, int(rate) * 2 * 20)], rate)
         lang_hint = (language or "").strip().lower()
         last_err = ""
