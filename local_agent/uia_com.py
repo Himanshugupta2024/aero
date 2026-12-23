@@ -22,7 +22,7 @@ import time
 from typing import Any
 
 SUPPORTED_OPS: frozenset[str] = frozenset(
-    {"uia_find", "uia_find_and_act", "uia_act", "uia_hwnd_dump", "uia_password_rects"}
+    {"uia_find", "uia_find_and_act", "uia_act", "uia_hwnd_dump", "uia_password_rects", "uia_point_hit"}
 )
 
 _COINIT_MULTITHREADED = 0
@@ -363,6 +363,8 @@ class _ComUiaEngine:
             return self._op_uia_hwnd_dump(int(payload.get("hwnd") or 0))
         if op == "uia_password_rects":
             return self._op_uia_password_rects(payload)
+        if op == "uia_point_hit":
+            return self._op_uia_point_hit(payload)
         raise ValueError(f"Unsupported COM UIA op: {op}")
 
     def _op_uia_find(self, fg: int) -> list[str]:
@@ -492,6 +494,38 @@ class _ComUiaEngine:
             except Exception:
                 continue
         return out
+
+    def _op_uia_point_hit(self, payload: dict[str, Any]) -> list[str]:
+        """Return semantic UIA attrs at screen point (x, y) — NEVER reads Value or leaks password labels."""
+        x = int(payload.get("x") or 0)
+        y = int(payload.get("y") or 0)
+        pt = ctypes.wintypes.POINT(x, y) if hasattr(ctypes, "wintypes") else None
+        if pt is None:
+            from ctypes import wintypes as _wt
+
+            pt = _wt.POINT(x, y)
+        el = self.uia.ElementFromPoint(pt)
+        if el is None:
+            return []
+        try:
+            if bool(el.CurrentIsPassword):
+                return ["PW|1"]
+        except Exception:
+            # Fail closed if password status cannot be verified.
+            return ["ERR|password_check_failed"]
+        try:
+            role = _ct_name(el.CurrentControlType)
+        except Exception:
+            role = "Custom"
+        try:
+            name = _clean_text(str(el.CurrentName or ""))[:80]
+        except Exception:
+            name = ""
+        try:
+            aid = _clean_text(str(el.CurrentAutomationId or ""))[:80]
+        except Exception:
+            aid = ""
+        return [f"HIT|{role}|{name}|{aid}|0"]
 
     def _op_uia_password_rects(self, payload: dict[str, Any]) -> list[str]:
         max_rects = max(1, min(128, int(payload.get("max_rects") or 32)))
@@ -670,6 +704,37 @@ class _ComUiaWorker:
 
 
 _COM_WORKER = _ComUiaWorker()
+
+
+def element_at_point(
+    x: int,
+    y: int,
+    *,
+    timeout_s: float = 0.8,
+    killswitch: object = None,
+) -> dict[str, Any] | None:
+    """Return semantic UIA attributes at (x, y) via COM only (no PS fallback, no Value/password leak)."""
+    if os.name != "nt" or backend_mode() == "ps":
+        return None
+    if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+        return None
+    lines = dispatch({"op": "uia_point_hit", "x": int(x), "y": int(y)}, timeout_s=timeout_s, killswitch=killswitch)
+    if not lines:
+        return None
+    first = str(lines[0] or "")
+    if first == "PW|1":
+        return {"role": "Edit", "name": "", "automation_id": "", "is_password": True}
+    if not first.startswith("HIT|"):
+        return None
+    parts = first.split("|", 4)
+    if len(parts) < 4:
+        return None
+    return {
+        "role": parts[1],
+        "name": parts[2],
+        "automation_id": parts[3],
+        "is_password": False,
+    }
 
 
 def dispatch(

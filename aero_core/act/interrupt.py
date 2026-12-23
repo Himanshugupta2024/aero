@@ -26,10 +26,13 @@ class UserInputMonitor:
         # (kind, keycode, at): `at` is the event's time.monotonic.
         on_user_input: Callable[[str, int | None, float], None] | None = None,
         on_kill: Callable[[], None] | None = None,
+        # Strict opt-in for explicit `aero record capture`: (x, y, button, at). Never set implicitly.
+        on_mouse_click: Callable[[int, int, str, float], None] | None = None,
     ):
         self.killswitch = killswitch
         self.on_user_input = on_user_input
         self.on_kill = on_kill
+        self.on_mouse_click = on_mouse_click
         self.last_user_input: float | None = None  # time.monotonic
         self.user_events = 0
         self.error: str | None = None

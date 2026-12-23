@@ -262,6 +262,126 @@ def load_recording_session(path: Path | None = None) -> WorkflowRecorder:
     return rec
 
 
+def capture_live_demo(
+    rec: WorkflowRecorder,
+    *,
+    max_seconds: float = 20.0,
+    max_steps: int = _MAX_STEPS,
+    killswitch: Any = None,
+    hit_test_fn: Any = None,
+    window_info_fn: Any = None,
+    monitor_factory: Any = None,
+) -> dict[str, Any]:
+    """Bounded, opt-in foreground capture converting left clicks into semantic UIA steps.
+
+    Coordinates are processed in memory on a worker thread (never inside WH_MOUSE_LL),
+    immediately discarded after `uia_com.element_at_point`, and NEVER stored or logged.
+    Fails closed on `IsPassword`, sensitive windows, KillSwitch (Esc x2), or hit-test failure.
+    """
+    import queue
+
+    from aero_core.act.interrupt import UserInputMonitor
+    from aero_core.safety.killswitch import KillSwitch
+
+    dur_s = max(1.0, min(120.0, float(max_seconds)))
+    step_cap = max(1, min(_MAX_STEPS, int(max_steps)))
+    ks = killswitch if killswitch is not None else KillSwitch()
+
+    if hit_test_fn is None:
+        from .uia_com import element_at_point
+
+        hit_test_fn = lambda x, y: element_at_point(x, y, timeout_s=0.8, killswitch=ks)
+    if window_info_fn is None:
+        def _default_win_info() -> tuple[str, str]:
+            try:
+                from .executor import _foreground_info
+                from .window_reuse import get_process_exe_path
+
+                hwnd, title = _foreground_info()
+                exe = get_process_exe_path(hwnd) if hwnd else ""
+                return str(title or ""), str(exe or "")
+            except Exception:
+                return "", ""
+
+        window_info_fn = _default_win_info
+
+    click_q: queue.Queue[tuple[int, int]] = queue.Queue(maxsize=32)
+
+    def _on_click(x: int, y: int, _btn: str, _ts: float) -> None:
+        # Never block or run COM inside WH_MOUSE_LL — enqueue raw point and return immediately.
+        try:
+            click_q.put_nowait((int(x), int(y)))
+        except queue.Full:
+            pass
+
+    if not rec.is_recording:
+        rec.start()
+
+    mk_mon = monitor_factory if monitor_factory is not None else (
+        lambda: UserInputMonitor(ks, on_mouse_click=_on_click)
+    )
+    mon = mk_mon()
+    recorded_now = 0
+    skipped_unreadable = 0
+    blocked_before = rec.blocked_events
+    started_at = time.monotonic()
+    deadline = started_at + dur_s
+
+    try:
+        if hasattr(mon, "start"):
+            mon.start()
+        if getattr(mon, "error", None):
+            return {
+                "ok": False,
+                "reason": str(mon.error),
+                "recorded": 0,
+                "blocked": 0,
+                "skipped_unreadable": 0,
+                "elapsed_s": round(time.monotonic() - started_at, 2),
+            }
+        while time.monotonic() < deadline and recorded_now < step_cap:
+            if getattr(ks, "stopped", False) is True:
+                break
+            rem = min(0.15, max(0.02, deadline - time.monotonic()))
+            try:
+                x, y = click_q.get(timeout=rem)
+            except queue.Empty:
+                continue
+            info = hit_test_fn(x, y)
+            # Raw (x, y) is intentionally never referenced after hit_test_fn.
+            del x, y
+            if not isinstance(info, dict):
+                skipped_unreadable += 1
+                continue
+            title, exe = window_info_fn()
+            ok_r, _why = rec.record_semantic_uia_element(
+                role=str(info.get("role") or "Control"),
+                name=str(info.get("name") or ""),
+                automation_id=str(info.get("automation_id") or ""),
+                is_password=bool(info.get("is_password", False)),
+                window_title=str(title or ""),
+                process_exe=str(exe or ""),
+            )
+            if ok_r:
+                recorded_now += 1
+    finally:
+        if hasattr(mon, "stop"):
+            try:
+                mon.stop()
+            except Exception:
+                pass
+        rec.stop()
+
+    return {
+        "ok": True,
+        "reason": "cancelled" if getattr(ks, "stopped", False) is True else "stopped",
+        "recorded": recorded_now,
+        "blocked": max(0, rec.blocked_events - blocked_before),
+        "skipped_unreadable": skipped_unreadable,
+        "elapsed_s": round(time.monotonic() - started_at, 2),
+    }
+
+
 def clear_recording_session(path: Path | None = None) -> bool:
     dst = Path(path) if path is not None else default_recording_session_path()
     try:

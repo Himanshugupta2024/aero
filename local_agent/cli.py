@@ -639,10 +639,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--project", default="", help="Optional project directory for project-local MCP configs")
 
     p_rec = subs.add_parser("record", help="Opt-in semantic UIA workflow recorder (never records raw pixels or passwords)", parents=[common])
-    p_rec.add_argument("action", nargs="?", default="status", choices=("start", "stop", "status", "review", "save", "discard"))
+    p_rec.add_argument("action", nargs="?", default="status", choices=("start", "capture", "stop", "status", "review", "save", "discard"))
     p_rec.add_argument("name", nargs="?", default="", help="Draft playbook name for 'review'/'save'")
     p_rec.add_argument("--description", default="", help="Optional description for draft playbook")
     p_rec.add_argument("--trigger", action="append", default=[], help="Optional trigger phrase (repeatable)")
+    p_rec.add_argument("--seconds", type=float, default=20.0, help="Bounded live capture duration in seconds (1-120)")
+    p_rec.add_argument("--max-steps", type=int, default=12, help="Max semantic steps to capture (1-12)")
     p_rec.add_argument("--approve", action="store_true", help="Explicitly approve saving the draft playbook to disk")
     return root
 
@@ -651,12 +653,39 @@ def _cmd_record(args: argparse.Namespace) -> int:
     from .workflow_recorder import (
         WorkflowRecorder,
         approve_and_save_playbook,
+        capture_live_demo,
         clear_recording_session,
         load_recording_session,
         save_recording_session,
     )
 
     act = str(getattr(args, "action", "status") or "status").lower()
+    if act == "capture":
+        rec = WorkflowRecorder()
+        res_cap = capture_live_demo(
+            rec,
+            max_seconds=float(getattr(args, "seconds", 20.0) or 20.0),
+            max_steps=int(getattr(args, "max_steps", 12) or 12),
+        )
+        ok_w, err_w = save_recording_session(rec)
+        ok_all = bool(res_cap.get("ok") and ok_w)
+        _emit(
+            json_mode=args.json,
+            ok=ok_all,
+            command="record",
+            status="captured" if ok_all else "capture_error",
+            data={**res_cap, "session": rec.to_session_dict()},
+            human_text=(
+                f"Captured {res_cap.get('recorded', 0)} semantic step(s) in {res_cap.get('elapsed_s', 0)}s "
+                f"(blocked={res_cap.get('blocked', 0)}, skipped={res_cap.get('skipped_unreadable', 0)}). "
+                "Run 'aero record review <name>' then 'aero record save <name> --approve'."
+            )
+            if ok_all
+            else str(res_cap.get("reason") or err_w),
+            error=None if ok_all else str(res_cap.get("reason") or err_w),
+        )
+        return 0 if ok_all else 1
+
     if act == "start":
         rec = WorkflowRecorder()
         rec.start()

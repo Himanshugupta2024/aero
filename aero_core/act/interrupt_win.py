@@ -144,10 +144,16 @@ def run_hook(monitor) -> None:
     def mouse_proc(n_code, wparam, lparam):
         if n_code >= 0:
             try:
-                parsed = mouse_event(int(wparam), MSLLHOOKSTRUCT.from_address(int(lparam)))
+                info = MSLLHOOKSTRUCT.from_address(int(lparam))
+                parsed = mouse_event(int(wparam), info)
                 if parsed:
                     kind, tagged = parsed
                     monitor.handle(kind, None, tagged)
+                    cb_click = getattr(monitor, "on_mouse_click", None)
+                    if cb_click is not None and not tagged and int(wparam) == WM_LBUTTONDOWN:
+                        import time as _t
+
+                        cb_click(int(info.pt.x), int(info.pt.y), "left", _t.monotonic())
             except Exception:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
