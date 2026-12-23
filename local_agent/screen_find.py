@@ -1056,6 +1056,13 @@ class _PsBridge:
                     pass
 
     def request(self, payload: dict, *, timeout_s: float = 4.5, killswitch: object = None) -> list[str]:
+        if killswitch is not None and getattr(killswitch, "stopped", False) is True:
+            return []
+        from . import uia_com
+
+        com_lines = uia_com.dispatch(payload, timeout_s=timeout_s, killswitch=killswitch)
+        if com_lines is not None:
+            return com_lines
         with self._lock:
             if killswitch is not None and getattr(killswitch, "stopped", False) is True:
                 return []
@@ -1612,27 +1619,27 @@ def uia_dump_hwnd(hwnd: int, *, timeout_s: float = 4.0) -> list[dict[str, Any]]:
     return out
 
 
-def uia_password_rects(
+def uia_password_rects_checked(
     hwnd: int = 0,
     *,
     timeout_s: float = 1.5,
     max_rects: int = 32,
-) -> list[dict[str, int]]:
-    """Return physical screen rects for visible UIA IsPassword elements ONLY (never reads text, value, or length)."""
+) -> tuple[list[dict[str, int]], bool, str]:
+    """Return `(rects, ok, err)` for visible UIA IsPassword elements (never reads text/value/length)."""
     if os.name != "nt":
-        return []
+        return [], True, ""
     cap = max(0, min(128, int(max_rects)))
     if cap <= 0:
-        return []
+        return [], True, ""
     target_hwnd = int(hwnd or 0)
     fg = 0
     if target_hwnd <= 0:
         try:
             fg = int(ctypes.windll.user32.GetForegroundWindow())
-        except Exception:
-            return []
+        except Exception as exc:
+            return [], False, f"fg_error:{type(exc).__name__}"
         if not fg:
-            return []
+            return [], True, ""
     try:
         lines = _PS_BRIDGE.request(
             {
@@ -1643,13 +1650,18 @@ def uia_password_rects(
             },
             timeout_s=max(0.1, float(timeout_s)),
         )
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], False, f"bridge_error:{type(exc).__name__}"
     rects: list[dict[str, int]] = []
     seen: set[tuple[int, int, int, int]] = set()
+    err_msg = ""
     for ln in lines:
         s = (ln or "").strip()
-        if not s or s.startswith("ERR|"):
+        if not s:
+            continue
+        if s.startswith("ERR|"):
+            if not err_msg:
+                err_msg = s[4:].strip() or "uia_error"
             continue
         parts = s.split("|")
         if len(parts) != 4:
@@ -1667,6 +1679,19 @@ def uia_password_rects(
         rects.append({"x": x, "y": y, "w": w, "h": h})
         if len(rects) >= cap:
             break
+    if err_msg and not rects:
+        return [], False, err_msg
+    return rects, True, ""
+
+
+def uia_password_rects(
+    hwnd: int = 0,
+    *,
+    timeout_s: float = 1.5,
+    max_rects: int = 32,
+) -> list[dict[str, int]]:
+    """Return physical screen rects for visible UIA IsPassword elements ONLY (never reads text, value, or length)."""
+    rects, _ok, _err = uia_password_rects_checked(hwnd=hwnd, timeout_s=timeout_s, max_rects=max_rects)
     return rects
 
 
