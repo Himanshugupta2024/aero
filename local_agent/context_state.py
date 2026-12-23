@@ -29,13 +29,20 @@ class ActiveTaskContext:
     created_at_mono: float = 0.0
     expires_at_mono: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    conversation_id: str = ""
+    original_request: str = ""
+    resolved_application: str = ""
+    resolved_target: str = ""
+    missing_slots: tuple[str, ...] = ()
+    last_transcript: str = ""
+    pending_actions: tuple[dict[str, Any], ...] = ()
 
     def is_expired(self, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else float(now)
         return self.expires_at_mono > 0.0 and ts > self.expires_at_mono
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "task_id": self.task_id,
             "previous_request": self.previous_request[:120],
             "resolved_intent": self.resolved_intent,
@@ -47,6 +54,63 @@ class ActiveTaskContext:
             "recent_ui_evidence": list(self.recent_ui_evidence[:6]),
             "pending_clarification": self.pending_clarification[:140],
         }
+        if self.conversation_id:
+            out["conversation_id"] = self.conversation_id
+        if self.resolved_application:
+            out["resolved_application"] = self.resolved_application
+        if self.resolved_target:
+            out["resolved_target"] = self.resolved_target
+        if self.missing_slots:
+            out["missing_slots"] = list(self.missing_slots)
+        if self.pending_actions:
+            out["pending_actions"] = list(self.pending_actions[:6])
+        return out
+
+
+def build_pending_clarify_task(
+    *,
+    conversation_id: str,
+    task_id: str,
+    original_request: str,
+    question: str,
+    slot: str,
+    lang: str = "en",
+    resolved_application: str = "",
+    resolved_target: str = "",
+    missing_slots: list[str] | tuple[str, ...] | None = None,
+    last_transcript: str = "",
+    pending_actions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    ttl_s: float = 35.0,
+    now: float | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create a backward-compatible pending_clarify dict carrying full Phase 11 task state."""
+    ts = time.monotonic() if now is None else float(now)
+    exp = ts + max(5.0, float(ttl_s))
+    slots = [str(s) for s in (missing_slots or ([slot] if slot else [])) if str(s).strip()]
+    entry: dict[str, Any] = {
+        "conversation_id": str(conversation_id or "default")[:48],
+        "task_id": str(task_id or "task-0")[:48],
+        "origin_turn_id": str(task_id or "task-0")[:48],
+        "original_text": str(original_request or "")[:240],
+        "original_request": str(original_request or "")[:240],
+        "resolved_application": str(resolved_application or "").strip()[:64],
+        "resolved_target": str(resolved_target or "").strip()[:160],
+        "missing_slots": slots,
+        "slot": str(slot or (slots[0] if slots else "detail")),
+        "question": str(question or "")[:240],
+        "clarification_question": str(question or "")[:240],
+        "last_transcript": str(last_transcript or original_request or "")[:240],
+        "created_at": ts,
+        "creation_time": ts,
+        "expires": exp,
+        "expiration_time": exp,
+        "pending_actions": [dict(a) for a in list(pending_actions or [])[:6] if isinstance(a, dict)],
+        "lang": lang if lang in {"hi", "hinglish", "en"} else "en",
+    }
+    if extra:
+        entry.update(extra)
+    return entry
 
 
 @dataclass

@@ -562,6 +562,54 @@ def verify_page_loaded(output: dict[str, Any], expect: dict[str, Any]) -> tuple[
     }
 
 
+def verify_browser_target(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Strictly verify BOTH expected browser process/name AND loaded target site/URL."""
+    if not isinstance(output, dict) or not output.get("ok"):
+        return False, str((output or {}).get("error") or "Browser navigation failed."), {"outcome_status": "FAILED"}
+    exp = expect if isinstance(expect, dict) else {}
+    exp_browser = str(exp.get("expected_browser") or output.get("expected_browser") or "").strip().lower()
+    act_browser = str(output.get("actual_browser") or output.get("actual_proc") or "").strip().lower()
+    if exp_browser and act_browser:
+        b_tok = "chrome" if "chrome" in exp_browser else ("brave" if "brave" in exp_browser else ("edge" if "edge" in exp_browser else ("firefox" if "firefox" in exp_browser else exp_browser)))
+        if b_tok not in act_browser:
+            return False, f"Wrong browser received navigation: expected '{exp_browser}', got '{act_browser}'.", {
+                "outcome_status": "FAILED",
+                "expected_browser": exp_browser,
+                "actual_browser": act_browser,
+            }
+    actual_url = str(output.get("actual_url") or "").strip()
+    page_title = str(output.get("page_title") or output.get("window_title") or "").strip()
+    want_host = str(exp.get("expected_host") or output.get("expected_host") or "").strip().lower()
+    want_label = str(exp.get("expected_label") or output.get("expected_label") or "").strip().lower()
+    if not actual_url and not page_title:
+        return False, "URL opened, but page load and target identity are unverified.", {"outcome_status": "URL_OPENED"}
+    host_ok = False
+    if actual_url:
+        ok_u, msg_u, ev_u = verify_browser_url(output, {"expected_host": want_host})
+        if not ok_u:
+            return False, msg_u, {**ev_u, "outcome_status": "FAILED"}
+        host_ok = bool(want_host)
+    title_ok = bool(want_label and page_title and want_label in page_title.lower())
+    if host_ok or title_ok:
+        if exp_browser and not act_browser:
+            return False, "Target page seen, but browser identity was not verified.", {
+                "outcome_status": "PAGE_LOADED",
+                "actual_url": actual_url[:200],
+                "page_title": page_title[:120],
+            }
+        return True, f"Verified target '{want_label or want_host}' loaded in {act_browser or exp_browser or 'browser'}.", {
+            "outcome_status": "TARGET_VERIFIED",
+            "actual_url": actual_url[:200],
+            "page_title": page_title[:120],
+            "actual_browser": act_browser,
+        }
+    return False, f"Page loaded ('{page_title[:60]}'), but target '{want_label or want_host}' is not confirmed.", {
+        "outcome_status": "PAGE_LOADED" if (page_title or output.get("dom_ready")) else "URL_OPENED",
+        "actual_url": actual_url[:200],
+        "page_title": page_title[:120],
+    }
+
+
 def verify_search_results_visible(output: dict[str, Any], _expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     """Verify actual search results are visible (count > 0 or non-empty results list)."""
     if not isinstance(output, dict) or not output.get("ok"):
@@ -598,7 +646,7 @@ def classify_action_outcome(
     d = data if isinstance(data, dict) else {}
     explicit = str(d.get("outcome_status") or "").strip().upper()
     valid_statuses = {
-        "APP_OPENED", "URL_OPENED", "PAGE_LOADED", "SEARCH_RESULTS_VISIBLE",
+        "APP_OPENED", "URL_OPENED", "PAGE_LOADED", "TARGET_VERIFIED", "SEARCH_RESULTS_VISIBLE",
         "ITEM_SELECTED", "PLAYBACK_STARTED", "FILE_OPENED", "FILE_SAVED",
         "ACTION_VERIFIED", "BLOCKED", "FAILED", "UNKNOWN",
     }
@@ -643,6 +691,7 @@ VERIFIERS: dict[str, VerifierFn] = {
     "duplicate_report": verify_duplicate_report,
     "git_diff_and_tests": verify_git_diff_and_tests,
     "browser_url": verify_browser_url,
+    "browser_target": verify_browser_target,
     "playback_started": verify_playback_started,
     "page_loaded": verify_page_loaded,
     "search_results_visible": verify_search_results_visible,

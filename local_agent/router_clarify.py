@@ -167,11 +167,46 @@ def is_corrupted_clarify_reply(text: str) -> bool:
 
 
 
+_DANGLING_FRAGMENT_END_RE = re.compile(
+    r"\b(?:the|a|an|is|are|was|were|to|of|in|on|at|for|with|by|and|or|but|from|into|that|this|which|my|your|our|aur|ya|phir)\s*$",
+    re.I,
+)
+_COMPLETE_DANGLING_OK_RE = re.compile(
+    r"^(?:yes|no|ok|okay|stop|cancel|pause|resume|mute|unmute|lock|back|home|"
+    r"(?:volume|brightness|scroll|turn)\s+(?:up|down)|"
+    r"(?:zoom|log|sign)\s+(?:in|out)|"
+    r"(?:turn|switch)\s+(?:on|off)|"
+    r"go\s+back|stand\s+by|what\s+is\s+(?:this|that))$",
+    re.I,
+)
+
+
+def is_incomplete_fragment(text: str) -> bool:
+    """True when a speech hypothesis ends mid-clause (e.g. 'Sidebar is the', 'Set alarm at', 'Open screen by')."""
+    raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?।,…")
+    if not raw:
+        return True
+    if raw.endswith("...") or (text or "").strip().endswith(("...", "…")):
+        words = raw.split()
+        if len(words) <= 4:
+            return True
+    if _COMPLETE_DANGLING_OK_RE.match(raw):
+        return False
+    words = raw.split()
+    if len(words) >= 2 and _DANGLING_FRAGMENT_END_RE.search(raw):
+        return True
+    if len(words) >= 2 and words[0].lower() in {"and", "or", "but", "aur"} and len(words) <= 3:
+        return True
+    return False
+
+
 def split_executable_and_clarify(intents: list[Intent]) -> tuple[list[Intent], Intent | None, list[str]]:
     """Validate intents before dispatch: separate ask_user metadata and reject unknown kinds.
 
     If a mixed list contains ask_user, only safe read-only intents are allowed to execute
-    before prompting the user for clarification (prevents accidental side effects).
+    before prompting the user for clarification — except explicit-browser `open_url` clauses
+    in a multi-browser request marked `allow_pre_clarify=True` when asking about a separate
+    ambiguous website slot.
     """
     executable: list[Intent] = []
     ask_it: Intent | None = None
@@ -189,7 +224,18 @@ def split_executable_and_clarify(intents: list[Intent]) -> tuple[list[Intent], I
             continue
         executable.append(it)
     if ask_it is not None:
-        safe_ro = [it for it in executable if it.kind in _READONLY_PRE_CLARIFY_KINDS]
+        ask_slot = str(ask_it.args.get("slot") or "").strip().lower()
+        safe_ro = [
+            it
+            for it in executable
+            if it.kind in _READONLY_PRE_CLARIFY_KINDS
+            or (
+                ask_slot in {"website", "browser_website"}
+                and it.kind == "open_url"
+                and bool(it.args.get("allow_pre_clarify"))
+                and bool(it.args.get("browser"))
+            )
+        ]
         return safe_ro, ask_it, rejected
     return executable, ask_it, rejected
 
@@ -373,6 +419,42 @@ def _match_clarify_slot(text: str, reply_lang: str = "en") -> Intent | None:
             "Send the screenshot where — ChatGPT, Gemini, WhatsApp, or email?",
             "screenshot_dest",
         )
+    # "Open a website in Brave" / "Brave me koi website kholo" -> preserve resolved_application for multi-turn answer.
+    _b_disp_map = {
+        "chrome": "Google Chrome",
+        "google chrome": "Google Chrome",
+        "brave": "Brave",
+        "edge": "Microsoft Edge",
+        "microsoft edge": "Microsoft Edge",
+        "firefox": "Firefox",
+    }
+    m_web_en = re.match(
+        r"^(?:open|launch|go\s+to)\s+(?:a\s+|some\s+|any\s+)?(?:website|site|webpage|web\s+page|url)\s+(?:in|on|with)\s+(google\s+chrome|microsoft\s+edge|chrome|brave|edge|firefox)(?:\s+browser)?$",
+        low,
+    )
+    m_web_hi = re.match(
+        r"^(google\s+chrome|microsoft\s+edge|chrome|brave|edge|firefox)(?:\s+browser)?\s+(?:mein|me|par|pe)\s+(?:koi\s+|ek\s+)?(?:website|site|webpage)\s+(?:kholo|khol\s+do|open(?:\s+karo)?)$",
+        low,
+    )
+    m_web = m_web_en or m_web_hi
+    if m_web:
+        b_disp = _b_disp_map[re.sub(r"\s+", " ", m_web.group(1)).strip()]
+        msg = {
+            "hi": f"{b_disp} में कौन-सी वेबसाइट खोलनी है?",
+            "hinglish": f"{b_disp} mein kaunsi website kholni hai?",
+            "en": f"Which website should I open in {b_disp}?",
+        }[lang]
+        return Intent(
+            "ask_user",
+            target=msg,
+            args={
+                "slot": "website",
+                "original_text": s,
+                "resolved_application": b_disp,
+                "missing_slots": ["website"],
+            },
+            raw_text=s,
+        )
     return None
 
 
@@ -384,13 +466,48 @@ def combine_clarification_reply(
     *,
     app_index: AppIndex | None = None,
     screen_qa_matcher: Callable[[str], Any] | None = None,
+    resolved_application: str = "",
 ) -> str:
     """Merge a user's follow-up answer with the original incomplete request for clean re-routing."""
     orig = " ".join((original_text or "").split()).strip()
-    rep = " ".join((reply_text or "").split()).strip(" .!?")
+    rep = " ".join((reply_text or "").split()).strip(" .!?।")
     if not rep:
         return orig
     low_rep = rep.lower()
+    if slot in {"website", "browser_website", "open_target"}:
+        # Preserve an already-resolved browser (e.g. "Brave") across single/multi-turn replies.
+        br = (resolved_application or "").strip()
+        if not br:
+            m_br = re.search(r"\b(?:google\s+chrome|microsoft\s+edge|chrome|brave|edge|firefox)\b", orig, re.I)
+            if m_br:
+                b_tok = " ".join(m_br.group(0).lower().split())
+                br = {
+                    "chrome": "Google Chrome",
+                    "google chrome": "Google Chrome",
+                    "brave": "Brave",
+                    "edge": "Microsoft Edge",
+                    "microsoft edge": "Microsoft Edge",
+                    "firefox": "Firefox",
+                }.get(b_tok, m_br.group(0).title())
+        if re.match(r"^(?:open|launch|go\s+to)\s+.+\s+(?:in|on|with)\s+(?:google\s+chrome|microsoft\s+edge|chrome|brave|edge|firefox)\b", low_rep):
+            return rep
+        if re.match(r"^(?:close|quit|stop|lock|mute|unmute|set\s+volume|volume|brightness|read\s+screen|take\s+screenshot)\b", low_rep):
+            return rep
+        # Never fold an unrelated standalone desktop-app command (e.g. "open notepad") into the pending browser.
+        m_app_cmd = re.match(r"^(?:open|launch|start)\s+([a-z0-9][a-z0-9 _'-]{1,36})$", low_rep)
+        if m_app_cmd:
+            cand_app = m_app_cmd.group(1).strip()
+            if "." not in cand_app and (
+                cand_app in {"notepad", "calculator", "calc", "spotify", "explorer", "file explorer", "settings", "task manager", "terminal", "cmd", "powershell", "paint", "vscode", "vs code", "antigravity", "vlc", "whatsapp", "telegram"}
+                or (app_index is not None and app_index.resolve_app(cand_app) is not None)
+            ):
+                return rep
+        cleaned_site = re.sub(r"^(?:open|launch|go\s+to|website|site|it(?:'s|\s+is))\s+", "", rep, flags=re.I).strip(" .!?।")
+        if not cleaned_site:
+            return orig
+        if br:
+            return f"open {cleaned_site} in {br}"
+        return f"open {cleaned_site}"
     if slot == "message":
         if re.match(r"^(?:message|msg|send|whatsapp)\b", low_rep):
             return rep

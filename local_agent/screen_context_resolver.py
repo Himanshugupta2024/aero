@@ -36,6 +36,7 @@ class OutcomeStatus(str, Enum):
     APP_OPENED = "APP_OPENED"
     URL_OPENED = "URL_OPENED"
     PAGE_LOADED = "PAGE_LOADED"
+    TARGET_VERIFIED = "TARGET_VERIFIED"
     SEARCH_RESULTS_VISIBLE = "SEARCH_RESULTS_VISIBLE"
     ITEM_SELECTED = "ITEM_SELECTED"
     PLAYBACK_STARTED = "PLAYBACK_STARTED"
@@ -162,6 +163,8 @@ _APP_ID_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("antigravity", ("antigravity ide.exe", "antigravity.exe"), ("antigravity",)),
     ("vscode", ("code.exe", "code - insiders.exe"), ("visual studio code", "vs code")),
     ("chrome", ("chrome.exe",), ("google chrome",)),
+    ("brave", ("brave.exe",), ("brave",)),
+    ("firefox", ("firefox.exe",), ("mozilla firefox", "firefox")),
     ("edge", ("msedge.exe",), ("microsoft edge",)),
     ("notepad", ("notepad.exe",), ("notepad",)),
     ("explorer", ("explorer.exe",), ("file explorer", "windows explorer")),
@@ -197,7 +200,7 @@ _CONTEXT_FREE_RE = re.compile(
 
 _EXPLICIT_APP_RE = re.compile(
     r"\b(?:on|in|using|via|from|par|pe|me|mein)\s+"
-    r"(spotify|youtube(?:\s+music)?|chrome|google\s+chrome|edge|microsoft\s+edge|"
+    r"(spotify|youtube(?:\s+music)?|chrome|google\s+chrome|brave|firefox|edge|microsoft\s+edge|"
     r"excel|word|powerpoint|notepad|vs\s*code|vscode|antigravity|file\s+explorer|explorer|vlc)\b",
     re.I,
 )
@@ -235,6 +238,10 @@ def _normalize_explicit_app(raw: str) -> str:
         return "youtube"
     if "chrome" in low:
         return "chrome"
+    if "brave" in low:
+        return "brave"
+    if "firefox" in low:
+        return "firefox"
     if "edge" in low:
         return "edge"
     if "antigravity" in low:

@@ -74,6 +74,11 @@ class VoiceTurnMetrics:
     device_reconnect_count: int = 0
     dropped_audio_chunks: int = 0
     wake_source: str = ""
+    barge_in_cancel_ms: int = 0
+    partial_to_final_ms: int = 0
+    norm_ms: int = 0
+    clarify_ms: int = 0
+    obs_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -118,6 +123,10 @@ class VoiceTurnMetrics:
             out["dropped_audio_chunks"] = max(0, int(self.dropped_audio_chunks))
         if self.wake_source:
             out["wake_source"] = str(self.wake_source)[:24]
+        for _k in ("barge_in_cancel_ms", "partial_to_final_ms", "norm_ms", "clarify_ms", "obs_ms"):
+            _v = int(getattr(self, _k) or 0)
+            if _v > 0:
+                out[_k] = max(0, _v)
         return out
 
 

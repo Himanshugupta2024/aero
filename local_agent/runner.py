@@ -36,6 +36,7 @@ from aero_core.config import load_config
 from aero_core.safety.killswitch import KillSwitch
 
 from .brain import AeroBrain, DEFAULT_HOME_DIR, scrub_secrets
+from .context_state import build_pending_clarify_task
 from .executor import WindowsExecutor
 from .mic_config import (
     list_input_devices,
@@ -64,6 +65,7 @@ from .router import (
     match_wake_phrase,
     redact_spoken_secrets,
 )
+from .router_clarify import is_incomplete_fragment
 from .scheduler import ScheduleManager
 from .screen_find import get_foreground_title
 from .speaker import Speaker, format_speech_text
@@ -966,7 +968,16 @@ async def _run_voice(
     stream_eof = False
     stream_err: BaseException | None = None
     last_rate = 16000
-    last_tts_metrics: dict[str, Any] = {"first_audio_ms": 0, "first_audio_ts": 0.0, "barge_in": False, "interrupted_cmd": ""}
+    last_tts_metrics: dict[str, Any] = {
+        "first_audio_ms": 0,
+        "first_audio_ts": 0.0,
+        "barge_in": False,
+        "interrupted_cmd": "",
+        "barge_in_cancel_ms": 0,
+        "partial_to_final_ms": 0,
+    }
+    last_vad_silence_ms: int = 0
+    conversation_id: str = f"conv-{uuid.uuid4().hex[:8]}"
     last_wake_meta: dict[str, Any] = {"source": "", "inference_ms": 0.0, "detection_latency_ms": 0.0}
     last_tts_err_logged = ""
 
@@ -975,6 +986,8 @@ async def _run_voice(
         last_tts_metrics["first_audio_ts"] = 0.0
         last_tts_metrics["barge_in"] = False
         last_tts_metrics["interrupted_cmd"] = ""
+        last_tts_metrics["barge_in_cancel_ms"] = 0
+        last_tts_metrics["partial_to_final_ms"] = 0
 
     def _set_wake_meta(source: str, inference_ms: float = 0.0, detection_latency_ms: float = 0.0) -> None:
         last_wake_meta["source"] = source
@@ -1021,6 +1034,7 @@ async def _run_voice(
         has_local_arg = "local_only" in inspect.signature(stt.transcribe).parameters
         cancelled_early = False
         early_deadline = 0.0
+        t_start_ts = 0.0
         while (not stop_evt.is_set() or (cancelled_early and time.monotonic() < early_deadline)) and not ks.stopped:
             try:
                 q_kind, q_pay = await asyncio.wait_for(chunk_q.get(), timeout=0.06)
@@ -1036,7 +1050,10 @@ async def _run_voice(
                 if ev_b.kind == "start" and not cancelled_early:
                     # Immediately hush active TTS on sustained headset speech, then keep capturing
                     # until end-of-utterance so the barge-in command is not lost when TTS exits early.
+                    t_c0 = time.monotonic()
                     speaker_obj.cancel()
+                    last_tts_metrics["barge_in_cancel_ms"] = max(1, int((time.monotonic() - t_c0) * 1000))
+                    t_start_ts = t_c0
                     cancelled_early = True
                     early_deadline = time.monotonic() + 2.5
                     if early_cancel_evt is not None:
@@ -1044,7 +1061,9 @@ async def _run_voice(
                     continue
                 if ev_b.kind != "end":
                     continue
-                if (len(ev_b.pcm) / 2 / max(1, rate_c)) < 0.25 or not heard_speech(ev_b.pcm, rate_c):
+                dur_b = len(ev_b.pcm) / 2 / max(1, rate_c)
+                ok_pb, _why_pb = is_likely_primary_speech(ev_b.pcm, rate_c, noise_db=baseline_noise_db)
+                if dur_b < 0.25 or not heard_speech(ev_b.pcm, rate_c) or not ok_pb:
                     continue
                 try:
                     raw_b = await (stt.transcribe(ev_b.pcm, rate_c, local_only=True) if has_local_arg else stt.transcribe(ev_b.pcm, rate_c))
@@ -1061,8 +1080,16 @@ async def _run_voice(
                     speaker_obj.cancel()
                     print(f"\n[Barge-in] Interrupted speech ('{t_b}').", flush=True)
                     return True, ""
+                # Never execute a partial/dangling speech fragment (e.g. "Sidebar is the") as a final command.
+                # Keep TTS cancelled and let the main VAD capture the user's complete follow-up instruction.
+                if is_incomplete_fragment(t_b):
+                    speaker_obj.cancel()
+                    print(f"\n[Barge-in] Cancelled TTS on partial fragment '{t_b}' — listening for full command.", flush=True)
+                    return True, ""
                 if len(t_b.split()) >= 1:
                     speaker_obj.cancel()
+                    if t_start_ts > 0.0:
+                        last_tts_metrics["partial_to_final_ms"] = max(1, int((time.monotonic() - t_start_ts) * 1000))
                     print(f"\n[Barge-in] Switching to '{t_b}'.", flush=True)
                     return True, t_b
         return cancelled_early, ""
@@ -1203,9 +1230,14 @@ async def _run_voice(
         llm_ms = 0
         exec_ms = 0
         verify_ms = 0
+        norm_ms = 0
+        clarify_ms = 0
+        obs_ms = 0
         turn_llm_calls = 0
         turn_model_used = ""
         raw = ""
+        turn_barge_cancel_ms = int(last_tts_metrics.get("barge_in_cancel_ms") or 0)
+        turn_partial_to_final_ms = int(last_tts_metrics.get("partial_to_final_ms") or 0)
         _reset_tts_metrics()
         turn_wake_source = str(last_wake_meta.get("source") or "")
         turn_wake_inf_ms = float(last_wake_meta.get("inference_ms") or 0.0)
@@ -1315,8 +1347,10 @@ async def _run_voice(
                     rearm_listening = True
                     return "cancelled"
 
+            t_norm0 = time.monotonic()
             text = clean_transcript(raw)
             reply_lang = detect_reply_language(text)
+            norm_ms = int((time.monotonic() - t_norm0) * 1000)
             voice_src = "standby" if standby else "voice"
 
             def _build_metrics(
@@ -1349,6 +1383,12 @@ async def _run_voice(
                     wake_inference_ms=turn_wake_inf_ms,
                     wake_detection_latency_ms=turn_wake_det_ms,
                     wake_source=turn_wake_source,
+                    vad_silence_end_ms=last_vad_silence_ms,
+                    barge_in_cancel_ms=turn_barge_cancel_ms,
+                    partial_to_final_ms=turn_partial_to_final_ms,
+                    norm_ms=norm_ms,
+                    clarify_ms=clarify_ms,
+                    obs_ms=obs_ms,
                 ).to_dict()
 
             def _log_v(
@@ -1776,14 +1816,21 @@ async def _run_voice(
                         return "wake"
                     text = trailing_cl
                 # Only merge into typed, specific slots; never glue free-form text onto stale 'detail' prompts.
+                t_cl0 = time.monotonic()
                 _MERGEABLE_SLOTS = {
                     "message", "message_body", "screenshot_dest", "timer", "search", "spotify_song", "song", "music",
                     "folder", "file", "image_prompt", "ui_number", "job_role", "job_select", "app", "contact",
+                    "website", "browser_website", "open_target", "browser",
                 }
+                _has_browser_hi_cue = bool(
+                    re.search(r"(?:क्रोम|ख्रोम|ब्रेव|ब्राउ[जज़]र|प्राउ[जज़]र|यूट[ू्]?य?ूब|हॉटस्टार|जियो|खोल)", text)
+                )
                 if cl_slot not in _MERGEABLE_SLOTS or is_standalone_command(text):
-                    # Preserve active clarification on unroutable Devanagari background chatter (e.g. room speech).
+                    # Preserve active clarification on unroutable Devanagari background chatter,
+                    # but NEVER drop replies carrying explicit browser/site/open cues.
                     if (
                         not is_standalone_command(text)
+                        and not _has_browser_hi_cue
                         and re.search(r"[\u0900-\u097F]", text)
                         and not router.route(text)
                     ):
@@ -1801,12 +1848,14 @@ async def _run_voice(
                         cl_slot,
                         text,
                         app_index=router.app_index,
+                        resolved_application=str(cur_cl.get("resolved_application") or ""),
                     )
                     if combined and combined != str(cur_cl.get("original_text") or "") and combined != text:
                         print(f"\n[Clarify] Combined '{text}' -> '{combined}'", flush=True)
                         text = combined
                     elif combined == text and combined != str(cur_cl.get("original_text") or ""):
                         print(f"\n[Clarify] Standalone reply: '{text}'", flush=True)
+                clarify_ms = int((time.monotonic() - t_cl0) * 1000)
 
             raw_lang = detect_reply_language(text)
             woke, trailing = match_wake_phrase(text)
@@ -1940,6 +1989,7 @@ async def _run_voice(
             else:
                 intents = router.route(text)
             route_ms = int((time.monotonic() - t_route0) * 1000)
+            obs_ms = int(round(float(getattr(router, "last_resolve_ms", 0.0) or 0.0)))
             if _is_turn_stale(my_gen, my_cancel):
                 print("[Cancel] Dropped stale routed response (interrupted/Esc x2).", flush=True)
                 _log_v("cancelled_stale", intents=intents, ok=False, msg="Dropped stale routed response.", lang=reply_lang)
@@ -1954,7 +2004,13 @@ async def _run_voice(
                 ask_it = trailing_ask
                 question = ask_it.target.strip()
                 cur_slot = str(ask_it.args.get("slot") or "detail")
-                if is_vague_clarify_question(question) or (last_clarify_slot and last_clarify_slot == cur_slot):
+                same_slot_specific = (
+                    cur_slot in {"website", "browser_website", "open_target"}
+                    and last_clarify_slot == cur_slot
+                    and bool(ask_it.args.get("resolved_application"))
+                    and "spelling" in question.lower()
+                )
+                if is_vague_clarify_question(question) or (last_clarify_slot and last_clarify_slot == cur_slot and not same_slot_specific):
                     pending_clarify = None
                     last_clarify_slot = ""
                     hint_msg = (
@@ -1966,15 +2022,19 @@ async def _run_voice(
                     overlay.show_status("Say full command in one sentence", "#f59e0b")
                     question = hint_msg
                 else:
-                    pending_clarify = {
-                        "origin_turn_id": turn_id,
-                        "created_at": time.monotonic(),
-                        "question": question,
-                        "original_text": str(ask_it.args.get("original_text") or text),
-                        "slot": cur_slot,
-                        "lang": reply_lang,
-                        "expires": time.monotonic() + 30.0,
-                    }
+                    pending_clarify = build_pending_clarify_task(
+                        conversation_id=conversation_id,
+                        task_id=turn_id,
+                        original_request=str(ask_it.args.get("original_text") or text),
+                        question=question,
+                        slot=cur_slot,
+                        lang=reply_lang,
+                        resolved_application=str(ask_it.args.get("resolved_application") or ""),
+                        resolved_target=str(ask_it.args.get("resolved_target") or ""),
+                        missing_slots=list(ask_it.args.get("missing_slots") or [cur_slot]),
+                        last_transcript=text,
+                        ttl_s=30.0,
+                    )
                     if cur_slot == "spotify_song" and hasattr(router, "context"):
                         router.context.set_active_task(
                             task_id=f"spotify-{turn_id}",
@@ -2173,16 +2233,20 @@ async def _run_voice(
                     if trailing_ask is not None and all_ok:
                         q_tail = trailing_ask.target.strip()
                         if q_tail and not is_vague_clarify_question(q_tail):
-                            pending_clarify = {
-                                "origin_turn_id": turn_id,
-                                "created_at": time.monotonic(),
-                                "question": q_tail,
-                                "original_text": str(trailing_ask.args.get("original_text") or text),
-                                "slot": str(trailing_ask.args.get("slot") or "detail"),
-                                "context": chosen.message[:300],
-                                "lang": reply_lang,
-                                "expires": time.monotonic() + 35.0,
-                            }
+                            pending_clarify = build_pending_clarify_task(
+                                conversation_id=conversation_id,
+                                task_id=turn_id,
+                                original_request=str(trailing_ask.args.get("original_text") or text),
+                                question=q_tail,
+                                slot=str(trailing_ask.args.get("slot") or "detail"),
+                                lang=reply_lang,
+                                resolved_application=str(trailing_ask.args.get("resolved_application") or ""),
+                                resolved_target=str(trailing_ask.args.get("resolved_target") or ""),
+                                missing_slots=list(trailing_ask.args.get("missing_slots") or [str(trailing_ask.args.get("slot") or "detail")]),
+                                last_transcript=text,
+                                ttl_s=35.0,
+                                extra={"context": chosen.message[:300]},
+                            )
                             if str(trailing_ask.args.get("slot") or "") == "spotify_song" and hasattr(router, "context"):
                                 router.context.set_active_task(
                                     task_id=f"spotify-{turn_id}",
@@ -2403,6 +2467,7 @@ async def _run_voice(
                         print("[Mic] Hearing...", flush=True)
                         overlay.show_status("Hearing speech...", "#f59e0b")
                 elif ev.kind == "end":
+                    last_vad_silence_ms = int((getattr(vad, "_silent_samples", 0) / max(1, rate)) * 1000)
                     mic_meter.clear_line()
                     status = await _handle_utterance(ev.pcm, rate)
                     if status == "exit":

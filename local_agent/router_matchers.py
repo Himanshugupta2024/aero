@@ -1572,7 +1572,7 @@ _LOCAL_SS_NEGATE_RE = re.compile(
     re.I,
 )
 _LOCAL_SS_MENTION_RE = re.compile(
-    r"(?:\b(?:screenshot|screen\s*shot|screnshot|screen\s*sot|skreem\s*sot|ss)\b|(?:स्क्रीन|स्क्रीम|सक्रीन|सक्रिम)\s*(?:शॉट|सोट|सॉट)|\bcurrent\s+screen\s+capture\b|\bcapture\s+(?:the\s+|my\s+|this\s+)?(?:current\s+)?screen\b)",
+    r"(?:\b(?:screenshot|screen\s*shot|screnshot|screen\s*sot|skreem\s*sot|ss)\b|(?:स्क्रीन|स्क्रीम|स्क्रिम|सक्रीन|सक्रिम)\s*(?:शॉट|सोट|सॉट)|\bcurrent\s+screen\s+capture\b|\bcapture\s+(?:the\s+|my\s+|this\s+)?(?:current\s+)?screen\b)",
     re.I,
 )
 _LOCAL_SS_VERB_RE = re.compile(

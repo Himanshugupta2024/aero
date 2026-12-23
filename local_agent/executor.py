@@ -1564,10 +1564,77 @@ class WindowsExecutor:
 
         if launched_via_exe:
             browser_name = browser or os.path.splitext(os.path.basename(browser_exe))[0]
-            self._status(f"Opened {label[:22]} in {browser_name}{prof_tag}", "#22c55e")
+            fg_hwnd_now, fg_title_now = _foreground_info()
+            actual_proc = ""
+            ver_browser_ok: bool | None = None
+            sensitive_now = False
+            try:
+                from .visual_target import is_sensitive_window
+                from .window_reuse import _SITE_TAB_PATTERNS, verify_launched_app
+
+                if browser:
+                    ver_browser_ok, actual_proc = verify_launched_app(browser, fg_hwnd_now, fg_title_now)
+                sensitive_now = bool((fg_title_now or actual_proc) and is_sensitive_window(fg_title_now, process_name=actual_proc))
+            except Exception:
+                _SITE_TAB_PATTERNS = {}
+            if ver_browser_ok is False and changed:
+                self._status(f"Wrong browser: {actual_proc[:20]}", "#ef4444")
+                return ExecutionResult(
+                    False,
+                    f"Wrong browser received navigation: expected {browser_name}, but '{actual_proc}' is in front.",
+                    verified=False,
+                    action_taken="open_url_wrong_browser",
+                    data={
+                        "outcome_status": "FAILED",
+                        "expected_browser": browser_name,
+                        "actual_browser": actual_proc,
+                        "url": url,
+                    },
+                )
+            if changed and not sensitive_now and ver_browser_ok is True and fg_title_now:
+                from urllib.parse import urlparse as _up_ver
+
+                host_low = (_up_ver(url).hostname or "").lower()
+                pat_str = _SITE_TAB_PATTERNS.get(host_low, "")
+                label_low = str(label or "").strip().lower()
+                title_low = fg_title_now.lower()
+                target_hit = bool(
+                    (pat_str and re.search(pat_str, title_low, re.I))
+                    or (len(label_low) >= 3 and label_low in title_low)
+                )
+                if target_hit:
+                    self._status(f"Verified {label[:20]} in {browser_name}{prof_tag}", "#22c55e")
+                    return ExecutionResult(
+                        True,
+                        f"Verified {label} loaded in {browser_name}{prof_tag}{prompt_note}",
+                        verified=True,
+                        action_taken="open_url",
+                        data={
+                            "outcome_status": "TARGET_VERIFIED",
+                            "expected_browser": browser_name,
+                            "actual_browser": actual_proc,
+                            "page_title": fg_title_now[:120],
+                            "url": url,
+                        },
+                    )
+                self._status(f"Loaded {browser_name} (unverified)", "#f59e0b")
+                return ExecutionResult(
+                    True,
+                    f"Opened {label} in {browser_name}{prof_tag} — page loaded, target title not yet confirmed{prompt_note}",
+                    verified=False,
+                    action_taken="open_url",
+                    data={
+                        "outcome_status": "PAGE_LOADED",
+                        "expected_browser": browser_name,
+                        "actual_browser": actual_proc,
+                        "page_title": fg_title_now[:120],
+                        "url": url,
+                    },
+                )
+            self._status(f"Dispatched {label[:18]} to {browser_name}{prof_tag}", "#f59e0b")
             return ExecutionResult(
                 True,
-                f"Opened {label} in {browser_name}{prof_tag}{prompt_note}",
+                f"Dispatched {label} to {browser_name}{prof_tag} (page load not yet verified){prompt_note}",
                 verified=False,
                 action_taken="open_url",
                 data={"outcome_status": "URL_OPENED", "expected_browser": browser or "", "url": url},

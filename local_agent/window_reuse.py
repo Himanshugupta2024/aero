@@ -35,6 +35,10 @@ _SITE_TAB_PATTERNS: dict[str, str] = {
     "youtube.com": r"\s[-–—]\syoutube$|^youtube$",
     "www.google.com": r"\s[-–—]\sgoogle search$|^google$",
     "google.com": r"\s[-–—]\sgoogle search$|^google$",
+    "www.hotstar.com": r"hotstar",
+    "hotstar.com": r"hotstar",
+    "www.jiohotstar.com": r"hotstar",
+    "jiohotstar.com": r"hotstar",
 }
 
 _BROWSER_PROCS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"})
@@ -64,6 +68,7 @@ _APP_PROC_MAP: dict[str, frozenset[str]] = {
     "edge": frozenset({"msedge.exe"}),
     "microsoft edge": frozenset({"msedge.exe"}),
     "brave": frozenset({"brave.exe"}),
+    "firefox": frozenset({"firefox.exe"}),
 }
 
 

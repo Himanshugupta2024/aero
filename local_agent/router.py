@@ -435,6 +435,27 @@ _SITE_IN_BROWSER_URLS: dict[str, tuple[str, str]] = {
     "gmail": ("https://mail.google.com/", "Gmail"),
     "claude": ("https://claude.ai/", "Claude"),
     "perplexity": ("https://www.perplexity.ai/", "Perplexity"),
+    "hotstar": ("https://www.hotstar.com/", "JioHotstar"),
+    "jiohotstar": ("https://www.hotstar.com/", "JioHotstar"),
+    "jio hotstar": ("https://www.hotstar.com/", "JioHotstar"),
+}
+# Narrow Whisper phonetic variants strictly scoped to browser site matching (never global text mutation).
+_SITE_PHONETIC_ALIASES: dict[str, str] = {
+    "you tube": "youtube",
+    "youtoob": "youtube",
+    "yutub": "youtube",
+    "yutoob": "youtube",
+    "jio hot star": "jiohotstar",
+    "geohot star": "jiohotstar",
+    "geohot start": "jiohotstar",
+    "geo hot star": "jiohotstar",
+    "geo hot start": "jiohotstar",
+    "jio hot start": "jiohotstar",
+    "jiwo hot stail": "jiohotstar",
+    "jiwo hot istayal": "jiohotstar",
+    "jiwo hot style": "jiohotstar",
+    "jiyo ho to istaar": "jiohotstar",
+    "jiyo hot star": "jiohotstar",
 }
 _BROWSER_ALIASES: dict[str, tuple[str, str]] = {
     "chrome": ("Google Chrome", "google chrome"),
@@ -442,7 +463,13 @@ _BROWSER_ALIASES: dict[str, tuple[str, str]] = {
     "edge": ("Microsoft Edge", "microsoft edge"),
     "microsoft edge": ("Microsoft Edge", "microsoft edge"),
     "brave": ("Brave", "brave"),
+    "firefox": ("Firefox", "firefox"),
+    "mozilla firefox": ("Firefox", "firefox"),
 }
+_BARE_DIRECT_APP_BLOCKLIST = frozenset({
+    "send", "now send", "open", "close", "play", "search", "find", "show",
+    "read", "save", "share", "upload", "run", "start", "stop", "resume", "continue",
+})
 _BARE_MSG_BODY_TOKENS = frozenset(
     {"", "message", "msg", "ek message", "ek msg", "a message", "whatsapp", "text", "sandesh", "संदेश", "मैसेज"}
 )
@@ -454,6 +481,7 @@ def combine_clarification_reply(
     reply_text: str,
     *,
     app_index: AppIndex | None = None,
+    resolved_application: str = "",
 ) -> str:
     """Merge a user's follow-up answer with the original incomplete request for clean re-routing."""
     return _combine_clarification_reply(
@@ -462,6 +490,7 @@ def combine_clarification_reply(
         reply_text,
         app_index=app_index,
         screen_qa_matcher=_match_screen_qa,
+        resolved_application=resolved_application,
     )
 
 
@@ -1290,8 +1319,16 @@ class IntentRouter:
 
         # Keep "take screenshot and send" intact before compound-splitting on " and ".
         ss_clar_raw = _match_clarify_slot(normalize_spoken(text, romanize_unknown=True), reply_lang=self.last_reply_lang)
-        if ss_clar_raw is not None and ss_clar_raw.args.get("slot") == "screenshot_dest":
+        if ss_clar_raw is not None and ss_clar_raw.args.get("slot") in {"screenshot_dest", "website"}:
             return [ss_clar_raw]
+
+        mb_raw = self._match_multi_browser_compound(text)
+        if mb_raw is not None:
+            return mb_raw
+
+        sbs_raw = self._match_side_by_side_snap(text)
+        if sbs_raw is not None:
+            return sbs_raw
 
         if is_unclear_transcript(text):
             return []
@@ -1510,7 +1547,13 @@ class IntentRouter:
                     intents.append(Intent("wait_ms", args={"ms": 1100}, raw_text=cleaned))
             return intents
 
-        return self._route_single(cleaned)
+        single_out = self._route_single(cleaned)
+        return [
+            Intent(it.kind, target=it.target, args=it.args, confirm=it.confirm, raw_text=text)
+            if it.raw_text == cleaned
+            else it
+            for it in single_out
+        ]
 
     def _explorer_base_dirs(self) -> list[str]:
         try:
@@ -1664,13 +1707,108 @@ class IntentRouter:
         )
         return hybrid_out
 
-    def _match_open_site_in_browser(self, text: str) -> Intent | None:
+    def _normalize_browser_clause(self, text: str) -> str:
+        """Scoped normalization for browser/site clauses without altering global text."""
+        raw_s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        s = normalize_spoken(raw_s, romanize_unknown=True)
+        # Whisper sometimes splits Hindi 'खोलो' into 'को लो' / 'ko lo' or English 'colo' in browser commands.
+        s = re.sub(r"\b(?:ko\s+lo|kholu)\b", "kholo", s, flags=re.I)
+        s = re.sub(r"\bcolo\b(?=\s+(?:chrome|brave|edge|firefox|google|microsoft|browser)\b)", "kholo", s, flags=re.I)
+        s = re.sub(r"^(?:tum|aap|you)\s+", "", s, flags=re.I).strip()
+        s = re.sub(r"\s+(?:mein|me|in|par|pe)\s+(?:tum|aap|you)\s+", " mein ", s, flags=re.I)
+        # Fold verified phonetic site variants ONLY when browser context is present.
+        low = s.lower()
+        if re.search(r"\b(?:chrome|brave|edge|firefox|browser)\b", low):
+            for ph, canon in sorted(_SITE_PHONETIC_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
+                if ph in low:
+                    low = re.sub(rf"\b{re.escape(ph)}\b", canon, low)
+        return " ".join(low.split()).strip(" .!?,।")
+
+    def _match_side_by_side_snap(self, text: str) -> list[Intent] | None:
+        """Snap two explicit apps/browsers left & right ('one side chrome and one side brave', 'chrome and brave side by side')."""
+        raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        if not raw:
+            return None
+        s = normalize_spoken(raw, romanize_unknown=True)
+        low = re.sub(r"\s+", " ", s.lower()).strip(" .!?,।")
+        m = (
+            re.match(
+                r"^(?:(?:this\s+is|put|snap|keep|tile|open|place)\s+)?(?:one\s+side|ek\s+side|ek\s+site|left\s+side)\s+([a-z0-9 ]{2,28}?)\s+(?:and|aur|,)\s+(?:one\s+side|other\s+side|dusri\s+side|ek\s+side|ek\s+site|right\s+side)\s+([a-z0-9 ]{2,28}?)(?:\s+(?:kholo|rakho|open\s+karo|karo))?$",
+                low,
+            )
+            or re.match(
+                r"^(?:(?:put|snap|tile|arrange|keep|open)\s+)?([a-z0-9 ]{2,28}?)\s+(?:and|aur)\s+([a-z0-9 ]{2,28}?)\s+(?:ko\s+)?side[\s-]+by[\s-]+side(?:\s+(?:kholo|rakho|snap\s+karo|karo))?$",
+                low,
+            )
+        )
+        if not m:
+            return None
+        c1, c2 = m.group(1).strip(), m.group(2).strip()
+        a1 = self.app_index.resolve_app(c1)
+        a2 = self.app_index.resolve_app(c2)
+        if a1 is None or a2 is None or a1.name.lower() == a2.name.lower():
+            return None
+        return [
+            Intent("open_app", target=a1.name, args={"launch_target": a1.launch_target, "source": a1.source}, raw_text=raw),
+            Intent("wait_ms", args={"ms": 300}, raw_text=raw),
+            Intent("hotkey", target="cmd+left", args={"side": "left"}, raw_text=raw),
+            Intent("wait_ms", args={"ms": 250}, raw_text=raw),
+            Intent("open_app", target=a2.name, args={"launch_target": a2.launch_target, "source": a2.source}, raw_text=raw),
+            Intent("wait_ms", args={"ms": 300}, raw_text=raw),
+            Intent("hotkey", target="cmd+right", args={"side": "right"}, raw_text=raw),
+        ]
+
+    def _match_multi_browser_compound(self, text: str) -> list[Intent] | None:
+        """Split compound multi-browser utterances preserving each clause's exact site-to-browser binding.
+
+        If one clause has an unknown/ambiguous website and another is clear, preserves the clear
+        browser intent (`allow_pre_clarify=True`) and emits `ask_user` only for the ambiguous target.
+        """
+        raw = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+        if not raw:
+            return None
+        norm = normalize_spoken(raw, romanize_unknown=True)
+        parts = self._split_compound(norm)
+        if len(parts) < 2:
+            return None
+        matched_clauses: list[Intent] = []
+        valid_urls: list[Intent] = []
+        clarifies: list[Intent] = []
+        for part in parts:
+            it = self._match_open_site_in_browser(part, allow_unknown_site=True)
+            if it is None:
+                return None
+            matched_clauses.append(it)
+            if it.kind == "open_url":
+                valid_urls.append(it)
+            elif it.kind == "ask_user":
+                clarifies.append(it)
+        if len(matched_clauses) < 2:
+            return None
+        if clarifies and valid_urls:
+            out: list[Intent] = []
+            for idx, v in enumerate(valid_urls):
+                out.append(Intent(v.kind, target=v.target, args={**v.args, "allow_pre_clarify": True}, confirm=v.confirm, raw_text=v.raw_text))
+                if idx < len(valid_urls) - 1:
+                    out.append(Intent("wait_ms", args={"ms": 600}, raw_text=raw))
+            out.append(clarifies[0])
+            return out
+        if clarifies:
+            return [clarifies[0]]
+        out_all: list[Intent] = []
+        for idx, v in enumerate(valid_urls):
+            out_all.append(v)
+            if idx < len(valid_urls) - 1:
+                out_all.append(Intent("wait_ms", args={"ms": 600}, raw_text=raw))
+        return out_all
+
+    def _match_open_site_in_browser(self, text: str, *, allow_unknown_site: bool = False) -> Intent | None:
         from .app_index import WEBSITE_SHORTCUTS
 
         raw_s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
-        s = normalize_spoken(raw_s, romanize_unknown=True)
-        s = re.sub(r"^(?:tum|aap|you)\s+", "", s, flags=re.I).strip()
-        low = s.lower()
+        low = self._normalize_browser_clause(raw_s)
+        if not low:
+            return None
         site_map: dict[str, tuple[str, str]] = {
             k: (v, k.title()) for k, v in WEBSITE_SHORTCUTS.items()
         }
@@ -1681,13 +1819,13 @@ class IntentRouter:
         # Ambiguous generic "open linkedin in browser" when multiple browsers are installed.
         m_amb = re.match(rf"^(?:open|launch|go\s+to)\s+({sites_alt})\s+(?:in|on|with)\s+(?:a\s+|the\s+)?browser$", low)
         if m_amb:
-            installed = [disp for disp, q in (("Chrome", "google chrome"), ("Edge", "microsoft edge"), ("Brave", "brave")) if self.app_index.resolve_browser_exe(q)]
+            installed = [disp for disp, q in (("Chrome", "google chrome"), ("Edge", "microsoft edge"), ("Brave", "brave"), ("Firefox", "firefox")) if self.app_index.resolve_browser_exe(q)]
             if len(installed) >= 2:
                 s_lbl = site_map[m_amb.group(1)][1]
                 return Intent(
                     "ask_user",
                     target=f"Which browser should I open {s_lbl} in — {', '.join(installed)}?",
-                    args={"slot": "browser", "original_text": f"open {m_amb.group(1)}"},
+                    args={"slot": "browser", "original_text": f"open {m_amb.group(1)}", "resolved_target": s_lbl, "missing_slots": ["browser"]},
                     raw_text=raw_s,
                 )
 
@@ -1716,9 +1854,46 @@ class IntentRouter:
             re.match(rf"^(?:open|launch|go\s+to)\s+({sites_alt})\s+(?:in|on|with)\s+({browsers_alt})(?:\s+browser)?$", low)
             or re.match(rf"^({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe)\s+({sites_alt})\s+(?:kholo|khol\s+do|open(?:\s+karo|\s+kar\s+do)?)$", low)
             or re.match(rf"^({sites_alt})\s+(?:ko\s+)?({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe)\s+(?:kholo|khol\s+do|open(?:\s+karo|\s+kar\s+do)?)$", low)
+            or re.match(rf"^({sites_alt})\s+(?:kholo|khol\s+do|open(?:\s+karo)?)\s+({browsers_alt})(?:\s+browser)?\s+(?:mein|me|par|pe)$", low)
         )
         m = m_prep or re.match(rf"^(?:open|launch)\s+(?:in\s+)?({sites_alt})\s+({browsers_alt})(?:\s+browser)?(?:\s+(?:karo|kholo))?$", low)
         if not m:
+            # Explicit unknown website in explicit browser -> preserve browser & ask for spelling/URL/search term.
+            m_unk = (
+                re.match(rf"^(?:open|launch|go\s+to)\s+([a-z0-9][a-z0-9 .'-]{{1,40}}?)\s+(?:in|on|with)\s+({browsers_alt})(?:\s+browser)?$", low)
+                or re.match(rf"^({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe)\s+([a-z0-9][a-z0-9 .'-]{{1,40}}?)\s+(?:kholo|khol\s+do|open(?:\s+karo)?)$", low)
+                or re.match(rf"^([a-z0-9][a-z0-9 .'-]{{1,40}}?)\s+(?:kholo|khol\s+do|open(?:\s+karo)?)\s+({browsers_alt})(?:\s+browser)?\s+(?:mein|me|par|pe)$", low)
+            )
+            if m_unk and (allow_unknown_site or m_unk.group(1) not in _BROWSER_ALIASES or m_unk.group(2) in _BROWSER_ALIASES):
+                u1, u2 = m_unk.group(1).strip(), m_unk.group(2).strip()
+                if u1 in _BROWSER_ALIASES:
+                    br_k, site_raw = u1, u2
+                else:
+                    site_raw, br_k = u1, u2
+                if site_raw in {"website", "site", "a website", "a site", "some website", "any website", "koi website", "ek website", "webpage", "url"}:
+                    b_disp, _ = _BROWSER_ALIASES[br_k]
+                    return Intent(
+                        "ask_user",
+                        target=f"Which website should I open in {b_disp}?",
+                        args={"slot": "website", "original_text": raw_s, "resolved_application": b_disp, "missing_slots": ["website"]},
+                        raw_text=raw_s,
+                    )
+                if re.match(r"^(?:https?://)?[a-z0-9.-]+\.[a-z]{2,}(?:/.*)?$", site_raw):
+                    url = site_raw if site_raw.startswith(("http://", "https://")) else f"https://{site_raw}"
+                    b_disp, b_query = _BROWSER_ALIASES[br_k]
+                    b_exe = self.app_index.resolve_browser_exe(b_query)
+                    args_u: dict[str, Any] = {"label": site_raw, "browser": b_disp}
+                    if b_exe:
+                        args_u["browser_exe"] = b_exe
+                    return Intent("open_url", target=url, args=args_u, raw_text=raw_s)
+                if site_raw not in _BROWSER_ALIASES and not re.search(r"\b(?:tab|window|history|bookmarks|downloads|settings|incognito)\b", site_raw):
+                    b_disp, _ = _BROWSER_ALIASES[br_k]
+                    return Intent(
+                        "ask_user",
+                        target=f"I didn't recognize '{site_raw}' for {b_disp} — please confirm the spelling, URL, or search term.",
+                        args={"slot": "website", "original_text": raw_s, "resolved_application": b_disp, "missing_slots": ["website"]},
+                        raw_text=raw_s,
+                    )
             return None
         g1, g2 = m.group(1), m.group(2)
         if g1 in site_map:
@@ -1930,8 +2105,14 @@ class IntentRouter:
         if sq_raw is not None:
             return [sq_raw]
         ss_clar_it = _match_clarify_slot(norm_rom, reply_lang=self.last_reply_lang)
-        if ss_clar_it is not None and ss_clar_it.args.get("slot") == "screenshot_dest":
+        if ss_clar_it is not None and ss_clar_it.args.get("slot") in {"screenshot_dest", "website"}:
             return [ss_clar_it]
+        mb_llm_it = self._match_multi_browser_compound(text)
+        if mb_llm_it is not None:
+            return mb_llm_it
+        sbs_llm_it = self._match_side_by_side_snap(text)
+        if sbs_llm_it is not None:
+            return sbs_llm_it
         sb_llm_it = self._match_open_site_in_browser(text)
         if sb_llm_it is not None:
             return [sb_llm_it]
@@ -3237,13 +3418,16 @@ class IntentRouter:
                 )
                 if sub_folder:
                     return [Intent("open_folder", target=sub_folder, raw_text=text)]
-            # Uncertain "<unknown> <browser>" like "Open London Chrome" -> clarify safely instead of guessing or launching.
-            if re.search(r"\b(?:chrome|edge|brave|firefox)\b", target_name, re.I):
+            # Uncertain "<unknown> <browser>" like "Open FooBar in Brave" -> name the ACTUAL browser, never hardcode Chrome.
+            m_bref = re.search(r"\b(google\s+chrome|microsoft\s+edge|chrome|edge|brave|firefox)\b", target_name, re.I)
+            if m_bref:
+                b_key = " ".join(m_bref.group(1).lower().split())
+                b_disp = _BROWSER_ALIASES.get(b_key, (m_bref.group(1).title(), b_key))[0]
                 return [
                     Intent(
                         "ask_user",
-                        target=f"I didn't recognize '{target_name}' — did you mean to open Google Chrome, or open a specific website in it?",
-                        args={"slot": "open_target", "original_text": text},
+                        target=f"I didn't recognize '{target_name}' for {b_disp} — please confirm the spelling, URL, or search term.",
+                        args={"slot": "website", "original_text": text, "resolved_application": b_disp, "missing_slots": ["website"]},
                         raw_text=text,
                     )
                 ]
@@ -3274,8 +3458,8 @@ class IntentRouter:
             if bf_hit:
                 return [Intent("open_folder", target=bf_hit, raw_text=text)]
 
-        # Even bare single app/site name ("notepad", "nodepad", "chrome", "youtube") — never self-launch Aero from bare noise.
-        if len(text.split()) <= 3:
+        # Even bare single app/site name ("notepad", "nodepad", "chrome", "youtube") — never self-launch Aero or verb-only phrases like "send" -> "Send to OneNote".
+        if len(text.split()) <= 3 and low not in _BARE_DIRECT_APP_BLOCKLIST:
             direct_app = self.app_index.resolve_app(text)
             if direct_app and direct_app.name.strip().lower() not in {"aero", "freefall"}:
                 return [
