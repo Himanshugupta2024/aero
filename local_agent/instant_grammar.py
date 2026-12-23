@@ -46,6 +46,7 @@ _EXACT_VOLUME: dict[str, tuple[str, dict[str, Any]]] = {
     "mute volume": ("mute", {}),
     "awaz band": ("mute", {}),
     "awaz band karo": ("mute", {}),
+    "aawaz band karo": ("mute", {}),
     "awaaz band karo": ("mute", {}),
     "sound band karo": ("mute", {}),
     "volume band karo": ("mute", {}),
@@ -56,6 +57,7 @@ _EXACT_VOLUME: dict[str, tuple[str, dict[str, Any]]] = {
     "increase volume": ("up", {"steps": 4}),
     "louder": ("up", {"steps": 4}),
     "awaz badhao": ("up", {"steps": 4}),
+    "aawaz badhao": ("up", {"steps": 4}),
     "awaaz badhao": ("up", {"steps": 4}),
     "volume badhao": ("up", {"steps": 4}),
     "sound badhao": ("up", {"steps": 4}),
@@ -66,6 +68,7 @@ _EXACT_VOLUME: dict[str, tuple[str, dict[str, Any]]] = {
     "decrease volume": ("down", {"steps": 4}),
     "quieter": ("down", {"steps": 4}),
     "awaz kam karo": ("down", {"steps": 4}),
+    "aawaz kam karo": ("down", {"steps": 4}),
     "awaaz kam karo": ("down", {"steps": 4}),
     "volume kam karo": ("down", {"steps": 4}),
     "sound kam karo": ("down", {"steps": 4}),
@@ -87,7 +90,7 @@ _EXACT_SCROLL: dict[str, int] = {
 }
 
 _VOL_SET_RE = re.compile(
-    r"^(?:(?:set\s+)?volume(?:\s+(?:to|at))?|awaz|awaaz|आवाज|आवाज़)\s+(\d{1,3})\s*(?:%|percent|per\s*cent|pratishat)?(?:\s+karo|\s+kar\s+do)?$",
+    r"^(?:(?:set\s+)?volume(?:\s+(?:to|at))?|aawaz|awaaz|awaz|आवाज|आवाज़)\s+(\d{1,3})\s*(?:%|percent|per\s*cent|pratishat)?(?:\s+karo|\s+kar\s+do)?$",
     re.I,
 )
 _SCROLL_N_RE = re.compile(r"^scroll\s+(up|down)\s+(\d{1,2})$", re.I)

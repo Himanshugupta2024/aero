@@ -526,8 +526,10 @@ class AeroBrain:
         mode: str | None = None,
         model_override: str | None = None,
         on_llm_timing: Callable[[dict[str, Any]], None] | None = None,
+        vault_backend: Any | None = None,
     ) -> None:
         self.environ: MutableMapping[str, str] = os.environ if environ is None else environ
+        self._vault_backend = vault_backend
         env_home = (self.environ.get("AERO_HOME") or "").strip()
         home_dir = Path(env_home) if env_home else DEFAULT_HOME_DIR
         self.env_path = env_path or (home_dir / ".env" if env_home else DEFAULT_ENV_PATH)
@@ -1202,7 +1204,19 @@ class AeroBrain:
         if not var:
             return ""
         load_dotenv(self.env_path, environ=self.environ, override=False)
-        return (self.environ.get(var) or "").strip()
+        val = (self.environ.get(var) or "").strip()
+        if val:
+            return val
+        use_vault = (
+            self._vault_backend is not None
+            or self.environ is os.environ
+            or (self.environ.get("AERO_KEY_STORE") or "").strip().lower() == "vault"
+        )
+        if use_vault:
+            from .api_key_vault import read_vault_key
+
+            return read_vault_key(var, vault=self._vault_backend)
+        return ""
 
     def _active_secrets(self) -> tuple[str, ...]:
         vals = [self.get_key("gemini"), self.get_key("groq"), self.get_key("openrouter"), self.get_key("openai")]

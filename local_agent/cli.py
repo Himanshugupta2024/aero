@@ -320,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="status",
-        choices=("status", "use", "key", "remove-key", "list-providers", "add-provider", "remove-provider", "byo"),
+        choices=("status", "use", "key", "remove-key", "list-providers", "add-provider", "remove-provider", "byo", "vault-status", "vault-migrate"),
     )
     p_brain.add_argument("items", nargs="*", help="Mode, provider name, or [key]")
     p_brain.add_argument("--base-url", default="", help="OpenAI-compatible or Anthropic base URL for add-provider / byo add")
@@ -328,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brain.add_argument("--env-var", default="", help="Custom .env variable name for add-provider / byo add")
     p_brain.add_argument("--protocol", default="", help="BYO protocol override (openai-compatible|anthropic)")
     p_brain.add_argument("--delete-key", action="store_true", help="Also remove .env key on remove-provider / byo remove")
+    p_brain.add_argument("--purge-backup", action="store_true", help="On vault-migrate, remove existing .env*.bak files after verified migration")
 
     p_sch = subs.add_parser("schedule", help="Manage daily Aero scheduled tasks", parents=[common])
     p_sch.add_argument("action", nargs="?", default="list", choices=("list", "daily", "delete"))
@@ -1423,6 +1424,30 @@ def _cmd_brain(args: argparse.Namespace) -> int:
             return 0 if ok else 1
         _emit(json_mode=args.json, ok=False, command="brain", status="usage_error", error="Usage: aero brain byo <presets|list|add|test|remove|export-toml>")
         return 2
+    if act == "vault-status":
+        from . import api_key_vault
+
+        st = api_key_vault.vault_status(brain)
+        human = (
+            f"Vault available={st['available']} ({st['reason']}) | "
+            f"in_vault={len(st['vault_keys'])} | plaintext_env={len(st['env_plaintext_keys'])} | "
+            f"env_backups={len(st['env_backup_files'])}"
+        )
+        _emit(json_mode=args.json, ok=True, command="brain", status="ok", data=st, human_text=human)
+        return 0
+    if act == "vault-migrate":
+        from . import api_key_vault
+
+        res = api_key_vault.migrate_env_keys_to_vault(brain, purge_backups=bool(getattr(args, "purge_backup", False)))
+        human = (
+            f"Migrated {len(res['migrated'])} key(s) to Windows Credential Manager"
+            + (f"; purged {len(res['purged_backups'])} backup(s)" if res.get("purged_backups") else "")
+            + (f"; {len(res['env_backups_remaining'])} backup(s) remaining (pass --purge-backup to delete)" if res.get("env_backups_remaining") else "")
+            if res["ok"]
+            else (res.get("error") or "; ".join(res.get("errors") or ["migration failed"]))
+        )
+        _emit(json_mode=args.json, ok=bool(res["ok"]), command="brain", status="ok" if res["ok"] else "error", data=res, human_text=human if res["ok"] else None, error=None if res["ok"] else human)
+        return 0 if res["ok"] else 1
     return 2
 
 

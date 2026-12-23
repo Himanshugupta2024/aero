@@ -116,6 +116,9 @@ jobs:
           python -m local_agent.cli replay --json
           python -m local_agent.eval_suite --json
           python -m local_agent.cli connect status --json
+          python -m unittest bench.test_aerobench -v
+          python -m bench.aerobench_runner --mode offline
+          python -m bench.voice_eval --self-test
 
       - name: Run unit & regression test suite
         shell: pwsh
