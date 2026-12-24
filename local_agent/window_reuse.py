@@ -261,9 +261,27 @@ def focus_and_restore(hwnd: int) -> bool:
     target = int(hwnd)
     try:
         u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
         if u32.IsIconic(target):
             u32.ShowWindow(target, _SW_RESTORE)
         ret = bool(u32.SetForegroundWindow(target))
+        if int(u32.GetForegroundWindow() or 0) == target:
+            return True
+        # Fallback for background/HTTP threads blocked by Windows foreground lock:
+        # temporarily attach to the current foreground window's input queue, then always detach.
+        fg = int(u32.GetForegroundWindow() or 0)
+        fg_tid = int(u32.GetWindowThreadProcessId(fg, None) or 0) if fg else 0
+        cur_tid = int(k32.GetCurrentThreadId() or 0)
+        attached = False
+        try:
+            if fg_tid and cur_tid and fg_tid != cur_tid:
+                attached = bool(u32.AttachThreadInput(cur_tid, fg_tid, True))
+            u32.BringWindowToTop(target)
+            u32.ShowWindow(target, _SW_RESTORE if u32.IsIconic(target) else 5)
+            ret = bool(u32.SetForegroundWindow(target)) or ret
+        finally:
+            if attached:
+                u32.AttachThreadInput(cur_tid, fg_tid, False)
         if int(u32.GetForegroundWindow() or 0) == target:
             return True
         if ret:

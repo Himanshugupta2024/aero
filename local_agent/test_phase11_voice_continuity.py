@@ -435,6 +435,121 @@ class TestPhase11VoiceAndContinuity(unittest.TestCase):
             self.assertTrue(res_ok.verified)
             self.assertEqual(res_ok.data["outcome_status"], "TARGET_VERIFIED")
 
+    # --- Live watcher router context + bare wake-word clarify + control ball STT fix ---
+
+    def test_bare_wake_word_and_convert_file_do_not_merge_to_open_aero(self) -> None:
+        fake_idx = _FakeAppIndex()
+        fake_idx.entries["aero"] = AppEntry("Aero", r"C:\Fake\Aero.lnk", "start_menu")
+        orig = "Prompt know about why look like command make it a pxc file."
+        self.assertEqual(
+            combine_clarification_reply(orig, "file", "Aero.", app_index=fake_idx),
+            orig,
+        )
+        self.assertEqual(
+            combine_clarification_reply(orig, "app", "hey aero", app_index=fake_idx),
+            orig,
+        )
+        self.assertEqual(
+            combine_clarification_reply(orig, "file", "एरो", app_index=fake_idx),
+            orig,
+        )
+        # Non-wake bare app name in a convert-file question must NOT turn into "open Brave".
+        merged = combine_clarification_reply(orig, "file", "Brave", app_index=fake_idx)
+        self.assertFalse(merged.lower().startswith("open "), merged)
+        # Normal "open app" clarify still resolves installed apps.
+        self.assertEqual(
+            combine_clarification_reply("open", "app", "Brave", app_index=fake_idx),
+            "open Brave",
+        )
+
+    def test_normalize_spoken_control_ball_to_control_bar(self) -> None:
+        from local_agent.router_lexicon import normalize_spoken
+
+        self.assertIn("floating control bar", normalize_spoken("I am a floating control ball.").lower())
+        self.assertEqual(normalize_spoken("open control ball").lower(), "open control bar")
+        # Must not corrupt ordinary sports/ball phrases.
+        self.assertIn("football", normalize_spoken("play football").lower())
+        self.assertIn("cricket ball", normalize_spoken("buy cricket ball").lower())
+
+    def test_build_llm_context_reads_live_watcher_and_blocks_sensitive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = IntentRouter(app_index=_FakeAppIndex(), memory=MemoryStore(Path(td) / "lw.sqlite"))
+            watcher = mock.Mock(is_running=True, is_paused=False)
+            watcher.get_latest_context.return_value = {
+                "ok": True,
+                "event": {
+                    "title": "main.py - Visual Studio Code",
+                    "proc": "Code.exe",
+                    "source": "ocr",
+                    "plain_text": "Terminal shows com_timeout on uia_find",
+                },
+            }
+            with (
+                mock.patch("local_agent.live_watcher.get_shared_watcher", return_value=watcher),
+                mock.patch("local_agent.router.get_screen_context", return_value=("main.py - Visual Studio Code", [])),
+                mock.patch("local_agent.router.get_foreground_title", return_value="main.py - Visual Studio Code"),
+                mock.patch("local_agent.screen_context._get_foreground_process_name", return_value="Code.exe"),
+                mock.patch("local_agent.router.read_screen_text") as mk_ocr,
+            ):
+                ctx = r._build_llm_context("what error is on my screen?")
+                self.assertIn("LIVE_WATCH_OCR", ctx)
+                self.assertIn("com_timeout", ctx)
+                mk_ocr.assert_not_called()
+
+            # Cross-window mismatch -> stale watcher text rejected.
+            with (
+                mock.patch("local_agent.live_watcher.get_shared_watcher", return_value=watcher),
+                mock.patch("local_agent.router.get_foreground_title", return_value="New Tab - Brave"),
+                mock.patch("local_agent.screen_context._get_foreground_process_name", return_value="brave.exe"),
+            ):
+                ctx_other = r._build_llm_context("hello")
+                self.assertNotIn("com_timeout", ctx_other)
+
+            # Sensitive watcher event on matching foreground -> redacted, zero leak.
+            sens_watcher = mock.Mock(is_running=True, is_paused=False)
+            sens_watcher.get_latest_context.return_value = {
+                "ok": True,
+                "event": {
+                    "title": "Sign in - Password Manager",
+                    "proc": "1password.exe",
+                    "source": "blocked_sensitive",
+                    "plain_text": "SUPER-SECRET-OTP-999999",
+                },
+            }
+            with (
+                mock.patch("local_agent.live_watcher.get_shared_watcher", return_value=sens_watcher),
+                mock.patch("local_agent.router.get_foreground_title", return_value="Sign in - Password Manager"),
+                mock.patch("local_agent.screen_context._get_foreground_process_name", return_value="1password.exe"),
+                mock.patch("local_agent.router.read_screen_text") as mk_ocr2,
+            ):
+                ctx_sens = r._build_llm_context("read my screen")
+                self.assertIn("[sensitive window redacted]", ctx_sens)
+                self.assertNotIn("SUPER-SECRET-OTP-999999", ctx_sens)
+                mk_ocr2.assert_not_called()
+
+    def test_hinglish_linkedin_autocad_job_compound_and_google_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = IntentRouter(app_index=_FakeAppIndex(), memory=MemoryStore(Path(td) / "li.sqlite"))
+            for cmd in (
+                "google chrome me linkdin open karo or autocad ke liye job find karo mohali me agr mile to apply karo",
+                "chrome me linkdin open karo or autocad ke liye job find karo mohali me agr mile to apply karo",
+            ):
+                its = r.route(cmd)
+                self.assertGreaterEqual(len(its), 2, cmd)
+                self.assertEqual(its[0].kind, "open_url", cmd)
+                self.assertEqual(its[0].target, "https://www.linkedin.com/", cmd)
+                self.assertEqual(its[0].args.get("browser"), "Google Chrome", cmd)
+                jb = [it for it in its if it.kind == "job_search"]
+                self.assertEqual(len(jb), 1, its)
+                self.assertEqual(jb[0].target.lower(), "autocad")
+                self.assertEqual(jb[0].args.get("location", "").lower(), "mohali")
+                self.assertEqual(jb[0].args.get("platforms"), ["linkedin"])
+                self.assertTrue(jb[0].args.get("apply_requested"))
+            # Legitimate Google search must still work.
+            gs = r.route("google python tutorial")
+            self.assertEqual(gs[0].kind, "open_url")
+            self.assertIn("google.com/search", gs[0].target)
+
 
 if __name__ == "__main__":
     unittest.main()

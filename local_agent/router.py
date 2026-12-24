@@ -1148,6 +1148,54 @@ class IntentRouter:
                         )
         return None
 
+    def _read_live_watcher_context(
+        self,
+        *,
+        fg_title: str = "",
+        fg_proc: str = "",
+        max_age_s: float = 6.0,
+    ) -> tuple[bool, bool, str]:
+        """Return (sensitive_blocked, has_text, fenced_snippet) from shared LiveVisionDaemon."""
+        try:
+            from .audit import fence_untrusted_text
+            from .live_watcher import get_shared_watcher
+            from .visual_target import is_sensitive_window
+
+            if (fg_title or fg_proc) and is_sensitive_window(fg_title, process_name=fg_proc):
+                return True, False, ""
+            sw = get_shared_watcher()
+            if sw is None or not sw.is_running or sw.is_paused:
+                return False, False, ""
+            wsnap = sw.get_latest_context(max_age_s=max_age_s)
+            if not wsnap.get("ok"):
+                return False, False, ""
+            ev = wsnap.get("event")
+            if not isinstance(ev, dict):
+                return False, False, ""
+            w_title = str(ev.get("title") or "").strip()
+            w_proc = str(ev.get("proc") or "").strip()
+            w_src = str(ev.get("source") or "cache").strip()
+            w_plain = str(ev.get("plain_text") or "").strip()
+            if w_src == "blocked_sensitive" or (
+                (w_title or w_proc) and is_sensitive_window(w_title, process_name=w_proc)
+            ):
+                if (
+                    not fg_title
+                    or w_title.lower() == fg_title.lower()
+                    or (fg_proc and w_proc.lower() == fg_proc.lower())
+                ):
+                    return True, False, ""
+                return False, False, ""
+            if fg_title and w_title:
+                ft, wt = fg_title.lower(), w_title.lower()
+                if wt != ft and wt not in ft and ft not in wt:
+                    return False, False, ""
+            if not w_plain:
+                return False, False, ""
+            return False, True, fence_untrusted_text(f"LIVE_WATCH_{w_src.upper()}", w_plain, max_chars=900)
+        except Exception:
+            return False, False, ""
+
     def _build_llm_context(self, query: str = "") -> str:
         parts: list[str] = []
         if self._screen_resolver is not None:
@@ -1155,11 +1203,24 @@ class IntentRouter:
                 snap = self._observe_screen(allow_ocr=needs_screen_ocr_context(query))
                 if snap.hwnd > 0 or snap.sensitive:
                     parts.append(snap.to_prompt_summary(max_chars=950))
+                if not snap.sensitive and (
+                    snap.capture_state in {"unavailable", "idle"} or not str(getattr(snap, "ocr_text", "") or "").strip()
+                ):
+                    w_sens, w_has, w_fenced = self._read_live_watcher_context(
+                        fg_title=str(getattr(snap, "title", "") or ""),
+                        fg_proc=str(getattr(snap, "process_name", "") or ""),
+                    )
+                    if w_sens:
+                        parts.append("Active window: [sensitive window redacted]")
+                    elif w_has and w_fenced:
+                        parts.append(w_fenced)
             except Exception:
                 pass
         else:
             fg_is_sensitive = False
+            fg_title = ""
             fg_proc = ""
+            live_watch_has_text = False
             try:
                 from .screen_context import _get_foreground_process_name
                 from .visual_target import is_sensitive_window
@@ -1181,9 +1242,16 @@ class IntentRouter:
                         parts.append(f"Active window: {fg_title[:70]}")
                     if labels:
                         parts.append("Visible controls: " + ", ".join(labels[:10]))
+                    w_sens, w_has, w_fenced = self._read_live_watcher_context(fg_title=fg_title, fg_proc=fg_proc)
+                    if w_sens:
+                        fg_is_sensitive = True
+                        parts.append("Active window: [sensitive window redacted]")
+                    elif w_has and w_fenced:
+                        live_watch_has_text = True
+                        parts.append(w_fenced)
             except Exception:
                 pass
-            if needs_screen_ocr_context(query) and not fg_is_sensitive:
+            if needs_screen_ocr_context(query) and not fg_is_sensitive and not live_watch_has_text:
                 try:
                     from .screen_context import _get_foreground_process_name
                     from .visual_target import is_sensitive_window
@@ -1333,6 +1401,10 @@ class IntentRouter:
         sbs_raw = self._match_side_by_side_snap(text)
         if sbs_raw is not None:
             return sbs_raw
+
+        gj_pre = _match_greeting_or_job_portal(text, reply_lang=self.last_reply_lang)
+        if gj_pre is not None and len(gj_pre) == 1 and gj_pre[0].kind == "answer":
+            return gj_pre
 
         if is_unclear_transcript(text):
             return []
@@ -1553,6 +1625,27 @@ class IntentRouter:
                     return [first, Intent("wait_ms", args={"ms": 400}, raw_text=parts[0]), second]
 
             merged = self._merge_browser_steps(sub_lists)
+            # Propagate explicit job portal from an earlier open_url clause into a default-platforms job_search clause.
+            _portal_ctx: list[str] = []
+            for _sub in merged:
+                for _k, _it in enumerate(_sub):
+                    if _it.kind == "open_url":
+                        _lbl = str(_it.args.get("label") or "").strip().lower()
+                        if _lbl in {"linkedin", "naukri", "indeed"} and _lbl not in _portal_ctx:
+                            _portal_ctx.append(_lbl)
+                    elif _it.kind == "job_search" and _portal_ctx:
+                        _plats = [str(p).lower() for p in (_it.args.get("platforms") or [])]
+                        _raw_l = str(_it.raw_text or "").lower()
+                        if set(_plats) == {"linkedin", "naukri", "indeed"} and not any(
+                            p in _raw_l for p in ("linkedin", "naukri", "indeed")
+                        ):
+                            _sub[_k] = Intent(
+                                _it.kind,
+                                target=_it.target,
+                                args={**_it.args, "platforms": list(_portal_ctx)},
+                                confirm=_it.confirm,
+                                raw_text=_it.raw_text,
+                            )
             intents: list[Intent] = []
             for idx, sub in enumerate(merged):
                 intents.extend(sub)
@@ -3356,7 +3449,15 @@ class IntentRouter:
                 )
             ]
 
-        m = re.match(
+        # Guard against "google chrome me ..." / "google docs ..." being swallowed by bare "google <search>".
+        _is_google_product_cmd = bool(
+            re.match(
+                r"^google\s+chrome\s+(?:me|mein|par|pe|open|kholo|launch|start|close|band|and|aur|or)\b",
+                text,
+                re.I,
+            )
+        )
+        m = None if _is_google_product_cmd else re.match(
             r"^(?:search(?:\s+(?:on\s+)?google)?(?:\s+for)?|google(?:\s+search)?(?:\s+for)?)\s+(.+)$",
             text,
             re.I,
@@ -3460,10 +3561,20 @@ class IntentRouter:
             if m_bref:
                 b_key = " ".join(m_bref.group(1).lower().split())
                 b_disp = _BROWSER_ALIASES.get(b_key, (m_bref.group(1).title(), b_key))[0]
+                m_comp = re.match(
+                    r"^(?:google\s+chrome|microsoft\s+edge|chrome|edge|brave|firefox)\s+(?:and|aur|then|phir)\s+(.+)$",
+                    target_name,
+                    re.I,
+                )
+                if m_comp:
+                    rest_clause = m_comp.group(1).strip()
+                    prompt_txt = f"I heard {b_disp}, but didn't understand '{rest_clause}' — which site or search term should I open?"
+                else:
+                    prompt_txt = f"I didn't recognize '{target_name}' for {b_disp} — please confirm the spelling, URL, or search term."
                 return [
                     Intent(
                         "ask_user",
-                        target=f"I didn't recognize '{target_name}' for {b_disp} — please confirm the spelling, URL, or search term.",
+                        target=prompt_txt,
                         args={"slot": "website", "original_text": text, "resolved_application": b_disp, "missing_slots": ["website"]},
                         raw_text=text,
                     )

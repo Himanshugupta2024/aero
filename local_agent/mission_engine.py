@@ -2446,6 +2446,7 @@ class MissionEngine:
         recent_sigs: list[str] = list(loop_state.get("recent_sigs") or [])
         prior_facts: list[str] = [str(f) for f in (loop_state.get("prior_facts") or []) if str(f or "").strip()]
         existing_steps: list[dict[str, Any]] = list(mission.get("steps") or [])
+        evidence_map: dict[str, Any] = dict(mission.get("verification_evidence") or {})
         if not prior_facts:
             for s_ex in existing_steps:
                 if s_ex.get("status") == "completed" and isinstance(s_ex.get("output"), dict):
@@ -2493,6 +2494,7 @@ class MissionEngine:
                     "prior_facts": prior_facts[-MAX_AGENTIC_PRIOR_FACTS:],
                 },
                 resource_usage=ru,
+                verification_evidence=evidence_map,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
 
@@ -2805,6 +2807,7 @@ class MissionEngine:
             ver_obj = {"ok": v_ok, "reason": v_msg, "evidence": v_ev}
             if v_ok:
                 outputs_by_step[step_id] = raw_out
+                evidence_map[step_id] = ver_obj
                 self.store.complete_step_atomic(
                     tid,
                     step_id,

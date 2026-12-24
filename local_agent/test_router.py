@@ -373,6 +373,41 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(non_browser_step1[0].target, "notepad")
         self.assertEqual(non_browser_step1[2].target, "https://www.youtube.com")
 
+    def test_chrome_search_typos_and_compound_fallback(self) -> None:
+        from local_agent.router_clarify import combine_clarification_reply
+
+        for typo in ("serch", "sarch", "serach", "seach", "srch", "sreach"):
+            with self.subTest(typo=typo):
+                intents = self.router.route(f"open chrome and {typo} youtube")
+                self.assertEqual([i.kind for i in intents], ["open_url"])
+                self.assertIn("google.com/search?q=youtube", intents[0].target)
+                self.assertIn("chrome", intents[0].args["browser"].lower())
+
+        yt = self.router.route("serch python on youtube")
+        self.assertEqual([i.kind for i in yt], ["site_search"])
+        self.assertEqual(yt[0].target, "youtube")
+        self.assertEqual(yt[0].args.get("site"), "youtube")
+        self.assertEqual(yt[0].args.get("query"), "python")
+
+        comp = self.router.route("open chrome and research papers")
+        self.assertEqual([i.kind for i in comp], ["ask_user"])
+        self.assertEqual(comp[0].target, "I heard Google Chrome, but didn't understand 'research papers' — which site or search term should I open?")
+        self.assertEqual(comp[0].args["slot"], "website")
+        self.assertEqual(comp[0].args["resolved_application"], "Google Chrome")
+
+        merged = combine_clarification_reply(
+            comp[0].args["original_text"],
+            comp[0].args["slot"],
+            "youtube",
+            resolved_application=comp[0].args["resolved_application"],
+            app_index=self.index,
+        )
+        self.assertEqual(merged, "open youtube in Google Chrome")
+        follow = self.router.route(merged)
+        self.assertEqual([i.kind for i in follow], ["open_url"])
+        self.assertEqual(follow[0].target, "https://www.youtube.com/")
+        self.assertIn("chrome", follow[0].args["browser"].lower())
+
     def test_browser_aliases_and_resolve_browser_exe(self) -> None:
         self.assertEqual(self.index.resolve_app("bravebrowser").name, "Brave")
         self.assertEqual(self.index.resolve_app("brave-browser").name, "Brave")
@@ -448,8 +483,10 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertIn("chrome", chrome_lofi[0].args["browser"].lower())
 
     def test_vision_safety_gate(self) -> None:
+        # Greetings route conversationally as 'answer', never as vision_task.
+        hi_res = self.router.route("hi")
+        self.assertEqual([i.kind for i in hi_res], ["answer"])
         for non_visual in (
-            "hi",
             "how are you",
             "open unknown xyz",
             "random unknown phrase",
@@ -2318,7 +2355,7 @@ class TestLocalAgentRouter(unittest.TestCase):
             self.assertEqual(popen_calls[0][popen_calls[0].index("-t") + 1], "4")
             self.assertIn(str(w_mod_multi), popen_calls[0])
 
-            # 2.3) _ollama_classify receives built prompt (UIA + memory + history) and real reply_lang + num_ctx=1024
+            # 2.3) _ollama_classify receives built prompt (UIA + memory + history) and real reply_lang + num_ctx=2048
             r_off = IntentRouter(self.index, brain=local_brain, memory=self.memory)
             r_off.memory.remember_fact("editor", "VS Code")
             r_off.remember("open notepad", "Opened Notepad")
@@ -2335,7 +2372,7 @@ class TestLocalAgentRouter(unittest.TestCase):
                 r_off.route_with_llm("mera kaam batao yaar")
             self.assertTrue(off_bodies)
             self.assertEqual(off_bodies[-1]["keep_alive"], "5m")
-            self.assertEqual(off_bodies[-1]["options"]["num_ctx"], 1024)
+            self.assertEqual(off_bodies[-1]["options"]["num_ctx"], 2048)
             sys_msg = off_bodies[-1]["messages"][0]["content"]
             usr_msg = off_bodies[-1]["messages"][1]["content"]
             self.assertIn("Hinglish", sys_msg)

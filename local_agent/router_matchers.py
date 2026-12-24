@@ -501,7 +501,7 @@ def _match_job_search(text: str) -> Intent | None:
         # Allow natural Hinglish end-verb forms ("mere liye Data Analyst jobs find karo", "Mohali ke aas-paas AutoCAD Designer jobs search karo").
         if not (
             re.match(r"^(?:find|search|look\s+for|show)\b", low)
-            or re.search(r"\b(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|nikalo)\s*(?:karo|kar\s+do)?$", low)
+            or re.search(r"\b(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|nikalo)(?:\s*(?:karo|kar\s+do))?(?:$|\s+[a-z ]{2,24}\s+(?:mein|me|may|par|pe)\b)", low)
             or re.search(r"\bmere\s+liye\b", low)
         ):
             return None
@@ -511,13 +511,15 @@ def _match_job_search(text: str) -> Intent | None:
     s_job = re.sub(r"^(?:(?:open\s*as|openas|openers|now|please|plz|kindly|zara|hey\s+aero|aero)\s+)+", "", s, flags=re.I).strip()
     apply_requested = bool(
         re.search(
-            r"\b(?:and\s+)?(?:also\s+)?(?:auto[\s-]?)?apply(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto))?\b",
+            r"\b(?:(?:and|aur|or)\s+)?(?:also\s+)?(?:(?:agr|agar)\s+(?:mile|mil\s+jaye)\s+to\s+)?(?:auto[\s-]?)?apply"
+            r"(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto|karo|kar\s+do|karna))?\b",
             s_job,
             re.I,
         )
     )
     s_clean = re.sub(
-        r",?\s*(?:and\s+)?(?:also\s+)?(?:auto[\s-]?)?apply(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto))?"
+        r",?\s*(?:(?:and|aur|or)\s+)?(?:also\s+)?(?:(?:agr|agar)\s+(?:mile|mil\s+jaye)\s+to\s+)?(?:auto[\s-]?)?apply"
+        r"(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto|karo|kar\s+do|karna))?"
         r"(?:\s+(?:jobs?|openings?|roles?|internships?)\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?\s*$",
         "",
         s_job,
@@ -556,11 +558,11 @@ def _match_job_search(text: str) -> Intent | None:
     if m_hinglish_mein and m_hinglish_mein.group(1).strip().lower() in {"linkedin", "naukri", "indeed"}:
         m_hinglish_mein = None
     m_hinglish_role = re.match(
-        r"^(?:mere\s+liye\s+)?(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?$",
+        r"^(?:mere\s+liye\s+)?(.+?)\s+(?:ke\s+liye\s+)?(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?(?:\s+([a-z][a-z ]{1,24}?)\s+(?:mein|me|may|par|pe))?$",
         s_clean,
         re.I,
     ) or re.match(
-        r"^(?:mere\s+liye\s+)(.+?)\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?$",
+        r"^(?:mere\s+liye\s+)(.+?)\s+(?:ke\s+liye\s+)?(?:jobs?|openings?|roles?|internships?)(?:\s+(?:in|at)\s+([a-z ]{2,24}))?(?:\s+(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?(?:\s+([a-z][a-z ]{1,24}?)\s+(?:mein|me|may|par|pe))?$",
         s_clean,
         re.I,
     )
@@ -612,7 +614,7 @@ def _match_job_search(text: str) -> Intent | None:
         m_pre_extracted = True
     elif m_hinglish_role:
         role = m_hinglish_role.group(1).strip(" ,.")
-        explicit_loc = (m_hinglish_role.group(2) or "").strip()
+        explicit_loc = (m_hinglish_role.group(2) or (m_hinglish_role.group(3) if m_hinglish_role.lastindex and m_hinglish_role.lastindex >= 3 else "") or "").strip()
         m = None
         m_pre_extracted = True
     else:
@@ -1781,7 +1783,10 @@ _JOB_PORTAL_URLS: dict[str, tuple[str, str]] = {
     "indeed": ("https://in.indeed.com/", "Indeed"),
 }
 
-_GREETING_ACK_RE = re.compile(r"^(?:hello|halo|hallo|helo|namaste|नमस्ते|हैलो|हेलो)(?:\s+(?:aero|aro|arrow))?$", re.I)
+_GREETING_ACK_RE = re.compile(
+    r"^(?:hi+|hlo+|hy|hey|hello+|halo|hallo|helo|namaste|namaskar|नमस्ते|नमस्कार|हैलो|हेलो|हाय|हे)(?:\s+(?:aero|aro|arrow))?$",
+    re.I,
+)
 
 
 def _match_reply_lang_pref(text: str) -> Intent | None:

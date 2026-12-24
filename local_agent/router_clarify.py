@@ -459,6 +459,11 @@ def _match_clarify_slot(text: str, reply_lang: str = "en") -> Intent | None:
 
 
 
+_BARE_WAKE_REPLIES = frozenset(
+    {"aero", "hey aero", "hi aero", "ok aero", "okay aero", "hello aero", "arrow", "airo", "एरो", "एयरो", "ऐरो"}
+)
+
+
 def combine_clarification_reply(
     original_text: str,
     slot: str,
@@ -474,6 +479,8 @@ def combine_clarification_reply(
     if not rep:
         return orig
     low_rep = rep.lower()
+    if low_rep.strip(" ,.!।?") in _BARE_WAKE_REPLIES:
+        return orig
     if slot in {"website", "browser_website", "open_target"}:
         # Preserve an already-resolved browser (e.g. "Brave") across single/multi-turn replies.
         br = (resolved_application or "").strip()
@@ -538,6 +545,9 @@ def combine_clarification_reply(
             return rep
         # Strip trailing type hints like ", IDE" or " app" before checking installed apps.
         app_cand = re.sub(r"(?:,\s*|\s+)(?:ide|app|application|software|editor|program)\s*$", "", rep, flags=re.I).strip(" ,")
+        # Do not turn a bare app/word reply into "open <app>" when the pending file question asks to convert/edit a file.
+        if slot == "file" and re.search(r"\b(?:convert|make\s+it|export|rename)\b|\.[a-z0-9]{2,5}\b", orig, re.I) and not re.search(r"\.[a-z0-9]{2,5}\b", low_rep):
+            return f"{orig} {rep}".strip()
         if app_index is not None and app_cand:
             resolved_app = app_index.resolve_app(app_cand)
             if resolved_app is not None:
