@@ -263,7 +263,7 @@ _HINGLISH_KARKE_SPLIT_RE = re.compile(
     re.I,
 )
 _CHAIN_SPLIT_RE = re.compile(
-    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:then|aur|phir|uske\s+baad)\s+|"
+    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:(?:and\s+)?then|aur|phir|uske\s+baad)\s+|"
     rf"\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS}|(?:linkedin|naukri|indeed)\s+(?:par|pe|mein|me))\b)|"
     rf"\s*,\s+(?=(?:{_STEP_VERBS})\b))",
     re.I,

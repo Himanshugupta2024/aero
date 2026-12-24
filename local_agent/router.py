@@ -1045,10 +1045,14 @@ class IntentRouter:
             }[lang]
             return Intent("ask_user", target=q, args={"slot": "detail", "original_text": raw}, raw_text=raw)
 
-        # 2. Generic ordinal result/option follow-up: "open the second result" / "select the second option"
+        # 2. Generic ordinal result/option/folder follow-up:
+        # e.g. "open the second result" or "No, open second, this video folder."
+        ord_clean = re.sub(r"^(?:no|nahi|now)[,\s]+", "", raw, flags=re.I).strip()
+        ord_clean = re.sub(r"\s*,\s*", " ", ord_clean).lower()
         m_ord = re.match(
-            r"^(?:open|select|choose|pick|click)\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|[1-5])\s+(?:result|option|item|link|playlist|one)$",
-            low,
+            r"^(?:open|select|choose|pick|click)\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|[1-5])"
+            r"(?:\s+(?:this|the|my|in\s+this|in\s+the))?\s+(?:[a-z]+\s+)?(result|option|item|link|playlist|one|folder|video|file|movie|document|track|song)$",
+            ord_clean,
         )
         if m_ord:
             ord_map = {
@@ -1510,6 +1514,15 @@ class IntentRouter:
                         tail = ", ".join(parts[idx:])
                         if _ORDINAL_CLICK_GOAL_RE.search(tail) or re.search(r"\b(?:click|scroll)\b", tail, re.I):
                             return self._build_hybrid_prefix_goal(parts, cleaned)
+                        # Preserve read-only screen_qa + trailing clarify-slot (e.g. "see my screen and then open folder").
+                        if idx == len(parts) - 1 and all(
+                            i.kind == "screen_qa" for prev in sub_lists for i in prev
+                        ):
+                            tail_cl = _match_clarify_slot(part, reply_lang=self.last_reply_lang)
+                            if tail_cl is not None and tail_cl.args.get("slot") == "folder":
+                                out_ro = [i for prev in sub_lists for i in prev]
+                                out_ro.append(tail_cl)
+                                return out_ro
                     return self._vision_or_empty(cleaned)
                 sub_lists.append(sub)
 
@@ -2113,6 +2126,13 @@ class IntentRouter:
         sbs_llm_it = self._match_side_by_side_snap(text)
         if sbs_llm_it is not None:
             return sbs_llm_it
+        # Compound read-only screen check + bare "open folder" clarify (avoid 4 wasted LLM calls).
+        parts_sc = self._split_compound(cleaned)
+        if len(parts_sc) == 2:
+            sc_p0 = _match_screen_qa(parts_sc[0])
+            cl_p1 = _match_clarify_slot(parts_sc[1], reply_lang=self.last_reply_lang)
+            if sc_p0 is not None and cl_p1 is not None and cl_p1.args.get("slot") == "folder":
+                return [sc_p0, cl_p1]
         sb_llm_it = self._match_open_site_in_browser(text)
         if sb_llm_it is not None:
             return [sb_llm_it]
@@ -2195,12 +2215,18 @@ class IntentRouter:
         reply_lang = self.last_reply_lang
         system_msg = self._llm_system_prompt(reply_lang=reply_lang)
         prompt = f"{ctx}\nReply language: {reply_lang}\nUser request: {llm_text}" if ctx else f"Reply language: {reply_lang}\nUser request: {llm_text}"
+        def _ollama_cb() -> dict | None:
+            res = self._ollama_classify(prompt, llm_url=llm_url, model=model, reply_lang=reply_lang)
+            _ollama_cb.last_error = str(getattr(self, "_last_ollama_error", "") or "")  # type: ignore[attr-defined]
+            return res
+
+        _ollama_cb.last_error = ""  # type: ignore[attr-defined]
         picked, _used = self.brain.ask_json(
             prompt,
             system=system_msg,
             max_tokens=700,
             timeout_s=6.0,
-            ollama_fn=lambda: self._ollama_classify(prompt, llm_url=llm_url, model=model, reply_lang=reply_lang),
+            ollama_fn=_ollama_cb,
         )
         ok_schema, plan_steps = validate_llm_plan(picked)
         if ok_schema:
@@ -2378,6 +2404,7 @@ class IntentRouter:
     ) -> dict | None:
         lang = reply_lang or self.last_reply_lang or "en"
         system_msg = self._llm_system_prompt(reply_lang=lang)
+        self._last_ollama_error = ""
         body = json.dumps(
             {
                 "model": model,
@@ -2386,17 +2413,27 @@ class IntentRouter:
                 "think": False,
                 "format": "json",
                 "keep_alive": "5m",
-                "options": {"temperature": 0.1, "num_predict": 450, "num_ctx": 1024},
+                "options": {"temperature": 0.1, "num_predict": 450, "num_ctx": 2048},
             }
         ).encode("utf-8")
         req = urllib.request.Request(llm_url, data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with urllib.request.urlopen(req, timeout=18.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             raw = data.get("message", {}).get("content", "")
             obj = json.loads(raw) if isinstance(raw, str) else raw
-            return obj if isinstance(obj, dict) else None
-        except Exception:
+            if not isinstance(obj, dict):
+                self._last_ollama_error = "invalid JSON output"
+                return None
+            return obj
+        except TimeoutError:
+            self._last_ollama_error = "timeout"
+            return None
+        except json.JSONDecodeError:
+            self._last_ollama_error = "invalid JSON output"
+            return None
+        except Exception as exc:
+            self._last_ollama_error = f"unreachable ({type(exc).__name__})"
             return None
 
     def _resolve_llm_pick(self, picked: dict, *, raw_text: str) -> list[Intent]:

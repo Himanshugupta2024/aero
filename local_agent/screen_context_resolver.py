@@ -216,10 +216,10 @@ _SCREEN_DEPENDENT_RE = re.compile(
 )
 
 _FOLLOW_UP_RE = re.compile(
-    r"^(?:now\s+)?(?:play\s+(?:only\s+)?\S|"
-    r"open\s+(?:that|this|it|the\s+(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th))(?:\s+(?:one|file|document|result|option|item|link|tab|playlist))?|"
-    r"select\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?:\s+(?:one|result|option|item|link|playlist))?|"
-    r"choose\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?:\s+(?:one|result|option|item|link|playlist))?|"
+    r"^(?:(?:no|nahi|now)[,\s]+)*(?:play\s+(?:only\s+)?\S|"
+    r"open\s+(?:that|this|it|(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th))(?:[,\s]+(?:this|the|my|in\s+this|in\s+the))?(?:\s+(?:one|file|document|result|option|item|link|tab|playlist|folder|video|movie|track|song)){0,2}|"
+    r"select\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?:\s+(?:one|result|option|item|link|playlist|folder|video|file)){0,2}|"
+    r"choose\s+(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?:\s+(?:one|result|option|item|link|playlist|folder|video|file)){0,2}|"
     r"do\s+the\s+same|close\s+(?:it|that|this(?:\s+app)?)|"
     r"continue(?:\s+(?:there|the\s+previous\s+task|it|that))?|"
     r"resume(?:\s+(?:it|that|this|the\s+previous\s+task))?|"

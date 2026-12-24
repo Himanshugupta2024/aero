@@ -309,6 +309,28 @@ class TestPhase11VoiceAndContinuity(unittest.TestCase):
             # Same app on both sides refused
             self.assertEqual(r.route("put chrome and chrome side by side"), [])
 
+            # Live Explorer regressions from utterances.jsonl (t9-bb1b4b, t10-b22281)
+            sc_fold = r.route("see my screen and then open folder.")
+            exec_sf, ask_sf, rej_sf = split_executable_and_clarify(sc_fold)
+            self.assertEqual(rej_sf, [])
+            self.assertEqual([i.kind for i in exec_sf], ["screen_qa"], sc_fold)
+            self.assertIsNotNone(ask_sf)
+            self.assertEqual(ask_sf.args["slot"], "folder")
+
+            # Comma-broken ordinal inside File Explorer resolves visible control #2 (mocked, no real screen).
+            fake_snap = mock.Mock(
+                hwnd=99,
+                sensitive=False,
+                capture_state="uia_only",
+                app_identity="explorer",
+                visible_controls=[{"label": "Captures"}, {"label": "Movies"}],
+            )
+            with mock.patch.object(r, "_observe_screen", return_value=fake_snap):
+                ord_hit = r.route("No, open second, this video folder.")
+            self.assertEqual(len(ord_hit), 1, ord_hit)
+            self.assertEqual(ord_hit[0].kind, "app_action")
+            self.assertEqual(ord_hit[0].target, "Movies")
+
     # --- Screen awareness & browser tab isolation ---
 
     def test_screen_resolver_brave_firefox_stale_hwnd_and_sensitive_window(self) -> None:
