@@ -733,6 +733,11 @@ def execute_confirmed_intents(
     }
     if getattr(last, "data", None):
         out["data"] = last.data
+        if isinstance(last.data, dict):
+            if last.data.get("status"):
+                out["status"] = str(last.data["status"])
+            if last.data.get("next_step"):
+                out["next_step"] = str(last.data["next_step"])
     return out
 
 
@@ -795,6 +800,11 @@ def execute_bar_command(
         return {"ok": False, "message": "No action executed."}
     last = results[-1]
     all_ok = all(r.ok for r in results)
+    if hasattr(router, "record_outcome"):
+        try:
+            router.record_outcome(intents, last, raw_text=raw)
+        except Exception:
+            pass
     out: dict[str, Any] = {
         "ok": all_ok,
         "plan": plan,
@@ -804,6 +814,11 @@ def execute_bar_command(
     }
     if getattr(last, "data", None):
         out["data"] = last.data
+        if isinstance(last.data, dict):
+            if last.data.get("status"):
+                out["status"] = str(last.data["status"])
+            if last.data.get("next_step"):
+                out["next_step"] = str(last.data["next_step"])
     return out
 
 
@@ -1183,6 +1198,50 @@ def run_quick_bar(
     )
     approvals_btn.pack(side="right")
     _bind_hover(approvals_btn, bg_normal=ELEV, bg_hover=ELEV_HOVER)
+
+    def _cur_mode_badge() -> tuple[str, str, str]:
+        try:
+            from .autonomy_modes import get_mode_manager
+
+            m = get_mode_manager().effective_mode
+        except Exception:
+            m = "review"
+        return {
+            "safe": ("SAFE", OK, OK_BG),
+            "review": ("REV", ACCENT, ELEV),
+            "auto": ("AUTO", INDIGO, ELEV),
+            "turbo": ("TURBO", WARN, WARN_BG),
+        }.get(m, ("REV", ACCENT, ELEV))
+
+    _m_txt, _m_fg, _m_bg = _cur_mode_badge()
+    mode_btn = tk.Button(
+        top, text=_m_txt, bg=_m_bg, fg=_m_fg, activebackground=ELEV_HOVER, activeforeground=TEXT,
+        relief="flat", bd=0, padx=_px(7), pady=_px(3), font=(ui_font, 8, "bold"), cursor="hand2",
+    )
+    mode_btn.pack(side="right", padx=(0, _px(3)))
+    _mk_tooltip(mode_btn, "Safety & Autonomy Mode (click to switch; Guardrails ON)")
+
+    def _cycle_mode() -> None:
+        from tkinter import messagebox
+        from .autonomy_modes import MODE_LABELS, VALID_AUTONOMY_MODES, get_mode_manager, is_less_restrictive
+
+        mgr = get_mode_manager()
+        cur_m = mgr.effective_mode
+        idx = VALID_AUTONOMY_MODES.index(cur_m) if cur_m in VALID_AUTONOMY_MODES else 1
+        nxt = VALID_AUTONOMY_MODES[(idx + 1) % len(VALID_AUTONOMY_MODES)]
+        if is_less_restrictive(cur_m, nxt):
+            ok_c = messagebox.askyesno(
+                "Aero Autonomy Mode",
+                f"Switch from {MODE_LABELS[cur_m]} to less restrictive {MODE_LABELS[nxt]}?\n\nMandatory safety protections remain permanently ON.",
+                parent=root,
+            )
+            if not ok_c:
+                return
+        mgr.set_mode(nxt, scope="session", actor="quick_bar", reason="bar_cycle", confirm_relaxed=True)
+        nt, nfg, nbg = _cur_mode_badge()
+        mode_btn.configure(text=nt, fg=nfg, bg=nbg)
+
+    mode_btn.configure(command=_cycle_mode)
     _mk_tooltip(approvals_btn, "Pending Approvals (Ctrl+3)")
 
     egress_lbl = tk.Label(top, text="", bg=EGRESS, fg="#FFF1F2", font=(ui_font, 8, "bold"), padx=_px(6), pady=_px(2), cursor="fleur")

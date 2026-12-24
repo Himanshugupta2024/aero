@@ -15,7 +15,7 @@ from aero_core.act.keys import parse_combo
 
 from .app_index import AppIndex
 from .brain import AeroBrain
-from .context_state import ConversationContext
+from .context_state import ConversationContext, ConversationContextManager
 from .instant_grammar import match_instant_grammar
 from .screen_context_resolver import (
     ObservationCategory,
@@ -92,6 +92,7 @@ from .router_matchers import (
     _IDE_RELAY_OPEN_RE,
     _LOCAL_PLAYER_NAME_RE,
     _match_ai_web_task,
+    _match_autonomy_mode,
     _match_brain_config,
     _match_calendar_op,
     _match_clipboard_ai,
@@ -543,6 +544,10 @@ class IntentRouter:
         self.last_file: str = ""
         self.active_project: str = ""
         self.context: ConversationContext = ConversationContext()
+        # Co-locate persistent context beside MemoryStore so tests stay strictly isolated in temp dirs.
+        _mem_p = getattr(self.memory, "path", None)
+        _ctx_p = (Path(_mem_p).parent / "conversation_context.json") if _mem_p else None
+        self.context_mgr = ConversationContextManager(path=_ctx_p)
 
     def _get_screen_resolver(self) -> ScreenContextResolver:
         if self._screen_resolver is None:
@@ -594,6 +599,77 @@ class IntentRouter:
             detail=msg,
             verified=ver,
         )
+        # Update shared persisted ConversationContextManager across Voice/PTT/CLI/Bar/Dashboard.
+        try:
+            ents_u: dict[str, Any] = {}
+            params_u: dict[str, Any] = {}
+            t_type = ""
+            if primary.kind == "job_search":
+                t_type = "job_search"
+                params_u = {"role": primary.target, "location": primary.args.get("location") or "", "platforms": primary.args.get("platforms") or []}
+                ents_u["last_platform"] = (primary.args.get("platforms") or ["linkedin"])[0]
+            elif primary.kind in {"open_app", "focus_app"}:
+                t_type = "app_session"
+                ents_u["last_app"] = primary.target
+                if any(b in (primary.target or "").lower() for b in ("chrome", "brave", "edge", "firefox")):
+                    ents_u["last_browser"] = primary.target
+                for src_k, dst_k in (("hwnd", "last_hwnd"), ("pid", "last_pid")):
+                    if data.get(src_k):
+                        ents_u[dst_k] = int(data[src_k])
+                ents_u["last_action"] = primary.kind
+                ents_u["last_result"] = msg[:160]
+                if data.get("last_search"):
+                    ents_u["last_search"] = str(data["last_search"])
+            elif primary.kind == "dual_browser_search" and isinstance(data.get("results"), dict):
+                for b_k, b_res in data["results"].items():
+                    if isinstance(b_res, dict) and b_res.get("ok"):
+                        self.context_mgr.set_window_context(
+                            b_k,
+                            app=b_k.title(),
+                            hwnd=int(b_res.get("hwnd") or 0),
+                            pid=int(b_res.get("pid") or 0),
+                            last_action="dual_browser_search",
+                            last_search=str(b_res.get("query") or ""),
+                            last_url=str(b_res.get("url") or ""),
+                            last_result=msg[:160],
+                        )
+            elif primary.kind == "find_file":
+                t_type = "file_search"
+                fp = str(data.get("file_path") or data.get("path") or "")
+                if fp:
+                    ents_u["last_file"] = fp
+            elif primary.kind == "take_screenshot":
+                t_type = "screenshot"
+                sp = str(data.get("path") or data.get("screenshot_path") or "latest_screenshot")
+                ents_u["last_screenshot"] = sp
+            elif primary.kind == "office_ops":
+                t_type = "excel_report" if "excel" in (primary.target or "").lower() or "xlsx" in msg.lower() else "office_ops"
+                fp = str(data.get("path") or data.get("file_path") or primary.target or "")
+                if fp:
+                    ents_u["last_report"] = fp
+                    params_u["file_path"] = fp
+            if primary.kind not in {"ide_relay", "wait_ms"}:
+                self.context_mgr.clear_pending_confirmation()
+            if t_type and ok:
+                self.context_mgr.create_task(
+                    task_type=t_type,
+                    user_intent=raw_text or primary.raw_text or primary.target,
+                    assistant_action=msg,
+                    task_parameters=params_u,
+                    entities=ents_u,
+                )
+                if primary.kind in {"open_app", "focus_app"}:
+                    wk = "antigravity" if "antigravity" in (primary.target or "").lower() else (primary.target or "").lower()
+                    self.context_mgr.set_window_context(
+                        wk,
+                        app=primary.target,
+                        hwnd=int(data.get("hwnd") or 0),
+                        pid=int(data.get("pid") or 0),
+                        last_action=primary.kind,
+                        last_result=msg[:160],
+                    )
+        except Exception:
+            pass
         if primary.kind == "open_url" and "spotify" in (primary.target or "").lower():
             self.last_app = "Spotify"
             self.context.last_app = "Spotify"
@@ -1196,6 +1272,22 @@ class IntentRouter:
         except Exception:
             return False, False, ""
 
+    def _has_active_job_context(self) -> bool:
+        try:
+            from .job_assistant import load_active_job_context
+
+            return bool(load_active_job_context())
+        except Exception:
+            return False
+
+    def _load_stale_job_context(self) -> dict[str, Any]:
+        try:
+            from .job_assistant import load_stale_job_context
+
+            return dict(load_stale_job_context() or {})
+        except Exception:
+            return {}
+
     def _build_llm_context(self, query: str = "") -> str:
         parts: list[str] = []
         if self._screen_resolver is not None:
@@ -1280,6 +1372,26 @@ class IntentRouter:
         if self._history:
             hist = " | ".join(f"{u} -> {o}" for u, o in self._history)
             parts.append(f"Session turns: {hist[:220]}")
+        try:
+            ctx_sum = self.context_mgr.format_prompt_summary()
+            if ctx_sum:
+                parts.append(ctx_sum)
+        except Exception:
+            pass
+        try:
+            from .job_assistant import load_active_job_context
+
+            jctx = load_active_job_context()
+            if jctx:
+                parts.append(
+                    f"Active job workflow: id={jctx.get('workflow_id') or '-'}, "
+                    f"platform={jctx.get('active_platform') or 'linkedin'}, "
+                    f"role={jctx.get('role') or ''}, location={jctx.get('location') or ''}, "
+                    f"state={jctx.get('workflow_state') or ''}, "
+                    f"shortlisted={len(jctx.get('shortlisted_listings') or jctx.get('listings') or [])}"
+                )
+        except Exception:
+            pass
         ctx_bits = []
         if self.last_app:
             ctx_bits.append(f"last_app={self.last_app}")
@@ -1303,7 +1415,7 @@ class IntentRouter:
             pass
         return "\n".join(parts)
 
-    def route(self, text: str, *, _macro_depth: int = 0) -> list[Intent]:
+    def route(self, text: str, *, _macro_depth: int = 0, _skip_early_fu: bool = False) -> list[Intent]:
         self.last_reply_lang = detect_reply_language(text)
         if _macro_depth == 0:
             self.last_llm_unavailable = False
@@ -1317,6 +1429,15 @@ class IntentRouter:
         brain_cfg = _match_brain_config(text)
         if brain_cfg is not None:
             return [brain_cfg]
+
+        mode_cmd = _match_autonomy_mode(text)
+        if mode_cmd is not None:
+            return [mode_cmd]
+
+        # Single resolve_followup() call per route() invocation; cached and reused below.
+        cached_fu = None if _skip_early_fu else self.context_mgr.resolve_followup(text, app_index=self.app_index)
+        if cached_fu is not None and cached_fu[0].kind in {"browser_window_action", "ide_relay", "ask_user"}:
+            return cached_fu
 
         active_app = self.last_app if getattr(self, "_last_app_fresh", False) else ""
         instant_hits = match_instant_grammar(text, app_index=self.app_index, active_app=active_app)
@@ -1353,7 +1474,37 @@ class IntentRouter:
         if mem_it is not None:
             return [mem_it]
 
-        ag_ctx = bool(self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+        # Dual side-by-side browser search: "Ek side Chrome kholo, ek side Brave; Chrome me X search karo, Brave me Y search karo"
+        _raw_l = " ".join((text or "").split()).lower()
+        if ("ek side" in _raw_l or "left" in _raw_l) and ("chrome" in _raw_l and "brave" in _raw_l) and "search" in _raw_l:
+            from urllib.parse import quote_plus as _qp
+
+            m_c = re.search(r"\bchrome\s+(?:mein|me|par|pe)\s+(.+?)\s+search(?:\s+karo|\s+kar\s+do)?(?=\s*(?:,|;|$))", text, re.I)
+            m_b = re.search(r"\bbrave\s+(?:mein|me|par|pe)\s+(.+?)\s+search(?:\s+karo|\s+kar\s+do)?(?=\s*(?:,|;|$))", text, re.I)
+            if m_c and m_b:
+                cq, bq = m_c.group(1).strip(), m_b.group(1).strip()
+                c_side = "right" if re.search(r"right\s+chrome|chrome\s+(?:on\s+)?right", _raw_l) else "left"
+                b_side = "left" if c_side == "right" else "right"
+                return [
+                    Intent(
+                        "dual_browser_search",
+                        target="chrome+brave",
+                        args={
+                            "tasks": [
+                                {"browser": "chrome", "side": c_side, "query": cq, "url": f"https://www.google.com/search?q={_qp(cq)}"},
+                                {"browser": "brave", "side": b_side, "query": bq, "url": f"https://www.google.com/search?q={_qp(bq)}"},
+                            ]
+                        },
+                        raw_text=text,
+                    )
+                ]
+
+        ag_ctx = bool(
+            (self._last_app_fresh and "antigravity" in (self.last_app or "").lower())
+            or (
+                (self.context_mgr.get_active_task() or {}).get("entities", {}).get("last_app", "").lower().find("antigravity") >= 0
+            )
+        )
         ide_relay_raw = _match_ide_relay(text, allow_implicit_antigravity=ag_ctx)
         if ide_relay_raw is not None:
             return [ide_relay_raw]
@@ -1465,27 +1616,7 @@ class IntentRouter:
                     )
                 ]
 
-        jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
-        if jw_it is not None:
-            return jw_it
-        parts_jb = self._split_compound(cleaned)
-        starts_with_app_open = len(parts_jb) > 1 and bool(
-            re.search(
-                r"\b(?:kholo|kholu|kolo|khol\s+do|open\s+karo|launch\s+karo|start\s+karo)\s*$",
-                parts_jb[0].strip(),
-                re.I,
-            )
-        )
-        if (
-            not starts_with_app_open
-            and re.search(r"\b(?:linkedin|naukri|indeed)\b", cleaned, re.I)
-            and not re.match(r"^(?:open|close|launch|start|quit)\b", cleaned, re.I)
-        ):
-            jb_direct = _match_job_search(text)
-            if jb_direct is not None and jb_direct.kind == "job_search":
-                return [jb_direct]
-
-        # Deterministic honesty guard (must precede 'auto ...' goal_task prefix!).
+        # Deterministic honesty guard (must precede job_search AND 'auto ...' goal_task prefix!).
         if re.search(
             r"\b(?:why\s+manually|auto[- ]?apply|apply\s+automatically|bulk\s+apply|apply\s+(?:to\s+)?all|khud\s+apply\s+karo)\b",
             cleaned.lower(),
@@ -1500,6 +1631,45 @@ class IntentRouter:
                 )
             )
             return [Intent("answer", target=msg, raw_text=cleaned)]
+
+        has_job_ctx = self._has_active_job_context()
+        stale_job_ctx = {} if has_job_ctx else self._load_stale_job_context()
+        if has_job_ctx:
+            jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang, has_active_job_context=True)
+            if jw_it is not None:
+                return jw_it
+        if cached_fu is not None:
+            return cached_fu
+        if not has_job_ctx:
+            jw_it = _match_job_workflow(
+                cleaned,
+                reply_lang=self.last_reply_lang,
+                has_active_job_context=False,
+                stale_job_context=stale_job_ctx or None,
+            )
+            if jw_it is not None:
+                return jw_it
+        parts_jb = self._split_compound(cleaned)
+        starts_with_app_open = len(parts_jb) > 1 and bool(
+            re.search(
+                r"\b(?:kholo|kholu|kolo|khol\s+do|open\s+karo|launch\s+karo|start\s+karo)\s*$",
+                parts_jb[0].strip(),
+                re.I,
+            )
+            or re.search(
+                r"\b(?:open\s+karo|kholo)\s+(?:linkedin|naukri|indeed|chrome|brave|edge|firefox)\s*$",
+                parts_jb[0].strip(),
+                re.I,
+            )
+        )
+        if (
+            not starts_with_app_open
+            and re.search(r"\b(?:linkedin|naukri|indeed)\b", cleaned, re.I)
+            and not re.match(r"^(?:open|close|launch|start|quit)\b", cleaned, re.I)
+        ):
+            jb_direct = _match_job_search(cleaned)
+            if jb_direct is not None and jb_direct.kind in {"job_search", "ask_user"}:
+                return [jb_direct]
 
         # Explicit closed-loop long-task prefix ("goal ...", "auto ...", "step by step ...", "long task ...")
         m_goal = re.match(r"^(?:goal|auto|long\s+task|step\s+by\s+step)[:,\s]+(.+)$", cleaned, re.I)
@@ -1577,6 +1747,15 @@ class IntentRouter:
                     if attached:
                         continue
                 sub = self._route_single(part)
+                if not sub:
+                    sub_jw = _match_job_workflow(
+                        part,
+                        reply_lang=self.last_reply_lang,
+                        has_active_job_context=has_job_ctx,
+                        stale_job_context=stale_job_ctx or None,
+                    )
+                    if sub_jw is not None:
+                        sub = sub_jw
                 if not sub or any(i.kind == "vision_task" for i in sub):
                     if len(parts) == 2:
                         folder_chain = self._resolve_folder_chain(parts[0], parts[1], raw_text=cleaned)
@@ -1625,27 +1804,48 @@ class IntentRouter:
                     return [first, Intent("wait_ms", args={"ms": 400}, raw_text=parts[0]), second]
 
             merged = self._merge_browser_steps(sub_lists)
-            # Propagate explicit job portal from an earlier open_url clause into a default-platforms job_search clause.
+            # Propagate explicit browser & job portal from an earlier open_url clause into a default-platforms job_search clause.
             _portal_ctx: list[str] = []
+            _browser_ctx = ""
             for _sub in merged:
                 for _k, _it in enumerate(_sub):
                     if _it.kind == "open_url":
                         _lbl = str(_it.args.get("label") or "").strip().lower()
                         if _lbl in {"linkedin", "naukri", "indeed"} and _lbl not in _portal_ctx:
                             _portal_ctx.append(_lbl)
-                    elif _it.kind == "job_search" and _portal_ctx:
+                        _br_s = str(_it.args.get("browser") or "").strip().lower()
+                        if _br_s and not _browser_ctx:
+                            _browser_ctx = "chrome" if "chrome" in _br_s else ("edge" if "edge" in _br_s else ("brave" if "brave" in _br_s else ("firefox" if "firefox" in _br_s else _br_s)))
+                    elif _it.kind == "job_workflow" and _portal_ctx and not _it.args.get("platform"):
+                        _sub[_k] = Intent(
+                            _it.kind,
+                            target=_it.target,
+                            args={**_it.args, "platform": _portal_ctx[0]},
+                            confirm=_it.confirm,
+                            raw_text=_it.raw_text,
+                        )
+                    elif _it.kind == "job_search" and (_portal_ctx or _browser_ctx):
                         _plats = [str(p).lower() for p in (_it.args.get("platforms") or [])]
                         _raw_l = str(_it.raw_text or "").lower()
-                        if set(_plats) == {"linkedin", "naukri", "indeed"} and not any(
+                        _new_args = dict(_it.args)
+                        if _portal_ctx and set(_plats) == {"linkedin", "naukri", "indeed"} and not any(
                             p in _raw_l for p in ("linkedin", "naukri", "indeed")
                         ):
-                            _sub[_k] = Intent(
-                                _it.kind,
-                                target=_it.target,
-                                args={**_it.args, "platforms": list(_portal_ctx)},
-                                confirm=_it.confirm,
-                                raw_text=_it.raw_text,
-                            )
+                            _new_args["platforms"] = list(_portal_ctx)
+                        if _browser_ctx and not _new_args.get("browser"):
+                            _new_args["browser"] = _browser_ctx
+                        if isinstance(_new_args.get("job_intent"), dict):
+                            _ji = dict(_new_args["job_intent"])
+                            _ji["platforms"] = list(_new_args.get("platforms") or _ji.get("platforms") or [])
+                            _ji["browser"] = str(_new_args.get("browser") or _ji.get("browser") or "")
+                            _new_args["job_intent"] = _ji
+                        _sub[_k] = Intent(
+                            _it.kind,
+                            target=_it.target,
+                            args=_new_args,
+                            confirm=_it.confirm,
+                            raw_text=_it.raw_text,
+                        )
             intents: list[Intent] = []
             for idx, sub in enumerate(merged):
                 intents.extend(sub)
@@ -1958,6 +2158,7 @@ class IntentRouter:
 
         m_prep = (
             re.match(rf"^(?:open|launch|go\s+to)\s+({sites_alt})\s+(?:in|on|with)\s+({browsers_alt})(?:\s+browser)?$", low)
+            or re.match(rf"^({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe)\s+(?:open(?:\s+karo|\s+kar\s+do)?|kholo|khol\s+do)\s+({sites_alt})$", low)
             or re.match(rf"^({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe)\s+({sites_alt})\s+(?:kholo|khol\s+do|open(?:\s+karo|\s+kar\s+do)?)$", low)
             or re.match(rf"^({sites_alt})\s+(?:ko\s+)?({browsers_alt})(?:\s+browser)?\s+(?:mein|me|in|par|pe)\s+(?:kholo|khol\s+do|open(?:\s+karo|\s+kar\s+do)?)$", low)
             or re.match(rf"^({sites_alt})\s+(?:kholo|khol\s+do|open(?:\s+karo)?)\s+({browsers_alt})(?:\s+browser)?\s+(?:mein|me|par|pe)$", low)
@@ -2053,7 +2254,7 @@ class IntentRouter:
         if _SPOKEN_SECRET_RE.search(cleaned) or _ENTER_SECRET_CMD_RE.search(cleaned):
             msg = "सुरक्षा के लिए मैं पासवर्ड, PIN या OTP टाइप या स्टोर नहीं करता।" if self.last_reply_lang == "hi" else ("Safety ke liye main password, PIN ya OTP type ya store nahi karta." if self.last_reply_lang == "hinglish" else "For your safety, I never enter, store, or forward passwords, PINs, or OTPs.")
             return [Intent("answer", target=msg, raw_text=redact_spoken_secrets(cleaned))]
-        jw_fast = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
+        jw_fast = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang, has_active_job_context=self._has_active_job_context())
         if jw_fast is not None:
             return jw_fast
         # Deterministic honesty guard: never promise silent auto-submit or bulk job applications.
@@ -2135,6 +2336,15 @@ class IntentRouter:
         brain_cfg = _match_brain_config(text)
         if brain_cfg is not None:
             return [brain_cfg]
+
+        mode_cmd = _match_autonomy_mode(text)
+        if mode_cmd is not None:
+            return [mode_cmd]
+        # Single resolve_followup() call per route_with_llm() invocation; cached and reused below.
+        cached_fu_llm = self.context_mgr.resolve_followup(text, app_index=self.app_index)
+        if cached_fu_llm is not None and cached_fu_llm[0].kind in {"browser_window_action", "ide_relay", "ask_user"}:
+            return cached_fu_llm
+
         active_app = self.last_app if getattr(self, "_last_app_fresh", False) else ""
         instant_hits = match_instant_grammar(text, app_index=self.app_index, active_app=active_app)
         if instant_hits is not None:
@@ -2241,18 +2451,38 @@ class IntentRouter:
         miss_it = _match_mission_op(cleaned)
         if miss_it is not None:
             return [miss_it]
-        jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang)
-        if jw_it is not None:
-            return jw_it
-        jb_it = (
-            _match_job_search(text)
-            if (
-                len(self._split_compound(cleaned)) == 1
-                or (
-                    re.search(r"\b(?:linkedin|naukri|indeed)\b", cleaned, re.I)
-                    and not re.match(r"^(?:open|close|launch|start|quit)\b", cleaned, re.I)
-                )
+        has_job_ctx_llm = self._has_active_job_context()
+        stale_job_ctx_llm = {} if has_job_ctx_llm else self._load_stale_job_context()
+        if has_job_ctx_llm:
+            jw_it = _match_job_workflow(cleaned, reply_lang=self.last_reply_lang, has_active_job_context=True)
+            if jw_it is not None:
+                return jw_it
+        if cached_fu_llm is not None:
+            return cached_fu_llm
+        if not has_job_ctx_llm:
+            jw_it = _match_job_workflow(
+                cleaned,
+                reply_lang=self.last_reply_lang,
+                has_active_job_context=False,
+                stale_job_context=stale_job_ctx_llm or None,
             )
+            if jw_it is not None:
+                return jw_it
+        _parts_llm_jb = self._split_compound(cleaned)
+        _starts_app_open_llm = len(_parts_llm_jb) > 1 and bool(
+            re.search(
+                r"\b(?:kholo|kholu|kolo|khol\s+do|open\s+karo|launch\s+karo|start\s+karo)\s*$",
+                _parts_llm_jb[0].strip(),
+                re.I,
+            )
+        )
+        if _starts_app_open_llm and re.search(r"\b(?:jobs?|roles?|vacanc(?:y|ies)|openings?|internships?)\b", cleaned, re.I):
+            comp_jb = self.route(cleaned, _skip_early_fu=True)
+            if comp_jb and any(i.kind == "job_search" for i in comp_jb):
+                return comp_jb
+        jb_it = (
+            _match_job_search(cleaned)
+            if (len(_parts_llm_jb) == 1 and not _starts_app_open_llm)
             else None
         )
         if jb_it is not None:

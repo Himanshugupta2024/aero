@@ -59,6 +59,35 @@ def is_valid_host_header(host_header: str, port: int) -> bool:
     return raw in allowed
 
 
+def _collect_autonomy_snapshot(
+    *,
+    pressure: dict[str, Any] | None = None,
+    pending_approvals: int = 0,
+    missions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    try:
+        from .autonomy_modes import compute_turbo_concurrency, get_mode_manager
+
+        sn = get_mode_manager().snapshot()
+        sn["turbo_concurrency"] = compute_turbo_concurrency(pressure)
+        sn["pending_approvals"] = int(pending_approvals)
+        active_m = next((m for m in (missions or []) if m.get("status") not in {"COMPLETED", "CANCELLED"}), None)
+        sn["active_mission_status"] = str(active_m.get("status") or "IDLE") if active_m else "IDLE"
+        sn["active_mission_id"] = str(active_m.get("task_id") or "") if active_m else ""
+        return sn
+    except Exception:
+        return {"effective_mode": "review", "effective_label": "Request Review", "effective_short": "REVIEW", "guardrails_locked": True, "extra_confirm_prompts": True, "mandatory_invariants": [], "history": [], "last_blocked": None, "pending_approvals": int(pending_approvals), "active_mission_status": "IDLE"}
+
+
+def _enrich_approval_safe(item: dict[str, Any]) -> dict[str, Any]:
+    try:
+        from .autonomy_modes import enrich_approval_item
+
+        return enrich_approval_item(item)
+    except Exception:
+        return item
+
+
 def _scrub_obj(obj: Any, extra_secrets: list[str]) -> Any:
     from .redaction import redact_obj
 
@@ -402,7 +431,8 @@ def collect_dashboard_status(
         "errors": errors_list,
         "command_history": cmd_hist_list,
         "mcp": mcp_h,
-        "approvals": approvals,
+        "autonomy": _collect_autonomy_snapshot(pressure=pressure, pending_approvals=len(approvals), missions=missions_list),
+        "approvals": [_enrich_approval_safe(a) for a in approvals],
         "recent_failures": failures,
         "chat_history": chat_history,
         "episodes": episodes_rows,
@@ -631,6 +661,14 @@ def create_dashboard_server(
 
                 self._send_json(HTTPStatus.OK, build_auto_apply_reports(mem))
                 return
+            if parsed.path == "/api/autonomy/status":
+                if not self._check_host_and_token(require_token=True):
+                    return
+                snap_p = resources.get_resource_snapshot(cache_ttl_s=3.0)
+                pr = resources.assess_resource_pressure(snap_p)
+                aprs = mem.list_approvals(status="pending", limit=25)
+                self._send_json(HTTPStatus.OK, _collect_autonomy_snapshot(pressure=pr, pending_approvals=len(aprs)))
+                return
             if not self._check_host_and_token(require_token=True):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
@@ -698,6 +736,101 @@ def create_dashboard_server(
                 return
             if parsed.path == "/api/replay":
                 self._send_json(HTTPStatus.OK, do_replay())
+                return
+            if parsed.path == "/api/autonomy/mode":
+                from .autonomy_modes import get_mode_manager, normalize_mode
+
+                try:
+                    req_m = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_m, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be a JSON object."})
+                    return
+                try:
+                    norm_m = normalize_mode(str(req_m.get("mode") or ""))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                scope = str(req_m.get("scope") or "session").strip().lower()
+                if scope not in {"task", "session", "default"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Scope must be task, session, or default."})
+                    return
+                confirm_rel = bool(req_m.get("confirm_relaxed", False))
+                mgr = get_mode_manager()
+                res_m = mgr.set_mode(norm_m, scope=scope, actor="dashboard", reason="dashboard_mode_switch", confirm_relaxed=confirm_rel)
+                if res_m.get("needs_confirmation"):
+                    self._send_json(HTTPStatus.OK, {**res_m, "autonomy": mgr.snapshot()})
+                    return
+                ok_m = bool(res_m.get("ok"))
+                mem.log_audit(source="dashboard", action="autonomy_mode_set", target=norm_m, permission="reversible", ok=ok_m, verifier="result_ok", detail=f"scope={scope}")
+                self._send_json(HTTPStatus.OK if ok_m else HTTPStatus.INTERNAL_SERVER_ERROR, {**res_m, "autonomy": mgr.snapshot()})
+                return
+            if parsed.path == "/api/autonomy/guardrails":
+                from .autonomy_modes import get_mode_manager
+
+                try:
+                    req_g = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_g, dict) or not isinstance(req_g.get("extra_confirm_prompts"), bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Boolean 'extra_confirm_prompts' required."})
+                    return
+                mgr = get_mode_manager()
+                res_g = mgr.set_extra_confirm_prompts(bool(req_g["extra_confirm_prompts"]), actor="dashboard")
+                mem.log_audit(source="dashboard", action="guardrails_extra_confirm", target="global", permission="reversible", ok=bool(res_g.get("ok")), verifier="result_ok", detail=f"extra_confirm={req_g['extra_confirm_prompts']}")
+                self._send_json(HTTPStatus.OK if res_g.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR, {**res_g, "autonomy": mgr.snapshot()})
+                return
+            if parsed.path == "/api/approvals/approve-safe":
+                from .autonomy_modes import ActionRiskClass, enrich_approval_item
+
+                try:
+                    req_b = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                ids = req_b.get("ids") if isinstance(req_b, dict) else None
+                if not isinstance(ids, list) or not ids:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Non-empty 'ids' list required."})
+                    return
+                approved_ids: list[str] = []
+                rejected_ids: list[dict[str, str]] = []
+                for raw_id in ids[:25]:
+                    aid_b = str(raw_id or "").strip()
+                    ex_b = mem.get_approval(aid_b)
+                    if not ex_b:
+                        rejected_ids.append({"id": aid_b, "reason": "not_found_or_expired"})
+                        continue
+                    enr = enrich_approval_item(ex_b)
+                    if not enr.get("safe_batch_eligible") or enr.get("risk_class") not in {ActionRiskClass.READ_ONLY.value, ActionRiskClass.LOW_RISK.value}:
+                        rejected_ids.append({"id": aid_b, "reason": f"not_safe_batch ({enr.get('risk_class')})"})
+                        continue
+                    ok_c, _it, msg_c = mem.claim_approval(aid_b, "approved")
+                    if ok_c:
+                        approved_ids.append(aid_b)
+                    else:
+                        rejected_ids.append({"id": aid_b, "reason": msg_c})
+                self._send_json(HTTPStatus.OK, {"ok": True, "approved": approved_ids, "rejected": rejected_ids, "message": f"Approved {len(approved_ids)} safe step(s); skipped {len(rejected_ids)} gated/expired."})
+                return
+            m_edit = re.match(r"^/api/approvals/([A-Za-z0-9._-]{1,64})/edit$", parsed.path)
+            if m_edit:
+                aid_e = m_edit.group(1)
+                try:
+                    req_e = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                new_payload = req_e.get("action") if isinstance(req_e, dict) else None
+                if not isinstance(new_payload, dict) or intent_from_action_dict(new_payload) is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Edited action payload is disallowed or invalid."})
+                    return
+                ok_e, upd_item, msg_e = mem.update_approval_action(aid_e, new_payload, summary=str(req_e.get("summary") or ""))
+                if not ok_e or upd_item is None:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": msg_e})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "approval": _enrich_approval_safe(upd_item), "message": "Action updated. Fresh approval is still required before execution."})
                 return
             if parsed.path == "/api/ollama/unload":
                 model = br.load_config().get("ollama_model", resources.DEFAULT_OLLAMA_MODEL)
@@ -1007,6 +1140,19 @@ def create_dashboard_server(
                     raw_act = json.loads(str(existing.get("action_json") or "{}"))
                 except Exception:
                     raw_act = {}
+                try:
+                    req_ap = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    req_ap = {}
+                if dec == "approved":
+                    exp_sha = str((req_ap or {}).get("expected_sha256") or "").strip().lower() if isinstance(req_ap, dict) else ""
+                    if exp_sha:
+                        from .autonomy_modes import compute_approval_action_hash
+
+                        actual_sha = compute_approval_action_hash(raw_act if isinstance(raw_act, dict) else {})
+                        if not hmac.compare_digest(exp_sha, actual_sha):
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "Approval payload was modified (hash mismatch). Refresh and review again."})
+                            return
                 if dec == "approved" and intent_from_action_dict(raw_act) is None:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Disallowed approval payload."})
                     return

@@ -845,6 +845,18 @@ class TestCliAllSubcommands(_FakeHomeGuardMixin, unittest.TestCase):
             self.assertEqual(json.loads(out_r1)["status"], "idle")
             tested.add("record")
 
+            # 53. mode (safety & autonomy mode status + safe switch in isolated temp config)
+            from local_agent import autonomy_modes as _am
+
+            _tmp_mgr = _am.AutonomyModeManager(config_path=root / "autonomy_mode.json")
+            with mock.patch.object(_am, "_DEFAULT_MANAGER", _tmp_mgr):
+                rc_m1, out_m1, err_m1 = _run_cli(["mode", "status", "--json"])
+                rc_m2, out_m2, err_m2 = _run_cli(["mode", "safe", "--json"])
+            self.assertEqual((rc_m1, rc_m2), (0, 0), err_m1 + err_m2)
+            self.assertEqual(json.loads(out_m1)["data"]["effective_mode"], "review")
+            self.assertEqual(json.loads(out_m2)["data"]["effective_mode"], "safe")
+            tested.add("mode")
+
         self.assertEqual(
             tested,
             set(subs),

@@ -22,6 +22,25 @@ from typing import Any
 from .brain import DEFAULT_HOME_DIR, scrub_secrets
 
 DEFAULT_CDP_PORT = 9222
+BROWSER_CDP_DEFAULTS: dict[str, tuple[int, str]] = {
+    "chrome": (9222, "chrome-debug-profile"),
+    "google chrome": (9222, "chrome-debug-profile"),
+    "brave": (9223, "brave-debug-profile"),
+    "edge": (9224, "edge-debug-profile"),
+    "microsoft edge": (9224, "edge-debug-profile"),
+}
+
+
+def browser_cdp_config(browser: str, *, base_dir: Path | None = None) -> dict[str, Any]:
+    """Return an isolated remote-debugging port and non-default --user-data-dir per browser."""
+    key = " ".join((browser or "chrome").lower().split()).strip()
+    port, prof_name = BROWSER_CDP_DEFAULTS.get(key, (9222, f"{key.replace(' ', '-')}-debug-profile"))
+    root = base_dir or (Path.home() / ".aero")
+    return {
+        "browser": key,
+        "port": int(port),
+        "user_data_dir": str(root / prof_name),
+    }
 DEFAULT_CDP_HOST = "127.0.0.1"
 DEFAULT_DEBUG_PROFILE_DIR = DEFAULT_HOME_DIR / "chrome-debug-profile"
 
@@ -231,7 +250,9 @@ def list_elements(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT, max_items
         "  idx += 1;"
         "  el.setAttribute('data-aero-id', String(idx));"
         "  const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);"
-        "  out.push({id: idx, tag, role: el.getAttribute('role') || '', type, label});"
+        "  const rawHref = (tag === 'a' && el.href) ? String(el.href) : '';"
+        "  const href = /^https?:\\/\\//i.test(rawHref) ? rawHref.slice(0, 260) : '';"
+        "  out.push(href ? {id: idx, tag, role: el.getAttribute('role') || '', type, label, href} : {id: idx, tag, role: el.getAttribute('role') || '', type, label});"
         f"  if (out.length >= {cap}) break;"
         "}"
         "return JSON.stringify({url: location.href, title: document.title, elements: out});"

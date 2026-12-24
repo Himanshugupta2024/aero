@@ -725,6 +725,63 @@ class MemoryStore:
             except Exception as exc:
                 return False, None, f"Approval update failed: {exc}"
 
+    def update_approval_action(
+        self,
+        approval_id: str,
+        new_action_payload: dict[str, object],
+        *,
+        summary: str = "",
+    ) -> tuple[bool, dict[str, object] | None, str]:
+        """Update a pending non-expired approval's exact action payload (remains pending; requires fresh approval)."""
+        import json as _json
+
+        aid = (approval_id or "").strip()
+        if not aid or not isinstance(new_action_payload, dict):
+            return False, None, "Invalid approval edit request."
+        now = time.time()
+        raw_action = scrub_secrets(_json.dumps(new_action_payload, ensure_ascii=False, sort_keys=True))[:4000]
+        sum_clean = scrub_secrets(" ".join((summary or "").split()).strip())[:240]
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    conn.execute(
+                        "UPDATE approvals SET status='expired', decided_at=? WHERE status='pending' AND expires_at<=?",
+                        (now, now),
+                    )
+                    if sum_clean:
+                        cur = conn.execute(
+                            "UPDATE approvals SET action_json=?, summary=? WHERE id=? AND status='pending' AND expires_at>?",
+                            (raw_action, sum_clean, aid, now),
+                        )
+                    else:
+                        cur = conn.execute(
+                            "UPDATE approvals SET action_json=? WHERE id=? AND status='pending' AND expires_at>?",
+                            (raw_action, aid, now),
+                        )
+                    if (cur.rowcount or 0) != 1:
+                        row = conn.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()
+                        if not row:
+                            return False, None, f"Approval '{aid}' not found."
+                        return False, None, f"Approval '{aid}' is {row[0]} and cannot be edited."
+                    r = conn.execute(
+                        "SELECT id, source, action_json, summary, created_at, expires_at, status, decided_at, app_context "
+                        "FROM approvals WHERE id=?",
+                        (aid,),
+                    ).fetchone()
+                return True, {
+                    "id": str(r[0]),
+                    "source": str(r[1]),
+                    "action_json": str(r[2]),
+                    "summary": str(r[3]),
+                    "created_at": float(r[4]),
+                    "expires_at": float(r[5]),
+                    "status": str(r[6]),
+                    "decided_at": float(r[7]) if r[7] is not None else None,
+                    "app_context": str(r[8]),
+                }, "updated"
+            except Exception as exc:
+                return False, None, f"Approval edit failed: {exc}"
+
     def log_playbook_run(self, playbook: str, ok: bool, summary: str, steps: list[dict[str, object]]) -> None:
         import json
 

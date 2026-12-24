@@ -247,7 +247,7 @@ _PLACEHOLDER_CONTACTS = frozenset(
 
 _STEP_VERBS = (
     r"open|reopen|restart|relaunch|launch|start|close|quit|switch|focus|type|write|likho|search|youtube|google|"
-    r"find|prepare|draft|create|read|summarize|summarise|explain|inspect|fix|generate|show|list|"
+    r"find|prepare|draft|create|read|summarize|summarise|explain|inspect|fix|generate|show|list|dikhao|dhundo|dhundho|dhoondho|apply|"
     r"press|play|go\s+to|scroll|volume|brightness|mute|unmute|click|(?:double|right)[\s-]+click|"
     r"check|set|adjust|fill|enter|remind|schedule|wait|pause|resume|next|prev|previous|"
     r"send|message|msg|whatsapp|email|mail"
@@ -263,9 +263,9 @@ _HINGLISH_KARKE_SPLIT_RE = re.compile(
     re.I,
 )
 _CHAIN_SPLIT_RE = re.compile(
-    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:(?:and\s+)?then|aur|phir|uske\s+baad)\s+|"
-    rf"\s*(?:,\s*)?and\s+(?=(?:{_STEP_VERBS}|(?:linkedin|naukri|indeed)\s+(?:par|pe|mein|me))\b)|"
-    rf"\s*,\s+(?=(?:{_STEP_VERBS})\b))",
+    rf"\s*(?:;\s*|\s*,\s*then\s+|\s+(?:(?:and\s+)?then|aur|phir|fir|uske\s+baad)\s+|"
+    rf"\s*(?:,\s*)?(?:and|or)\s+(?=(?:{_STEP_VERBS}|(?:linkedin|naukri|indeed)\s+(?:par|pe|mein|me))\b)|"
+    rf"\s*,\s+(?=(?:{_STEP_VERBS}|(?:autocad|cad|python|solar|java|react)\s+jobs?)\b))",
     re.I,
 )
 
@@ -446,6 +446,8 @@ _FOLLOWUP_ACTIONS = frozenset(
         "confirmed_send",
         "briefing",
         "playbook",
+        "dual_browser_search",
+        "browser_window_action",
     }
 )
 
@@ -457,7 +459,8 @@ def normalize_spoken(text: str, *, romanize_unknown: bool = False) -> str:
     s = re.sub(r"\b(?:o\s+pin\s*(?:colo|karo)|opin\s*(?:colo|karo))\b", "open karo", s, flags=re.I)
     s = re.sub(r"(?:\bek\s+jit|एक\s+jit|\bekjit|\begjut|\begjit|\begzit)\s+(?=(?:aero|arrow|airo|voice|agent)\b)", "exit ", s, flags=re.I)
     s = re.sub(r"\b(?:serch|serach|seach|sarch|srch|sreach)\b", "search", s, flags=re.I)
-    s = re.sub(r"\blink(?:din|edn|edin)\b", "linkedin", s, flags=re.I)
+    s = re.sub(r"\b(?:linked\s+in|link(?:din|edn|edin|dln)|linkedln|lindin|linkd\s+in)\b", "linkedin", s, flags=re.I)
+    s = re.sub(r"\baytocad\b", "autocad", s, flags=re.I)
     s = re.sub(r"\b(karo|kholo|khol\s+do|chalo|chalao|dekho|batao)\s+or\s+", r"\1 aur ", s, flags=re.I)
     s = re.sub(r"\b((?:floating\s+)?control)\s+ball\b", r"\1 bar", s, flags=re.I)
     s = _VERB_COMMA.sub(r"\1 ", s)

@@ -49,6 +49,10 @@ _ID_STANDBY = 104
 _ID_BAR = 105
 _ID_STOP = 106
 _ID_DASHBOARD = 107
+_ID_MODE_SAFE = 110
+_ID_MODE_REVIEW = 111
+_ID_MODE_AUTO = 112
+_ID_MODE_TURBO = 113
 _ID_QUIT = 199
 _ID_PB_BASE = 200
 
@@ -135,6 +139,21 @@ def build_menu_items(snap: dict[str, Any]) -> list[dict[str, Any]]:
         for idx, name in enumerate(pbs):
             items.append({"id": _ID_PB_BASE + idx, "label": f"Playbook: {name}", "action": f"playbook:{name}", "enabled": True})
     items.append({"id": 0, "label": "-", "action": "sep", "enabled": False})
+    try:
+        from .autonomy_modes import get_mode_manager
+
+        cur_m = get_mode_manager().effective_mode
+    except Exception:
+        cur_m = "review"
+    for mid, mkey, mlbl in (
+        (_ID_MODE_SAFE, "safe", "Safe"),
+        (_ID_MODE_REVIEW, "review", "Review"),
+        (_ID_MODE_AUTO, "auto", "Auto"),
+        (_ID_MODE_TURBO, "turbo", "Turbo"),
+    ):
+        mark = "● " if cur_m == mkey else "  "
+        items.append({"id": mid, "label": f"{mark}Mode: {mlbl}", "action": f"mode:{mkey}", "enabled": True})
+    items.append({"id": 0, "label": "-", "action": "sep", "enabled": False})
     items.append({"id": _ID_QUIT, "label": "Quit Tray", "action": "quit", "enabled": True})
     return items
 
@@ -173,6 +192,10 @@ def _handle_action(action: str) -> bool:
         _launch_aero_console(["briefing"])
     elif action == "inbox":
         _launch_aero_console(["inbox", "list"])
+    elif action.startswith("mode:"):
+        m_key = action.split(":", 1)[1].strip().lower()
+        if m_key in {"safe", "review", "auto", "turbo"}:
+            _launch_aero_console(["mode", m_key, "--yes"] if m_key in {"safe", "review"} else ["mode", m_key])
     elif action == "standby":
         repo_cmd = Path(__file__).resolve().parent.parent / "Aero.cmd"
         aero_cmd = repo_cmd if repo_cmd.is_file() else (DEFAULT_HOME_DIR / "Aero.cmd")

@@ -1538,6 +1538,8 @@ class MissionEngine:
         budget: resources.ExecutionBudget | None = None,
         budget_profile: str = "normal",
         vision_pipeline: Any = None,
+        autonomy_mode: str | None = None,
+        mode_manager: Any = None,
     ) -> dict[str, Any]:
         """Execute validated mission steps in topological order with timeouts, pause safety, verification & resume."""
         self.store.expire_stale_missions()
@@ -1650,7 +1652,20 @@ class MissionEngine:
             cur = (self.store.load_mission(task_id, hydrate_artifacts=False) or {}).get("status")
             return cur == "PAUSED"
 
-        # Execute wave-by-wave: prefetch >=2 independent readonly/light steps concurrently (max_workers=2).
+        # Execute wave-by-wave: prefetch independent readonly/light steps concurrently (resource-aware Turbo).
+        from .autonomy_modes import compute_turbo_concurrency, evaluate_mode_policy, get_mode_manager, normalize_mode
+
+        eff_mgr = mode_manager
+        eff_mode_str = normalize_mode(autonomy_mode) if autonomy_mode is not None else (eff_mgr.effective_mode if eff_mgr is not None else None)
+        turbo_workers = 2
+        if eff_mode_str == "turbo":
+            try:
+                _snap = resources.get_resource_snapshot(cache_ttl_s=3.0)
+                _pr = resources.assess_resource_pressure(_snap)
+                _tc = compute_turbo_concurrency(_pr, requested_workers=3)
+                turbo_workers = int(_tc["max_readonly_workers"])
+            except Exception:
+                turbo_workers = 1
         wave_by_first_id: dict[str, list[Any]] = {w[0].id: w for w in ordered_waves if len(w) >= 2}
         prefetched_outputs: dict[str, dict[str, Any]] = {}
         for sid in ordered_ids:
@@ -1664,8 +1679,10 @@ class MissionEngine:
             if cur_state == "PAUSED" or (pause_event is not None and getattr(pause_event, "is_set", None) and pause_event.is_set()):
                 paused_hit = True
                 break
+            if eff_mgr is not None and autonomy_mode is None:
+                eff_mode_str = eff_mgr.effective_mode
 
-            if not replay and sid in wave_by_first_id:
+            if not replay and sid in wave_by_first_id and turbo_workers >= 2:
                 ro_batch: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
                 for wst in wave_by_first_id[sid]:
                     sd = by_id[wst.id]
@@ -1678,7 +1695,7 @@ class MissionEngine:
                         if not dc_w.blocked and not dc_w.requires_approval and all(d in outputs_by_step for d in sd["depends_on"]):
                             ro_batch.append((wst.id, sd, rp_w))
                 if len(ro_batch) >= 2:
-                    with ThreadPoolExecutor(max_workers=2) as pool:
+                    with ThreadPoolExecutor(max_workers=turbo_workers) as pool:
                         futs = {sid_b: pool.submit(_run_readonly_probe, sd_b, rp_b) for sid_b, sd_b, rp_b in ro_batch}
                         for sid_b, fut in futs.items():
                             prefetched_outputs[sid_b] = fut.result()
@@ -1720,18 +1737,50 @@ class MissionEngine:
                 failed_n += 1
                 continue
 
-            # Re-evaluate permission authoritatively before execution.
+            # Re-evaluate permission authoritatively + autonomy mode matrix before execution.
             resolved_params = _resolve_placeholders(st["params"], outputs_by_step, artifacts_by_step, self.artifacts)
             dec = permission_policy.classify_skill_permission(st["skill"], resolved_params, declared_tier=spec.permission_tier)
             if dec.blocked:
+                if eff_mgr is not None:
+                    eff_mgr.record_blocked(st["skill"], "critical", dec.reason, mode=eff_mode_str or "")
                 self.store.update_step(task_id, sid, status="failed", attempts=1, error=dec.reason)
                 failed_n += 1
                 continue
 
-            if dec.requires_approval and not replay and not self._is_step_approval_valid(
+            step_approved = self._is_step_approval_valid(
                 task_id, sid, st["skill"], resolved_params, mission, explicit_approved_ids
-            ):
-                self.store.update_step(task_id, sid, status="waiting_approval", attempts=int(st["attempts"]), error="Explicit hash-bound approval required.")
+            )
+            mode_needs_approval = False
+            mode_pause_reason = "Explicit hash-bound approval required."
+            if eff_mode_str is not None and not replay:
+                # Never auto-approve a step that was previously blocked/waiting_approval when relaxing mode.
+                was_blocked = st.get("status") in {"failed", "waiting_approval"} and not step_approved
+                extra_cf = eff_mgr.extra_confirm_prompts if eff_mgr is not None else True
+                m_dec = evaluate_mode_policy(
+                    mode=eff_mode_str,
+                    action_or_skill=st["skill"],
+                    params=resolved_params,
+                    permission_tier=dec.tier,
+                    known=True,
+                    approved=step_approved,
+                    killswitch_stopped=bool(killswitch is not None and getattr(killswitch, "stopped", False)),
+                    extra_confirm_prompts=extra_cf,
+                    policy_decision=dec,
+                )
+                if m_dec.blocked:
+                    if eff_mgr is not None:
+                        eff_mgr.record_blocked(st["skill"], m_dec.risk_class.value, m_dec.reason, mode=eff_mode_str)
+                    self.store.update_step(task_id, sid, status="failed", attempts=int(st["attempts"]), error=m_dec.reason)
+                    failed_n += 1
+                    continue
+                if m_dec.requires_approval or (was_blocked and st.get("status") == "waiting_approval" and not step_approved):
+                    mode_needs_approval = True
+                    mode_pause_reason = m_dec.reason if m_dec.requires_approval else "Previously paused step requires fresh authorization."
+                    if eff_mgr is not None:
+                        eff_mgr.record_blocked(st["skill"], m_dec.risk_class.value, mode_pause_reason, mode=eff_mode_str)
+
+            if (dec.requires_approval or mode_needs_approval) and not replay and not step_approved:
+                self.store.update_step(task_id, sid, status="waiting_approval", attempts=int(st["attempts"]), error=mode_pause_reason)
                 waiting_n += 1
                 continue
 

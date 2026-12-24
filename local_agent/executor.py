@@ -784,6 +784,12 @@ class WindowsExecutor:
         if k == "dev_status":
             return self._dev_status(intent, reply_lang=reply_lang)
 
+        if k == "dual_browser_search":
+            return self._dual_browser_search(intent)
+
+        if k == "browser_window_action":
+            return self._browser_window_action(intent)
+
         if k == "dev_open_error":
             return self._dev_open_error(intent)
 
@@ -2400,6 +2406,30 @@ class WindowsExecutor:
         if action == "restart":
             subprocess.Popen(["shutdown", "/r", "/t", "5"])
             return ExecutionResult(True, "Restarting in 5s", verified=True, action_taken="restart")
+        if action in {"mode_safe", "mode_review", "mode_auto", "mode_turbo", "mode_status", "stop_automation"}:
+            from .autonomy_modes import get_mode_manager
+
+            mgr = get_mode_manager()
+            if action == "mode_status":
+                sn = mgr.snapshot()
+                return ExecutionResult(
+                    True,
+                    f"Autonomy mode: {sn['effective_label']} (default={sn['default_mode']}, extra_confirm={'on' if sn['extra_confirm_prompts'] else 'off'}). Mandatory safety invariants ON.",
+                    verified=True,
+                    action_taken="mode_status",
+                )
+            if action == "stop_automation":
+                self.killswitch.trigger("Voice stop automation")
+                mgr.set_mode("safe", scope="session", actor="voice", reason="stop_automation", confirm_relaxed=True)
+                self._status("STOPPED · Safe Mode", "#ef4444")
+                return ExecutionResult(True, "Automation stopped and switched to Safe Mode.", verified=True, action_taken="stop_automation")
+            target_mode = action.removeprefix("mode_")
+            res_m = mgr.set_mode(target_mode, scope="session", actor="voice", reason="voice_command", confirm_relaxed=True)
+            if not res_m.get("ok"):
+                return ExecutionResult(False, str(res_m.get("message") or res_m.get("error") or "Mode switch failed."), verified=False, action_taken=action)
+            col_map = {"safe": "#34d399", "review": "#67e8f9", "auto": "#818cf8", "turbo": "#fbbf24"}
+            self._status(f"Mode: {target_mode.upper()}", col_map.get(target_mode, "#67e8f9"))
+            return ExecutionResult(True, str(res_m["message"]), verified=True, action_taken=action)
         return ExecutionResult(False, f"Unknown control command: {action}", verified=True)
 
     def _run_vision(self, task: str) -> ExecutionResult:
@@ -2956,8 +2986,21 @@ class WindowsExecutor:
                 action_taken="job_need_location",
             )
         plats = list(intent.args.get("platforms") or ["linkedin", "naukri", "indeed"])
+        job_titles = list(intent.args.get("job_titles") or [])
+        skills = list(intent.args.get("skills") or [])
+        exp_lvl = str(intent.args.get("experience") or "").strip()
         self._status(f"Searching jobs: {role[:20]}...", "#38bdf8")
-        res = search_jobs(role, location=loc, platforms=plats, open_browser=True, save_report=True)
+        res = search_jobs(
+            role,
+            location=loc,
+            platforms=plats,
+            experience_level=exp_lvl,
+            job_titles=job_titles or None,
+            skills=skills or None,
+            original_request=str(intent.raw_text or role),
+            open_browser=True,
+            save_report=True,
+        )
         ok = bool(res.get("ok"))
         msg = str(res.get("message") or res.get("error") or "")
         if ok and suggested:
@@ -2969,22 +3012,88 @@ class WindowsExecutor:
             plat_str = ", ".join(p.title() for p in plats)
             if not (pol.get("enabled") and pol.get("standing_auth_enabled")):
                 msg += (
-                    f" Auto-apply requested: search + shortlist completed autonomously. "
-                    f"Final submit on {plat_str} stays manual (AutoApply standing authorization disabled; "
-                    f"official partner API required for {plat_str})."
+                    f" Application requested: final submission on {plat_str} requires manual approval "
+                    f"(AutoApply standing authorization disabled; OTP/CAPTCHA/login restrictions are never bypassed)."
                 )
             elif any(p in {"linkedin", "naukri", "indeed"} and not (pol.get("official_api_authorized") or {}).get(f"{p}_official_api" if p != "naukri" else "naukri_neo_official") for p in plats):
                 msg += (
-                    f" Auto-apply requested: search + shortlist completed autonomously. "
-                    f"Final submit on {plat_str} stays manual (official partner API authorization required; ToS/account safety)."
+                    f" Application requested: final submission on {plat_str} requires manual approval "
+                    f"(official partner API required; OTP/CAPTCHA/login restrictions are never bypassed)."
                 )
-        self._status("Job shortlist ready" if ok else "Job search failed", "#22c55e" if ok else "#ef4444")
-        return ExecutionResult(ok, msg, verified=True, action_taken="job_search")
+        st_label = str(res.get("status") or ("ok" if ok else "failed"))
+        bar_txt = "Job search ready" if ok else ("Job search partial (0 inspected)" if st_label == "partial" else ("Job search needs input" if st_label == "needs_input" else "Job search failed"))
+        self._status(bar_txt, "#22c55e" if ok else ("#f59e0b" if st_label in {"partial", "needs_input"} else "#ef4444"))
+        return ExecutionResult(
+            ok,
+            msg,
+            verified=bool(ok),
+            action_taken="job_search",
+            data={
+                "status": st_label,
+                "next_step": str(res.get("next_step") or ""),
+                "cdp_log": dict(res.get("cdp_log") or {}),
+                "phase_status": dict(res.get("phase_status") or {"opened": bool(res.get("opened")), "inspected": bool(res.get("inspected_count")), "prepared": False, "submitted": False}),
+                "stage": res.get("stage", ""),
+                "final_submission": "manual_approval_required",
+                "relevant_count": int(res.get("relevant_count") or 0),
+                "rejected_count": int(res.get("rejected_count") or 0),
+            },
+        )
 
     def _job_workflow(self, intent: Intent) -> ExecutionResult:
         from .job_assistant import clear_job_session, filter_shortlist, load_job_session, select_shortlisted_job
 
         act = str(intent.target or "").strip().lower()
+        if act in {"prepare_suitable", "prepare_selected"}:
+            from .job_assistant import prepare_suitable_applications
+
+            res = prepare_suitable_applications(
+                selected_only=(act == "prepare_selected"),
+                platform=str(intent.args.get("platform") or ""),
+            )
+            return ExecutionResult(
+                bool(res.get("ok")),
+                str(res.get("message") or res.get("error") or ""),
+                verified=True,
+                action_taken="job_application_prepared" if res.get("ok") else "job_workflow",
+                data={
+                    "status": str(res.get("status") or ("needs_input" if res.get("ok") else "failed")),
+                    "phase_status": dict(res.get("phase_status") or {"opened": True, "inspected": bool(res.get("inspected_count")), "prepared": bool(res.get("ok")), "submitted": False}),
+                    "workflow_id": str(res.get("workflow_id") or ""),
+                    "workflow_state": str(res.get("workflow_state") or ""),
+                    "prepared_count": int(res.get("prepared_count") or 0),
+                    "pending_approvals": list(res.get("pending_approvals") or []),
+                    "final_submission": "manual_approval_required",
+                },
+            )
+        if act in {"find_more", "next_page"}:
+            from .job_assistant import advance_job_search_page
+
+            res = advance_job_search_page()
+            if res.get("ok") and res.get("url"):
+                try:
+                    import webbrowser
+
+                    webbrowser.open_new_tab(str(res["url"]))
+                except Exception:
+                    pass
+            return ExecutionResult(
+                bool(res.get("ok")),
+                str(res.get("message") or res.get("error") or ""),
+                verified=True,
+                action_taken="job_workflow",
+                data=res,
+            )
+        if act == "check_salary":
+            from .job_assistant import get_active_job_salary
+
+            res = get_active_job_salary()
+            return ExecutionResult(bool(res.get("ok")), str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_workflow", data=res)
+        if act == "save_job":
+            from .job_assistant import save_active_job_listing
+
+            res = save_active_job_listing()
+            return ExecutionResult(bool(res.get("ok")), str(res.get("message") or res.get("error") or ""), verified=True, action_taken="job_workflow", data=res)
         if act == "cancel":
             clear_job_session()
             return ExecutionResult(True, "Cancelled the active job search/application session. No application was submitted.", verified=True, action_taken="job_cancelled")
@@ -3345,6 +3454,82 @@ class WindowsExecutor:
             st = str(res.get("status") or "error")
             ok = st in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}
             return ExecutionResult(ok, f"Mission {use_id} [{st}]: {res.get('result_summary') or res.get('error', '')}", verified=ok, action_taken="mission_resume")
+
+    def _dual_browser_search(self, intent: Intent) -> ExecutionResult:
+        """Open two browsers side by side on left/right screen halves with independent URL-encoded searches (0 LLM/CDP)."""
+        import subprocess
+        from .window_reuse import list_visible_windows, tile_window_half
+
+        tasks = list(intent.args.get("tasks") or [])
+        if not tasks:
+            return ExecutionResult(False, "No browser search tasks provided.", verified=True, action_taken="dual_browser_search")
+        app_idx = self._app_index if self._app_index is not None else AppIndex()
+        self._app_index = app_idx
+        results: dict[str, dict[str, Any]] = {}
+        msgs: list[str] = []
+        any_ok = False
+        all_ok = True
+        for t in tasks[:2]:
+            br = str(t.get("browser") or "").strip().lower()
+            side = str(t.get("side") or "left").strip().lower()
+            query = str(t.get("query") or "").strip()
+            url = str(t.get("url") or "").strip()
+            exe = app_idx.resolve_browser_exe(br)
+            if not exe:
+                all_ok = False
+                results[br] = {"ok": False, "side": side, "error": f"{br.title()} is not installed"}
+                msgs.append(f"{br.title()} failed (not installed)")
+                continue
+            try:
+                proc = subprocess.Popen([exe, "--new-window", url], close_fds=True)
+                pid = int(getattr(proc, "pid", 0) or 0)
+            except Exception as exc:
+                all_ok = False
+                results[br] = {"ok": False, "side": side, "error": str(exc)[:120]}
+                msgs.append(f"{br.title()} failed ({str(exc)[:80]})")
+                continue
+            time.sleep(0.6)
+            hwnd = 0
+            try:
+                pname = "chrome.exe" if "chrome" in br else ("brave.exe" if "brave" in br else ("msedge.exe" if "edge" in br else "firefox.exe"))
+                for w in list_visible_windows():
+                    if str(w.get("proc") or "").lower() == pname:
+                        hwnd = int(w.get("hwnd") or 0)
+                        break
+            except Exception:
+                hwnd = 0
+            tiled = tile_window_half(hwnd, side=side) if hwnd else False
+            any_ok = True
+            results[br] = {"ok": True, "side": side, "pid": pid, "hwnd": hwnd, "tiled": tiled, "query": query, "url": url}
+            msgs.append(f"{br.title()} ({side}) searched '{query}'" + (" [tiled]" if tiled else ""))
+        st_lbl = "ok" if all_ok else ("partial" if any_ok else "failed")
+        return ExecutionResult(
+            all_ok,
+            "; ".join(msgs),
+            verified=all_ok,
+            action_taken="dual_browser_search",
+            data={"status": st_lbl, "results": results},
+        )
+
+    def _browser_window_action(self, intent: Intent) -> ExecutionResult:
+        """Focus a specific remembered browser window (e.g. 'Chrome wale me pehla result kholo')."""
+        from .window_reuse import focus_and_restore, list_visible_windows
+
+        br = str(intent.args.get("browser") or "chrome").strip().lower()
+        hwnd = int(intent.args.get("hwnd") or 0)
+        if not hwnd:
+            return ExecutionResult(False, f"No saved {br.title()} window handle — open {br.title()} first.", verified=True, action_taken="browser_window_action")
+        vis = list_visible_windows()
+        if not any(int(w.get("hwnd") or 0) == hwnd for w in vis):
+            return ExecutionResult(False, f"The saved {br.title()} window is closed — should I reopen it?", verified=True, action_taken="browser_window_closed")
+        focused = focus_and_restore(hwnd)
+        return ExecutionResult(
+            focused,
+            f"Focused {br.title()} window ({intent.args.get('last_search') or 'active'}) for '{intent.target}'." if focused else f"Could not focus {br.title()} window.",
+            verified=focused,
+            action_taken="browser_window_action",
+            data={"browser": br, "hwnd": hwnd, "last_search": str(intent.args.get("last_search") or "")},
+        )
 
         # op == "start"
         goal = str(intent.args.get("goal") or intent.raw_text or intent.target or "").strip()

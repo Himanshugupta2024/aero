@@ -138,6 +138,19 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .modal{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--radius);padding:20px;max-width:420px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.5)}
 .modal h3{margin:0 0 8px;font-size:16px;color:var(--fg)}
 .modal p{margin:0 0 16px;font-size:13px;color:var(--mut)}
+.mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:8px}
+.mode-card{background:var(--surface-2);border:1px solid var(--line);border-radius:var(--radius-sm);padding:12px;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:5px}
+.mode-card:hover{border-color:var(--acc)}
+.mode-card.active.safe{border-color:var(--ok);background:rgba(52,211,153,.10)}
+.mode-card.active.review{border-color:var(--acc);background:rgba(103,232,249,.10)}
+.mode-card.active.auto{border-color:var(--sec);background:rgba(129,140,248,.12)}
+.mode-card.active.turbo{border-color:var(--warn);background:rgba(251,191,36,.12)}
+.inv-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:6px;margin-top:8px;font-size:12px;color:var(--fg)}
+.inv-item{background:var(--surface-2);border:1px solid var(--line);border-radius:7px;padding:6px 9px}
+.apr-card{border:1px solid var(--line);background:var(--surface-2);border-radius:var(--radius-sm);padding:11px 12px;margin-bottom:8px}
+.apr-card.critical,.apr-card.high_risk{border-left:3px solid var(--err)}
+.apr-card.medium_risk{border-left:3px solid var(--warn)}
+.apr-card.low_risk,.apr-card.read_only{border-left:3px solid var(--ok)}
 @media(max-width:960px){.view{grid-template-columns:1fr}.shell{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{flex-direction:row;flex-wrap:wrap;padding:10px;border-right:none;border-bottom:1px solid var(--line)}nav{flex-direction:row;flex-wrap:wrap}.navbtn{width:auto;padding:5px 10px;font-size:12px;white-space:nowrap}.nav-kbd{display:none}.side-foot{border-top:none;padding-top:0;flex-direction:row}}
 </style>
 </head>
@@ -157,6 +170,7 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
       <button class="navbtn" role="tab" data-view="vision" onclick="showView('vision', this)" title="Alt+6"><span>Vision &amp; System</span><span class="nav-kbd">6</span></button>
       <button class="navbtn" role="tab" data-view="security" onclick="showView('security', this)" title="Alt+7"><span>Approvals &amp; Vault</span><span class="badge" id="aprBadge" style="display:none">0</span></button>
       <button class="navbtn" role="tab" data-view="jobs" onclick="showView('jobs', this)" title="Alt+8"><span>Jobs &amp; AutoApply</span><span class="nav-kbd">8</span></button>
+      <button class="navbtn" role="tab" data-view="safety" onclick="showView('safety', this)" title="Alt+9"><span>Safety &amp; Autonomy</span><span class="nav-kbd">9</span></button>
     </nav>
     <div class="side-foot">
       <button onclick="openBar()" title="Open compact always-on-top bar">Floating Control Bar</button>
@@ -170,6 +184,7 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
         <span class="dot" id="voiceDot" aria-hidden="true"></span>
         <span id="viewTitle">Overview</span>
         <span class="pill" id="voicePill">Checking…</span>
+        <span class="pill" id="modePill" title="Click to open Safety &amp; Autonomy controls" style="cursor:pointer" onclick="showViewById('safety')">MODE: …</span>
         <span class="pill" id="pressurePill" title="Host RAM / Commit / VRAM / CPU pressure">Host: …</span>
       </div>
       <div class="row">
@@ -425,13 +440,61 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 
       <!-- 7. APPROVALS & VAULT -->
       <section class="view" id="view-security" aria-label="Approvals and Vault">
-        <div class="card wide"><h2>Approval Inbox</h2><div id="approvals" class="tbl-wrap"></div></div>
+        <div class="card wide">
+          <div class="card-hdr">
+            <h2>Approval Inbox</h2>
+            <div class="row">
+              <button class="ok" onclick="approveSelectedSafe()" title="Batch-approve only checked read-only/low-risk reversible items">Approve Selected Safe Steps</button>
+            </div>
+          </div>
+          <div id="approvals" class="tbl-wrap"></div>
+        </div>
         <div class="card wide"><h2>Authorized Credentials (Vault Metadata Only)</h2><div id="creds" class="tbl-wrap"></div></div>
       </section>
 
       <!-- 8. JOBS & AUTOAPPLY -->
       <section class="view" id="view-jobs" aria-label="Jobs and AutoApply">
         <div class="card wide"><h2>Automatic Job Application Engine (AutoApply Policy &amp; Reports)</h2><div id="autoapply" class="tbl-wrap"></div></div>
+      </section>
+
+      <!-- 9. SAFETY & AUTONOMY -->
+      <section class="view" id="view-safety" aria-label="Safety Modes and Autonomy Control">
+        <div class="card wide">
+          <div class="card-hdr">
+            <h2>Safety Guardrails &amp; Autonomy Mode</h2>
+            <div class="row">
+              <span class="pill ok" id="guardLockPill">Core Guardrails: LOCKED ON</span>
+              <span class="pill" id="safetyScopePill">Session: —</span>
+            </div>
+          </div>
+          <div class="mode-grid" id="modeCards"></div>
+          <div class="row" style="margin-top:12px;justify-content:space-between">
+            <label class="row" style="font-size:13px;cursor:pointer">
+              <input type="checkbox" id="extraConfirmToggle" onchange="toggleExtraConfirm(this.checked)">
+              <span>Optional extra confirmation prompts for low-risk reversible actions</span>
+            </label>
+            <div class="row">
+              <label style="font-size:12px;color:var(--mut)">Apply scope:
+                <select id="modeScope" aria-label="Mode apply scope">
+                  <option value="session">Session only</option>
+                  <option value="default">Persist as default</option>
+                  <option value="task">Temporary (current task)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div id="safetyStatusGrid" style="margin-top:12px"></div>
+        </div>
+        <div class="card">
+          <div class="card-hdr"><h2>Permanently Enforced Protections</h2><span class="tag live">IMMUTABLE</span></div>
+          <div class="empty">These security invariants stay ON in every mode (including Turbo) and cannot be disabled.</div>
+          <div id="mandatoryInvList" class="inv-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-hdr"><h2>Mode History &amp; Last Blocked</h2><span class="tag hist">AUDIT</span></div>
+          <div id="lastBlockedBox"></div>
+          <div id="modeHistoryList" style="margin-top:10px"></div>
+        </div>
       </section>
     </div>
   </div>
@@ -946,12 +1009,15 @@ function renderCmdHistory() {
   const items = _cmdHistItems();
   el.innerHTML = items.length
     ? items.map((c, idx) => {
-        const stCls = c.ok ? "ok" : (c.dry_run ? "warn" : "err");
-        const badge = c.dry_run ? "PREVIEW" : (c.ok ? "OK" : "ERR");
+        const _st = String(c.status || "").toLowerCase();
+        const _isWarn = _st === "partial" || _st === "needs_input" || _st === "paused";
+        const stCls = c.dry_run ? "warn" : (c.ok ? "ok" : (_isWarn ? "warn" : "err"));
+        const badge = c.dry_run ? "PREVIEW" : (c.ok ? "OK" : (_st === "partial" ? "PARTIAL" : (_st === "needs_input" ? "NEEDS INPUT" : (_st === "paused" ? "PAUSED" : "ERR"))));
         const ts = c._ts || _fmtCmdTime(c.dt);
         const rawRep = String(c.reply || "").replace(/\\s+/g, " ").trim();
         const shortRep = rawRep.length > 140 ? rawRep.slice(0, 140) + "…" : rawRep;
-        return `<div class="cmd-item"><div style="min-width:0;overflow-wrap:anywhere"><span class="pill ${stCls}" style="margin-right:6px">${badge}</span><b>${esc(c.utterance||"")}</b>${shortRep?` <span class="empty">→ ${esc(shortRep)}</span>`:""}</div><span class="row" style="flex:none"><span class="empty">${esc(ts)}</span><button type="button" onclick="useCmd(${idx})">Reuse</button></span></div>`;
+        const _ns = (_isWarn && c.next_step) ? ` · Next: ${String(c.next_step).slice(0, 100)}` : "";
+        return `<div class="cmd-item"><div style="min-width:0;overflow-wrap:anywhere"><span class="pill ${stCls}" style="margin-right:6px">${badge}</span><b>${esc(c.utterance||"")}</b>${shortRep?` <span class="empty">→ ${esc(shortRep)}</span>`:""}${_ns?`<div class="err-hint">${esc(_ns)}</div>`:""}</div><span class="row" style="flex:none"><span class="empty">${esc(ts)}</span><button type="button" onclick="useCmd(${idx})">Reuse</button></span></div>`;
       }).join("")
     : "";
 }
@@ -982,10 +1048,12 @@ async function runCmd(ev, dryRun) {
     const text = (r.dry_run ? "[Preview] " : "") + (r.message || r.plan || (r.ok ? "Done" : "Failed"));
     out.className = "mono " + (r.ok ? "ok" : "err");
     out.textContent = text;
-    window.__AERO_CMD_LOCAL.unshift({dt: new Date().toTimeString().slice(0, 8), utterance: command, reply: text, ok: Boolean(r.ok), dry_run: Boolean(r.dry_run)});
+    window.__AERO_CMD_LOCAL.unshift({dt: new Date().toTimeString().slice(0, 8), utterance: command, reply: text, ok: Boolean(r.ok), status: r.status || "", next_step: r.next_step || "", dry_run: Boolean(r.dry_run)});
     window.__AERO_CMD_IDX = -1;
     renderCmdHistory();
-    setMsg(r.ok ? "Command complete" : "Command needs attention", r.ok ? "ok" : "err");
+    const _rSt = String(r.status || "").toLowerCase();
+    const _stMsg = r.ok ? "Command complete" : (_rSt === "partial" ? "Partial — check next step" : (_rSt === "needs_input" ? "Needs your input" : "Command needs attention"));
+    setMsg(_stMsg, r.ok ? "ok" : ((_rSt === "partial" || _rSt === "needs_input" || _rSt === "paused") ? "warn" : "err"));
     if (!dryRun && r.ok) inp.value = "";
     if (!dryRun) refresh();
   } catch (e) {
@@ -1065,8 +1133,28 @@ async function refresh(force=false) {
 
     const apps = d.approvals || [];
     document.getElementById("approvals").innerHTML = apps.length
-      ? `<table><tr><th>ID</th><th>Source</th><th>Summary</th><th>Action</th></tr>${apps.map(a=>`<tr><td class="mono" style="text-align:left">${esc(a.id)}</td><td>${esc(a.source)}</td><td>${esc(a.summary)}</td><td class="row"><button class="ok" onclick="decide('${esc(a.id)}','approve')">Approve</button><button class="err" onclick="decide('${esc(a.id)}','deny')">Deny</button></td></tr>`).join("")}</table>`
+      ? apps.map(a => {
+          const rc = String(a.risk_class || "critical");
+          const rcCls = (rc === "critical" || rc === "high_risk") ? "err" : (rc === "medium_risk" ? "warn" : "ok");
+          const safeChk = a.safe_batch_eligible ? `<input type="checkbox" class="apr-safe-chk" value="${esc(a.id)}" aria-label="Select safe step ${esc(a.id)}">` : "";
+          const egress = a.data_leaves_machine ? `<span class="pill err">DATA LEAVES PC</span>` : `<span class="pill ok">LOCAL</span>`;
+          const rev = a.reversible ? `<span class="pill ok">Reversible</span>` : `<span class="pill err">Irreversible</span>`;
+          const expTag = a.expired ? `<span class="pill err">EXPIRED</span>` : "";
+          const shaShort = a.canonical_sha256 ? String(a.canonical_sha256).slice(0, 12) : "—";
+          return `<div class="apr-card ${esc(rc)}">`
+            + `<div class="row" style="justify-content:space-between;margin-bottom:4px">`
+            + `<span class="row">${safeChk}<span class="pill ${rcCls}">${esc(rc.replace(/_/g," ").toUpperCase())}</span>${egress}${rev}${expTag}<span class="mono" style="text-align:left">${esc(a.id)}</span></span>`
+            + `<span class="empty">hash:${esc(shaShort)} · ${esc(a.source||"local")}</span></div>`
+            + `<div><b>${esc(a.exact_operation || a.summary)}</b> · <span class="empty">target: ${esc(a.target||"desktop")}</span></div>`
+            + `<div class="err-hint">Reason: ${esc(a.approval_reason || a.summary)}</div>`
+            + `<div class="row" style="margin-top:8px">`
+            + `<button class="ok" ${a.expired?'disabled':''} onclick="decide('${esc(a.id)}','approve','${esc(a.canonical_sha256||'')}')">Approve Once</button>`
+            + `<button class="err" onclick="decide('${esc(a.id)}','deny')">Reject</button>`
+            + `<button ${a.expired?'disabled':''} onclick="editApprovalPrompt('${esc(a.id)}')">Edit Action</button>`
+            + `</div></div>`;
+        }).join("")
       : `<div class="empty">No pending approvals.</div>`;
+    renderAutonomy(d.autonomy || {}, d.resources || {});
 
     const m = d.mcp || {};
     document.getElementById("mcp").innerHTML =
@@ -1193,9 +1281,105 @@ function renderHistory() {
       : `<div class="empty">${q ? "No matching episodes." : "No saved command episodes yet."}</div>`;
   }
 }
-async function decide(id, dec) {
-  try { const r = await api(`/api/approvals/${encodeURIComponent(id)}/${dec}`, "POST"); setMsg(r.message || dec, "ok"); refresh(); }
-  catch (e) { setMsg("Error: " + e.message, "err"); }
+function renderAutonomy(au, resSnap) {
+  const mode = String(au.effective_mode || "review");
+  const shortLbl = String(au.effective_short || mode.toUpperCase());
+  const mp = document.getElementById("modePill");
+  if (mp) {
+    mp.textContent = `MODE: ${shortLbl}`;
+    mp.className = "pill " + (mode === "safe" ? "ok" : (mode === "turbo" ? "warn" : (mode === "auto" ? "sec" : "acc")));
+  }
+  const sp = document.getElementById("safetyScopePill");
+  if (sp) sp.textContent = `Default: ${au.default_mode||"review"} · Session: ${au.session_mode||mode}${au.task_mode?(" · Task: "+au.task_mode):""}`;
+  const chk = document.getElementById("extraConfirmToggle");
+  if (chk) chk.checked = au.extra_confirm_prompts !== false;
+  const defs = [
+    ["safe", "Safe Mode", "Read-only auto; approves every state-changing action with preview."],
+    ["review", "Request Review", "Read-only auto; pauses at meaningful decision checkpoints."],
+    ["auto", "Auto Mode", "Low-risk local reversible auto; gates medium/high/critical."],
+    ["turbo", "Turbo Mode", "Resource-aware parallel read-only & batching. Never bypasses approvals."],
+  ];
+  const mc = document.getElementById("modeCards");
+  if (mc) {
+    mc.innerHTML = defs.map(([k, title, desc]) =>
+      `<button type="button" class="mode-card ${k} ${mode===k?'active':''}" onclick="switchMode('${k}', false)">`
+      + `<div class="row" style="justify-content:space-between;width:100%"><b style="color:var(--fg)">${esc(title)}</b>${mode===k?'<span class="pill ok">ACTIVE</span>':''}</div>`
+      + `<span class="empty" style="text-align:left">${esc(desc)}</span></button>`
+    ).join("");
+  }
+  const tc = au.turbo_concurrency || {};
+  const sg = document.getElementById("safetyStatusGrid");
+  if (sg) {
+    sg.innerHTML =
+      kv("Current Effective Mode", `${au.effective_label || mode} (${mode})`) +
+      kv("Pending Approvals / Mission", `${au.pending_approvals || 0} pending · Mission: ${au.active_mission_status || "IDLE"}`) +
+      kv("Turbo Resource Scaling", `level=${tc.level||"normal"} · max_readonly_workers=${tc.max_readonly_workers||1} · batch=${tc.batch_enabled?"ON":"OFF"}`) +
+      kv("RAM / Commit Free", `${(resSnap||{}).ram_avail_mb||0} MB / ${(resSnap||{}).commit_avail_mb||0} MB`);
+  }
+  const inv = document.getElementById("mandatoryInvList");
+  if (inv) {
+    inv.innerHTML = (au.mandatory_invariants || []).map(x => `<div class="inv-item">✓ ${esc(x)}</div>`).join("");
+  }
+  const lb = document.getElementById("lastBlockedBox");
+  if (lb) {
+    const b = au.last_blocked;
+    lb.innerHTML = b
+      ? `<div class="err-item danger"><div style="min-width:0;flex:1"><div class="row"><span class="pill err">${esc(b.risk_class||"blocked")}</span><span class="pill">${esc(b.mode||"")}</span><span class="empty">${fmtTime(b.ts)}</span></div><div><b>${esc(b.action||"")}</b></div><div class="err-hint">${esc(b.reason||"")}</div></div></div>`
+      : `<div class="empty">No blocked actions recorded this session.</div>`;
+  }
+  const mh = document.getElementById("modeHistoryList");
+  if (mh) {
+    const rows = au.history || [];
+    mh.innerHTML = rows.length
+      ? `<table><tr><th>Time</th><th>Change</th><th>Scope</th><th>Actor</th></tr>${rows.slice(0,8).map(h=>`<tr><td class="mono" style="text-align:left">${fmtTime(h.ts)}</td><td>${esc(h.from)} → <b>${esc(h.to)}</b></td><td>${esc(h.scope)}</td><td>${esc(h.actor)}</td></tr>`).join("")}</table>`
+      : `<div class="empty">No mode transitions yet.</div>`;
+  }
+}
+async function switchMode(mode, confirmed) {
+  const scope = (document.getElementById("modeScope") || {}).value || "session";
+  try {
+    const r = await api("/api/autonomy/mode", "POST", {mode, scope, confirm_relaxed: Boolean(confirmed)});
+    if (r.needs_confirmation) {
+      confirmAction("Confirm Mode Relaxation", r.message || `Switch to ${mode}?`, () => switchMode(mode, true));
+      return;
+    }
+    setMsg(r.message || `Mode -> ${mode}`, "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function toggleExtraConfirm(checked) {
+  try {
+    const r = await api("/api/autonomy/guardrails", "POST", {extra_confirm_prompts: Boolean(checked)});
+    setMsg(r.message || "Updated guardrails preference", "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function approveSelectedSafe() {
+  const ids = Array.from(document.querySelectorAll(".apr-safe-chk:checked")).map(el => el.value);
+  if (!ids.length) { setMsg("Select one or more safe approval checkboxes first.", "warn"); return; }
+  try {
+    const r = await api("/api/approvals/approve-safe", "POST", {ids});
+    setMsg(r.message || "Approved safe steps", "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function editApprovalPrompt(id) {
+  const raw = window.prompt("Enter updated action JSON (approval stays pending and hash resets):", "");
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    const r = await api(`/api/approvals/${encodeURIComponent(id)}/edit`, "POST", {action: parsed});
+    setMsg(r.message || "Updated approval action.", "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function decide(id, dec, expectedSha="") {
+  try {
+    const body = expectedSha ? {expected_sha256: expectedSha} : {};
+    const r = await api(`/api/approvals/${encodeURIComponent(id)}/${dec}`, "POST", body);
+    setMsg(r.message || dec, "ok");
+    refresh();
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
 }
 async function missionAct(id, act) {
   try {
@@ -1271,8 +1455,8 @@ document.addEventListener("keydown", (ev) => {
   const tag = (ev.target && ev.target.tagName || "").toLowerCase();
   if (ev.key === "Escape") { closeConfirm(); return; }
   if (tag === "input" || tag === "textarea") return;
-  if (ev.altKey && ev.key >= "1" && ev.key <= "8") {
-    const map = ["home","voice","errors","history","missions","vision","security","jobs"];
+  if (ev.altKey && ev.key >= "1" && ev.key <= "9") {
+    const map = ["home","voice","errors","history","missions","vision","security","jobs","safety"];
     showViewById(map[Number(ev.key) - 1]);
     ev.preventDefault();
   } else if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === "r" || ev.key === "R")) {

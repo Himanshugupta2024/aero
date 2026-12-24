@@ -142,6 +142,27 @@ def _match_brain_config(text: str) -> Intent | None:
     return None
 
 
+def _match_autonomy_mode(text: str) -> Intent | None:
+    """Match explicit voice commands for Aero Safety Modes & Autonomy Control."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।;:")
+    if not s:
+        return None
+    low = re.sub(r"^(?:hey\s+aero|aero|please|plz|kindly)[,\s]+", "", s, flags=re.I).strip().lower()
+    if re.match(r"^(?:stop\s+automation|pause\s+automation|halt\s+automation|automation\s+band\s+karo|automation\s+rok\s+do)$", low):
+        return Intent("control", target="stop_automation", raw_text=s)
+    if re.match(r"^(?:mode\s+status|which\s+(?:safety\s+|autonomy\s+)?mode|current\s+(?:safety\s+|autonomy\s+)?mode|autonomy\s+status)$", low):
+        return Intent("control", target="mode_status", raw_text=s)
+    if re.match(r"^(?:switch\s+(?:to\s+)?|turn\s+(?:on\s+)?|enable\s+|set\s+)?safe\s+mode(?:\s+(?:on|karo|kar\s+do|enable))?$", low):
+        return Intent("control", target="mode_safe", raw_text=s)
+    if re.match(r"^(?:switch\s+(?:to\s+)?|turn\s+(?:on\s+)?|enable\s+|set\s+)?(?:request\s+)?review\s+mode(?:\s+(?:on|karo|kar\s+do|enable))?$", low):
+        return Intent("control", target="mode_review", raw_text=s)
+    if re.match(r"^(?:switch\s+(?:to\s+)?|turn\s+(?:on\s+)?|enable\s+|set\s+)?auto(?:nomous)?\s+mode(?:\s+(?:on|karo|kar\s+do|enable))?$", low):
+        return Intent("control", target="mode_auto", confirm=True, raw_text=s)
+    if re.match(r"^(?:switch\s+(?:to\s+)?|turn\s+(?:on\s+)?|enable\s+|set\s+)?turbo\s+mode(?:\s+(?:on|karo|kar\s+do|enable))?$", low):
+        return Intent("control", target="mode_turbo", confirm=True, raw_text=s)
+    return None
+
+
 def _match_screen_qa(text: str) -> Intent | None:
     s = (text or "").strip()
     if not s:
@@ -484,6 +505,173 @@ def _match_calendar_op(text: str) -> Intent | None:
     return None
 
 
+_BROWSER_NAV_CLAUSE_RE = re.compile(
+    r"^(?:.*?\b(?:chrome|google\s+chrome|brave|edge|microsoft\s+edge|firefox|linkedin|linked\s+in|linkdin|lindin|naukri|indeed)\b.*?"
+    r"\b(?:open(?:\s+karo|\s+kar\s+do)?|launch(?:\s+karo)?|start(?:\s+karo)?|kholo|khol\s+do|kolo|jao)\b"
+    r"(?:\s*(?:,|;|and|aur|or|then|phir)\s*)+)",
+    re.I,
+)
+_SKILL_ROLE_TITLES: dict[str, list[str]] = {
+    "autocad": ["AutoCAD Designer", "CAD Drafter", "AutoCAD Draftsman"],
+    "cad": ["CAD Designer", "CAD Drafter", "AutoCAD Draftsman"],
+    "solar": ["Solar Design Engineer", "Solar PV Designer"],
+    "solar pv": ["Solar PV Designer", "Solar Design Engineer"],
+    "power bi": ["Power BI Analyst", "Data Analyst", "BI Developer"],
+    "sql": ["SQL Analyst", "Data Analyst", "MIS Analyst"],
+    "excel": ["MIS Analyst", "Data Analyst", "Excel Analyst"],
+    "python": ["Python Developer", "Junior Software Engineer", "Data Analyst"],
+    "embedded": ["Embedded Systems Engineer", "Junior Firmware Engineer"],
+    "iot": ["IoT Engineer", "Embedded Systems Engineer"],
+}
+_EMP_TYPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("internship", re.compile(r"\binternships?\b", re.I)),
+    ("part-time", re.compile(r"\bpart[\s-]*time\b", re.I)),
+    ("contract", re.compile(r"\bcontract(?:ual)?\b", re.I)),
+    ("remote", re.compile(r"\b(?:remote|work\s+from\s+home|wfh)\b", re.I)),
+    ("full-time", re.compile(r"\bfull[\s-]*time\b", re.I)),
+)
+
+
+def sanitize_job_role_query(raw_text: str) -> str:
+    """Strip browser navigation clauses, Hinglish fillers, and action verbs from a job query."""
+    s = " ".join((raw_text or "").replace("’", "'").split()).strip(" .!?,।;:")
+    if not s:
+        return ""
+    s = _BROWSER_NAV_CLAUSE_RE.sub("", s).strip(" .!?,।;:")
+    s = re.sub(
+        r"\b(?:chrome|google\s+chrome|brave|edge|microsoft\s+edge|firefox|linkedin|naukri|indeed)\s+(?:browser\s+)?(?:mein|me|in|par|pe)\b",
+        " ",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"\b(?:link(?:din|edn|edin)|linkedin|naukri|indeed)\s+(?:open(?:\s+karo)?|kholo|khol\s+do|launch|start)\b", " ", s, flags=re.I)
+    s = re.sub(r"^(?:(?:open|launch|start|go\s+to|find|search(?:\s+for)?|mere\s+liye|please|plz|kindly|zara|aur|or|and|then)\s+)+", "", s, flags=re.I)
+    s = re.sub(
+        r"\s+(?:ke\s+liye\s+)?(?:jobs?|openings?|roles?|vacanc(?:y|ies)|internships?)(?:\s+(?:find|search|dhundo|dhundho|dhoondho|dikhao|nikalo)(?:\s+karo|\s+kar\s+do)?)?.*$",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"\s+(?:ke\s+liye|for\s+me|please|plz|karo|kholo|open|aur|or|and)\s*$", "", s, flags=re.I)
+    s = " ".join(s.split()).strip(" .!?,।;:-")
+    # Guard against residual multi-clause navigation strings ever becoming portal search keywords.
+    if re.search(r"\b(?:open\s+karo|kholo|khol\s+do)\b", s, re.I):
+        return ""
+    return s[:80]
+
+
+def _extract_browser_hint(text: str) -> str:
+    low = (text or "").lower()
+    for name, pat in (
+        ("chrome", r"\b(?:google\s+chrome|chrome)\b"),
+        ("brave", r"\bbrave\b"),
+        ("edge", r"\b(?:microsoft\s+edge|edge)\b"),
+        ("firefox", r"\bfirefox\b"),
+    ):
+        if re.search(pat, low):
+            return name
+    return ""
+
+
+def _expand_job_titles_and_skills(role: str, raw_text: str) -> tuple[list[str], list[str]]:
+    """Derive clean searchable job titles and canonical skills from role text + job_profiles."""
+    clean_r = " ".join((role or "").split()).strip()
+    skills: list[str] = []
+    try:
+        from .job_discovery import extract_required_skills
+
+        skills = extract_required_skills(f"{clean_r} {raw_text}")
+    except Exception:
+        skills = []
+    display_skills = [
+        "AutoCAD" if sk == "autocad" else ("SQL" if sk == "sql" else ("Power BI" if sk == "power bi" else ("CAD" if sk == "cad" else sk.title())))
+        for sk in skills
+    ]
+    low_r = clean_r.lower()
+    titles: list[str] = []
+    if low_r in _SKILL_ROLE_TITLES:
+        titles.extend(_SKILL_ROLE_TITLES[low_r])
+    for sk in skills:
+        for t in _SKILL_ROLE_TITLES.get(sk, ()):
+            if t not in titles:
+                titles.append(t)
+    if not titles:
+        try:
+            from .job_profiles import match_job_profile
+
+            mp = match_job_profile(clean_r)
+            if mp is not None:
+                for t in (mp[1].get("roles") or [])[:3]:
+                    ts = str(t).strip()
+                    if ts and ts not in titles:
+                        titles.append(ts)
+        except Exception:
+            pass
+    if clean_r and all(clean_r.lower() != t.lower() for t in titles) and len(clean_r.split()) >= 2:
+        titles.insert(0, clean_r.title() if clean_r.islower() else clean_r)
+    if not titles and clean_r:
+        titles.append(clean_r.title() if clean_r.islower() else clean_r)
+    return titles[:4], display_skills[:8]
+
+
+def _extract_job_constraints(text: str) -> dict[str, str]:
+    s = str(text or "")
+    exp = ""
+    if re.search(r"\b(?:fresher|entry[\s-]*level|graduate)\b", s, re.I):
+        exp = "fresher"
+    else:
+        m_exp = re.search(r"\b(\d+(?:\s*-\s*\d+)?\s*(?:\+)?\s*(?:years?|yrs?))\b", s, re.I)
+        if m_exp:
+            exp = " ".join(m_exp.group(1).split())
+    sal = ""
+    m_sal = re.search(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?(?:\s*-\s*[\d,]+(?:\.\d+)?)?\s*(?:lpa|lakhs?|lacs?|/\s*mo(?:nth)?|per\s+month|monthly|pm)?)", s, re.I)
+    if m_sal:
+        sal = " ".join(m_sal.group(0).split())
+    emp_type = ""
+    for label, pat in _EMP_TYPE_PATTERNS:
+        if pat.search(s):
+            emp_type = label
+            break
+    return {"experience": exp, "salary": sal, "employment_type": emp_type}
+
+
+def extract_structured_job_intent(
+    role: str,
+    *,
+    raw_text: str = "",
+    location: str = "",
+    platforms: list[str] | None = None,
+    apply_requested: bool = False,
+    shortlist: bool = True,
+    browser_hint: str = "",
+) -> dict[str, Any]:
+    """Build normalized structured job-search intent dict (never stores raw command as keyword)."""
+    clean_role = sanitize_job_role_query(role) or sanitize_job_role_query(raw_text)
+    job_titles, skills = _expand_job_titles_and_skills(clean_role, raw_text or role)
+    cons = _extract_job_constraints(raw_text or role)
+    browser = (browser_hint or _extract_browser_hint(raw_text)).strip().lower()
+    plats = [str(p).strip().lower() for p in (platforms or ["linkedin", "naukri", "indeed"]) if str(p).strip()]
+    if not plats:
+        plats = ["linkedin", "naukri", "indeed"]
+    loc = " ".join(str(location or "").split()).strip()
+    return {
+        "browser": browser,
+        "platforms": plats,
+        "query": clean_role,
+        "job_titles": job_titles,
+        "skills": skills,
+        "location": loc,
+        "experience": cons["experience"],
+        "salary": cons["salary"],
+        "employment_type": cons["employment_type"],
+        "search": True,
+        "search_only": not bool(apply_requested or shortlist),
+        "shortlist": bool(shortlist),
+        "apply_requested": bool(apply_requested),
+        "final_submission": "manual_approval_required",
+    }
+
+
 def _match_job_search(text: str) -> Intent | None:
     """Match job search & shortlist requests across LinkedIn, Naukri, and Indeed (manual apply only)."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
@@ -492,16 +680,19 @@ def _match_job_search(text: str) -> Intent | None:
     low = s.lower()
     if not re.search(r"\b(?:jobs?|roles?|vacanc(?:y|ies)|openings?|internships?)\b", low):
         return None
+    # Never swallow a compound browser-navigation + job-search command into one raw keyword.
+    if _BROWSER_NAV_CLAUSE_RE.search(s):
+        return None
 
     plats: list[str] = []
     for p in ("linkedin", "naukri", "indeed"):
         if p in low:
             plats.append(p)
     if not plats:
-        # Allow natural Hinglish end-verb forms ("mere liye Data Analyst jobs find karo", "Mohali ke aas-paas AutoCAD Designer jobs search karo").
+        # Allow natural Hinglish end-verb forms ("mere liye Data Analyst jobs find karo", "AutoCAD jobs dikhao").
         if not (
             re.match(r"^(?:find|search|look\s+for|show)\b", low)
-            or re.search(r"\b(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|nikalo)(?:\s*(?:karo|kar\s+do))?(?:$|\s+[a-z ]{2,24}\s+(?:mein|me|may|par|pe)\b)", low)
+            or re.search(r"\b(?:find|search|dhundo|dhundho|dhoondho|dhund\s+ho|dhund\s+do|doon\s+do|dikhao|nikalo)(?:\s*(?:karo|kar\s+do))?(?:$|\s+[a-z ]{2,24}\s+(?:mein|me|may|par|pe)\b)", low)
             or re.search(r"\bmere\s+liye\b", low)
         ):
             return None
@@ -520,11 +711,20 @@ def _match_job_search(text: str) -> Intent | None:
     s_clean = re.sub(
         r",?\s*(?:(?:and|aur|or)\s+)?(?:also\s+)?(?:(?:agr|agar)\s+(?:mile|mil\s+jaye)\s+to\s+)?(?:auto[\s-]?)?apply"
         r"(?:\s+(?:it|them|for\s+it|to\s+it|now|automatically|auto|karo|kar\s+do|karna))?"
-        r"(?:\s+(?:jobs?|openings?|roles?|internships?)\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?\s*$",
+        r"(?:\s+(?:jobs?|openings?|roles?|internships?)(?:\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?)?\s*$",
         "",
         s_job,
         flags=re.I,
     ).strip(" ,.")
+    s_clean = re.sub(
+        r"\s+(?:with\s+(?:₹|rs\.?|inr)\s*[\d,.\-\s]+(?:lpa|lakhs?|lacs?|/\s*mo(?:nth)?|per\s+month|monthly|pm)?|"
+        r"salary\s+(?:₹|rs\.?|inr)?\s*[\d,.\-\s]+(?:lpa|lakhs?|lacs?|/\s*mo(?:nth)?|per\s+month|monthly|pm)?)"
+        r"(?:\s+(?:full[\s-]*time|part[\s-]*time|contract(?:ual)?|remote|wfh))?\s*$",
+        "",
+        s_clean,
+        flags=re.I,
+    ).strip(" ,.")
+    s_clean = re.sub(r"\s+(?:full[\s-]*time|part[\s-]*time|contract(?:ual)?|remote|wfh)\s*$", "", s_clean, flags=re.I).strip(" ,.")
     s_clean = re.sub(
         r",?\s*(?:and\s+)?(?:(?:filter|shortlist)(?:\s+them)?\s+)?without\s+(?:auto[\s-]?)?applying(?:\s+automatically)?\s*$",
         "",
@@ -642,7 +842,18 @@ def _match_job_search(text: str) -> Intent | None:
         explicit_loc = re.sub(r"\s+(?:on|in)\s+(?:linkedin|naukri|indeed).*$", "", explicit_loc, flags=re.I).strip()
     if explicit_loc.lower() in {"linkedin", "naukri", "indeed"}:
         explicit_loc = ""
-    if not role or role.lower() in {"a", "the", "me", "my", "some", "good", "job", "jobs", "related"}:
+    role = sanitize_job_role_query(role)
+    # Never treat bare continuation / apply filler words as a job role title.
+    _bad_role = {"a", "the", "me", "my", "some", "good", "job", "jobs", "related", "aur", "more", "or", "apply", "also", "bhi", "bhi apply", "also apply"}
+    if not role or role.lower() in _bad_role or re.match(r"^(?:(?:also|bhi)\s+)?apply(?:\s+(?:also|bhi|jobs?|karo))?$", role, re.I):
+        if plats and re.search(r"\b(?:apply|jobs?|find|search|dikhao)\b", low):
+            p_lbl = ", ".join(p.title() for p in plats)
+            return Intent(
+                "ask_user",
+                target=f"Which job role should I search on {p_lbl}?",
+                args={"slot": "job_role", "original_text": f"find jobs on {','.join(plats)}"},
+                raw_text=s,
+            )
         return None
     if re.search(r"\b(?:step\s+by\s+step|all\s+theory|explain|tutorial|how\s+to)\b", role, re.I):
         p_lbl = ", ".join(p.title() for p in plats)
@@ -667,6 +878,14 @@ def _match_job_search(text: str) -> Intent | None:
                 suggested_loc = bool(loc)
         except Exception:
             loc = ""
+    job_intent = extract_structured_job_intent(
+        role,
+        raw_text=s,
+        location=loc,
+        platforms=plats,
+        apply_requested=apply_requested,
+        shortlist=True,
+    )
     return Intent(
         "job_search",
         target=role,
@@ -676,6 +895,16 @@ def _match_job_search(text: str) -> Intent | None:
             "suggested_location": suggested_loc,
             "location_missing": not bool(loc),
             "apply_requested": apply_requested,
+            "job_titles": job_intent["job_titles"],
+            "skills": job_intent["skills"],
+            "experience": job_intent["experience"],
+            "salary": job_intent["salary"],
+            "employment_type": job_intent["employment_type"],
+            "browser": job_intent["browser"],
+            "shortlist": job_intent["shortlist"],
+            "search_only": job_intent["search_only"],
+            "final_submission": job_intent["final_submission"],
+            "job_intent": job_intent,
         },
         raw_text=s,
     )
@@ -747,13 +976,106 @@ def _match_spotify_song(text: str, *, reply_lang: str = "en", app_index: Any = N
     return None
 
 
-def _match_job_workflow(text: str, reply_lang: str = "en") -> list[Intent] | None:
-    """Deterministic job shortlist / filter / cancel / honesty intents (zero LLM needed)."""
+def _match_job_workflow(
+    text: str,
+    reply_lang: str = "en",
+    *,
+    has_active_job_context: bool = False,
+    stale_job_context: dict[str, Any] | None = None,
+) -> list[Intent] | None:
+    """Deterministic job shortlist / filter / continuation / honesty intents (zero LLM needed)."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।;:")
     if not s:
         return None
     low = s.lower()
+    low_jw = re.sub(r"\b(?:linked\s+in|link(?:din|edn|edin|dln)|linkedln|lindin|linkd\s+in)\b", "linkedin", low)
     lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+    _is_cont_phrase = bool(
+        re.match(
+            r"^(?:(?:previous|last|old|purana|purani)\s+(?:job\s+)?search\s+(?:continue(?:\s+karo|\s+kar\s+do)?|chalu\s+karo|kholo)|"
+            r"continue\s+(?:the\s+|my\s+)?(?:previous|last|old)\s+(?:job\s+)?search|"
+            r"search\s+continue(?:\s+karo|\s+kar\s+do)?|jobs?\s+(?:dekho|dikhao|show\s+karo))$",
+            low_jw,
+        )
+    )
+    _is_apply_followup = bool(
+        re.match(
+            r"^(?:apply\s+(?:karo|kar\s+do)(?:\s+(?:jo\s+jo|jo\s+bhi|jo\s+suitable|saare|sabhi)\s+(?:mile|mil\s+jaye|h[ai]n))?|"
+            r"(?:jo\s+jo|jo\s+suitable|jo\s+bhi)\s+(?:mile|mil\s+jaye)\s+apply(?:\s+karo|\s+kar\s+do)?|"
+            r"(?:(?:linkedin|naukri|indeed)\s+(?:par|pe|mein|me|also|bhi)?\s*)?(?:also\s+|bhi\s+)?apply(?:\s+(?:to|for))?(?:\s+(?:all|suitable|matching|found|these))?(?:\s+jobs?)?(?:\s+(?:on|in)\s+(?:linkedin|naukri|indeed))?(?:\s+(?:karo|kar\s+do))?|"
+            r"(?:linkedin|naukri|indeed)\s+(?:par|pe|mein|me)\s+(?:jobs?\s+)?apply(?:\s+karo|\s+kar\s+do)?)$",
+            low_jw,
+        )
+    )
+
+    # Context-aware job follow-ups ONLY when an active non-expired job workflow exists!
+    if has_active_job_context:
+        _plat_m = re.search(r"\b(linkedin|naukri|indeed)\b", low_jw)
+        _plat_arg = {"platform": _plat_m.group(1)} if _plat_m else {}
+        if _is_apply_followup:
+            return [Intent("job_workflow", target="prepare_suitable", args={**_plat_arg, "final_submission": "manual_approval_required"}, raw_text=s)]
+        if _is_cont_phrase:
+            return [Intent("job_workflow", target="show_shortlist", args=_plat_arg, raw_text=s)]
+        if re.match(
+            r"^(?:is\s+job\s+(?:ke\s+liye|par|pe)\s+apply(?:\s+karo|\s+kar\s+do)?)$",
+            low_jw,
+        ):
+            return [Intent("job_workflow", target="prepare_selected", raw_text=s)]
+        if re.match(
+            r"^(?:aur\s+jobs?(?:\s+find\s+karo|\s+dikhao|\s+search\s+karo|\s+batao)?|"
+            r"(?:next|agle|agla)\s+jobs?(?:\s+dikhao|\s+dekho|\s+kholo|\s+batao)?|"
+            r"find\s+more\s+jobs?|more\s+jobs?|show\s+more\s+jobs?)$",
+            low_jw,
+        ):
+            return [Intent("job_workflow", target="find_more", raw_text=s)]
+        if re.match(
+            r"^(?:next\s+page(?:\s+dekho|\s+kholo|\s+dikhao)?|"
+            r"agla\s+page(?:\s+dekho|\s+kholo|\s+dikhao)?|"
+            r"show\s+next\s+page|go\s+to\s+next\s+page)$",
+            low_jw,
+        ):
+            return [Intent("job_workflow", target="next_page", raw_text=s)]
+        m_only_loc = re.match(
+            r"^(?:sirf|only|bas)\s+([a-z][a-z ]{1,24}?)(?:\s+(?:ki|ka|ke|mein|me|location))?\s+(?:jobs?|roles?|openings?)(?:\s+(?:dikhao|show\s+karo|filter\s+karo|chahiye))?$|"
+            r"^([a-z][a-z ]{1,24}?)\s+(?:only|wali)\s+(?:jobs?|roles?|openings?)(?:\s+(?:dikhao|show\s+karo))?$",
+            low_jw,
+        )
+        if m_only_loc:
+            city = (m_only_loc.group(1) or m_only_loc.group(2) or "").strip()
+            if city and city not in {"fresher", "entry", "remote", "full time", "part time", "autocad", "cad", "python", "all", "suitable"}:
+                return [Intent("job_workflow", target="change_location", args={"location": city.title()}, raw_text=s)]
+        if re.match(
+            r"^(?:salary\s+(?:bhi\s+)?(?:kitni\s+hai|check(?:\s+karo|\s+kar\s+do)?|batao|dikhao)|"
+            r"(?:check\s+)?salary(?:\s+too|\s+also)?|"
+            r"what(?:'s|\s+is)\s+(?:the\s+)?salary|package\s+(?:bhi\s+)?(?:kitna\s+hai|batao|check\s+karo)|pay\s+kitna\s+hai)$",
+            low_jw,
+        ):
+            return [Intent("job_workflow", target="check_salary", raw_text=s)]
+        if re.match(
+            r"^(?:ye\s+job\s+save(?:\s+kar\s+do|\s+karo)?|is\s+job\s+ko\s+save(?:\s+kar\s+do|\s+karo)?|save\s+this\s+job)$",
+            low_jw,
+        ):
+            return [Intent("job_workflow", target="save_job", raw_text=s)]
+    elif _is_cont_phrase or _is_apply_followup:
+        # Stale/expired context -> ask before reusing it!
+        if isinstance(stale_job_context, dict) and (stale_job_context.get("role") or stale_job_context.get("keywords")):
+            _sr = str(stale_job_context.get("role") or stale_job_context.get("keywords") or "").title()
+            _sl = str(stale_job_context.get("location") or "").title()
+            _sp = str(stale_job_context.get("platform") or stale_job_context.get("active_platform") or "linkedin").title()
+            _lbl = f"{_sr}/{_sl}" if _sl else _sr
+            q = (
+                f"{_sp} par {_lbl} search continue karun?"
+                if lang in {"hinglish", "hi"}
+                else f"Continue your previous {_lbl} search on {_sp}?"
+            )
+            return [Intent("ask_user", target=q, args={"slot": "job_continue_stale", "stale_workflow_id": str(stale_job_context.get("workflow_id") or "")}, raw_text=s)]
+        if _is_apply_followup or _is_cont_phrase or "jobs" in low_jw:
+            q_no = (
+                "Kaunsi job role aur location search karoon? (e.g., LinkedIn par AutoCAD Mohali)"
+                if lang in {"hinglish", "hi"}
+                else "Which job role and location should I search first (e.g., AutoCAD in Mohali on LinkedIn)?"
+            )
+            return [Intent("ask_user", target=q_no, args={"slot": "job_role", "original_text": s}, raw_text=s)]
 
     # "All fresher jobs" -> clarify filter vs single job selection (NEVER blanket auto-apply).
     if re.match(r"^(?:all|sabhi|saare|sare)\s+fresher(?:\s+(?:jobs?|roles?|openings?))?$", low):

@@ -342,6 +342,12 @@ def goal_exec_step(
 
 def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
     """Closed-loop Observe -> Plan -> Safety Check -> Act -> Verify execution with bounded time/call budget."""
+    import hashlib
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+
     from .resources import DEFAULT_UTTERANCE_MAX_LLM_CALLS, ExecutionBudget
 
     goal = (intent.target or intent.raw_text or "").strip()
@@ -356,6 +362,97 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
         fast_open = _fast_open(intent.raw_text, app_idx, raw_text=intent.raw_text)
     if fast_open is not None:
         return executor._open_app(fast_open)
+
+    # Deterministic 0-LLM shortcut for job-search/apply goals when an active job workflow exists.
+    if intent.args.get("allow_job_shortcut", True) is not False:
+        _g_low = goal.lower()
+        if (
+            re.search(r"\b(?:linkedin|linkdin|lindin|linked\s+in|naukri|indeed)\b", _g_low)
+            and re.search(r"\b(?:jobs?|listings?|roles?|openings?)\b", _g_low)
+            and re.search(r"\b(?:apply|shortlist|identify\s+suitable|prepare)\b", _g_low)
+        ):
+            try:
+                from .job_assistant import load_active_job_context, prepare_suitable_applications
+
+                _j_sess_path = intent.args.get("job_session_path")
+                _j_ctx = load_active_job_context(session_path=Path(_j_sess_path) if _j_sess_path else None)
+                if _j_ctx:
+                    _plat = "naukri" if "naukri" in _g_low else ("indeed" if "indeed" in _g_low else "linkedin")
+                    _j_res = prepare_suitable_applications(
+                        session_path=Path(_j_sess_path) if _j_sess_path else None,
+                        platform=_plat,
+                    )
+                    return ExecutionResult(
+                        bool(_j_res.get("ok")),
+                        str(_j_res.get("message") or _j_res.get("error") or ""),
+                        verified=True,
+                        action_taken="job_application_prepared" if _j_res.get("ok") else "job_workflow_needs_inspection",
+                        data={
+                            **_j_res,
+                            "llm_calls_used": 0,
+                            "shortcut": "deterministic_job_workflow",
+                        },
+                    )
+            except Exception:
+                pass
+
+    # Resumable goal checkpoint store (isolated next to memory.path when available).
+    _ckpt_arg = intent.args.get("checkpoint_path")
+    _mem_p = getattr(getattr(executor, "memory", None), "path", None)
+    _ckpt_path = Path(_ckpt_arg) if _ckpt_arg else ((Path(_mem_p).parent / "goal_checkpoints.json") if _mem_p else (Path.home() / ".aero" / "goal_checkpoints.json"))
+    _ckpt_key = hashlib.sha256(goal.lower().encode("utf-8")).hexdigest()[:12]
+    _ckpt_id = str(intent.args.get("checkpoint_id") or f"gk-{_ckpt_key}")
+
+    def _read_ckpts() -> dict[str, Any]:
+        try:
+            if not _ckpt_path.is_file():
+                return {}
+            raw_c = json.loads(_ckpt_path.read_text(encoding="utf-8"))
+            return raw_c if isinstance(raw_c, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_ckpt(status: str, *, extra_reason: str = "", pending_approval: dict[str, Any] | None = None) -> bool:
+        try:
+            from .brain import scrub_secrets as _scrub_ck
+
+            all_c = _read_ckpts()
+            all_c[_ckpt_id] = {
+                "checkpoint_id": _ckpt_id,
+                "goal": _scrub_ck(goal)[:240],
+                "status": status,
+                "reason": _scrub_ck(extra_reason)[:200],
+                "completed_steps": list(completed_steps[-15:]),
+                "history": [_scrub_ck(h)[:200] for h in history[-15:]],
+                "actions_taken": int(actions_taken),
+                "last_turn": int(last_completed_turn),
+                "last_sig": last_sig,
+                "prev_obs_sig": prev_obs_sig[:200],
+                "cumulative_llm_calls": int(cumulative_llm_calls),
+                "pending_user_approval": pending_approval,
+                "llm_trace": list(llm_trace[-12:]),
+                "updated_ts": round(time.time(), 3),
+            }
+            if len(all_c) > 8:
+                oldest_k = sorted(all_c.keys(), key=lambda k: float((all_c[k] or {}).get("updated_ts") or 0.0))[0]
+                all_c.pop(oldest_k, None)
+            _ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".gck_", suffix=".tmp", dir=str(_ckpt_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(all_c, ensure_ascii=False, indent=2) + "\n")
+                    fh.flush()
+                os.replace(tmp, _ckpt_path)
+                return True
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                return False
+        except Exception:
+            return False
+
     try:
         max_turns = max(3, min(15, int(intent.args.get("max_turns") or 12)))
     except (TypeError, ValueError):
@@ -382,13 +479,43 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
     mem_ctx = executor.memory.format_context(query=goal, fact_limit=5, ep_limit=2)
 
     history: list[str] = []
+    completed_steps: list[dict[str, Any]] = []
+    llm_trace: list[dict[str, Any]] = []
+    llm_cache: dict[str, dict[str, Any]] = {}
     last_sig = ""
     prev_obs_sig = ""
     repeat_count = 0
     stuck_count = 0
     actions_taken = 0
+    last_completed_turn = 0
+    cumulative_llm_calls = 0
+    pending_user_approval: dict[str, Any] | None = None
+    resumed_from_checkpoint = False
+    skipped_completed_count = 0
+    completed_action_sigs: set[str] = set()
+    _NON_REPEAT_RESUME_ACTS = frozenset({"open_url", "open_app", "cdp_navigate", "remember", "fill_field", "cdp_fill", "type_text"})
     last_step_ok = False
     last_step_verified = False
+    last_screen_changed = True
+
+    if intent.args.get("resume", False) or intent.args.get("checkpoint_id"):
+        _saved = _read_ckpts().get(_ckpt_id)
+        if isinstance(_saved, dict) and _saved.get("status") in {"paused_budget", "awaiting_approval", "in_progress"}:
+            resumed_from_checkpoint = True
+            history = list(_saved.get("history") or [])
+            completed_steps = list(_saved.get("completed_steps") or [])
+            for _cs in completed_steps:
+                if isinstance(_cs, dict) and _cs.get("ok") and str(_cs.get("action") or "").lower() in _NON_REPEAT_RESUME_ACTS:
+                    completed_action_sigs.add(f"{str(_cs.get('action') or '').lower()}:{str(_cs.get('target') or '').lower()}")
+            actions_taken = int(_saved.get("actions_taken") or 0)
+            last_completed_turn = int(_saved.get("last_turn") or 0)
+            last_sig = str(_saved.get("last_sig") or "")
+            prev_obs_sig = str(_saved.get("prev_obs_sig") or "")
+            cumulative_llm_calls = int(_saved.get("cumulative_llm_calls") or 0)
+            pending_user_approval = _saved.get("pending_user_approval") if isinstance(_saved.get("pending_user_approval"), dict) else None
+            llm_trace = list(_saved.get("llm_trace") or [])
+            if history:
+                context_hint = (context_hint + " | Resumed after: " + history[-1][:140]).strip(" | ")[:240]
 
     get_ctx_fn = _ex_sym("get_screen_context", get_screen_context)
     get_rect_fn = _ex_sym("get_foreground_rect", get_foreground_rect)
@@ -403,18 +530,37 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
     diff_fn = _ex_sym("mean_abs_diff", mean_abs_diff)
     sys_prompt_fn = _ex_sym("_goal_system_prompt", _goal_system_prompt)
 
-    for turn in range(1, max_turns + 1):
+    start_turn = last_completed_turn + 1
+    end_turn = start_turn + max_turns
+    for turn in range(start_turn, end_turn):
         ok_b, b_why = budget.check(killswitch=executor.killswitch)
         if not ok_b:
             if b_why == "stopped":
                 executor._status("Goal stopped (Esc x2)", "#ef4444")
                 return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
-            executor._status(f"Goal budget hit: {b_why}", "#f59e0b")
+            _save_ckpt("paused_budget", extra_reason=b_why, pending_approval=pending_user_approval)
+            executor._status(f"Paused ({b_why})", "#f59e0b")
             return ExecutionResult(
                 False,
-                f"Stopped goal '{goal}' after hitting budget limit ({b_why}). Actions taken: {actions_taken}.",
+                f"Paused goal '{goal}' after hitting budget limit ({b_why}). Actions taken: {actions_taken}. "
+                f"Checkpoint saved ({_ckpt_id}); cumulative LLM calls: {cumulative_llm_calls}. Resume from checkpoint instead of restarting.",
                 verified=True,
                 action_taken="goal_budget_exceeded",
+                data={
+                    "status": "Paused",
+                    "checkpoint_id": _ckpt_id,
+                    "checkpoint_path": str(_ckpt_path),
+                    "resumable": True,
+                    "resumed_from_checkpoint": resumed_from_checkpoint,
+                    "skipped_completed_count": skipped_completed_count,
+                    "reason": b_why,
+                    "actions_taken": actions_taken,
+                    "completed_steps": list(completed_steps),
+                    "turn_llm_calls": int(budget.llm_calls_used),
+                    "cumulative_llm_calls": cumulative_llm_calls,
+                    "pending_user_approval": pending_user_approval,
+                    "llm_trace": list(llm_trace),
+                },
             )
 
         executor._status(f"Goal {turn}/{max_turns}: observing...", "#38bdf8")
@@ -498,45 +644,82 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
                 )
         prompt = "\n".join(parts)
 
-        executor._status(f"Goal {turn}/{max_turns}: thinking...", "#a855f7")
-        ok_llm, llm_why = budget.check(killswitch=executor.killswitch)
-        if not ok_llm:
-            return ExecutionResult(
-                False,
-                "Goal stopped by user (Esc x2)" if llm_why == "stopped" else f"Stopped goal '{goal}' before LLM call ({llm_why}).",
-                verified=True,
-                action_taken="goal_budget_exceeded" if llm_why != "stopped" else "goal_stopped",
-            )
-        budget.llm_calls_used += 1
-        if ub is not None:
-            ub.llm_calls_used += 1
-        parsed, provider_used = executor.brain.ask_json(
-            prompt,
-            system=sys_prompt_fn(reply_lang),
-            image_png=img_png,
-            max_tokens=500,
-            timeout_s=min(30.0 if img_png else 16.0, max(3.0, budget.remaining_s())),
-        )
-        if (not isinstance(parsed, dict) or not parsed.get("action")) and img_png is not None:
-            ok_r, r_why = budget.check(killswitch=executor.killswitch)
-            if not ok_r:
+        executor._status(f"Goal {turn}/{end_turn - 1}: thinking...", "#a855f7")
+        obs_hash = hashlib.sha256(f"{goal}|{obs_sig}".encode("utf-8")).hexdigest()[:16]
+        deduped = False
+        if obs_hash in llm_cache and last_step_ok and not last_screen_changed:
+            parsed = dict(llm_cache[obs_hash])
+            provider_used = "cache"
+            deduped = True
+            llm_trace.append({
+                "turn": turn,
+                "provider": "cache",
+                "action": str(parsed.get("action") or ""),
+                "obs_hash": obs_hash,
+                "deduped": True,
+                "step_llm_calls": 0,
+                "cumulative_llm_calls": cumulative_llm_calls,
+            })
+        else:
+            ok_llm, llm_why = budget.check(killswitch=executor.killswitch)
+            if not ok_llm:
+                if llm_why != "stopped":
+                    _save_ckpt("paused_budget", extra_reason=llm_why, pending_approval=pending_user_approval)
                 return ExecutionResult(
                     False,
-                    "Goal stopped by user (Esc x2)" if r_why == "stopped" else f"Stopped goal '{goal}' before fallback call ({r_why}).",
+                    "Goal stopped by user (Esc x2)" if llm_why == "stopped" else f"Stopped goal '{goal}' before LLM call ({llm_why}). Checkpoint saved ({_ckpt_id}).",
                     verified=True,
-                    action_taken="goal_budget_exceeded" if r_why != "stopped" else "goal_stopped",
+                    action_taken="goal_budget_exceeded" if llm_why != "stopped" else "goal_stopped",
+                    data={"checkpoint_id": _ckpt_id, "resumable": llm_why != "stopped", "cumulative_llm_calls": cumulative_llm_calls, "completed_steps": list(completed_steps), "pending_user_approval": pending_user_approval, "llm_trace": list(llm_trace)} if llm_why != "stopped" else None,
                 )
             budget.llm_calls_used += 1
+            cumulative_llm_calls += 1
             if ub is not None:
                 ub.llm_calls_used += 1
-            # If vision fallback (Ollama/Gemini) timed out or failed, retry text-only via Groq using UIA/OCR + window title.
             parsed, provider_used = executor.brain.ask_json(
-                prompt + "\nNote: screenshot vision unavailable; choose next action using Foreground window, UIA elements, OCR, open_url, or hotkey.",
+                prompt,
                 system=sys_prompt_fn(reply_lang),
-                image_png=None,
+                image_png=img_png,
                 max_tokens=500,
-                timeout_s=min(16.0, max(3.0, budget.remaining_s())),
+                timeout_s=min(30.0 if img_png else 16.0, max(3.0, budget.remaining_s())),
             )
+            step_calls = 1
+            if (not isinstance(parsed, dict) or not parsed.get("action")) and img_png is not None:
+                ok_r, r_why = budget.check(killswitch=executor.killswitch)
+                if not ok_r:
+                    if r_why != "stopped":
+                        _save_ckpt("paused_budget", extra_reason=r_why, pending_approval=pending_user_approval)
+                    return ExecutionResult(
+                        False,
+                        "Goal stopped by user (Esc x2)" if r_why == "stopped" else f"Stopped goal '{goal}' before fallback call ({r_why}). Checkpoint saved ({_ckpt_id}).",
+                        verified=True,
+                        action_taken="goal_budget_exceeded" if r_why != "stopped" else "goal_stopped",
+                        data={"checkpoint_id": _ckpt_id, "resumable": r_why != "stopped", "cumulative_llm_calls": cumulative_llm_calls, "completed_steps": list(completed_steps), "pending_user_approval": pending_user_approval, "llm_trace": list(llm_trace)} if r_why != "stopped" else None,
+                    )
+                budget.llm_calls_used += 1
+                cumulative_llm_calls += 1
+                step_calls += 1
+                if ub is not None:
+                    ub.llm_calls_used += 1
+                # If vision fallback (Ollama/Gemini) timed out or failed, retry text-only via Groq using UIA/OCR + window title.
+                parsed, provider_used = executor.brain.ask_json(
+                    prompt + "\nNote: screenshot vision unavailable; choose next action using Foreground window, UIA elements, OCR, open_url, or hotkey.",
+                    system=sys_prompt_fn(reply_lang),
+                    image_png=None,
+                    max_tokens=500,
+                    timeout_s=min(16.0, max(3.0, budget.remaining_s())),
+                )
+            if isinstance(parsed, dict) and parsed.get("action"):
+                llm_cache[obs_hash] = dict(parsed)
+            llm_trace.append({
+                "turn": turn,
+                "provider": str(provider_used or ""),
+                "action": str(parsed.get("action") or "") if isinstance(parsed, dict) else "",
+                "obs_hash": obs_hash,
+                "deduped": False,
+                "step_llm_calls": step_calls,
+                "cumulative_llm_calls": cumulative_llm_calls,
+            })
         if not isinstance(parsed, dict) or not parsed.get("action"):
             executor._status("Goal planner unavailable", "#ef4444")
             if getattr(executor.brain, "last_all_failed", False) and hasattr(executor.brain, "format_unavailable_reason"):
@@ -573,6 +756,13 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
             executor._status("Goal stopped (Esc x2)", "#ef4444")
             return ExecutionResult(False, "Goal stopped by user (Esc x2)", verified=True)
 
+        # Resume safety: never repeat an already-completed non-idempotent step loaded from checkpoint.
+        _resume_sig = f"{act}:{str(parsed.get('target') or '').lower()}"
+        if resumed_from_checkpoint and act in _NON_REPEAT_RESUME_ACTS and _resume_sig in completed_action_sigs:
+            skipped_completed_count += 1
+            history.append(f"Turn {turn}: skipped already-completed {_resume_sig} from checkpoint")
+            continue
+
         executor._status(f"Goal {turn}/{max_turns}: {act}...", "#38bdf8")
         budget.steps_used += 1
         status_kind, step_res = executor._goal_exec_step(parsed, intent, reply_lang=reply_lang, cdp_active=cdp_active)
@@ -580,9 +770,23 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
             executor._pulse_here("Goal done", pulse=True)
             has_evidence = actions_taken > 0 and last_step_verified
             if has_evidence:
+                _save_ckpt("completed", extra_reason="verified_done", pending_approval=None)
                 executor._overlay_state("completed", step_res.message[:36])
                 executor._status(step_res.message[:36], "#22c55e")
-                return step_res
+                return ExecutionResult(
+                    True,
+                    step_res.message,
+                    verified=True,
+                    action_taken=step_res.action_taken or "goal_done",
+                    data={
+                        "checkpoint_id": _ckpt_id,
+                        "resumed_from_checkpoint": resumed_from_checkpoint,
+                        "completed_steps": list(completed_steps),
+                        "cumulative_llm_calls": cumulative_llm_calls,
+                        "pending_user_approval": pending_user_approval,
+                        "llm_trace": list(llm_trace),
+                    },
+                )
             executor._overlay_state("waiting", "Goal unverified")
             executor._status("Goal done (unverified)", "#f59e0b")
             note = (
@@ -597,13 +801,60 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
                 action_taken="goal_done_unverified",
             )
         if status_kind == "ask_user":
+            pending_user_approval = {
+                "turn": turn,
+                "action": act,
+                "target": str(parsed.get("target") or "")[:120],
+                "message": step_res.message[:200],
+            }
+            _save_ckpt("awaiting_approval", extra_reason="needs_confirmation", pending_approval=pending_user_approval)
             executor._status("Needs confirmation", "#f59e0b")
-            return step_res
+            return ExecutionResult(
+                step_res.ok,
+                step_res.message,
+                verified=step_res.verified,
+                action_taken=step_res.action_taken or "goal_ask",
+                data={
+                    "checkpoint_id": _ckpt_id,
+                    "pending_user_approval": pending_user_approval,
+                    "completed_steps": list(completed_steps),
+                    "cumulative_llm_calls": cumulative_llm_calls,
+                    "llm_trace": list(llm_trace),
+                },
+            )
         if status_kind == "fail":
             executor._status("Goal could not finish", "#ef4444")
             return step_res
 
         actions_taken += 1
+        last_completed_turn = turn
+        completed_steps.append({
+            "turn": turn,
+            "action": act,
+            "target": str(parsed.get("target") or "")[:80],
+            "ok": bool(step_res.ok),
+            "deduped": deduped,
+        })
+        if step_res.ok and act in _NON_REPEAT_RESUME_ACTS:
+            completed_action_sigs.add(_resume_sig)
+        _save_ckpt("in_progress", pending_approval=pending_user_approval)
+        if deduped and act in {"click_target", "scroll", "hotkey"}:
+            # Avoid burning turns looping on an unchanged cached no-op action.
+            _save_ckpt("paused_budget", extra_reason="duplicate_observation", pending_approval=pending_user_approval)
+            return ExecutionResult(
+                False,
+                f"Stopped goal '{goal}' to avoid repeating an identical LLM call on an unchanged screen. Checkpoint saved ({_ckpt_id}).",
+                verified=True,
+                action_taken="goal_duplicate_obs_paused",
+                data={
+                    "checkpoint_id": _ckpt_id,
+                    "resumable": True,
+                    "completed_steps": list(completed_steps),
+                    "cumulative_llm_calls": cumulative_llm_calls,
+                    "pending_user_approval": pending_user_approval,
+                    "llm_trace": list(llm_trace),
+                },
+            )
         if step_res.ok and act not in {"wait_ms", "remember"} and not executor.killswitch.stopped:
             time.sleep(0.35)
         fg_after_hwnd = 0
@@ -643,6 +894,7 @@ def run_goal(executor: Any, intent: Intent, *, reply_lang: str = "en") -> Execut
             stuck_count = max(0, stuck_count - 1)
         last_step_ok = bool(step_res.ok)
         last_step_verified = bool(step_res.ok and step_res.verified and screen_changed)
+        last_screen_changed = bool(screen_changed)
 
         outcome_tag = "ok" if step_res.ok else "fail"
         no_change_note = ""

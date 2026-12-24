@@ -143,6 +143,8 @@ class CentralPolicyEngine:
         live_title: str = "",
         live_process_exe: str = "",
         consume_approval: bool = False,
+        autonomy_mode: str | None = None,
+        extra_confirm_prompts: bool | None = None,
     ) -> PolicyDecision:
         """Authoritatively allow or refuse a DesktopAction (fail-closed)."""
         digest = canonical_action_sha256(action)
@@ -179,13 +181,39 @@ class CentralPolicyEngine:
                 )
 
         tier = action.risk_level.value
-        if tier in APPROVAL_REQUIRED_TIERS:
+        needs_token = tier in APPROVAL_REQUIRED_TIERS
+        mode_reason = ""
+        if autonomy_mode is not None:
+            from .autonomy_modes import evaluate_mode_policy
+
+            m_dec = evaluate_mode_policy(
+                mode=autonomy_mode,
+                action_or_skill=action.verb,
+                params=dict(action.params or {}),
+                permission_tier=tier,
+                known=(action.verb in {"click", "double_click", "right_click", "type", "fill", "hotkey", "scroll", "drag", "focus", "open_app", "close_app", "wait_for"}),
+                extra_confirm_prompts=True if extra_confirm_prompts is None else bool(extra_confirm_prompts),
+                approved=False,
+            )
+            if m_dec.blocked:
+                return PolicyDecision(
+                    allowed=False,
+                    status="blocked_policy",
+                    error_code="-32001",
+                    reason=m_dec.reason,
+                    canonical_sha256=digest,
+                )
+            if m_dec.requires_approval:
+                needs_token = True
+                mode_reason = m_dec.reason
+
+        if needs_token:
             if not action.approval_token:
                 return PolicyDecision(
                     allowed=False,
                     status="approval_required",
                     error_code="-32002",
-                    reason=f"Risk tier '{tier}' requires a local human approval token.",
+                    reason=mode_reason or f"Risk tier '{tier}' requires a local human approval token.",
                     canonical_sha256=digest,
                 )
             if consume_approval:

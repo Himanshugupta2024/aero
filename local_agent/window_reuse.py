@@ -364,3 +364,24 @@ def verify_launched_app(
         if key == "powershell" and "command prompt" in t_low:
             return False, f"{actual} ({title[:28]})"
     return (actual in want), actual
+
+
+def tile_window_half(hwnd: int, side: str = "left") -> bool:
+    """Restore a maximized/minimized window and place it on the left or right half of the work area."""
+    if os.name != "nt" or not hwnd:
+        return False
+    u32 = ctypes.windll.user32
+    if not u32.IsWindow(hwnd):
+        return False
+    if u32.IsIconic(hwnd) or u32.IsZoomed(hwnd):
+        u32.ShowWindow(hwnd, _SW_RESTORE)
+    rect = wintypes.RECT()
+    if not u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+        return False
+    total_w = max(400, int(rect.right - rect.left))
+    total_h = max(300, int(rect.bottom - rect.top))
+    half_w = total_w // 2
+    s = (side or "left").strip().lower()
+    x = int(rect.left) if s == "left" else int(rect.left + half_w)
+    w = half_w if s == "left" else (total_w - half_w)
+    return bool(u32.SetWindowPos(hwnd, 0, x, int(rect.top), w, total_h, 0x0004 | 0x0040))

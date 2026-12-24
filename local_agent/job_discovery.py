@@ -234,6 +234,7 @@ def score_and_enrich_job(
     *,
     profile: dict[str, Any] | None = None,
     profiles: dict[str, dict[str, Any]] | None = None,
+    target_role: str = "",
 ) -> dict[str, Any]:
     """Normalize, scrub, score truthfully, detect scams, and attach recommendation reasons."""
     prof = profile or {}
@@ -275,36 +276,80 @@ def score_and_enrich_job(
             missing_skills.append(sk)
 
     reasons: list[str] = []
-    score = 0.0
+    score_role = 0.0
+    score_skills = 0.0
+    score_location = 0.0
+    score_experience = 0.0
+    score_salary = 0.0
+
+    # Role match (explicit target_role or profile category)
+    role_toks = [t for t in re.findall(r"[a-z0-9]+", str(target_role or "").lower()) if len(t) >= 3]
+    title_low = title.lower()
+    if role_toks:
+        role_hits = [t for t in role_toks if t in title_low]
+        if role_hits:
+            score_role = round(25.0 * (len(role_hits) / len(role_toks)), 1)
+            reasons.append(f"Role match ({target_role}: {', '.join(role_hits[:3])})")
+        elif any(t in desc.lower() for t in role_toks):
+            score_role = 10.0
+            reasons.append(f"Role keyword '{target_role}' mentioned in description")
+    elif matched_prof:
+        score_role = 20.0
+        reasons.append(f"Matches profile category '{category}'")
+
+    # Skills fit
     if req_skills and cand_skills:
         ratio = len(matched_skills) / len(req_skills)
-        score += ratio * 65.0
+        score_skills = round(ratio * (40.0 if role_toks else 65.0), 1)
         if matched_skills:
             reasons.append(f"Matches verified skill(s): {', '.join(matched_skills[:5])}")
-    elif matched_prof:
-        score += 20.0
-        reasons.append(f"Matches profile category '{category}'")
+        if missing_skills:
+            reasons.append(f"Missing skill(s): {', '.join(missing_skills[:4])}")
+    elif not role_toks and matched_prof and score_role == 0.0:
+        score_skills = 20.0
 
     # Location fit
     pref_city = str(prof.get("city") or "").split(",", 1)[0].strip().lower()
     reloc = str(prof.get("relocation_allowed") or "").strip().lower() in {"true", "yes", "1", "allowed"}
     if pref_city and pref_city in location.lower():
-        score += 20.0
+        score_location = 20.0
         reasons.append(f"Matches preferred base location ({pref_city.title()})")
     elif reloc and location:
-        score += 10.0
+        score_location = 10.0
         reasons.append("Relocation allowed by candidate preferences")
+
+    # Experience fit
+    min_exp_yrs = parse_min_experience_years(exp_req)
+    cand_exp_raw = str(prof.get("years_exp") or "").strip()
+    cand_exp_yrs: float | None = None
+    m_ce = re.search(r"(\d+(?:\.\d+)?)", cand_exp_raw)
+    if m_ce:
+        cand_exp_yrs = float(m_ce.group(1))
+    elif "fresher" in cand_exp_raw.lower():
+        cand_exp_yrs = 0.0
+    if min_exp_yrs is not None and cand_exp_yrs is not None:
+        if min_exp_yrs <= cand_exp_yrs + 1.0:
+            score_experience = 15.0
+            reasons.append(f"Experience fit ({exp_req} vs candidate {cand_exp_yrs:g} yr)")
+        elif min_exp_yrs <= cand_exp_yrs + 2.0:
+            score_experience = 5.0
+            reasons.append(f"Experience stretch ({exp_req} vs candidate {cand_exp_yrs:g} yr)")
+        else:
+            score_experience = -15.0
+            reasons.append(f"Experience gap ({exp_req} vs candidate {cand_exp_yrs:g} yr)")
 
     # Salary fit (monthly INR take-home preference)
     est_mo = parse_monthly_salary_inr(salary)
     min_sal_raw = str(prof.get("monthly_take_home_min_inr") or "").replace(",", "").strip()
     if est_mo is not None and min_sal_raw.isdigit():
         if est_mo >= int(min_sal_raw):
-            score += 15.0
+            score_salary = 15.0
             reasons.append(f"Published salary (~₹{est_mo:,}/mo) meets minimum target")
         else:
-            score -= 10.0
+            score_salary = -10.0
             reasons.append(f"Published salary (~₹{est_mo:,}/mo) is below target ₹{int(min_sal_raw):,}/mo")
+
+    score = score_role + score_skills + score_location + score_experience + score_salary
 
     if not domain_gated_ok:
         score = min(score, 35.0)
@@ -326,7 +371,7 @@ def score_and_enrich_job(
         "company": company,
         "location": location,
         "experience": exp_req,
-        "min_exp_years": parse_min_experience_years(exp_req),
+        "min_exp_years": min_exp_yrs,
         "salary": salary,
         "est_monthly_inr": est_mo,
         "required_skills": req_skills,
@@ -338,6 +383,13 @@ def score_and_enrich_job(
         "description": desc,
         "description_fenced": fence_untrusted_text("JOB_DESC", desc, max_chars=2400) if desc else "",
         "match_score": round(max(0.0, min(100.0, score)), 1),
+        "score_breakdown": {
+            "role": score_role,
+            "skills": score_skills,
+            "location": score_location,
+            "experience": score_experience,
+            "salary": score_salary,
+        },
         "matched_skills": matched_skills,
         "missing_skills": missing_skills,
         "scam_flags": scam_flags,

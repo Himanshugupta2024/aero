@@ -284,6 +284,7 @@ def log_quick_command(
         safe_cmd = scrub_secrets(raw_cmd)[:240]
         safe_msg = scrub_secrets(raw_msg)[:400]
     ok = bool(result.get("ok", True))
+    st_val = str(result.get("status") or ("ok" if ok else "failed")).strip().lower()
     rec = {
         "ts": round(time.time(), 3),
         "dt": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -293,7 +294,8 @@ def log_quick_command(
         "normalized_text": safe_cmd.lower(),
         "message": safe_msg,
         "ok": ok,
-        "status": "ok" if ok else "failed",
+        "status": st_val,
+        "next_step": scrub_secrets(str(result.get("next_step") or ""))[:240],
         "app": "Desktop App",
         "routed": [],
         "metrics": {"exec_ms": max(0, int(exec_ms))},
@@ -311,13 +313,46 @@ def log_quick_command(
 
 
 def _run_cmd_result_to_payload(res: dict[str, Any], *, dry: bool) -> dict[str, Any]:
+    ok = bool(res.get("ok", True))
+    st = str(res.get("status") or ("preview" if dry else ("ok" if ok else "failed"))).strip().lower()
     return {
-        "ok": bool(res.get("ok", True)),
+        "ok": ok,
+        "status": st,
+        "next_step": str(res.get("next_step") or ""),
         "dry_run": dry,
         "message": str(res.get("message") or ""),
         "plan": str(res.get("plan") or ""),
         "needs_confirm": bool(res.get("needs_confirm")),
     }
+
+
+class CommandIdempotencyGuard:
+    """Short-window dedupe guard preventing double-clicks/duplicate event dispatch."""
+
+    def __init__(self, window_s: float = 10.0) -> None:
+        self.window_s = max(0.5, float(window_s))
+        self._lock = threading.Lock()
+        self._recent: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
+
+    def check(self, command: str, *, dry_run: bool, now_mono: float | None = None) -> tuple[bool, float, dict[str, Any] | None]:
+        key = (" ".join((command or "").lower().split()).strip(), bool(dry_run))
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            hit = self._recent.get(key)
+            if hit is not None:
+                age = now - hit[0]
+                if 0.0 <= age < self.window_s:
+                    return True, age, dict(hit[1])
+            return False, 0.0, None
+
+    def record(self, command: str, *, dry_run: bool, result: dict[str, Any], now_mono: float | None = None) -> None:
+        key = (" ".join((command or "").lower().split()).strip(), bool(dry_run))
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._recent[key] = (now, dict(result))
+            if len(self._recent) > 64:
+                cutoff = now - self.window_s
+                self._recent = {k: v for k, v in self._recent.items() if v[0] >= cutoff}
 
 
 def _open_floating_bar() -> dict[str, Any]:
@@ -353,17 +388,27 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
 
             voice = VoiceStandbyController()
             session = QuickBarSession()
+            cmd_guard = CommandIdempotencyGuard(window_s=10.0)
             shutdown_evt = threading.Event()
 
             def _run_cmd(payload: dict[str, Any]) -> dict[str, Any]:
                 cmd_text = str(payload.get("command") or "").strip()
                 dry = bool(payload.get("dry_run", True))
+                force = bool(payload.get("force", False))
                 if not cmd_text:
                     return {"ok": False, "error": "Enter a command."}
+                if not force:
+                    is_dup, age_s, prev_out = cmd_guard.check(cmd_text, dry_run=dry)
+                    if is_dup and prev_out is not None:
+                        prev_out["deduplicated"] = True
+                        prev_out["message"] = f"[Duplicate skipped — already ran {age_s:.1f}s ago] " + str(prev_out.get("message") or "")
+                        return prev_out
                 t_start = time.perf_counter()
                 res = session.run(cmd_text, dry_run=dry, use_llm=True)
                 elapsed_ms = int(round((time.perf_counter() - t_start) * 1000.0))
                 out = _run_cmd_result_to_payload(res, dry=dry)
+                if not dry:
+                    cmd_guard.record(cmd_text, dry_run=dry, result=out)
                 log_quick_command(cmd_text, out, dry_run=dry, exec_ms=elapsed_ms)
                 return out
 

@@ -646,7 +646,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--seconds", type=float, default=20.0, help="Bounded live capture duration in seconds (1-120)")
     p_rec.add_argument("--max-steps", type=int, default=12, help="Max semantic steps to capture (1-12)")
     p_rec.add_argument("--approve", action="store_true", help="Explicitly approve saving the draft playbook to disk")
+
+    p_mode = subs.add_parser("mode", help="Inspect or switch Aero Safety & Autonomy mode (safe|review|auto|turbo|status)", parents=[common])
+    p_mode.add_argument("target", nargs="?", default="status", choices=("status", "safe", "review", "auto", "turbo"))
+    p_mode.add_argument("--persist", action="store_true", help="Persist as default mode across restarts")
+    p_mode.add_argument("--task", action="store_true", help="Apply temporarily for the active task only")
     return root
+
+
+def _cmd_mode(args: argparse.Namespace) -> int:
+    from .autonomy_modes import MODE_LABELS, get_mode_manager, is_less_restrictive
+
+    mgr = get_mode_manager()
+    tgt = str(args.target or "status").strip().lower()
+    if tgt == "status":
+        sn = mgr.snapshot()
+        lines = [
+            f"Autonomy Mode : {sn['effective_label']} ({sn['effective_mode']})",
+            f"Default Mode  : {sn['default_mode']} | Session: {sn['session_mode']} | Task: {sn['task_mode'] or '-'}",
+            f"Extra Confirm : {'ON' if sn['extra_confirm_prompts'] else 'OFF'} (mandatory invariants PERMANENTLY ON: {len(sn['mandatory_invariants'])})",
+        ]
+        if sn.get("last_blocked"):
+            lb = sn["last_blocked"]
+            lines.append(f"Last Blocked  : {lb['action']} [{lb['risk_class']}] — {lb['reason']}")
+        _emit(json_mode=args.json, ok=True, command="mode", status="ok", data=sn, human_text="\n".join(lines))
+        return 0
+    scope = "default" if args.persist else ("task" if args.task else "session")
+    cur = mgr.effective_mode
+    relaxing = is_less_restrictive(cur, tgt)
+    if relaxing and not args.yes:
+        if not sys.stdin.isatty():
+            _emit(
+                json_mode=args.json,
+                ok=False,
+                command="mode",
+                status="confirmation_required",
+                error=f"Switching {cur} -> {tgt} relaxes autonomy; re-run with --yes to confirm.",
+            )
+            return 2
+        ans = input(f"Switch from {MODE_LABELS[cur]} to less restrictive {MODE_LABELS[tgt]} ({scope})? [y/N]: ").strip().lower()
+        if ans not in {"y", "yes"}:
+            _emit(json_mode=args.json, ok=False, command="mode", status="cancelled", human_text="Mode change cancelled.")
+            return 1
+    res = mgr.set_mode(tgt, scope=scope, actor="cli", reason="cli_mode_command", confirm_relaxed=True)
+    ok = bool(res.get("ok"))
+    _emit(
+        json_mode=args.json,
+        ok=ok,
+        command="mode",
+        status="ok" if ok else "error",
+        data={**res, "snapshot": mgr.snapshot()},
+        error=None if ok else str(res.get("error") or res.get("message") or "mode switch failed"),
+        human_text=str(res.get("message") or res.get("error") or ""),
+    )
+    return 0 if ok else 1
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
@@ -3706,6 +3759,8 @@ def _dispatch_sync_command(args: argparse.Namespace) -> int:
         return _cmd_connect(args)
     if cmd == "record":
         return _cmd_record(args)
+    if cmd == "mode":
+        return _cmd_mode(args)
     if cmd == "credentials":
         return _cmd_credentials(args)
     if cmd == "task":

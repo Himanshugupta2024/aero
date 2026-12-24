@@ -46,9 +46,13 @@ def build_job_search_urls(
     location: str = "",
     platforms: list[str] | tuple[str, ...] | None = None,
     experience_level: str = "",
+    job_titles: list[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, str]]:
-    """Build clean search URLs across LinkedIn, Naukri, and Indeed India."""
-    q_role = " ".join((role or "").split()).strip()
+    """Build clean sanitized search URLs across LinkedIn, Naukri, and Indeed India."""
+    from .router_matchers import sanitize_job_role_query
+
+    raw_pick = str(job_titles[0]).strip() if (job_titles and str(job_titles[0]).strip()) else role
+    q_role = sanitize_job_role_query(raw_pick) or sanitize_job_role_query(role)
     if not q_role:
         return []
     loc_in = " ".join((location or "").split()).strip()
@@ -67,20 +71,115 @@ def build_job_search_urls(
     if not chosen:
         chosen = list(VALID_PLATFORMS)
 
-    role_slug = _slugify(q_kw)
+    # Portal-specific clean search strings (LinkedIn supports OR titles; Naukri/Indeed stay concise).
+    title_list = [sanitize_job_role_query(str(t)) for t in (job_titles or []) if sanitize_job_role_query(str(t))]
+    li_kw = " OR ".join(f'"{t}"' for t in title_list[:3]) if len(title_list) >= 2 else q_role
+    naukri_slug = _slugify(q_kw)
     loc_slug = _slugify(q_loc)
     out: list[dict[str, str]] = []
     for p in chosen:
         if p == "linkedin":
-            url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(q_role)}&location={quote_plus(q_loc)}"
+            url = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(li_kw)}&location={quote_plus(q_loc)}"
             if is_fresher:
                 url += "&f_E=2"
+            portal_query = li_kw
         elif p == "naukri":
-            url = f"https://www.naukri.com/{role_slug}-jobs-in-{loc_slug}"
+            url = f"https://www.naukri.com/{naukri_slug}-jobs-in-{loc_slug}"
+            portal_query = q_kw
         else:
             url = f"https://in.indeed.com/jobs?q={quote_plus(q_kw)}&l={quote_plus(q_loc)}"
-        out.append({"platform": p, "role": q_role, "location": q_loc, "experience_level": "fresher" if is_fresher else "", "url": url})
+            portal_query = q_kw
+        out.append({
+            "platform": p,
+            "role": q_role,
+            "query": portal_query,
+            "location": q_loc,
+            "experience_level": "fresher" if is_fresher else "",
+            "url": url,
+        })
     return out
+
+
+_GENERIC_ROLE_WORDS = frozenset({"job", "jobs", "role", "roles", "engineer", "designer", "developer", "executive", "manager", "assistant", "analyst", "associate", "trainee", "get", "senior", "junior"})
+
+
+def filter_rank_and_dedupe_job_leads(
+    raw_leads: list[dict[str, Any]],
+    *,
+    role: str,
+    skills: list[str] | tuple[str, ...] | None = None,
+    job_titles: list[str] | tuple[str, ...] | None = None,
+    location: str = "",
+    max_exp_years: float | None = None,
+    min_salary_inr: int | None = None,
+    profile: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Filter irrelevant portal leads, preserve exact location, deduplicate across portals, and rank."""
+    from .job_discovery import deduplicate_and_rank_jobs, score_and_enrich_job
+
+    prof = profile if profile is not None else load_candidate_profile()
+    tokens: set[str] = set()
+    for src in (role, *(skills or ()), *(job_titles or ())):
+        for tok in re.findall(r"[a-z0-9]+", str(src or "").lower()):
+            if len(tok) >= 3 and tok not in _GENERIC_ROLE_WORDS:
+                tokens.add(tok)
+    loc_l = " ".join((location or "").lower().split()).strip()
+    enriched: list[dict[str, Any]] = []
+    rejected = 0
+    for item in raw_leads or []:
+        if not isinstance(item, dict):
+            continue
+        blob = " ".join(str(item.get(k) or "") for k in ("title", "description", "skills")).lower()
+        if tokens and not any(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", blob) for t in tokens):
+            rejected += 1
+            continue
+        item_loc = str(item.get("location") or "").lower().strip()
+        if loc_l and loc_l != "india" and item_loc and loc_l not in item_loc:
+            rejected += 1
+            continue
+        rec = score_and_enrich_job(item, profile=prof, target_role=role)
+        dom_hit = sum(1 for t in tokens if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", f"{rec['title']} {rec['description']}".lower()))
+        rel_label = "high" if dom_hit >= 1 and (not tokens or dom_hit >= min(2, len(tokens))) else ("medium" if dom_hit >= 1 else "low")
+        rec["relevance"] = rel_label
+        rec["application_url"] = rec.get("url", "")
+        rec["source_portal"] = rec.get("source", "")
+        rec["experience_requirement"] = rec.get("experience", "") or "Not disclosed"
+        rec["salary_disclosed"] = rec.get("salary", "") or "Not disclosed"
+        rec["company_display"] = rec.get("company", "") or "Not disclosed"
+        rec["skills_match"] = list(rec.get("matched_skills") or [])
+        rec["domain_relevance"] = f"{rel_label} ({', '.join(sorted(tokens)[:4])})" if tokens else rel_label
+        enriched.append(rec)
+    # Merge duplicates across portals keeping best match_score and richest disclosed metadata.
+    merged_by_key: dict[str, dict[str, Any]] = {}
+    for rec in enriched:
+        k = str(rec.get("dedupe_key") or "")
+        prev = merged_by_key.get(k)
+        if prev is None:
+            merged_by_key[k] = rec
+        else:
+            winner, loser = (rec, prev) if float(rec.get("match_score") or 0) > float(prev.get("match_score") or 0) else (prev, rec)
+            for fk in ("experience", "experience_requirement", "salary", "salary_disclosed", "company", "company_display", "location"):
+                cur_v = str(winner.get(fk) or "").strip()
+                alt_v = str(loser.get(fk) or "").strip()
+                if (not cur_v or cur_v == "Not disclosed") and alt_v and alt_v != "Not disclosed":
+                    winner[fk] = alt_v
+            if len(str(loser.get("description") or "")) > len(str(winner.get("description") or "")):
+                winner["description"] = loser["description"]
+                winner["source"] = loser.get("source") or winner.get("source")
+                winner["source_portal"] = loser.get("source_portal") or winner.get("source_portal")
+            winner["missing_skills"] = sorted(set(winner.get("missing_skills") or []) | set(loser.get("missing_skills") or []))
+            winner["matched_skills"] = sorted(set(winner.get("matched_skills") or []) | set(loser.get("matched_skills") or []))
+            winner["skills_match"] = list(winner["matched_skills"])
+            merged_by_key[k] = winner
+    # Location was already enforced for disclosed item_loc above; pass location="" so
+    # read-only CDP link cards without a parsed location string are not falsely wiped.
+    ranked = deduplicate_and_rank_jobs(
+        list(merged_by_key.values()),
+        location="",
+        min_salary_inr=min_salary_inr,
+        max_exp_years=max_exp_years,
+    )
+    return ranked, rejected
 
 
 def extract_cdp_job_cards(*, url_hint: str = "linkedin", port: int = 9222, max_items: int = 12) -> list[dict[str, str]]:
@@ -109,7 +208,21 @@ def extract_cdp_job_cards(*, url_hint: str = "linkedin", port: int = 9222, max_i
             if flags or clean_lbl.lower() in seen:
                 continue
             seen.add(clean_lbl.lower())
-            cards.append({"id": str(el.get("id") or ""), "title": clean_lbl, "source": url_hint})
+            # Parse structured "Title | Company | Location" or "Title · Company · Location" labels cleanly.
+            parts_c = [pt.strip() for pt in re.split(r"\s*[|·•]\s*", clean_lbl) if pt.strip()]
+            c_title = parts_c[0] if parts_c else clean_lbl
+            c_comp = parts_c[1] if len(parts_c) >= 2 else ""
+            c_loc = parts_c[2] if len(parts_c) >= 3 else ""
+            raw_href = str(el.get("href") or el.get("url") or "").strip()
+            c_url = raw_href if raw_href.startswith(("https://", "http://")) else ""
+            cards.append({
+                "id": str(el.get("id") or ""),
+                "title": c_title,
+                "company": c_comp,
+                "location": c_loc,
+                "url": c_url,
+                "source": url_hint,
+            })
             if len(cards) >= max_items:
                 break
         return cards
@@ -149,7 +262,18 @@ def save_shortlist_report(
     if listings:
         lines.extend(["", "## Visible CDP Job Leads (Read-Only)", ""])
         for i, item in enumerate(listings, start=1):
-            lines.append(f"{i}. {item['title']} *(element #{item['id']} on {item['source']})*")
+            comp = str(item.get("company_display") or item.get("company") or "Not disclosed")
+            loc_i = str(item.get("location") or "Not disclosed")
+            sal_i = str(item.get("salary_disclosed") or item.get("salary") or "Not disclosed")
+            src_i = str(item.get("source_portal") or item.get("source") or "portal")
+            url_i = str(item.get("application_url") or item.get("url") or "")
+            score_i = item.get("match_score")
+            why_i = str(item.get("recommendation_reason") or "").strip()
+            link_part = f" — [Open]({url_i})" if url_i else ""
+            score_part = f" · Score: {score_i}/100" if score_i is not None else ""
+            lines.append(f"{i}. **{item['title']}** · {comp} · {loc_i} · Salary: {sal_i}{score_part} *({src_i})*{link_part}")
+            if why_i:
+                lines.append(f"   - Why shortlisted: {why_i}")
     else:
         lines.extend([
             "",
@@ -161,12 +285,144 @@ def save_shortlist_report(
     return {"ok": True, "path": str(dest)}
 
 
+JOB_WORKFLOW_STATES = frozenset({
+    "SEARCH_STARTED",
+    "SEARCH_RESULTS_FOUND",
+    "LISTINGS_INSPECTED",
+    "JOBS_SHORTLISTED",
+    "APPLICATION_PREPARED",
+    "AWAITING_USER_APPROVAL",
+    "SUBMITTED",
+    "SUBMISSION_VERIFIED",
+    "FAILED",
+    "BLOCKED",
+})
+DEFAULT_JOB_CONTEXT_TTL_S = 3600.0
+
+
+def inspect_cdp_job_listings(
+    *,
+    url_hint: str = "linkedin",
+    port: int = 9222,
+    max_cards: int = 12,
+    inspect_details: bool = False,
+    max_detail_opens: int = 3,
+) -> dict[str, Any]:
+    """Read-only Chrome CDP job card + optional listing detail inspection.
+
+    Respects login walls, CAPTCHAs, and portal restrictions — never bypasses gates.
+    """
+    from . import cdp_client
+
+    targets = cdp_client.probe_cdp(port=port)
+    if not targets:
+        return {
+            "ok": False,
+            "state": "BLOCKED",
+            "reason": "cdp_unavailable",
+            "collected": [],
+            "inspected": [],
+            "message": "Chrome CDP (port 9222) is not running — launch Aero Debug Chrome to inspect live listings.",
+        }
+    auth_probe = cdp_client.detect_form_fields_and_auth(url_hint=url_hint, port=port)
+    if auth_probe.get("captcha"):
+        return {
+            "ok": False,
+            "state": "BLOCKED",
+            "reason": "captcha_detected",
+            "collected": [],
+            "inspected": [],
+            "message": "CAPTCHA detected on portal — solve manually before inspecting listings.",
+        }
+    if auth_probe.get("auth_wall"):
+        return {
+            "ok": False,
+            "state": "BLOCKED",
+            "reason": "login_required",
+            "collected": [],
+            "inspected": [],
+            "message": "Portal sign-in required — log in manually in Chrome before inspecting listings.",
+        }
+
+    cards = extract_cdp_job_cards(url_hint=url_hint, port=port, max_items=max_cards)
+    if not cards:
+        return {
+            "ok": False,
+            "state": "SEARCH_STARTED",
+            "reason": "no_cards_visible",
+            "collected": [],
+            "inspected": [],
+            "message": "No individual job cards visible on the active Chrome tab.",
+        }
+
+    inspected: list[dict[str, Any]] = []
+    if inspect_details:
+        for card in cards[: max(0, min(5, int(max_detail_opens)))]:
+            item = dict(card)
+            url_c = str(card.get("url") or "").strip()
+            if url_c and url_c.startswith(("https://", "http://")):
+                nav = cdp_client.navigate(url_c, url_hint=url_hint, port=port)
+                if nav.get("ok"):
+                    page = cdp_client.read_page(url_hint=url_hint, port=port)
+                    if page.get("ok"):
+                        p_txt = str(page.get("text") or "")[:3000]
+                        sec = check_portal_security_block(p_txt)
+                        if sec.get("blocked"):
+                            return {
+                                "ok": False,
+                                "state": "BLOCKED",
+                                "reason": "captcha_detected" if "captcha" in str(sec.get("challenge") or "") else "security_challenge",
+                                "collected": cards,
+                                "inspected": inspected,
+                                "message": str(sec.get("message") or "Portal security challenge detected — paused."),
+                            }
+                        item["description"] = p_txt
+                        item["inspected"] = True
+                        m_exp = re.search(r"(\d+(?:\s*[-–to]+\s*\d+)?\s*\+?\s*(?:years?|yrs?)|fresher|entry[\s-]*level)", p_txt, re.I)
+                        if m_exp and not item.get("experience"):
+                            item["experience"] = " ".join(m_exp.group(1).split())
+                        m_sal = re.search(r"(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d+)?(?:\s*-\s*[\d,]+(?:\.\d+)?)?\s*(?:lpa|lakhs?|lacs?|/\s*mo(?:nth)?|per\s+month|monthly|pm)?", p_txt, re.I)
+                        if m_sal and not item.get("salary"):
+                            item["salary"] = " ".join(m_sal.group(0).split())
+            inspected.append(item)
+    else:
+        inspected = [dict(c) for c in cards]
+
+    return {
+        "ok": True,
+        "state": "LISTINGS_INSPECTED" if any(c.get("inspected") for c in inspected) else "SEARCH_RESULTS_FOUND",
+        "reason": "ok",
+        "collected": cards,
+        "inspected": inspected,
+        "message": f"Collected {len(cards)} card(s); inspected {sum(1 for c in inspected if c.get('inspected'))} detail page(s).",
+    }
+
+
+def _next_page_search_url(platform: str, role: str, location: str, page: int, *, experience_level: str = "") -> str:
+    p = (platform or "linkedin").strip().lower()
+    pg = max(1, int(page))
+    role_slug = _slugify(role)
+    loc_slug = _slugify(location)
+    if p == "linkedin":
+        base = f"https://www.linkedin.com/jobs/search/?keywords={quote_plus(role)}&location={quote_plus(location)}"
+        if experience_level in {"fresher", "entry", "entry-level", "entry level", "0-1"}:
+            base += "&f_E=2"
+        return f"{base}&start={(pg - 1) * 25}" if pg > 1 else base
+    if p == "naukri":
+        return f"https://www.naukri.com/{role_slug}-jobs-in-{loc_slug}-{pg}" if pg > 1 else f"https://www.naukri.com/{role_slug}-jobs-in-{loc_slug}"
+    return f"https://in.indeed.com/jobs?q={quote_plus(role)}&l={quote_plus(location)}&start={(pg - 1) * 10}" if pg > 1 else f"https://in.indeed.com/jobs?q={quote_plus(role)}&l={quote_plus(location)}"
+
+
 def search_jobs(
     role: str,
     *,
     location: str = "",
     platforms: list[str] | tuple[str, ...] | None = None,
     experience_level: str = "",
+    job_titles: list[str] | tuple[str, ...] | None = None,
+    skills: list[str] | tuple[str, ...] | None = None,
+    raw_leads: list[dict[str, Any]] | None = None,
+    original_request: str = "",
     open_browser: bool = True,
     save_report: bool = True,
     save_session: bool = True,
@@ -174,21 +430,132 @@ def search_jobs(
     dry_run: bool = False,
     out_dir: Path | None = None,
     allowed_roots: list[Path] | None = None,
+    page: int = 1,
+    inspect_details: bool = False,
+    cdp_wait_s: float = 6.0,
 ) -> dict[str, Any]:
-    """Search jobs across LinkedIn/Naukri/Indeed, persist active session & shortlist, and optionally open browser."""
-    q_role = " ".join((role or "").split()).strip()
+    """Search jobs across LinkedIn/Naukri/Indeed with clean queries, relevance filtering & honest states."""
+    import uuid
+    from .router_matchers import sanitize_job_role_query
+
+    q_role = sanitize_job_role_query(role) or (
+        sanitize_job_role_query(str(job_titles[0])) if (job_titles and str(job_titles[0]).strip()) else ""
+    )
     if not q_role:
-        return {"ok": False, "error": "Missing job role (e.g. 'Python developer')."}
+        return {"ok": False, "workflow_state": "FAILED", "error": "Missing clean job role (e.g. 'AutoCAD Designer' or 'Python developer')."}
     loc_in = " ".join((location or "").split()).strip()
     if loc_in:
         eff_loc, loc_source = loc_in, "user"
     else:
         eff_loc, loc_source = resolve_default_job_location()
-    urls = build_job_search_urls(q_role, location=eff_loc, platforms=platforms, experience_level=experience_level)
+    urls = build_job_search_urls(
+        q_role,
+        location=eff_loc,
+        platforms=platforms,
+        experience_level=experience_level,
+        job_titles=job_titles,
+    )
     if not urls:
-        return {"ok": False, "error": "Could not build job search URLs."}
+        return {"ok": False, "workflow_state": "FAILED", "error": "Could not build job search URLs."}
 
-    listings = [] if dry_run else extract_cdp_job_cards(url_hint=urls[0]["platform"])
+    workflow_id = f"jw-{uuid.uuid4().hex[:8]}"
+    inspect_meta: dict[str, Any] = {"state": "SEARCH_STARTED", "reason": "dry_run" if dry_run else ""}
+    opened: list[str] = []
+    cdp_log: dict[str, Any] = {
+        "connected": False,
+        "port": 9222,
+        "user_data_dir": "",
+        "tab_url": "",
+        "tab_title": "",
+        "cards_found": 0,
+        "reason": "",
+    }
+    forced_status = ""
+    next_step = ""
+    if raw_leads is not None:
+        inspected = list(raw_leads)
+        inspect_meta = {"ok": bool(inspected), "state": "LISTINGS_INSPECTED" if inspected else "SEARCH_STARTED", "reason": "supplied"}
+        cdp_log["reason"] = "supplied"
+    elif dry_run:
+        inspected = []
+        cdp_log["reason"] = "dry_run"
+    else:
+        import logging as _log
+        from . import cdp_client
+
+        _cfg = cdp_client.browser_cdp_config("chrome")
+        _port = int(_cfg["port"])
+        _prof = Path(str(_cfg["user_data_dir"]))
+        cdp_log["port"] = _port
+        cdp_log["user_data_dir"] = str(_prof)
+        _url0 = urls[0]["url"]
+        _hint0 = urls[0]["platform"]
+        targets = cdp_client.probe_cdp(port=_port)
+        cdp_launched = False
+        if not targets and open_browser:
+            _ok_l, _msg_l, _proc_l = cdp_client.launch_debug_chrome(_url0, port=_port, profile_dir=_prof)
+            if _ok_l:
+                cdp_launched = True
+                opened.append(_hint0)
+            else:
+                cdp_log["reason"] = f"launch_failed: {_msg_l}"
+        elif targets:
+            opened.append(_hint0)
+        # Poll briefly for CDP connect & results load (never hang if open_browser=False and CDP is down).
+        deadline = time.monotonic() + (max(0.0, float(cdp_wait_s)) if (cdp_launched or targets) else 0.0)
+        inspected = []
+        while True:
+            if not targets:
+                targets = cdp_client.probe_cdp(port=_port)
+            if targets:
+                cdp_log["connected"] = True
+                _picked = next((t for t in targets if _hint0 in str(t.get("url") or "").lower()), targets[0])
+                cdp_log["tab_url"] = str(_picked.get("url") or "")
+                cdp_log["tab_title"] = str(_picked.get("title") or "")
+                auth_p = cdp_client.detect_form_fields_and_auth(url_hint=_hint0, port=_port)
+                if auth_p.get("url"):
+                    cdp_log["tab_url"] = str(auth_p["url"])
+                if auth_p.get("title"):
+                    cdp_log["tab_title"] = str(auth_p["title"])
+                if auth_p.get("captcha"):
+                    forced_status = "needs_input"
+                    cdp_log["reason"] = "captcha_detected"
+                    next_step = "Solve the CAPTCHA manually in Debug Chrome, then run the search again."
+                    inspect_meta = {"ok": False, "state": "BLOCKED", "reason": "captcha_detected"}
+                    break
+                if auth_p.get("auth_wall"):
+                    forced_status = "needs_input"
+                    cdp_log["reason"] = "login_required"
+                    next_step = f"Sign in to {_hint0.title()} manually in Debug Chrome, then run the search again."
+                    inspect_meta = {"ok": False, "state": "BLOCKED", "reason": "login_required"}
+                    break
+                cdp_cards = extract_cdp_job_cards(url_hint=_hint0, port=_port)
+                cdp_log["cards_found"] = len(cdp_cards)
+                if cdp_cards:
+                    inspected = cdp_cards
+                    cdp_log["reason"] = "cdp_cards"
+                    inspect_meta = {"ok": True, "state": "SEARCH_RESULTS_FOUND", "reason": "cdp_cards"}
+                    break
+                cdp_log["reason"] = "no_cards_visible"
+            else:
+                cdp_log["reason"] = cdp_log["reason"] or "cdp_unavailable"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        if not inspected and not forced_status:
+            inspect_meta = {"ok": False, "state": "SEARCH_STARTED", "reason": cdp_log["reason"] or "no_cdp_listings"}
+        _log.getLogger(__name__).info(
+            "job_search CDP connected=%s port=%s tab=%s cards=%s reason=%s",
+            cdp_log["connected"], cdp_log["port"], cdp_log["tab_url"], cdp_log["cards_found"], cdp_log["reason"],
+        )
+
+    listings, rejected_count = filter_rank_and_dedupe_job_leads(
+        inspected,
+        role=q_role,
+        skills=skills,
+        job_titles=job_titles,
+        location=eff_loc,
+    )
     report_path = ""
     if save_report:
         rep = save_shortlist_report(
@@ -203,8 +570,7 @@ def search_jobs(
         if rep.get("ok"):
             report_path = str(rep.get("path") or "")
 
-    opened: list[str] = []
-    if open_browser and not dry_run:
+    if open_browser and not dry_run and not opened:
         for item in urls[:3]:
             try:
                 if webbrowser.open_new_tab(item["url"]):
@@ -212,44 +578,125 @@ def search_jobs(
             except Exception:
                 continue
 
+    if listings:
+        workflow_state = "JOBS_SHORTLISTED"
+        stage = "shortlisted"
+    elif inspected:
+        workflow_state = "LISTINGS_INSPECTED"
+        stage = "no_relevant_matches"
+    else:
+        workflow_state = str(inspect_meta.get("state") or "SEARCH_STARTED")
+        stage = "search_opened_no_leads"
+
+    now_ts = round(time.time(), 3)
     if save_session and not dry_run:
-        save_job_session(
-            {
-                "role": q_role,
-                "location": eff_loc,
-                "location_source": loc_source,
-                "experience_level": (experience_level or "").strip().lower(),
-                "platforms": [u["platform"] for u in urls],
-                "urls": urls,
-                "report_path": report_path,
-                "listings": listings,
-                "selected_index": None,
-                "stage": "shortlisted",
-            },
-            path=session_path,
-        )
+        prev_sess = load_job_session(session_path)
+        prev_wfs = dict(prev_sess.get("workflows") or {}) if isinstance(prev_sess.get("workflows"), dict) else {}
+        wf_rec = {
+            "workflow_id": workflow_id,
+            "conversation_id": "default",
+            "active_task_id": workflow_id,
+            "original_request": original_request or role,
+            "platform": urls[0]["platform"],
+            "active_platform": urls[0]["platform"],
+            "platforms": [u["platform"] for u in urls],
+            "keywords": q_role,
+            "search_keywords": q_role,
+            "role": q_role,
+            "job_titles": list(job_titles or [q_role]),
+            "skills": list(skills or []),
+            "location": eff_loc,
+            "location_source": loc_source,
+            "experience_level": (experience_level or "").strip().lower(),
+            "experience_constraints": (experience_level or "").strip().lower(),
+            "page": max(1, int(page)),
+            "urls": urls,
+            "report_path": report_path,
+            "collected_listings": inspected[:30],
+            "inspected_jobs": [c for c in inspected if isinstance(c, dict) and (c.get("inspected") or c.get("description"))][:20],
+            "inspected_listings": [c for c in inspected if isinstance(c, dict) and (c.get("inspected") or c.get("description"))][:20],
+            "listings": listings,
+            "shortlisted_jobs": listings,
+            "shortlisted_listings": listings,
+            "rejected_count": rejected_count,
+            "prepared_applications": [],
+            "completed_steps": ["search_opened"] if opened else ["urls_prepared"],
+            "pending_user_approval": False,
+            "pending_approvals": [],
+            "cumulative_llm_calls": 0,
+            "saved_jobs": [],
+            "selected_index": None,
+            "workflow_state": workflow_state,
+            "stage": stage,
+            "created_ts": now_ts,
+            "expires_at_ts": round(now_ts + DEFAULT_JOB_CONTEXT_TTL_S, 3),
+        }
+        prev_wfs[workflow_id] = wf_rec
+        # Keep at most 8 simultaneous workflows in memory/disk.
+        if len(prev_wfs) > 8:
+            oldest_k = sorted(prev_wfs.keys(), key=lambda k: float((prev_wfs[k] or {}).get("created_ts") or 0.0))[0]
+            prev_wfs.pop(oldest_k, None)
+        wf_to_save = {**wf_rec, "active_workflow_id": workflow_id, "workflows": prev_wfs}
+        save_job_session(wf_to_save, path=session_path)
 
     plat_list = ", ".join(u["platform"].title() for u in urls)
     loc_note = f" (default from {loc_source})" if loc_source != "user" else ""
+    phase_status = {
+        "opened": bool(opened or dry_run),
+        "inspected": bool(inspected),
+        "prepared": False,
+        "submitted": False,
+    }
+    search_status = forced_status or ("ok" if (dry_run or bool(inspected)) else "partial")
+    search_ok = bool(not forced_status and (dry_run or bool(inspected)))
+    if not next_step:
+        if forced_status == "needs_input":
+            next_step = "Complete the portal prompt in Debug Chrome and run the search again."
+        elif search_status == "partial":
+            next_step = (
+                "Wait for job listings to finish loading in Debug Chrome (port 9222), then run the search again."
+                if cdp_log["connected"]
+                else "Open Debug Chrome (port 9222), sign in to the portal, and run the search again."
+            )
+        elif listings:
+            next_step = "Pick one shortlisted job number to prepare your application (auto-submit is disabled)."
     msg_parts = [
-        f"{'Would open' if dry_run else 'Opened'} {plat_list} job search for '{q_role}' in {eff_loc}{loc_note}."
+        f"{'Would open' if dry_run else 'Opened'} {plat_list} job search for '{q_role}' in {eff_loc}{loc_note} [state={workflow_state}, status={search_status}]."
     ]
-    if listings:
-        msg_parts.append(f"Captured {len(listings)} visible job lead(s) from CDP.")
+    if forced_status == "needs_input":
+        msg_parts.append(next_step)
+    elif listings:
+        msg_parts.append(f"Matched {len(listings)} relevant job(s) (filtered out {rejected_count} irrelevant).")
+    elif inspected:
+        msg_parts.append(f"0 relevant matches found ({rejected_count} unrelated result(s) filtered out).")
+    else:
+        msg_parts.append(f"0 live listings inspected yet — not a completed shortlist. {next_step}")
     if report_path:
-        msg_parts.append(f"Shortlist: {report_path}.")
+        msg_parts.append(f"Report: {report_path}.")
     msg_parts.append("Review and apply manually (auto-submit is disabled for account safety).")
     return {
-        "ok": True,
+        "ok": search_ok,
+        "status": search_status,
+        "next_step": next_step,
+        "cdp_log": cdp_log,
+        "phase_status": phase_status,
         "dry_run": bool(dry_run),
+        "workflow_id": workflow_id,
+        "workflow_state": workflow_state,
+        "stage": stage,
         "role": q_role,
         "location": eff_loc,
         "location_source": loc_source,
         "experience_level": (experience_level or "").strip().lower(),
         "urls": urls,
         "listings": listings,
+        "collected_count": len(inspected),
+        "inspected_count": len(inspected),
+        "relevant_count": len(listings),
+        "rejected_count": rejected_count,
         "opened": opened,
         "report_path": report_path,
+        "final_submission": "manual_approval_required",
         "message": " ".join(msg_parts),
     }
 
@@ -506,6 +953,292 @@ def save_job_session(session: dict[str, Any], *, path: Path | None = None) -> bo
             return False
     except Exception:
         return False
+
+
+def load_active_job_context(
+    *,
+    session_path: Path | None = None,
+    now_ts: float | None = None,
+    workflow_id: str = "",
+) -> dict[str, Any]:
+    """Return active non-expired structured job workflow context (or {} if absent/expired)."""
+    sess = load_job_session(session_path)
+    if not sess:
+        return {}
+    if workflow_id and isinstance(sess.get("workflows"), dict):
+        picked = sess["workflows"].get(workflow_id)
+        if not isinstance(picked, dict):
+            return {}
+        sess = dict(picked)
+    now = time.time() if now_ts is None else float(now_ts)
+    exp = float(sess.get("expires_at_ts") or 0.0)
+    if exp > 0.0 and now > exp:
+        return {}
+    if exp <= 0.0:
+        upd = float(sess.get("updated_ts") or 0.0)
+        if upd > 0.0 and (now - upd) > DEFAULT_JOB_CONTEXT_TTL_S:
+            return {}
+    if not (sess.get("role") or sess.get("search_keywords") or sess.get("keywords")):
+        return {}
+    # Normalize legacy flat job_session.json schema to full workflow state contract.
+    plats = list(sess.get("platforms") or ["linkedin"])
+    plat = str(sess.get("platform") or sess.get("active_platform") or plats[0] or "linkedin")
+    kws = str(sess.get("keywords") or sess.get("search_keywords") or sess.get("role") or "")
+    insp = list(sess.get("inspected_jobs") if sess.get("inspected_jobs") is not None else (sess.get("inspected_listings") or []))
+    short = list(sess.get("shortlisted_jobs") if sess.get("shortlisted_jobs") is not None else (sess.get("shortlisted_listings") or sess.get("listings") or []))
+    wf_id = str(sess.get("workflow_id") or sess.get("active_workflow_id") or "job-legacy")
+    sess.setdefault("workflow_id", wf_id)
+    sess.setdefault("conversation_id", "default")
+    sess.setdefault("active_task_id", wf_id)
+    sess["platform"] = plat
+    sess["active_platform"] = plat
+    sess["keywords"] = kws
+    sess["search_keywords"] = kws
+    sess["inspected_jobs"] = insp
+    sess["inspected_listings"] = insp
+    sess["shortlisted_jobs"] = short
+    sess["shortlisted_listings"] = short
+    sess.setdefault("prepared_applications", [])
+    sess.setdefault("completed_steps", [])
+    sess.setdefault("pending_approvals", [])
+    sess.setdefault("pending_user_approval", bool(sess.get("pending_approvals")))
+    sess.setdefault("cumulative_llm_calls", 0)
+    return sess
+
+
+def load_stale_job_context(*, session_path: Path | None = None, now_ts: float | None = None) -> dict[str, Any]:
+    """Return the most recent expired job search context so Aero can ask before reusing it."""
+    sess = load_job_session(session_path)
+    if not sess or not (sess.get("role") or sess.get("search_keywords") or sess.get("keywords")):
+        return {}
+    now = time.time() if now_ts is None else float(now_ts)
+    exp = float(sess.get("expires_at_ts") or 0.0)
+    is_expired = (exp > 0.0 and now > exp)
+    if not is_expired and exp <= 0.0:
+        upd = float(sess.get("updated_ts") or 0.0)
+        is_expired = (upd > 0.0 and (now - upd) > DEFAULT_JOB_CONTEXT_TTL_S)
+    if not is_expired:
+        return {}
+    plats = list(sess.get("platforms") or ["linkedin"])
+    return {
+        "workflow_id": str(sess.get("workflow_id") or sess.get("active_workflow_id") or "job-stale"),
+        "role": str(sess.get("role") or sess.get("keywords") or sess.get("search_keywords") or ""),
+        "location": str(sess.get("location") or ""),
+        "platform": str(sess.get("platform") or sess.get("active_platform") or plats[0] or "linkedin"),
+        "updated_ts": float(sess.get("updated_ts") or 0.0),
+    }
+
+
+def list_job_workflows(*, session_path: Path | None = None) -> list[dict[str, Any]]:
+    """List saved simultaneous job workflows (newest first)."""
+    sess = load_job_session(session_path)
+    wfs = sess.get("workflows")
+    if isinstance(wfs, dict) and wfs:
+        items = [dict(v) for v in wfs.values() if isinstance(v, dict)]
+        items.sort(key=lambda x: float(x.get("created_ts") or x.get("updated_ts") or 0.0), reverse=True)
+        return items
+    return [sess] if sess.get("role") else []
+
+
+def prepare_suitable_applications(
+    *,
+    session_path: Path | None = None,
+    selected_only: bool = False,
+    platform: str = "",
+) -> dict[str, Any]:
+    """Prepare approval-gated applications from active job context (never bulk/auto-submits)."""
+    ctx = load_active_job_context(session_path=session_path)
+    if not ctx:
+        return {
+            "ok": False,
+            "workflow_state": "FAILED",
+            "inspected_count": 0,
+            "prepared_count": 0,
+            "error": "No active job search context. Run a job search first.",
+        }
+    eff_plat = (platform or str(ctx.get("platform") or ctx.get("active_platform") or "linkedin")).strip().lower()
+    if eff_plat in VALID_PLATFORMS:
+        ctx["platform"] = eff_plat
+        ctx["active_platform"] = eff_plat
+    pool = list(ctx.get("shortlisted_jobs") or ctx.get("shortlisted_listings") or ctx.get("filtered_listings") or ctx.get("listings") or [])
+    if selected_only:
+        sel = ctx.get("selected_job")
+        if not isinstance(sel, dict):
+            return {
+                "ok": False,
+                "status": "needs_input",
+                "phase_status": {
+                    "opened": True,
+                    "inspected": bool(ctx.get("inspected_jobs") or ctx.get("inspected_listings")),
+                    "prepared": False,
+                    "submitted": False,
+                },
+                "workflow_id": str(ctx.get("workflow_id") or ""),
+                "platform": eff_plat,
+                "keywords": str(ctx.get("keywords") or ctx.get("role") or ""),
+                "location": str(ctx.get("location") or ""),
+                "workflow_state": "JOBS_SHORTLISTED" if pool else str(ctx.get("workflow_state") or "SEARCH_STARTED"),
+                "inspected_count": len(ctx.get("inspected_jobs") or ctx.get("inspected_listings") or []),
+                "prepared_count": 0,
+                "pending_user_approval": False,
+                "pending_approvals": [],
+                "final_submission": "manual_approval_required",
+                "message": "No specific job is selected yet — pick one shortlisted job number before preparing the application (bulk-apply is disabled).",
+            }
+        pool = [dict(sel)]
+    inspected_n = len(ctx.get("inspected_jobs") or ctx.get("inspected_listings") or [])
+    if not pool:
+        wf_state = str(ctx.get("workflow_state") or "SEARCH_STARTED")
+        if wf_state in {"COMPLETED", "JOBS_SHORTLISTED", "SUBMISSION_VERIFIED"}:
+            wf_state = "SEARCH_STARTED"
+        return {
+            "ok": False,
+            "workflow_id": str(ctx.get("workflow_id") or ""),
+            "conversation_id": str(ctx.get("conversation_id") or "default"),
+            "active_task_id": str(ctx.get("active_task_id") or ctx.get("workflow_id") or ""),
+            "platform": eff_plat,
+            "keywords": str(ctx.get("keywords") or ctx.get("role") or ""),
+            "location": str(ctx.get("location") or ""),
+            "workflow_state": wf_state,
+            "inspected_count": inspected_n,
+            "prepared_count": 0,
+            "pending_user_approval": False,
+            "pending_approvals": [],
+            "cumulative_llm_calls": int(ctx.get("cumulative_llm_calls") or 0),
+            "final_submission": "manual_approval_required",
+            "message": (
+                f"Active search '{ctx.get('role')}' in {ctx.get('location')} ({eff_plat}) "
+                f"has {inspected_n} inspected listing(s) and 0 shortlisted jobs — not a completed shortlist. "
+                f"Open listings in Chrome CDP first; refusing to fabricate or bulk-apply."
+            ),
+        }
+    prepared: list[dict[str, Any]] = []
+    approvals: list[dict[str, Any]] = []
+    for i, item in enumerate(pool[:5], start=1):
+        rec = {
+            "index": i,
+            "role": str(item.get("title") or "Untitled role"),
+            "company": str(item.get("company_display") or item.get("company") or "Not disclosed"),
+            "location": str(item.get("location") or ctx.get("location") or "Not disclosed"),
+            "application_url": str(item.get("application_url") or item.get("url") or ""),
+            "source_portal": str(item.get("source_portal") or item.get("source") or eff_plat),
+            "salary": str(item.get("salary_disclosed") or item.get("salary") or "Not disclosed"),
+            "status": "AWAITING_USER_APPROVAL",
+        }
+        prepared.append(rec)
+        approvals.append({"index": i, "role": rec["role"], "company": rec["company"], "application_url": rec["application_url"], "approval_required": True})
+
+    steps_done = list(ctx.get("completed_steps") or [])
+    if "applications_prepared" not in steps_done:
+        steps_done.append("applications_prepared")
+    ctx["prepared_applications"] = prepared
+    ctx["pending_approvals"] = approvals
+    ctx["pending_user_approval"] = True
+    ctx["completed_steps"] = steps_done
+    ctx["workflow_state"] = "AWAITING_USER_APPROVAL"
+    sess_all = load_job_session(session_path)
+    if isinstance(sess_all.get("workflows"), dict) and ctx.get("workflow_id"):
+        sess_all["workflows"][ctx["workflow_id"]] = dict(ctx)
+        sess_all["platform"] = eff_plat
+        sess_all["active_platform"] = eff_plat
+        sess_all["prepared_applications"] = prepared
+        sess_all["pending_approvals"] = approvals
+        sess_all["pending_user_approval"] = True
+        sess_all["completed_steps"] = steps_done
+        sess_all["workflow_state"] = "AWAITING_USER_APPROVAL"
+        save_job_session(sess_all, path=session_path)
+    else:
+        save_job_session(ctx, path=session_path)
+
+    preview = "; ".join(f"#{r['index']} {r['role']} @ {r['company']} ({r['location']})" for r in prepared[:3])
+    return {
+        "ok": True,
+        "status": "needs_input",
+        "phase_status": {
+            "opened": True,
+            "inspected": inspected_n > 0,
+            "prepared": True,
+            "submitted": False,
+        },
+        "workflow_id": str(ctx.get("workflow_id") or ""),
+        "conversation_id": str(ctx.get("conversation_id") or "default"),
+        "active_task_id": str(ctx.get("active_task_id") or ctx.get("workflow_id") or ""),
+        "platform": eff_plat,
+        "keywords": str(ctx.get("keywords") or ctx.get("role") or ""),
+        "location": str(ctx.get("location") or ""),
+        "workflow_state": "AWAITING_USER_APPROVAL",
+        "inspected_count": inspected_n,
+        "prepared_count": len(prepared),
+        "prepared_applications": prepared,
+        "completed_steps": steps_done,
+        "pending_user_approval": True,
+        "pending_approvals": approvals,
+        "cumulative_llm_calls": int(ctx.get("cumulative_llm_calls") or 0),
+        "final_submission": "manual_approval_required",
+        "message": (
+            f"Prepared {len(prepared)} suitable application(s) for '{ctx.get('role')}' in {ctx.get('location')} ({eff_plat}): {preview}. "
+            f"Explicit user approval is required before external submission (never auto-submitted; OTP/CAPTCHA/login never bypassed)."
+        ),
+    }
+
+
+def get_active_job_salary(*, session_path: Path | None = None) -> dict[str, Any]:
+    ctx = load_active_job_context(session_path=session_path)
+    if not ctx:
+        return {"ok": False, "error": "No active job search context."}
+    target = ctx.get("selected_job") if isinstance(ctx.get("selected_job"), dict) else None
+    if target is None:
+        pool = list(ctx.get("shortlisted_listings") or ctx.get("listings") or [])
+        target = pool[0] if pool else None
+    if target is None:
+        return {"ok": True, "salary": "Not disclosed", "message": f"No inspected listings yet for '{ctx.get('role')}' — salary not disclosed."}
+    sal = str(target.get("salary_disclosed") or target.get("salary") or "Not disclosed")
+    return {
+        "ok": True,
+        "title": str(target.get("title") or ""),
+        "salary": sal,
+        "message": f"Salary for '{target.get('title') or 'listing'}': {sal}.",
+    }
+
+
+def save_active_job_listing(*, session_path: Path | None = None) -> dict[str, Any]:
+    ctx = load_active_job_context(session_path=session_path)
+    if not ctx:
+        return {"ok": False, "error": "No active job search context."}
+    target = ctx.get("selected_job") if isinstance(ctx.get("selected_job"), dict) else None
+    if target is None:
+        pool = list(ctx.get("shortlisted_listings") or ctx.get("listings") or [])
+        target = pool[0] if pool else None
+    if target is None:
+        return {"ok": False, "error": "No inspected listing selected to save yet."}
+    saved = list(ctx.get("saved_jobs") or [])
+    if not any(s.get("url") == target.get("url") and s.get("title") == target.get("title") for s in saved if isinstance(s, dict)):
+        saved.append(dict(target))
+    ctx["saved_jobs"] = saved
+    save_job_session(ctx, path=session_path)
+    return {"ok": True, "saved_count": len(saved), "message": f"Saved '{target.get('title') or 'job'}' to your job workflow ({len(saved)} saved)."}
+
+
+def advance_job_search_page(*, session_path: Path | None = None) -> dict[str, Any]:
+    ctx = load_active_job_context(session_path=session_path)
+    if not ctx:
+        return {"ok": False, "error": "No active job search context."}
+    next_pg = int(ctx.get("page") or 1) + 1
+    plat = str(ctx.get("active_platform") or "linkedin")
+    role = str(ctx.get("role") or ctx.get("search_keywords") or "")
+    loc = str(ctx.get("location") or "Mohali")
+    exp = str(ctx.get("experience_level") or "")
+    next_url = _next_page_search_url(plat, role, loc, next_pg, experience_level=exp)
+    ctx["page"] = next_pg
+    ctx["next_page_url"] = next_url
+    save_job_session(ctx, path=session_path)
+    return {
+        "ok": True,
+        "page": next_pg,
+        "platform": plat,
+        "url": next_url,
+        "message": f"Moving to {plat.title()} page {next_pg} for '{role}' in {loc}.",
+    }
 
 
 def clear_job_session(*, path: Path | None = None) -> bool:
@@ -963,6 +1696,8 @@ def verify_submission_evidence(
     if not user_approved:
         return {
             "ok": False,
+            "status": "needs_input",
+            "phase_status": {"opened": True, "inspected": True, "prepared": True, "submitted": False},
             "application_state": "awaiting_approval",
             "verified_submitted": False,
             "error": "Explicit user approval is required before recording a submission.",
@@ -976,12 +1711,16 @@ def verify_submission_evidence(
     if not (has_id or has_url or has_text):
         return {
             "ok": False,
+            "status": "needs_input",
+            "phase_status": {"opened": True, "inspected": True, "prepared": True, "submitted": False},
             "application_state": "unconfirmed",
             "verified_submitted": False,
             "error": "No verified confirmation evidence (confirmation ID, receipt URL, or portal confirmation text).",
         }
     return {
         "ok": True,
+        "status": "ok",
+        "phase_status": {"opened": True, "inspected": True, "prepared": True, "submitted": True},
         "application_state": "confirmed_submitted",
         "verified_submitted": True,
         "evidence": {
