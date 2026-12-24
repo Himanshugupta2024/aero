@@ -14,12 +14,11 @@ if not exist "%VOICE_PY%" set "VOICE_PY=%AERO_HOME%\voice-venv\Scripts\python.ex
 if not exist "%VOICE_PY%" set "VOICE_PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%VOICE_PY%" set "VOICE_PY=python"
 if not defined AERO_WAKE_ENGINE (
-    if exist "%AERO_HOME%\wake\tokens.txt" (
-        set "AERO_WAKE_ENGINE=sherpa"
-    ) else if exist "%AERO_HOME%\wake\*.onnx" (
-        set "AERO_WAKE_ENGINE=sherpa"
-    ) else (
-        set "AERO_WAKE_ENGINE=legacy"
+    set "AERO_WAKE_ENGINE=legacy"
+    if exist "%AERO_HOME%\wake\" (
+        for /r "%AERO_HOME%\wake" %%F in (tokens.txt *.onnx) do (
+            if exist "%%~fF" set "AERO_WAKE_ENGINE=sherpa"
+        )
     )
 )
 if not defined AERO_WHISPER_MODEL (

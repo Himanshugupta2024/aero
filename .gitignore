@@ -54,9 +54,11 @@ whisper.cpp/
 *.pt
 *.pth
 
-# Native capture bridge build outputs
+# Native capture bridge & launcher build outputs
 native/**/bin/
 native/**/obj/
+native/**/publish/
+/Aero.exe
 
 # Browser profiles, fetched model catalogs & generated runtime playbooks
 chrome-debug-profile/

@@ -15,13 +15,14 @@ import urllib.parse
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
 from aero_core.safety.killswitch import KillSwitch
 
-from . import health_ptt, mic_config, resources, voice_metrics
+from . import command_center, health_ptt, mic_config, resources, voice_metrics
 from .brain import DEFAULT_HOME_DIR, AeroBrain, scrub_secrets
-from .memory import MemoryStore
+from .memory import MemoryStore, is_sensitive_memory
 from .playbooks import intent_from_action_dict
 from .trace_replay import builtin_regression_traces, replay_traces
 
@@ -79,25 +80,219 @@ def _scrub_obj(obj: Any, extra_secrets: list[str]) -> Any:
     return clean
 
 
+_LOGO_SVG_PATH = Path(__file__).resolve().parent.parent / "assets" / "aero-logo.svg"
+
+
+def _read_live_voice_state() -> dict[str, Any]:
+    try:
+        from .desktop_state import read_desktop_state
+
+        st = read_desktop_state()
+        if isinstance(st, dict):
+            out: dict[str, Any] = {
+                "state": str(st.get("state") or "idle"),
+                "label": str(st.get("label") or "Standby OFF"),
+                "color": str(st.get("color") or "#64748b"),
+                "standby_running": bool(st.get("standby_running")),
+                "egress_provider": str(st.get("egress_provider") or ""),
+                "age_s": st.get("age_s"),
+            }
+            for k in (
+                "capture_state",
+                "capture_fps",
+                "dropped_frames",
+                "cloud_sharing",
+                "foreground_app",
+                "selected_window",
+                "perception_fps",
+                "suppression_ratio",
+                "frame_age_ms",
+                "audio_level_dbfs",
+            ):
+                if k in st:
+                    out[k] = st[k]
+            return out
+    except Exception:
+        pass
+    return {"state": "idle", "label": "Standby OFF", "color": "#64748b", "standby_running": False, "egress_provider": "", "age_s": None}
+
+
+def load_chat_history_rows(
+    path: Path | None = None,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Tail utterances.jsonl newest-first for the Chat & History tab (zero disk mutation, scrubbed)."""
+    src = path or (DEFAULT_HOME_DIR / "utterances.jsonl")
+    if not src.is_file():
+        return []
+    cap = max(1, min(100, int(limit)))
+    try:
+        size = src.stat().st_size
+        with src.open("rb") as fh:
+            if size > 262_144:
+                fh.seek(size - 262_144)
+                fh.readline()
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        if len(out) >= cap:
+            break
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        raw_utt = str(obj.get("utterance") or obj.get("raw_text") or "").strip()
+        raw_msg = str(obj.get("message") or "").strip()
+        norm_utt = str(obj.get("normalized_text") or "").strip()
+        app_lbl = str(obj.get("app") or "").strip()
+        if is_sensitive_memory(raw_utt, f"{raw_msg} {app_lbl}"):
+            raw_utt = "[sensitive content redacted]"
+            norm_utt = ""
+            raw_msg = "[sensitive content redacted]"
+        else:
+            raw_utt = scrub_secrets(raw_utt)[:240]
+            norm_utt = scrub_secrets(norm_utt)[:160]
+            raw_msg = scrub_secrets(raw_msg)[:400]
+        routed = obj.get("routed") if isinstance(obj.get("routed"), list) else []
+        routed_label = ""
+        if routed and isinstance(routed[0], dict):
+            rk = str(routed[0].get("kind") or "").strip()
+            rt = str(routed[0].get("target") or "").strip()
+            routed_label = scrub_secrets(f"{rk}({rt[:32]})" if rt else rk)[:64]
+        metrics = obj.get("metrics") if isinstance(obj.get("metrics"), dict) else {}
+        out.append(
+            {
+                "dt": str(obj.get("dt") or "")[:19],
+                "source": str(obj.get("source") or "voice")[:20],
+                "utterance": raw_utt,
+                "normalized_text": norm_utt,
+                "reply": raw_msg,
+                "app": scrub_secrets(app_lbl)[:48],
+                "status": str(obj.get("status") or ("ok" if obj.get("ok") else "failed"))[:24],
+                "ok": bool(obj.get("ok")),
+                "provider": str(metrics.get("stt_provider") or obj.get("stt_provider") or "")[:20],
+                "routed_label": routed_label,
+                "stt_ms": metrics.get("stt_ms"),
+                "route_ms": metrics.get("route_ms"),
+                "exec_ms": metrics.get("exec_ms"),
+            }
+        )
+    return out
+
+
+_DEFAULT_STATUS_CACHE = command_center.StatusCache(max_trends=60)
+
+
 def collect_dashboard_status(
     *,
     brain: AeroBrain | None = None,
     memory: MemoryStore | None = None,
     live_mcp: bool = False,
+    force: bool = False,
+    session_since_ts: float | None = None,
+    status_cache: command_center.StatusCache | None = None,
 ) -> dict[str, Any]:
-    """Assemble sanitized telemetry snapshot for GET /api/status."""
+    """Assemble sanitized telemetry snapshot for GET /api/status using TTL caching."""
     br = brain or AeroBrain()
     mem = memory or MemoryStore()
+    cache = status_cache if status_cache is not None else _DEFAULT_STATUS_CACHE
     secs = br._active_secrets()
     cfg = br.load_config()
-    snap = resources.get_resource_snapshot()
-    gpu = resources.probe_gpu_process_memory(timeout_s=2.0, limit=12)
-    ollama = resources.probe_ollama_models_info(cfg.get("ollama_url", resources.DEFAULT_OLLAMA_GENERATE_URL))
-    mic = mic_config.inspect_input_selection()
-    lat = voice_metrics.summarize_voice_latency(DEFAULT_HOME_DIR / "utterances.jsonl", limit=50)
-    mcp_h = health_ptt.check_mcp_health(live_probe=live_mcp, timeout_s=15.0)
+    snap = resources.get_resource_snapshot(cache_ttl_s=0.0 if force else 3.0)
+    pressure = resources.assess_resource_pressure(snap)
+    cache.record_resource_sample(
+        ram_used_pct=snap.ram_used_pct,
+        commit_avail_mb=snap.commit_avail_mb,
+        vram_free_mb=snap.vram_free_mb,
+        cpu_pct=pressure.get("cpu_pct"),
+    )
+    gpu, _ = cache.get_or_compute(
+        "gpu_pdh",
+        15.0,
+        lambda: resources.probe_gpu_process_memory(timeout_s=2.0, limit=12),
+        force=force,
+    )
+    ollama, _ = cache.get_or_compute(
+        "ollama_info",
+        15.0,
+        lambda: resources.probe_ollama_models_info(cfg.get("ollama_url", resources.DEFAULT_OLLAMA_GENERATE_URL)),
+        force=force,
+    )
+    if force:
+        command_center.rescan_audio_devices_readonly()
+    mic, _ = cache.get_or_compute(
+        "mic_info",
+        15.0,
+        lambda: mic_config.inspect_input_selection(),
+        force=force,
+    )
+    available_mics, _ = cache.get_or_compute(
+        "mic_devices",
+        15.0,
+        lambda: mic_config.list_input_devices(),
+        force=force,
+    )
+    ch_idx = mic.get("resolved_index")
+    if ch_idx is None:
+        vars_list = mic.get("variants") or []
+        if vars_list and isinstance(vars_list[0], dict):
+            ch_idx = vars_list[0].get("index")
+    mic_ch, _ = cache.get_or_compute(
+        "mic_channels",
+        30.0,
+        lambda: command_center.probe_mic_channels_readonly(ch_idx),
+        force=force,
+    )
+    try:
+        from .runner_stt import load_voice_settings
+
+        v_settings = load_voice_settings()
+    except Exception:
+        v_settings = {"stt_provider": "auto", "stt_language": "auto"}
+    utt_path = DEFAULT_HOME_DIR / "utterances.jsonl"
+    voice_perf = voice_metrics.summarize_voice_sessions(utt_path, session_since_ts=session_since_ts, limit=50)
+    lat = voice_perf["historical"]
+    utt_rows = command_center.read_recent_utterances(utt_path, limit=60)
+    if live_mcp:
+        mcp_h = health_ptt.check_mcp_health(live_probe=True, timeout_s=15.0)
+    else:
+        mcp_h, _ = cache.get_or_compute(
+            "mcp_static",
+            15.0,
+            lambda: health_ptt.check_mcp_health(live_probe=False, timeout_s=15.0),
+            force=force,
+        )
     approvals = mem.list_approvals(status="pending", limit=25)
-    failures = mem.list_audit(limit=10, ok=False)
+    failures = mem.list_audit(limit=15, ok=False)
+    chat_history = load_chat_history_rows(limit=50)
+    voice_state = _read_live_voice_state()
+    errors_list, cmd_hist_list = command_center.classify_error_events(failures, utt_rows, pressure=pressure, limit=25)
+    voice_health = command_center.build_voice_health(mic, voice_state, lat, channels=mic_ch)
+    vision_snap = command_center.build_vision_snapshot(voice_state)
+    provider_diag = command_center.build_provider_diagnostics(br, ollama, lat)
+    episodes_rows: list[dict[str, str]] = []
+    try:
+        for cmd_s, out_s, app_s in reversed(mem.recent_episodes(limit=40)):
+            if is_sensitive_memory(str(cmd_s), f"{out_s} {app_s}"):
+                continue
+            episodes_rows.append(
+                {
+                    "command": scrub_secrets(str(cmd_s or ""))[:140],
+                    "outcome": scrub_secrets(str(out_s or ""))[:220],
+                    "app": scrub_secrets(str(app_s or ""))[:48],
+                }
+            )
+    except Exception:
+        episodes_rows = []
     cal_today = mem.list_calendar_events(limit=20)
     job_stats = mem.job_application_stats()
     job_daily_summary: dict[str, Any] = {}
@@ -158,6 +353,8 @@ def collect_dashboard_status(
             "vram_free_mb": snap.vram_free_mb,
             "vram_total_mb": snap.vram_total_mb,
             "gpu_processes": gpu,
+            "pressure": pressure,
+            "trends": cache.get_trends(),
         },
         "ollama": ollama,
         "brain": {
@@ -167,18 +364,48 @@ def collect_dashboard_status(
             "cooldowns": br.active_cooldowns(),
             "ollama_model": cfg.get("ollama_model", resources.DEFAULT_OLLAMA_MODEL),
         },
+        "providers": provider_diag,
         "mic": {
+            "requested": (
+                ""
+                if str(mic.get("requested") or "").strip().lower() in {"", "default", "system", "auto"}
+                else str(mic.get("requested") or "").strip()
+            ),
             "device": mic.get("resolved_label") or mic.get("requested") or "default",
             "hostapi": mic.get("resolved_host") or "",
             "samplerate": mic.get("resolved_native_rate") or 0,
+            "channels": mic_ch,
             "variants": len(mic.get("variants") or []),
             "fallback_active": bool(mic.get("fallback_to_default")),
             "reason": "",
         },
+        "available_mics": [
+            {
+                "name": str(d.get("name") or ""),
+                "host": str(d.get("host") or ""),
+                "rate": int(d.get("rate") or 0),
+                "channels": int(d.get("channels") or 0),
+                "index": int(d.get("index") or 0),
+            }
+            for d in (available_mics or [])
+            if isinstance(d, dict) and d.get("name")
+        ],
+        "voice_settings": {
+            "stt_provider": str(v_settings.get("stt_provider") or "auto"),
+            "stt_language": str(v_settings.get("stt_language") or "auto"),
+        },
+        "voice_state": voice_state,
+        "voice_health": voice_health,
+        "voice_perf": voice_perf,
         "voice_latency": lat,
+        "vision": vision_snap,
+        "errors": errors_list,
+        "command_history": cmd_hist_list,
         "mcp": mcp_h,
         "approvals": approvals,
         "recent_failures": failures,
+        "chat_history": chat_history,
+        "episodes": episodes_rows,
         "calendar_upcoming": len(cal_today),
         "jobs": job_stats,
         "job_tracker_summary": job_daily_summary,
@@ -200,8 +427,14 @@ def collect_dashboard_status(
                 "pending_steps_list": [str(s.get("step_id")) for s in (m.get("steps") or []) if s.get("status") in {"pending", "waiting_approval"}],
                 "waiting_approvals_list": [str(s.get("step_id")) for s in (m.get("steps") or []) if s.get("status") == "waiting_approval"],
                 "pending_approvals": sum(1 for s in (m.get("steps") or []) if s.get("status") == "waiting_approval"),
+                "dry_run_steps": sum(1 for s in (m.get("steps") or []) if s.get("status") == "dry_run"),
                 "verification_status": (
-                    f"{len(m.get('verification_evidence') or {})}/{len(m.get('steps') or [])} verified"
+                    f"{sum(1 for s in (m.get('steps') or []) if s.get('status') == 'dry_run')}/{len(m.get('steps') or [])} dry-run"
+                    if (
+                        len(m.get("steps") or []) > 0
+                        and sum(1 for s in (m.get("steps") or []) if s.get("status") == "dry_run") == len(m.get("steps") or [])
+                    )
+                    else f"{len(m.get('verification_evidence') or {})}/{len(m.get('steps') or [])} verified"
                 ),
                 "error": str(m.get("error") or "")[:90],
                 "recovery_count": len(m.get("recovery_history") or []),
@@ -230,258 +463,7 @@ def collect_dashboard_status(
     return _scrub_obj(payload, secs)
 
 
-_HTML_TEMPLATE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Aero Control Dashboard</title>
-<style>
-:root{color-scheme:dark;--bg:#0b1017;--card:#131b26;--line:#233042;--fg:#e6edf5;--mut:#8b9bb0;--acc:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
-header{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--line);background:#0f1621}
-h1{font-size:17px;margin:0;font-weight:650}h1 span{color:var(--acc)}
-main{max-width:1180px;margin:0 auto;padding:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
-.card.wide{grid-column:1/-1}
-.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 10px}
-.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.04)}
-.kv:last-child{border-bottom:none}.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
-table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:6px 4px;border-bottom:1px solid rgba(255,255,255,.06)}
-th{color:var(--mut);font-weight:600}
-button{background:#1c2939;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 11px;cursor:pointer;font-size:12px}
-button:hover{border-color:var(--acc)}button.ok{border-color:var(--ok);color:#bbf7d0}button.err{border-color:var(--err);color:#fecaca}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.pill{display:inline-block;padding:2px 7px;border-radius:99px;font-size:11px;background:#1d2837;color:var(--mut)}
-.pill.ok{background:rgba(34,197,94,.16);color:#86efac}.pill.err{background:rgba(239,68,68,.18);color:#fca5a5}.pill.warn{background:rgba(245,158,11,.18);color:#fde68a}
-#msg{color:var(--acc);font-size:12px;margin-left:10px}
-.empty{color:var(--mut);font-size:12px}
-</style>
-</head>
-<body>
-<header>
-  <h1><span>Aero</span> Control Dashboard <span class="pill">127.0.0.1</span></h1>
-  <div class="row">
-    <span id="msg">Loading...</span>
-    <button onclick="refresh()">Refresh</button>
-    <button onclick="runReplay()">Run Trace Replay</button>
-    <button onclick="probeMcp()">Probe MCP</button>
-    <button onclick="unloadOllama()">Unload Ollama</button>
-  </div>
-</header>
-<main>
-  <section class="card"><h2>Resources &amp; Ollama</h2><div id="res"></div></section>
-  <section class="card"><h2>AI Providers &amp; Routing</h2><div id="brain"></div></section>
-  <section class="card"><h2>Mic, Voice &amp; Personal OS</h2><div id="voice"></div></section>
-  <section class="card wide"><h2>GPU Process Memory (Windows PDH)</h2><div id="gpu"></div></section>
-  <section class="card wide"><h2>Approval Inbox</h2><div id="approvals"></div></section>
-  <section class="card wide"><h2>Active Missions (Aero 3.0)</h2><div id="missions"></div></section>
-  <section class="card wide"><h2>Generated Artifacts &amp; Lineage</h2><div id="artifacts"></div></section>
-  <section class="card wide"><h2>Authorized Credentials (Vault Metadata Only)</h2><div id="creds"></div></section>
-  <section class="card wide"><h2>Automatic Job Application Engine (AutoApply Policy &amp; Reports)</h2><div id="autoapply"></div></section>
-  <section class="card"><h2>MCP Servers</h2><div id="mcp"></div></section>
-  <section class="card"><h2>Recent Failures</h2><div id="fails"></div></section>
-  <section class="card wide" id="replayBox" style="display:none"><h2>Offline Trace Replay (0 Side Effects)</h2><div id="replayOut"></div></section>
-</main>
-<script>
-const QS = new URLSearchParams(location.search);
-const TOKEN = QS.get("t") || "";
-if (QS.has("t")) history.replaceState(null, "", location.pathname);
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const api = async (path, method="GET", body=null) => {
-  const headers = {"X-Aero-Token": TOKEN};
-  const opts = {method, headers};
-  if (body !== null) {
-    headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
-  }
-  const r = await fetch(path, opts);
-  const d = await r.json().catch(() => ({error: "Invalid JSON"}));
-  if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
-  return d;
-};
-const setMsg = (t) => { document.getElementById("msg").textContent = t; };
-const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><span class="mono">${esc(v)}</span></div>`;
-
-async function refresh() {
-  try {
-    const d = await api("/api/status");
-    const r = d.resources, ol = d.ollama, br = d.brain, mic = d.mic, lat = d.voice_latency;
-    document.getElementById("res").innerHTML =
-      kv("Summary", r.summary) +
-      kv("Ollama", ol.ok ? ("loaded: " + ((ol.loaded||[]).map(m=>m.name).join(", ") || "none")) : ("offline ("+(ol.reason||"")+")")) +
-      kv("Installed", (ol.installed||[]).map(m=>`${m.name} (${m.size_mb}MB)`).join(", ") || "none");
-    const cds = Object.entries(br.cooldowns||{}).map(([k,v])=>`${k}: ${Math.round(v)}s`).join(", ") || "none";
-    document.getElementById("brain").innerHTML =
-      kv("Status", br.summary) + kv("Mode", br.mode) +
-      kv("Chain", (br.chain||[]).join(" -> ")) + kv("Cooldowns", cds);
-    document.getElementById("voice").innerHTML =
-      kv("Mic", `${mic.device} (${mic.hostapi} ${mic.samplerate}Hz, v=${mic.variants})`) +
-      kv("STT p50/p95", `${lat.stt_p50_ms||0} / ${lat.stt_p95_ms||0} ms`) +
-      kv("Total p50/p95", `${lat.total_p50_ms||0} / ${lat.total_p95_ms||0} ms (n=${lat.count||0})`) +
-      kv("Calendar / Jobs", `events=${d.calendar_upcoming} | jobs=${d.jobs.total||0} (due=${d.jobs.due_followups||0})`);
-
-    const procs = (r.gpu_processes && r.gpu_processes.processes) || [];
-    document.getElementById("gpu").innerHTML = procs.length
-      ? `<table><tr><th>PID</th><th>Dedicated MB</th><th>Shared MB</th><th>LUID</th></tr>${procs.map(p=>`<tr><td class="mono">${esc(p.pid)}</td><td>${esc(p.dedicated_mb)}</td><td>${esc(p.shared_mb)}</td><td class="mono">${esc(p.luid)}</td></tr>`).join("")}</table>`
-      : `<div class="empty">PDH GPU counters unavailable or idle.</div>`;
-
-    const apps = d.approvals || [];
-    document.getElementById("approvals").innerHTML = apps.length
-      ? `<table><tr><th>ID</th><th>Source</th><th>Summary</th><th>Action</th></tr>${apps.map(a=>`<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.source)}</td><td>${esc(a.summary)}</td><td class="row"><button class="ok" onclick="decide('${esc(a.id)}','approve')">Approve</button><button class="err" onclick="decide('${esc(a.id)}','deny')">Deny</button></td></tr>`).join("")}</table>`
-      : `<div class="empty">No pending approvals.</div>`;
-
-    const m = d.mcp || {};
-    document.getElementById("mcp").innerHTML =
-      kv("Totals", `${m.total||0} total (${m.healthy||0} healthy, ${m.degraded||0} degraded, ${m.disabled||0} disabled)`) +
-      (m.servers||[]).slice(0,8).map(s=>`<div class="kv"><span class="mono">${esc(s.name)}</span><span class="pill ${s.status==='healthy'?'ok':(s.status==='error'?'err':'warn')}">${esc(s.status)}</span></div>`).join("");
-
-    const ms = d.missions || [];
-    document.getElementById("missions").innerHTML = ms.length
-      ? `<table><tr><th>ID</th><th>Goal</th><th>Status</th><th>App / Step</th><th>Verify / Prov</th><th>Errors / Rec</th><th>Controls</th></tr>${ms.map(x=>`<tr><td class="mono">${esc(x.task_id)}</td><td>${esc(x.goal)}</td><td><span class="pill ${x.status==='COMPLETED'?'ok':(x.status==='FAILED'||x.status==='CANCELLED'?'err':'warn')}">${esc(x.status)}</span></td><td class="mono">${esc(x.current_app||'-')} · ${esc(x.current_step_id||'-')} · done:[${esc((x.completed_steps_list||[]).join(','))}] pend:[${esc((x.pending_steps_list||[]).join(','))}]</td><td class="mono">${esc(x.verification_status||'0/0')} · ${esc(x.current_provider||'-')}</td><td class="mono">${esc(x.error||'none')} (rec=${x.recovery_count||0})</td><td class="row"><button onclick="missionAct('${esc(x.task_id)}','pause')">Pause</button><button onclick="missionAct('${esc(x.task_id)}','resume')">Resume</button><button class="ok" onclick="missionAct('${esc(x.task_id)}','approve')">Approve</button><button class="err" onclick="missionAct('${esc(x.task_id)}','cancel')">Cancel</button></td></tr>`).join("")}</table>`
-      : `<div class="empty">No Aero 3.0 missions yet (run 'aero task \"&lt;goal&gt;\"').</div>`;
-
-    const arts = d.artifacts || [];
-    document.getElementById("artifacts").innerHTML = arts.length
-      ? `<table><tr><th>ID</th><th>Mission</th><th>Kind</th><th>Title / Source</th><th>Parents</th><th>Status</th></tr>${arts.map(a=>`<tr><td class="mono">${esc(a.artifact_id)}</td><td class="mono">${esc(a.task_id)}</td><td><span class="pill">${esc(a.kind)}</span></td><td>${esc(a.title)} <span class="mono">(${esc(a.source_app)})</span></td><td class="mono">${esc((a.parents||[]).join(',')||'-')}</td><td><span class="pill ${a.verified?'ok':'err'}">${a.verified?'verified':'unverified'}</span></td></tr>`).join("")}</table>`
-      : `<div class="empty">No artifacts registered yet.</div>`;
-
-    const cr = d.credentials || {};
-    const cbs = cr.bindings || [];
-    const afOn = Boolean(cr.auto_fill_enabled);
-    document.getElementById("creds").innerHTML =
-      `<div class="row" style="margin-bottom:8px"><span class="pill ${cr.available?'ok':'err'}">Vault: ${cr.available?'ready':'unavailable'}</span><span class="pill ${afOn?'warn':'ok'}">Auto-fill: ${afOn?'ON':'OFF'}</span><span class="pill">Entries: ${esc(cr.vault_entry_count||0)}</span><button class="${afOn?'err':'ok'}" onclick="credToggle('${afOn?'disable':'enable'}')">${afOn?'Disable All Auto-Fill':'Enable Auto-Fill'}</button></div>` +
-      (cbs.length
-        ? `<table><tr><th>ID</th><th>Target</th><th>Origin / Exe</th><th>Stored</th><th>Remember</th><th>Risk</th><th>Controls</th></tr>${cbs.map(b=>`<tr><td class="mono">${esc(b.binding_id)}</td><td>${esc(b.display_name)} (${esc(b.target_kind)})</td><td class="mono">${esc(b.exact_origin||b.exe_path||'-')}</td><td>${b.vault_stored?'yes':'no'}</td><td><span class="pill ${b.remember_authorized&&!b.disabled?'warn':'ok'}">${b.disabled?'revoked':(b.remember_authorized?'active':'off')}</span></td><td>${esc(b.risk_tier)}</td><td class="row"><button onclick="credAct('${esc(b.binding_id)}','revoke')">Revoke</button><button class="err" onclick="credAct('${esc(b.binding_id)}','delete')">Remove</button></td></tr>`).join("")}</table>`
-        : `<div class="empty">No authorized credentials stored. Secrets are never shown here.</div>`);
-
-    const aa = d.autoapply || {};
-    const ap = aa.policy || {};
-    const am = aa.metrics || {};
-    const ad = am.daily_report || {};
-    const aw = am.weekly_report || {};
-    const aStatus = ap.enabled ? (ap.paused ? "PAUSED" : (ap.standing_auth_enabled ? "ACTIVE" : "ENABLED (AUTH OFF)")) : "DISABLED";
-    const aPill = ap.enabled && !ap.paused && ap.standing_auth_enabled ? "ok" : (ap.paused ? "warn" : "err");
-    const aChans = (ap.allowed_channels || []).join(", ");
-    const aLocs = (ap.locations || []).join(", ");
-    const aProfs = (ap.job_profiles || []).join(", ");
-    const aExcC = (ap.excluded_companies || []).join(", ");
-    const aExcT = (ap.excluded_job_types || []).join(", ");
-    const aDoms = (ap.allowed_domains || []).join(", ");
-    document.getElementById("autoapply").innerHTML =
-      `<div class="row" style="margin-bottom:8px">` +
-        `<span class="pill ${aPill}">${esc(aStatus)}</span>` +
-        `<span class="pill">Sent today: ${esc(am.submitted_today||0)}/${esc(ap.max_daily_applications||10)}</span>` +
-        `<button class="ok" onclick="aaAct('resume')">Resume</button>` +
-        `<button onclick="aaAct('pause')">Pause</button>` +
-        `<button class="err" onclick="aaAct('disable')">Disable Immediately</button>` +
-        `<button onclick="aaDryRun()">Dry-Run Cycle</button>` +
-      `</div>` +
-      `<table><tr><th>Discovered</th><th>Shortlisted</th><th>Prepared</th><th>Submitted</th><th>Delivered / Confirmed</th><th>Recruiter Emails</th><th>Failed</th><th>Interviews</th></tr>` +
-      `<tr><td>${esc(am.jobs_discovered||0)}</td><td>${esc(am.jobs_shortlisted||0)}</td><td>${esc(am.applications_prepared||0)}</td><td>${esc(am.applications_submitted||0)}</td><td>${esc(am.applications_delivered||0)} / ${esc(am.applications_confirmed||0)}</td><td>${esc(am.recruiter_emails_sent||0)}</td><td>${esc(am.failed_applications||0)}</td><td>${esc(am.interview_invitations||0)}</td></tr></table>` +
-      `<div class="row" style="margin:8px 0;font-size:12px;color:var(--mut)">` +
-        `<span><b>Daily (${esc(ad.day||'-')}):</b> disc=${esc(ad.discovered||0)}, prep=${esc(ad.prepared||0)}, sub=${esc(ad.submitted||0)}, email=${esc(ad.recruiter_emails_sent||0)}, fail=${esc(ad.failed||0)}, int=${esc(ad.interviews||0)}</span>` +
-        `<span><b>Weekly (7d):</b> disc=${esc(aw.discovered||0)}, prep=${esc(aw.prepared||0)}, sub=${esc(aw.submitted||0)}, email=${esc(aw.recruiter_emails_sent||0)}, fail=${esc(aw.failed||0)}, int=${esc(aw.interviews||0)}</span>` +
-      `</div>` +
-      `<form onsubmit="return saveAaPolicy(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:6px;margin-top:8px;font-size:12px">` +
-        `<label><input id="aa_en" type="checkbox" ${ap.enabled?'checked':''}> Enabled</label>` +
-        `<label><input id="aa_sa" type="checkbox" ${ap.standing_auth_enabled?'checked':''}> One-Time Standing Auth</label>` +
-        `<label><input id="aa_reloc" type="checkbox" ${ap.relocation_allowed?'checked':''}> Relocation Allowed</label>` +
-        `<label>Min Score <input id="aa_score" type="number" min="0" max="100" value="${esc(ap.min_match_score??65)}" style="width:70px"></label>` +
-        `<label>Max Daily <input id="aa_maxd" type="number" min="1" max="100" value="${esc(ap.max_daily_applications??10)}" style="width:70px"></label>` +
-        `<label>Min Salary INR/mo <input id="aa_smin" type="number" min="0" value="${esc(ap.min_monthly_salary_inr??0)}" style="width:95px"></label>` +
-        `<label>Max Salary INR/mo <input id="aa_smax" type="number" min="0" value="${esc(ap.max_monthly_salary_inr??0)}" style="width:95px"></label>` +
-        `<label>Max Exp Yrs <input id="aa_emax" type="number" step="0.5" min="0" max="30" value="${esc(ap.max_exp_years??2)}" style="width:70px"></label>` +
-        `<label style="grid-column:span 2">Locations <input id="aa_locs" value="${esc(aLocs)}" placeholder="City A, City B" style="width:100%"></label>` +
-        `<label style="grid-column:span 2">Job Profiles <input id="aa_profs" value="${esc(aProfs)}" style="width:100%"></label>` +
-        `<label style="grid-column:span 2">Allowed Channels <input id="aa_chans" value="${esc(aChans)}" style="width:100%"></label>` +
-        `<label style="grid-column:span 2">Allowed Portal Domains <input id="aa_doms" value="${esc(aDoms)}" placeholder="careers.example.com" style="width:100%"></label>` +
-        `<label style="grid-column:span 2">Excluded Companies <input id="aa_excc" value="${esc(aExcC)}" style="width:100%"></label>` +
-        `<label style="grid-column:span 2">Excluded Job Types <input id="aa_exct" value="${esc(aExcT)}" style="width:100%"></label>` +
-        `<div style="grid-column:1/-1" class="row"><button type="submit" class="ok">Save AutoApply Policy</button><span class="empty">Scam rejection &amp; verified-facts-only are permanently locked ON. LinkedIn/Indeed/Naukri bots stay blocked.</span></div>` +
-      `</form>`;
-
-    const fails = d.recent_failures || [];
-    document.getElementById("fails").innerHTML = fails.length
-      ? fails.map(f=>`<div class="kv"><span class="mono">${esc(f.action)}</span><span class="mono">${esc(String(f.detail||"").slice(0,70))}</span></div>`).join("")
-      : `<div class="empty">No recent failures.</div>`;
-    setMsg("Updated " + new Date().toLocaleTimeString());
-  } catch (e) { setMsg("Error: " + e.message); }
-}
-async function decide(id, dec) {
-  try { const r = await api(`/api/approvals/${encodeURIComponent(id)}/${dec}`, "POST"); setMsg(r.message || dec); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function missionAct(id, act) {
-  try { const r = await api(`/api/missions/${encodeURIComponent(id)}/${act}`, "POST"); setMsg(`${id} -> ${r.status || act}`); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function credAct(id, act) {
-  try { const r = await api(`/api/credentials/${encodeURIComponent(id)}/${act}`, "POST"); setMsg(r.message || act); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function credToggle(act) {
-  try { const r = await api(`/api/credentials/autofill/${act}`, "POST"); setMsg(`Auto-fill -> ${r.auto_fill_enabled ? 'ON' : 'OFF'}`); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function runReplay() {
-  setMsg("Running offline replay...");
-  try {
-    const r = await api("/api/replay", "POST");
-    document.getElementById("replayBox").style.display = "block";
-    document.getElementById("replayOut").innerHTML =
-      kv("Result", `${r.passed}/${r.total} passed | side_effects=${r.side_effects_attempted} | false_vision=${r.false_vision_count} | contamination=${r.contamination_count}`) +
-      `<table><tr><th>Case</th><th>Category</th><th>Status</th><th>Detail</th></tr>${(r.cases||[]).map(c=>`<tr><td class="mono">${esc(c.id)}</td><td>${esc(c.category)}</td><td><span class="pill ${c.ok?'ok':'err'}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td></tr>`).join("")}</table>`;
-    setMsg("Replay done");
-  } catch (e) { setMsg("Error: " + e.message); }
-}
-async function probeMcp() {
-  setMsg("Probing MCP servers...");
-  try { const r = await api("/api/mcp/probe", "POST"); setMsg(`MCP probe: ${r.healthy}/${r.total} healthy`); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function unloadOllama() {
-  try { const r = await api("/api/ollama/unload", "POST"); setMsg(r.ok ? "Ollama model unloaded." : "Unload returned false."); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function aaAct(act) {
-  try { const r = await api(`/api/autoapply/${act}`, "POST"); setMsg(r.message || `AutoApply ${act}`); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function aaDryRun() {
-  try { const r = await api("/api/autoapply/run", "POST", {dry_run: true}); setMsg(`AutoApply dry-run: prepared=${(r.counts||{}).prepared||0}, blocked=${(r.counts||{}).blocked_policy||0}`); refresh(); }
-  catch (e) { setMsg("Error: " + e.message); }
-}
-async function saveAaPolicy(ev) {
-  ev.preventDefault();
-  try {
-    const payload = {
-      enabled: document.getElementById("aa_en").checked,
-      standing_auth_enabled: document.getElementById("aa_sa").checked,
-      relocation_allowed: document.getElementById("aa_reloc").checked,
-      min_match_score: Number(document.getElementById("aa_score").value),
-      max_daily_applications: Number(document.getElementById("aa_maxd").value),
-      min_monthly_salary_inr: Number(document.getElementById("aa_smin").value),
-      max_monthly_salary_inr: Number(document.getElementById("aa_smax").value),
-      max_exp_years: Number(document.getElementById("aa_emax").value),
-      locations: document.getElementById("aa_locs").value,
-      job_profiles: document.getElementById("aa_profs").value,
-      allowed_channels: document.getElementById("aa_chans").value,
-      allowed_domains: document.getElementById("aa_doms").value,
-      excluded_companies: document.getElementById("aa_excc").value,
-      excluded_job_types: document.getElementById("aa_exct").value,
-    };
-    const r = await api("/api/autoapply/policy", "POST", payload);
-    setMsg(`Policy saved (hash=${r.policy_hash||'-'})`);
-    refresh();
-  } catch (e) { setMsg("Error: " + e.message); }
-  return false;
-}
-refresh();
-</script>
-</body>
-</html>
-"""
+from .command_center_ui import COMMAND_CENTER_HTML as _HTML_TEMPLATE
 
 
 def _scoped_killswitch(global_ks: KillSwitch, local_ks: KillSwitch) -> Any:
@@ -517,6 +499,9 @@ def create_dashboard_server(
     status_fn: Callable[[bool], dict[str, Any]] | None = None,
     replay_fn: Callable[[], dict[str, Any]] | None = None,
     unload_fn: Callable[[str], bool] | None = None,
+    app_hooks: dict[str, Callable[..., Any]] | None = None,
+    session_since_ts: float | None = None,
+    status_cache: command_center.StatusCache | None = None,
 ) -> tuple[ThreadingHTTPServer, str, str]:
     """Create a loopback-only dashboard HTTP server; returns (server, url_with_token, token)."""
     bind_host = validate_loopback_host(host)
@@ -535,9 +520,20 @@ def create_dashboard_server(
                 mission_ks_map[task_id] = mks
             return mks
 
-    get_status = status_fn or (lambda live_mcp=False: collect_dashboard_status(brain=br, memory=mem, live_mcp=live_mcp))
+    get_status = status_fn or (
+        lambda live_mcp=False, force=False: collect_dashboard_status(
+            brain=br,
+            memory=mem,
+            live_mcp=live_mcp,
+            force=force,
+            session_since_ts=session_since_ts,
+            status_cache=status_cache,
+        )
+    )
+    active_cache = status_cache if status_cache is not None else _DEFAULT_STATUS_CACHE
     do_replay = replay_fn or (lambda: replay_traces(builtin_regression_traces()))
     do_unload = unload_fn or (lambda model: resources.unload_ollama(model=model))
+    hooks = dict(app_hooks or {})
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: Any) -> None:
@@ -589,11 +585,42 @@ def create_dashboard_server(
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if parsed.path == "/aero-logo.svg":
+                if not self._check_host_and_token(require_token=False):
+                    return
+                if not _LOGO_SVG_PATH.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Logo asset missing."})
+                    return
+                body = _LOGO_SVG_PATH.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self._sec_headers()
+                self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if parsed.path == "/api/status":
                 if not self._check_host_and_token(require_token=True):
                     return
                 try:
-                    self._send_json(HTTPStatus.OK, get_status(False))
+                    qs = urllib.parse.parse_qs(parsed.query or "")
+                    force = str((qs.get("force") or ["0"])[0]) in {"1", "true", "yes"}
+                    if status_fn is not None:
+                        snap = dict(get_status(False))
+                    else:
+                        snap = dict(get_status(False, force=force))
+                    if "voice_status" in hooks:
+                        vs = hooks["voice_status"]()
+                        snap["voice_state"] = vs
+                        if isinstance(snap.get("voice_health"), dict):
+                            snap["voice_health"] = {
+                                **snap["voice_health"],
+                                "standby_running": bool(vs.get("running") or vs.get("standby_running")),
+                                "state_label": str(vs.get("label") or snap["voice_health"].get("state_label") or ""),
+                                "state_key": str(vs.get("state") or snap["voice_health"].get("state_key") or ""),
+                                "wake_state": "active_standby" if (vs.get("running") or vs.get("standby_running")) else "stopped",
+                            }
+                    self._send_json(HTTPStatus.OK, snap)
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Status failed: {type(exc).__name__}"})
                 return
@@ -679,6 +706,267 @@ def create_dashboard_server(
                 return
             if parsed.path == "/api/mcp/probe":
                 self._send_json(HTTPStatus.OK, health_ptt.check_mcp_health(live_probe=True, timeout_s=15.0))
+                return
+            if parsed.path in {"/api/voice/start", "/api/voice/stop", "/api/bar/open", "/api/app/shutdown"}:
+                hook_key = {
+                    "/api/voice/start": "voice_start",
+                    "/api/voice/stop": "voice_stop",
+                    "/api/bar/open": "open_bar",
+                    "/api/app/shutdown": "shutdown",
+                }[parsed.path]
+                fn = hooks.get(hook_key)
+                if fn is None:
+                    self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"ok": False, "error": "Available in Aero Desktop App mode."})
+                    return
+                res_h = fn()
+                self._send_json(HTTPStatus.OK if res_h.get("ok", True) else HTTPStatus.INTERNAL_SERVER_ERROR, res_h)
+                return
+            if parsed.path == "/api/voice/config":
+                try:
+                    req_vc = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_vc, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be a JSON object."})
+                    return
+                from .runner_stt import VALID_STT_LANGUAGES, VALID_STT_PROVIDERS, save_voice_settings
+
+                changed: list[str] = []
+                restart_required = False
+                if "device" in req_vc:
+                    raw_dev = req_vc.get("device")
+                    if not isinstance(raw_dev, str) or len(raw_dev) > 160:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid microphone selector."})
+                        return
+                    dev_sel = " ".join(raw_dev.split()).strip()
+                    if dev_sel.lower() in {"", "default", "system", "auto", "reset"}:
+                        target_dev = ""
+                    else:
+                        command_center.rescan_audio_devices_readonly()
+                        listed_names = {str(d.get("name") or "").strip().lower() for d in mic_config.list_input_devices()}
+                        cur_req = mic_config.load_preferred_mic().strip().lower()
+                        if dev_sel.lower() not in listed_names and dev_sel.lower() != cur_req:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown microphone device '{dev_sel}'."})
+                            return
+                        target_dev = dev_sel
+                    prev_dev = mic_config.load_preferred_mic().strip()
+                    mic_config.save_preferred_mic(target_dev)
+                    active_cache.invalidate("mic_info", "mic_devices", "mic_channels")
+                    if target_dev != prev_dev:
+                        restart_required = True
+                    changed.append(f"mic={target_dev or 'default'}")
+                stt_updates: dict[str, str] = {}
+                if "stt_provider" in req_vc:
+                    sp = str(req_vc.get("stt_provider") or "").strip().lower()
+                    if sp not in VALID_STT_PROVIDERS:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid stt_provider '{sp}'."})
+                        return
+                    stt_updates["stt_provider"] = sp
+                    changed.append(f"stt_provider={sp}")
+                if "stt_language" in req_vc:
+                    sl = str(req_vc.get("stt_language") or "").strip().lower()
+                    if sl not in VALID_STT_LANGUAGES:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid stt_language '{sl}'."})
+                        return
+                    stt_updates["stt_language"] = sl
+                    changed.append(f"stt_language={sl}")
+                if stt_updates:
+                    save_voice_settings(stt_updates)
+                if not changed:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "No valid voice config fields supplied."})
+                    return
+                mem.log_audit(
+                    source="dashboard",
+                    action="voice_config_save",
+                    target="voice",
+                    permission="reversible",
+                    ok=True,
+                    verifier="result_ok",
+                    detail=", ".join(changed),
+                )
+                msg = f"Saved ({', '.join(changed)})."
+                if restart_required:
+                    msg += " Stop & Start Standby to switch active microphone."
+                self._send_json(HTTPStatus.OK, {"ok": True, "restart_required": restart_required, "changed": changed, "message": msg})
+                return
+            if parsed.path == "/api/brain/keys":
+                from .brain import save_env_key
+
+                try:
+                    req_k = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_k, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be a JSON object."})
+                    return
+                prov_k = str(req_k.get("provider") or "").strip().lower()
+                if prov_k not in {"groq", "gemini", "openrouter", "openai"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Provider must be groq, gemini, openrouter, or openai."})
+                    return
+                api_key_val = str(req_k.get("api_key") or "")
+                try:
+                    var_name, _dst = save_env_key(
+                        prov_k,
+                        api_key_val,
+                        env_path=br.env_path,
+                        environ=br.environ,
+                        allow_custom=False,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": scrub_secrets(str(exc))[:180]})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Failed to save key ({type(exc).__name__})."})
+                    return
+                br.clear_all_cooldowns()
+                mem.log_audit(
+                    source="dashboard",
+                    action="brain_key_save",
+                    target=prov_k,
+                    permission="sensitive",
+                    ok=True,
+                    verifier="result_ok",
+                    detail=f"var={var_name}",
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "provider": prov_k,
+                        "configured": True,
+                        "message": f"Connected {prov_k.title()} API key (saved locally to .env; never shown again).",
+                    },
+                )
+                return
+            if parsed.path == "/api/brain/keys/remove":
+                from .brain import remove_env_key
+
+                try:
+                    req_kr = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_kr, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be a JSON object."})
+                    return
+                prov_kr = str(req_kr.get("provider") or "").strip().lower()
+                if prov_kr not in {"groq", "gemini", "openrouter", "openai"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Provider must be groq, gemini, openrouter, or openai."})
+                    return
+                try:
+                    removed, var_name = remove_env_key(prov_kr, env_path=br.env_path, environ=br.environ)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Failed to remove key ({type(exc).__name__})."})
+                    return
+                mem.log_audit(
+                    source="dashboard",
+                    action="brain_key_remove",
+                    target=prov_kr,
+                    permission="sensitive",
+                    ok=True,
+                    verifier="result_ok",
+                    detail=f"var={var_name} removed={removed}",
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "provider": prov_kr,
+                        "removed": bool(removed),
+                        "message": (
+                            f"Removed {prov_kr.title()} API key from .env."
+                            if removed
+                            else f"No saved {prov_kr.title()} API key found."
+                        ),
+                    },
+                )
+                return
+            if parsed.path == "/api/brain/cooldowns/clear":
+                cleared = br.clear_all_cooldowns()
+                mem.log_audit(
+                    source="dashboard",
+                    action="brain_cooldowns_clear",
+                    target="brain",
+                    permission="reversible",
+                    ok=True,
+                    verifier="result_ok",
+                    detail=f"cleared={cleared}",
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared, "message": f"Cleared {cleared} active cooldown entries."})
+                return
+            if parsed.path == "/api/brain/config":
+                from .brain import VALID_MODES
+
+                try:
+                    req_br = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_br, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be a JSON object."})
+                    return
+                cur_cfg = br.load_config()
+                changed_br: list[str] = []
+                if "mode" in req_br:
+                    m_val = str(req_br.get("mode") or "").strip().lower()
+                    if m_val not in VALID_MODES:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid mode '{m_val}'."})
+                        return
+                    cur_cfg["mode"] = m_val
+                    if m_val in {"gemini", "openrouter", "groq", "openai"}:
+                        cur_cfg["cloud_first"] = m_val
+                    changed_br.append(f"mode={m_val}")
+                _model_id_re = re.compile(r"^[A-Za-z0-9._:/-]{1,100}$")
+                for field_key in ("groq_model", "gemini_model", "openrouter_model", "openai_model", "ollama_model"):
+                    if field_key in req_br and req_br.get(field_key) is not None:
+                        mv = str(req_br.get(field_key) or "").strip()
+                        if not mv:
+                            continue
+                        if not _model_id_re.match(mv):
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid model ID for {field_key}."})
+                            return
+                        cur_cfg[field_key] = mv
+                        changed_br.append(f"{field_key}={mv}")
+                if not changed_br:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "No valid AI config fields supplied."})
+                    return
+                br.save_config(cur_cfg)
+                mem.log_audit(
+                    source="dashboard",
+                    action="brain_config_save",
+                    target="brain",
+                    permission="reversible",
+                    ok=True,
+                    verifier="result_ok",
+                    detail=", ".join(changed_br)[:140],
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "changed": changed_br, "message": f"Saved AI settings ({', '.join(changed_br)})."})
+                return
+            if parsed.path == "/api/command":
+                try:
+                    req_cmd = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                if not isinstance(req_cmd, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Body must be a JSON object."})
+                    return
+                fn_cmd = hooks.get("run_command")
+                if fn_cmd is None:
+                    cmd_str = str(req_cmd.get("command") or "").strip()
+                    if not cmd_str:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing command."})
+                        return
+                    from .router import IntentRouter
+
+                    its = IntentRouter(memory=mem).route(cmd_str)
+                    plan = "; ".join(f"{i.kind}({i.target})" for i in its) if its else "No matching intent."
+                    self._send_json(HTTPStatus.OK, {"ok": bool(its), "dry_run": True, "plan": plan, "message": f"Preview: {plan}"})
+                    return
+                res_c = fn_cmd(req_cmd)
+                self._send_json(HTTPStatus.OK, res_c)
                 return
             if parsed.path in {"/api/credentials/autofill/disable", "/api/credentials/autofill/enable"}:
                 from .credential_vault import set_auto_fill_enabled
