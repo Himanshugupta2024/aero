@@ -33,13 +33,14 @@ class TestQuickBarUpgrades(unittest.TestCase):
         self.assertTrue(str(p).endswith("desktop_bar.json"))
 
     def test_border_color_for_state(self) -> None:
-        self.assertEqual(quick_bar.border_color_for_state("idle"), "#334155")
-        self.assertEqual(quick_bar.border_color_for_state("listening"), "#22c55e")
-        self.assertEqual(quick_bar.border_color_for_state("thinking"), "#a855f7")
-        self.assertEqual(quick_bar.border_color_for_state("idle", busy=True), "#a855f7")
-        self.assertEqual(quick_bar.border_color_for_state("idle", confirm=True), "#f59e0b")
-        self.assertEqual(quick_bar.border_color_for_state("error"), "#ef4444")
-        self.assertEqual(quick_bar.border_color_for_state("speaking"), "#38bdf8")
+        t = quick_bar.AURORA_TOKENS
+        self.assertEqual(quick_bar.border_color_for_state("idle"), t["border"])
+        self.assertEqual(quick_bar.border_color_for_state("listening"), t["success"])
+        self.assertEqual(quick_bar.border_color_for_state("thinking"), t["secondary"])
+        self.assertEqual(quick_bar.border_color_for_state("idle", busy=True), t["secondary"])
+        self.assertEqual(quick_bar.border_color_for_state("idle", confirm=True), t["warning"])
+        self.assertEqual(quick_bar.border_color_for_state("error"), t["danger"])
+        self.assertEqual(quick_bar.border_color_for_state("speaking"), t["accent"])
 
     def test_should_refresh_file_sig_tracks_db_and_wal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -120,10 +121,108 @@ class TestQuickBarUpgrades(unittest.TestCase):
         src = Path(quick_bar.__file__).read_text(encoding="utf-8")
         self.assertLess(src.index('speak_btn.pack(side="right"'), src.index('status_lbl.pack(side="left"'))
         self.assertLess(src.index('view_full_btn.pack(side="right"'), src.index('status_lbl.pack(side="left"'))
+        self.assertIn('before=stop_btn', src)
         self.assertIn('after=stop_btn', src)
-        self.assertIn('after=voice_btn', src)
         self.assertIn('after=dry_btn', src)
         self.assertIn('state["logo_img"] = logo_img', src)
+        self.assertIn('queue.SimpleQueue', src)
+
+    def test_aurora_tokens_and_bounds_invariants(self) -> None:
+        req = {
+            "bg", "surface", "surface_hover", "input", "accent", "secondary",
+            "success", "warning", "danger", "text", "muted", "border",
+        }
+        self.assertTrue(req.issubset(set(quick_bar.AURORA_TOKENS.keys())))
+        self.assertLessEqual(quick_bar.compute_bar_bounds(1920, 1080)[2], 580)
+        ex = quick_bar.compute_expanded_bounds(1920, 1080)
+        self.assertEqual((ex[2], ex[3]), (640, 340))
+        self.assertEqual((quick_bar.DEFAULT_BAR_W, quick_bar.DEFAULT_BAR_H), (600, 190))
+        self.assertEqual((quick_bar.DEFAULT_PILL_W, quick_bar.DEFAULT_PILL_H), (400, 48))
+        self.assertEqual((quick_bar.DEFAULT_DRAWER_W, quick_bar.DEFAULT_DRAWER_H), (600, 420))
+
+    def test_defringe_rgba_reduces_semi_light_edge_halo_without_mutating_asset(self) -> None:
+        from PIL import Image
+
+        raw_bytes_before = quick_bar.DEFAULT_LOGO_PATH.read_bytes()
+        with Image.open(quick_bar.DEFAULT_LOGO_PATH) as img:
+            raw_rgba = img.convert("RGBA")
+            before_halo = sum(1 for r, g, b, a in raw_rgba.getdata() if 0 < a < 235 and r > 170 and g > 170 and b > 170)
+            cleaned = quick_bar.defringe_rgba_image(raw_rgba, bg_hex=quick_bar.AURORA_TOKENS["bg"])
+            after_halo = sum(1 for r, g, b, a in cleaned.getdata() if 0 < a < 235 and r > 170 and g > 170 and b > 170)
+        self.assertGreater(before_halo, 0)
+        self.assertLess(after_halo, before_halo // 2)
+        self.assertEqual(quick_bar.DEFAULT_LOGO_PATH.read_bytes(), raw_bytes_before)
+
+    def test_parse_approval_card_classifies_risk_and_redacts_secrets(self) -> None:
+        high = quick_bar.parse_approval_card({
+            "id": "42",
+            "source": "telegram",
+            "summary": "Send message to Rahul",
+            "action_json": '{"kind": "send_message", "target": "Rahul", "args": {"channel": "whatsapp", "api_key": "sk-secret-123", "auth_token": "tok-abc", "text": "hi"}}',
+        })
+        self.assertEqual(high["risk"], "HIGH RISK")
+        self.assertEqual(high["risk_tone"], "danger")
+        self.assertEqual(high["target_app"], "whatsapp")
+        self.assertNotIn("sk-secret-123", high["detail"])
+        self.assertNotIn("tok-abc", high["detail"])
+        self.assertIn("channel='whatsapp'", high["detail"])
+
+        low = quick_bar.parse_approval_card({
+            "id": "43",
+            "source": "local",
+            "summary": "Open YouTube",
+            "action_json": '{"kind": "open_url", "target": "https://youtube.com", "args": {"browser": "chrome"}}',
+        })
+        self.assertEqual(low["risk"], "LOW RISK")
+        self.assertEqual(low["risk_tone"], "accent")
+        self.assertEqual(low["target_app"], "chrome")
+
+        med = quick_bar.parse_approval_card({"id": "44", "source": "mcp", "summary": "Unknown op", "action_json": "not-json"})
+        self.assertEqual(med["risk"], "MEDIUM RISK")
+        self.assertEqual(med["risk_tone"], "warning")
+
+    def test_fluent_dwm_style_win10_win11_and_non_nt_mocks(self) -> None:
+        fake_root = mock.Mock()
+        fake_root.winfo_id.return_value = 100
+        with mock.patch.object(quick_bar.os, "name", "posix"):
+            self.assertEqual(
+                quick_bar.apply_fluent_dwm_style(fake_root, border_hex="#2B3B52"),
+                {"corners": False, "dark_mode": False, "border": False, "backdrop": False},
+            )
+            self.assertEqual(quick_bar.get_monitor_dpi_scale(fake_root), 1.0)
+            self.assertEqual(quick_bar.get_work_area_bounds(1366, 768), (0, 0, 1366, 768))
+
+        fake_u32 = mock.Mock()
+        fake_u32.GetParent.return_value = 200
+        fake_dwm = mock.Mock()
+        fake_dwm.DwmSetWindowAttribute.return_value = 0
+
+        def _fake_dll(name, **_kw):
+            return fake_u32 if name == "user32" else fake_dwm
+
+        win10_ver = mock.Mock(build=19045)
+        win11_ver = mock.Mock(build=22631)
+        with (
+            mock.patch.object(quick_bar.os, "name", "nt"),
+            mock.patch("ctypes.WinDLL", side_effect=_fake_dll),
+            mock.patch("sys.getwindowsversion", return_value=win10_ver, create=True),
+        ):
+            c10 = quick_bar.apply_fluent_dwm_style(fake_root, border_hex="#2B3B52", enable_backdrop=True)
+            self.assertTrue(c10["dark_mode"])
+            self.assertFalse(c10["corners"])
+            self.assertFalse(c10["border"])
+            self.assertFalse(c10["backdrop"])
+
+        with (
+            mock.patch.object(quick_bar.os, "name", "nt"),
+            mock.patch("ctypes.WinDLL", side_effect=_fake_dll),
+            mock.patch("sys.getwindowsversion", return_value=win11_ver, create=True),
+        ):
+            c11 = quick_bar.apply_fluent_dwm_style(fake_root, border_hex="#67E8F9", enable_backdrop=True)
+            self.assertTrue(all(c11.values()))
+
+    def test_pick_ui_font_fallback(self) -> None:
+        self.assertEqual(quick_bar.pick_ui_font(None), "Segoe UI")
 
     def test_aero_logo_asset_exists_and_loader_fails_safe(self) -> None:
         self.assertTrue(quick_bar.DEFAULT_LOGO_PATH.is_file())
