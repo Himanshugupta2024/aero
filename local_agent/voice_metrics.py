@@ -152,7 +152,7 @@ def _percentile(values: list[int], pct: float) -> int:
     return int(xs[idx])
 
 
-def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
+def summarize_voice_latency(path: Path, *, limit: int = 50, since_ts: float | None = None) -> dict[str, Any]:
     """Read last `limit` utterances.jsonl records carrying metrics and compute p50/p95 stats."""
     empty = {
         "count": 0,
@@ -182,7 +182,15 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         "wake_det_p95_ms": 0,
         "wake_inf_p50_ms": 0,
         "wake_inf_p95_ms": 0,
+        "vad_p50_ms": 0,
+        "vad_p95_ms": 0,
         "dropped_chunks_total": 0,
+        "last_ts": 0.0,
+        "last_wake_ts": 0.0,
+        "last_wake_ms": 0.0,
+        "last_wake_source": "",
+        "last_stt_provider": "",
+        "last_model_used": "",
     }
     if not path or not path.is_file():
         return empty
@@ -198,9 +206,13 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
                     obj = json.loads(s)
                 except Exception:
                     continue
-                met = obj.get("metrics") if isinstance(obj, dict) else None
+                if not isinstance(obj, dict):
+                    continue
+                if since_ts is not None and float(obj.get("ts") or 0.0) < float(since_ts):
+                    continue
+                met = obj.get("metrics")
                 if isinstance(met, dict):
-                    dq.append(met)
+                    dq.append({"_ts": float(obj.get("ts") or 0.0), **met})
     except OSError:
         return empty
     if not dq:
@@ -209,7 +221,14 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
     stt_vals: list[int] = []
     wake_det_vals: list[int] = []
     wake_inf_vals: list[int] = []
+    vad_vals: list[int] = []
     dropped_chunks_total = 0
+    last_ts = 0.0
+    last_wake_ts = 0.0
+    last_wake_ms = 0.0
+    last_wake_source = ""
+    last_stt_provider = ""
+    last_model_used = ""
     route_vals: list[int] = []
     llm_vals: list[int] = []
     exec_vals: list[int] = []
@@ -234,6 +253,22 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
             wi_v = max(0, int(round(float(m.get("wake_inference_ms") or 0))))
             if wi_v > 0:
                 wake_inf_vals.append(wi_v)
+            vad_v = max(0, int(round(float(m.get("vad_silence_end_ms") or 0))))
+            if vad_v > 0:
+                vad_vals.append(vad_v)
+            rec_ts = float(m.get("_ts") or 0.0)
+            if rec_ts > last_ts:
+                last_ts = rec_ts
+            ws = str(m.get("wake_source") or "").strip()
+            if ws or wd_v > 0 or wi_v > 0:
+                if rec_ts >= last_wake_ts:
+                    last_wake_ts = rec_ts
+                    last_wake_ms = float(m.get("wake_detection_latency_ms") or m.get("wake_inference_ms") or 0.0)
+                    last_wake_source = ws[:24]
+            if m.get("stt_provider"):
+                last_stt_provider = str(m.get("stt_provider"))[:32]
+            if m.get("model_used"):
+                last_model_used = str(m.get("model_used"))[:80]
             dropped_chunks_total += max(0, int(m.get("dropped_audio_chunks") or 0))
             route_vals.append(max(0, int(m.get("route_ms") or 0)))
             llm_v = max(0, int(m.get("llm_ms") or 0))
@@ -298,5 +333,33 @@ def summarize_voice_latency(path: Path, *, limit: int = 50) -> dict[str, Any]:
         "wake_det_p95_ms": _percentile(wake_det_vals, 95),
         "wake_inf_p50_ms": _percentile(wake_inf_vals, 50),
         "wake_inf_p95_ms": _percentile(wake_inf_vals, 95),
+        "vad_p50_ms": _percentile(vad_vals, 50),
+        "vad_p95_ms": _percentile(vad_vals, 95),
         "dropped_chunks_total": dropped_chunks_total,
+        "last_ts": last_ts,
+        "last_wake_ts": last_wake_ts,
+        "last_wake_ms": round(last_wake_ms, 1),
+        "last_wake_source": last_wake_source,
+        "last_stt_provider": last_stt_provider,
+        "last_model_used": last_model_used,
+    }
+
+
+def summarize_voice_sessions(
+    path: Path,
+    *,
+    session_since_ts: float | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Return both historical and current-session voice latency summaries."""
+    hist = summarize_voice_latency(path, limit=limit)
+    sess = summarize_voice_latency(path, limit=limit, since_ts=session_since_ts) if session_since_ts else {
+        **summarize_voice_latency(Path("__nonexistent__"), limit=1),
+        "count": 0,
+    }
+    return {
+        "historical": hist,
+        "session": sess,
+        "session_since_ts": session_since_ts,
+        "last_measurement_ts": float(hist.get("last_ts") or 0.0) or None,
     }

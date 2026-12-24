@@ -626,6 +626,7 @@ class Speaker:
                             continue
                         self.last_backend = "sapi_local"
                         self.cloud_egress_used = False
+                        self.last_error = ""
                         voice.Speak(text, _SVS_ASYNC | _SVS_PURGE)
                         self._speaking = True
                         deadline = time.monotonic() + max(0.5, float(timeout_s))

@@ -964,6 +964,14 @@ class AeroBrain:
                 if until > now
             }
 
+    def clear_all_cooldowns(self) -> int:
+        """Clear provider and per-model cooldowns explicitly; returns cleared entry count."""
+        with self._state_lock:
+            n = len(self._cooldown_until) + len(self._model_cooldown_until)
+            self._cooldown_until.clear()
+            self._model_cooldown_until.clear()
+            return n
+
     def provider_health_summary(self) -> dict[str, Any]:
         """Return secret-free provider config, key presence, and active cooldowns."""
         cfg = self.load_config()
@@ -1944,8 +1952,13 @@ class AeroBrain:
                     if isinstance(obj, dict):
                         self._clear_cooldown("ollama")
                         return obj, f"ollama:{cfg['ollama_model']}"
-                    self._append_attempt("ollama", "invalid JSON output")
-                    last_err = "ollama callback returned invalid JSON"
+                    cb_err = str(
+                        getattr(ollama_fn, "last_error", "")
+                        or getattr(getattr(ollama_fn, "__self__", None), "_last_ollama_error", "")
+                        or ""
+                    ).strip() or "invalid JSON output"
+                    self._append_attempt("ollama", cb_err)
+                    last_err = f"ollama callback failed ({cb_err})"
                     continue
                 self.last_call_count += 1
                 rep = self._call_ollama(

@@ -332,7 +332,20 @@ class TerminalMicMeter:
         is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
         self.enabled = is_tty if enabled is None else bool(enabled)
         self.use_color = should_use_truecolor(stream=self.stream) if use_color is None else bool(use_color)
-        self.unicode_ok = _supports_unicode(self.stream) if unicode_ok is None else bool(unicode_ok)
+        if unicode_ok is None:
+            if os.environ.get("AERO_MIC_ASCII", "").strip() == "1":
+                self.unicode_ok = False
+            elif os.environ.get("AERO_MIC_UNICODE", "").strip() == "1":
+                self.unicode_ok = True
+            elif os.name == "nt" and not (
+                os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM", "").strip().lower() == "vscode"
+            ):
+                # Classic Windows conhost fonts often lack U+2581..U+2587 (render [?] tofu boxes).
+                self.unicode_ok = False
+            else:
+                self.unicode_ok = _supports_unicode(self.stream)
+        else:
+            self.unicode_ok = bool(unicode_ok)
         self._history = _deque([0] * self.width, maxlen=self.width)
         self._last_draw_ts = 0.0
         self._last_line_len = 0

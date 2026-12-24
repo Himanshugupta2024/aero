@@ -1152,7 +1152,7 @@ async def _run_voice(
                 chunk_q.put_nowait(("injected_text", new_cmd))
             return
         sp_err = str(getattr(speaker_obj, "last_error", "") or "")
-        if not spoke and not ks.stopped and sp_err and sp_err != last_tts_err_logged:
+        if not spoke and not ks.stopped and sp_err and sp_err != "edge_tts_cooldown" and sp_err != last_tts_err_logged:
             last_tts_err_logged = sp_err
             print(f"[TTS error] {sp_err}", flush=True)
         elif spoke:

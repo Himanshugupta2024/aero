@@ -175,6 +175,8 @@ def _stt_cooldown_seconds(tag: str, err: str = "") -> float:
         return 180.0
     if tag in {"http_401", "http_403"}:
         return 60.0
+    if tag == "network" and any(tok in (err or "").lower() for tok in ("getaddrinfo", "dns", "11001", "name resolution")):
+        return 90.0
     if tag in {"invalid_json", "empty_output", "timeout", "network", "http_400"} or tag.startswith("http_5"):
         return 30.0
     return 0.0
@@ -293,13 +295,23 @@ class HybridSTT:
             self.last_provider = "local"
             return await self.fallback.transcribe(pcm, rate)
         cfg = self.brain.load_config()
+        v_cfg = load_voice_settings()
+        pref_provider = str(v_cfg.get("stt_provider") or "auto").strip().lower()
+        pref_lang = str(v_cfg.get("stt_language") or "auto").strip().lower()
+        if pref_provider == "local":
+            self.last_provider = "local"
+            return await self.fallback.transcribe(pcm, rate)
         try:
             default_lang = (load_config().stt_language or "").strip()
         except Exception:
             default_lang = ""
+        if pref_lang in {"en", "hi"}:
+            default_lang = pref_lang
         now = time.monotonic()
         if _cloud_stt_allowed(cfg):
-            if now >= self._groq_cooldown_until and self.brain.get_key("groq") and _stt_provider_consented("groq"):
+            try_groq = pref_provider in {"auto", "groq"}
+            try_gemini = pref_provider in {"auto", "gemini"}
+            if try_groq and now >= self._groq_cooldown_until and self.brain.get_key("groq") and _stt_provider_consented("groq"):
                 rep = await self._call_groq_once(pcm, rate, language=default_lang)
                 if rep.ok:
                     self.last_provider = "groq"
@@ -312,7 +324,8 @@ class HybridSTT:
                             txt = rep2.text
                     # If Groq still returned unclear/foreign-script garbage, try Gemini audio STT once if consented.
                     if (
-                        (is_unclear_transcript(txt) or self._has_foreign_script(txt))
+                        try_gemini
+                        and (is_unclear_transcript(txt) or self._has_foreign_script(txt))
                         and now >= self._gemini_cooldown_until
                         and self.brain.get_key("gemini")
                         and _stt_provider_consented("gemini")
@@ -327,9 +340,9 @@ class HybridSTT:
                 cd_s = _stt_cooldown_seconds(tag, rep.error)
                 if cd_s > 0.0:
                     self._groq_cooldown_until = now + cd_s
-            elif now < self._groq_cooldown_until and self.brain.get_key("groq"):
+            elif try_groq and now < self._groq_cooldown_until and self.brain.get_key("groq"):
                 self.last_fallback_reason = "groq:cooldown"
-            if now >= self._gemini_cooldown_until and self.brain.get_key("gemini") and _stt_provider_consented("gemini"):
+            if try_gemini and now >= self._gemini_cooldown_until and self.brain.get_key("gemini") and _stt_provider_consented("gemini"):
                 rep = await asyncio.to_thread(self.brain.transcribe_audio, pcm, rate)
                 if rep.ok:
                     self.last_provider = "gemini"
@@ -339,7 +352,7 @@ class HybridSTT:
                 cd_s = _stt_cooldown_seconds(tag, rep.error)
                 if cd_s > 0.0:
                     self._gemini_cooldown_until = now + cd_s
-            elif now < self._gemini_cooldown_until and self.brain.get_key("gemini"):
+            elif try_gemini and now < self._gemini_cooldown_until and self.brain.get_key("gemini"):
                 self.last_fallback_reason = self.last_fallback_reason or "gemini:cooldown"
         elif str(cfg.get("mode") or "").strip().lower() != "ollama":
             self.last_fallback_reason = "cloud_stt_disabled"
@@ -348,18 +361,24 @@ class HybridSTT:
 
 
 DEFAULT_VOICE_CONFIG_PATH = DEFAULT_HOME_DIR / "voice.json"
+VALID_STT_PROVIDERS = frozenset({"auto", "groq", "gemini", "local"})
+VALID_STT_LANGUAGES = frozenset({"auto", "en", "hi"})
 
 
 def load_voice_settings(path: Path | None = None) -> dict[str, Any]:
     """Read optional ~/.aero/voice.json preferences (PTT on, Double-Space opt-in, echo-safe barge-in auto)."""
     p = path or DEFAULT_VOICE_CONFIG_PATH
     raw_bi = os.environ.get("AERO_TTS_BARGE_IN", "auto").strip().lower()
+    raw_sp = os.environ.get("AERO_STT_PROVIDER", "auto").strip().lower()
+    raw_sl = os.environ.get("AERO_STT_LANGUAGE", "auto").strip().lower()
     out: dict[str, Any] = {
         "ptt_enabled": os.environ.get("AERO_PTT", "1").strip().lower() not in {"0", "off", "false", "no"},
         "double_space": os.environ.get("AERO_DOUBLE_SPACE", "0").strip().lower() in {"1", "on", "true", "yes"},
         "barge_in_during_tts": raw_bi if raw_bi in {"auto", "on", "off"} else "auto",
         "show_latency": os.environ.get("AERO_VOICE_METRICS", "0").strip().lower() in {"1", "on", "true", "yes"},
         "duplicate_app_window_s": max(0.0, float(os.environ.get("AERO_DUP_APP_WINDOW_S", "3.0") or 3.0)),
+        "stt_provider": raw_sp if raw_sp in VALID_STT_PROVIDERS else "auto",
+        "stt_language": raw_sl if raw_sl in VALID_STT_LANGUAGES else "auto",
     }
     if p.is_file():
         try:
@@ -375,9 +394,47 @@ def load_voice_settings(path: Path | None = None) -> dict[str, Any]:
                     out["show_latency"] = raw["show_latency"]
                 if isinstance(raw.get("duplicate_app_window_s"), (int, float)):
                     out["duplicate_app_window_s"] = max(0.0, float(raw["duplicate_app_window_s"]))
+                if isinstance(raw.get("stt_provider"), str) and raw["stt_provider"].strip().lower() in VALID_STT_PROVIDERS:
+                    out["stt_provider"] = raw["stt_provider"].strip().lower()
+                if isinstance(raw.get("stt_language"), str) and raw["stt_language"].strip().lower() in VALID_STT_LANGUAGES:
+                    out["stt_language"] = raw["stt_language"].strip().lower()
         except Exception:
             pass
     return out
+
+
+def save_voice_settings(updates: dict[str, Any], path: Path | None = None) -> Path:
+    """Atomically persist validated STT provider/language overrides to voice.json (preserving other keys)."""
+    from .atomic_config import atomic_write_json
+
+    p = path or DEFAULT_VOICE_CONFIG_PATH
+    cur: dict[str, Any] = {}
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cur = dict(loaded)
+        except Exception:
+            cur = {}
+    if "stt_provider" in updates:
+        sp = str(updates.get("stt_provider") or "").strip().lower()
+        if sp not in VALID_STT_PROVIDERS:
+            raise ValueError(f"Invalid stt_provider '{sp}' (allowed: auto, groq, gemini, local).")
+        cur["stt_provider"] = sp
+    if "stt_language" in updates:
+        sl = str(updates.get("stt_language") or "").strip().lower()
+        if sl not in VALID_STT_LANGUAGES:
+            raise ValueError(f"Invalid stt_language '{sl}' (allowed: auto, en, hi).")
+        cur["stt_language"] = sl
+    ok_w, err_w = atomic_write_json(
+        p,
+        cur,
+        validator=lambda d: (isinstance(d, dict), "Invalid voice config."),
+        keep_backup=True,
+    )
+    if not ok_w:
+        raise OSError(err_w)
+    return p
 
 
 def apply_learned_voice_defaults(
