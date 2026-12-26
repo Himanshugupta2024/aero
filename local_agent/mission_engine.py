@@ -1570,6 +1570,31 @@ class MissionEngine:
             self.store.transition(tid, "WAITING_APPROVAL", summary="Awaiting explicit approval for gated step(s).")
         return self.store.load_mission(tid, artifact_store=self.artifacts) or {"task_id": tid}
 
+    def _cognitive_shadow_record(
+        self,
+        *,
+        task_id: str,
+        goal_text: str,
+        autonomy_mode: str = "review",
+    ) -> dict[str, Any] | None:
+        """Optional feature-flagged CognitiveCore observation hook (never blocks execution in shadow mode)."""
+        try:
+            from .cognitive import CognitiveMode, get_shared_core, resolve_cognitive_mode
+
+            if resolve_cognitive_mode() == CognitiveMode.OFF:
+                return None
+            core = get_shared_core(memory=self.memory, registry=self.registry)
+            if core.mode == CognitiveMode.OFF:
+                return None
+            return core.process_request(
+                goal_text,
+                task_id=task_id,
+                autonomy_mode=autonomy_mode,
+                allow_model=False,
+            )
+        except Exception:
+            return None
+
     def run_mission(
         self,
         task_id: str,
@@ -1616,6 +1641,12 @@ class MissionEngine:
         replay = bool(dry_run or mission.get("replay_mode"))
         explicit_approved_ids = set(approve_step_ids)
         mcp_call_count = self._count_mission_mcp_calls(steps)
+        if not replay:
+            self._cognitive_shadow_record(
+                task_id=task_id,
+                goal_text=str(mission.get("goal") or ""),
+                autonomy_mode=str(autonomy_mode or (mode_manager.effective_mode if mode_manager is not None else "review")),
+            )
 
         # Reuse planner._topo_order() / group_topo_waves() for dependency ordering.
         subtasks = [

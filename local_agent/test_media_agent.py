@@ -103,6 +103,94 @@ class TestUniversalMediaAgent(unittest.TestCase):
         self.assertEqual(out["status"], "COMPLETED")
         self.assertEqual(out["side_effects_attempted"], 0)
 
+    def test_control_browser_media_cdp_and_fallback_verification(self) -> None:
+        yt_wins = [{"hwnd": 101, "proc": "chrome.exe", "title": "My Movie - YouTube - Google Chrome"}]
+        # 1. CDP resume verifies honestly without pressing OS media key.
+        keys_sent: list[int] = []
+        r_cdp = media_agent.control_browser_media(
+            "resume",
+            browser="chrome",
+            windows=yt_wins,
+            focus_fn=lambda _h: True,
+            cdp_resume_fn=lambda: {"hasMedia": True, "playing": False, "resumed": True, "title": "My Movie"},
+            key_fn=lambda vk: (keys_sent.append(vk), True)[1],
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_cdp["ok"] and r_cdp["verified"])
+        self.assertEqual(r_cdp["status"], "resumed")
+        self.assertEqual(keys_sent, [])
+
+        # 2. CDP pause verifies and skips already paused.
+        r_p = media_agent.control_browser_media(
+            "pause",
+            browser="chrome",
+            windows=yt_wins,
+            focus_fn=lambda _h: True,
+            cdp_pause_fn=lambda: {"hasMedia": True, "wasPlaying": True, "playing": False, "paused": True, "title": "My Movie"},
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_p["ok"] and r_p["verified"])
+        self.assertEqual(r_p["status"], "paused")
+
+        # 3. Non-CDP uses VK_MEDIA_PLAY_PAUSE (0xB3), never Space (0x20), and marks verified=False without motion.
+        r_no_cdp = media_agent.control_browser_media(
+            "resume",
+            browser="chrome",
+            windows=yt_wins,
+            focus_fn=lambda _h: True,
+            cdp_resume_fn=lambda: None,
+            key_fn=lambda vk: (keys_sent.append(vk), True)[1],
+            capture_fn=lambda _r: None,
+            diff_fn=lambda _a, _b: 0.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_no_cdp["ok"])
+        self.assertFalse(r_no_cdp["verified"])
+        self.assertEqual(r_no_cdp["status"], "unverified_playback")
+        self.assertEqual(keys_sent, [0xB3])
+
+        # 4. Non-CDP with observed motion after key marks verified=True.
+        frames = iter([b"a", b"a", b"b", b"c"])
+        diffs = iter([0.0, 5.5])
+        r_motion = media_agent.control_browser_media(
+            "resume",
+            browser="chrome",
+            windows=yt_wins,
+            focus_fn=lambda _h: True,
+            cdp_resume_fn=lambda: None,
+            key_fn=lambda _vk: True,
+            get_rect_fn=lambda _h: (0, 0, 800, 600),
+            capture_fn=lambda _r: next(frames),
+            diff_fn=lambda _a, _b: next(diffs),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_motion["ok"] and r_motion["verified"])
+        self.assertEqual(r_motion["status"], "resumed")
+
+        # 5. Explicit browser="chrome" falls back to visible Chrome window even for non-listed streaming site title.
+        other_win = [{"hwnd": 202, "proc": "chrome.exe", "title": "Local Player Site - Google Chrome"}]
+        r_other = media_agent.control_browser_media(
+            "resume",
+            browser="chrome",
+            windows=other_win,
+            focus_fn=lambda _h: True,
+            cdp_resume_fn=lambda: None,
+            key_fn=lambda _vk: True,
+            capture_fn=lambda _r: None,
+            diff_fn=lambda _a, _b: 0.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_other["ok"])
+        self.assertEqual(r_other["media_title"], "Local Player Site - Google Chrome")
+
+        # 6. No matching browser open -> browser_not_running; focus failure -> focus_failed.
+        r_none = media_agent.control_browser_media("resume", browser="chrome", windows=[])
+        self.assertFalse(r_none["ok"])
+        self.assertEqual(r_none["status"], "browser_not_running")
+        r_ff = media_agent.control_browser_media("resume", browser="chrome", windows=yt_wins, focus_fn=lambda _h: False)
+        self.assertFalse(r_ff["ok"])
+        self.assertEqual(r_ff["status"], "focus_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

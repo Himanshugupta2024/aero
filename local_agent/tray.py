@@ -106,8 +106,20 @@ def collect_tray_snapshot(
     approvals = mem.list_approvals(status="pending", limit=20)
     timers = mem.list_timers()
     pbs = sorted(load_playbooks(playbooks_dir).keys())[:6]
+    sb_on = _standby_running()
+    vw_state = "STOPPED"
+    try:
+        from .desktop_state import read_desktop_state
+        from .status_contracts import classify_voice_worker_state
+
+        ds = read_desktop_state() or {}
+        ds["standby_running"] = sb_on
+        vw_state = classify_voice_worker_state(ds)["worker_state"]
+    except Exception:
+        vw_state = "PAUSED" if sb_on else "STOPPED"
     return {
-        "standby_running": _standby_running(),
+        "standby_running": sb_on,
+        "voice_worker_state": vw_state,
         "pending_approvals": len(approvals),
         "active_timers": len(timers),
         "playbooks": pbs,
@@ -128,7 +140,7 @@ def build_menu_items(snap: dict[str, Any]) -> list[dict[str, Any]]:
         {"id": _ID_INBOX, "label": f"Approval Inbox ({n_app})", "action": "inbox", "enabled": True},
         {
             "id": _ID_STANDBY,
-            "label": "Standby: Running" if sb_on else "Start Standby Listener",
+            "label": f"Voice: {str(snap.get('voice_worker_state') or ('PAUSED' if sb_on else 'STOPPED')).upper()}" if sb_on else "Start Standby Listener (STOPPED)",
             "action": "standby",
             "enabled": not sb_on,
         },

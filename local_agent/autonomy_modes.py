@@ -590,6 +590,7 @@ def compute_turbo_concurrency(
             "pause_heavy": True,
             "prefer_deterministic": True,
             "reason": ", ".join(reasons) or "critical_resource_pressure",
+            "recovery_condition": "Free RAM/commit memory above critical thresholds (unload Ollama / close heavy apps) and reduce concurrent model processes.",
         }
     if level == "constrained":
         return {
@@ -599,6 +600,7 @@ def compute_turbo_concurrency(
             "pause_heavy": False,
             "prefer_deterministic": True,
             "reason": ", ".join(reasons) or "constrained_resource_pressure",
+            "recovery_condition": "Restore commit/RAM headroom (e.g. unload Ollama or run <=1 local model process) to re-enable parallel read-only batching.",
         }
     return {
         "level": "normal",
@@ -607,6 +609,7 @@ def compute_turbo_concurrency(
         "pause_heavy": False,
         "prefer_deterministic": True,
         "reason": "resources_normal",
+        "recovery_condition": "None — resources sufficient for parallel read-only batching.",
     }
 
 

@@ -640,3 +640,156 @@ def detect_active_media_player(
         "media_title": "",
         "candidates": candidates,
     }
+
+
+SUPPORTED_BROWSER_PLAYERS: dict[str, dict[str, Any]] = {
+    "chrome": {"label": "Google Chrome", "procs": frozenset({"chrome.exe"})},
+    "edge": {"label": "Microsoft Edge", "procs": frozenset({"msedge.exe"})},
+    "brave": {"label": "Brave", "procs": frozenset({"brave.exe"})},
+}
+
+_BROWSER_ALIASES: dict[str, str] = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "crome": "chrome",
+    "krome": "chrome",
+    "edge": "edge",
+    "microsoft edge": "edge",
+    "msedge": "edge",
+    "brave": "brave",
+    "brave browser": "brave",
+    "browser": "browser",
+}
+
+
+def normalize_browser_player(player: str) -> str:
+    clean = " ".join((player or "").lower().split()).strip()
+    return _BROWSER_ALIASES.get(clean, "")
+
+
+def control_browser_media(
+    action: str,
+    *,
+    browser: str = "browser",
+    windows: list[dict[str, Any]] | None = None,
+    focus_fn: Any = None,
+    cdp_resume_fn: Any = None,
+    cdp_pause_fn: Any = None,
+    key_fn: Any = None,
+    get_rect_fn: Any = None,
+    capture_fn: Any = None,
+    diff_fn: Any = None,
+    sleep_fn: Any = None,
+    wait_s: float = 0.45,
+) -> dict[str, Any]:
+    """Focus an already-open browser media tab (Chrome/Edge/Brave) and resume/pause safely.
+
+    Order: loopback CDP (verified state) -> VK_MEDIA_PLAY_PAUSE + optional frame motion check.
+    Never opens Google search, never spawns a new tab, never claims verified playback without proof.
+    """
+    import time as _time
+
+    from .window_reuse import find_media_browser_window, focus_and_restore, list_visible_windows
+
+    act = (action or "resume").strip().lower()
+    if act == "play":
+        act = "resume"
+    if act not in {"resume", "pause"}:
+        return {"ok": False, "status": "unsupported_action", "verified": False, "message": f"Unsupported browser media action '{action}'."}
+
+    bkey = normalize_browser_player(browser) or "browser"
+    if bkey == "browser":
+        b_label = "your browser"
+        procs: frozenset[str] = frozenset().union(*(s["procs"] for s in SUPPORTED_BROWSER_PLAYERS.values()))
+    else:
+        spec = SUPPORTED_BROWSER_PLAYERS[bkey]
+        b_label = str(spec["label"])
+        procs = spec["procs"]
+
+    wlist = list_visible_windows() if windows is None else windows
+    win = find_media_browser_window(browser_procs=procs, windows=wlist)
+    # When the user explicitly named a browser (e.g. "in chrome"), fall back to the most recent
+    # visible window of that browser even if the tab title isn't in _MEDIA_TITLE_RE (never typing Space!).
+    if win is None and bkey != "browser":
+        for w in wlist:
+            if str(w.get("proc") or "").lower() in procs and int(w.get("hwnd") or 0):
+                win = {**w, "tab": str(w.get("title") or b_label)}
+                break
+    if win is None:
+        return {
+            "ok": False,
+            "status": "browser_not_running",
+            "verified": False,
+            "player": bkey,
+            "message": f"{b_label} is not open with a movie or video tab right now.",
+        }
+
+    hwnd = int(win.get("hwnd") or 0)
+    tab_title = str(win.get("tab") or win.get("title") or b_label).strip()[:70]
+    do_focus = focus_fn or focus_and_restore
+    do_sleep = sleep_fn or _time.sleep
+    if not do_focus(hwnd):
+        return {
+            "ok": False,
+            "status": "focus_failed",
+            "verified": False,
+            "player": bkey,
+            "media_title": tab_title,
+            "message": f"Found '{tab_title}' in {b_label}, but could not bring {b_label} to the foreground.",
+        }
+    do_sleep(0.15)
+
+    # Path A: Verified loopback CDP HTML5 playback control (zero DRM bypass).
+    try:
+        if act == "resume":
+            fn_r = cdp_resume_fn
+            if fn_r is None:
+                from .cdp_client import check_media_cdp
+
+                fn_r = lambda: check_media_cdp(resume=True)  # noqa: E731
+            info = fn_r()
+            if isinstance(info, dict) and info.get("hasMedia"):
+                m_lbl = str(info.get("title") or tab_title)[:70]
+                if info.get("playing"):
+                    return {"ok": True, "status": "already_playing", "verified": True, "player": bkey, "media_title": m_lbl, "message": f"'{m_lbl}' is already playing in {b_label}."}
+                if info.get("resumed"):
+                    return {"ok": True, "status": "resumed", "verified": True, "player": bkey, "media_title": m_lbl, "message": f"Resumed '{m_lbl}' in {b_label}."}
+        else:
+            fn_p = cdp_pause_fn
+            if fn_p is None:
+                from .cdp_client import pause_media_cdp
+
+                fn_p = pause_media_cdp
+            info = fn_p()
+            if isinstance(info, dict) and info.get("hasMedia"):
+                m_lbl = str(info.get("title") or tab_title)[:70]
+                if not info.get("wasPlaying") and not info.get("playing"):
+                    return {"ok": True, "status": "already_paused", "verified": True, "player": bkey, "media_title": m_lbl, "message": f"'{m_lbl}' is already paused in {b_label}."}
+                if info.get("paused") and not info.get("playing"):
+                    return {"ok": True, "status": "paused", "verified": True, "player": bkey, "media_title": m_lbl, "message": f"Paused '{m_lbl}' in {b_label}."}
+    except Exception:
+        pass
+
+    # Path B: Safe VK_MEDIA_PLAY_PAUSE (never Space — avoids typing into address/search boxes).
+    do_rect = get_rect_fn or _default_window_rect
+    rect = do_rect(hwnd)
+    motion_threshold = 1.2
+    before_mad = _measure_motion(rect, capture_fn=capture_fn, diff_fn=diff_fn, sleep_fn=do_sleep, sample_gap_s=0.25)
+    if act == "resume" and before_mad is not None and before_mad >= motion_threshold:
+        return {"ok": True, "status": "already_playing", "verified": True, "player": bkey, "media_title": tab_title, "before_motion": round(before_mad, 3), "message": f"'{tab_title}' appears to already be playing in {b_label}."}
+    if act == "pause" and before_mad is not None and before_mad < 0.35:
+        return {"ok": True, "status": "already_paused", "verified": True, "player": bkey, "media_title": tab_title, "before_motion": round(before_mad, 3), "message": f"'{tab_title}' appears to already be paused in {b_label}."}
+
+    do_key = key_fn or _default_tap_vk
+    if not do_key(_MEDIA_VK["play_pause"]):
+        return {"ok": False, "status": "key_failed", "verified": False, "player": bkey, "media_title": tab_title, "message": f"Could not send media play/pause key to {b_label}."}
+
+    do_sleep(wait_s)
+    after_mad = _measure_motion(rect, capture_fn=capture_fn, diff_fn=diff_fn, sleep_fn=do_sleep, sample_gap_s=0.25)
+    if act == "resume":
+        if after_mad is not None and after_mad >= motion_threshold:
+            return {"ok": True, "status": "resumed", "verified": True, "player": bkey, "media_title": tab_title, "after_motion": round(after_mad, 3), "message": f"Resumed '{tab_title}' in {b_label}."}
+        return {"ok": True, "status": "unverified_playback", "verified": False, "player": bkey, "media_title": tab_title, "after_motion": round(after_mad, 3) if after_mad is not None else None, "message": f"Focused {b_label} ('{tab_title}') and sent media play/pause, but could not verify playback resumed."}
+    if after_mad is not None and after_mad < motion_threshold:
+        return {"ok": True, "status": "paused", "verified": True, "player": bkey, "media_title": tab_title, "after_motion": round(after_mad, 3), "message": f"Paused '{tab_title}' in {b_label}."}
+    return {"ok": True, "status": "unverified_pause", "verified": False, "player": bkey, "media_title": tab_title, "after_motion": round(after_mad, 3) if after_mad is not None else None, "message": f"Focused {b_label} ('{tab_title}') and sent media play/pause, but could not verify playback paused."}

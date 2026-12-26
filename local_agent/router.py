@@ -118,6 +118,7 @@ from .router_matchers import (
     _match_recording_task,
     _match_reply_lang_pref,
     _match_resume_video,
+    _match_resume_work,
     _match_screen_qa,
     _match_screenshot_to_ai,
     _match_site_search,
@@ -323,7 +324,7 @@ _ALLOWED_LLM_TOOLS = _CANONICAL_ALLOWED_LLM_TOOLS
 _FAST_PATH_KINDS = frozenset({
     "open_app", "close_app", "focus_app", "open_folder", "open_url",
     "volume", "brightness", "media_key", "local_media_control", "scroll", "hotkey", "system_info",
-    "control", "answer", "type_text", "site_search", "job_search", "screen_qa", "resume_media", "ide_inspect", "ide_relay",
+    "control", "answer", "type_text", "site_search", "job_search", "screen_qa", "resume_media", "resume_work", "ide_inspect", "ide_relay",
 })
 
 # Authoritative executable intent kinds derived from intent_schema.INTENT_SPECS.
@@ -1321,7 +1322,7 @@ class IntentRouter:
                 q_low = (query or "").lower()
                 is_local_ss_q = any(
                     tok in q_low
-                    for tok in ("screenshot", "screen shot", "screen sot", "skreem sot", "स्क्रीनशॉट", "स्क्रीन शॉट", "स्क्रीम सोट", "स्क्रीम शॉट", "स्क्रीन सोट", "स्क्रीन सॉट")
+                    for tok in ("screenshot", "screen shot", "screen sot", "skreem sot", "स्क्रीनशॉट", "स्क्रीन शॉट", "स्क्रीनशॉप", "स्क्रीम सोट", "स्क्रीम शॉट", "स्क्रीन सोट", "स्क्रीन सॉट")
                 )
                 has_task = bool(getattr(self, "context", None) is not None and self.context.get_active_task() is not None)
                 use_uia = (not is_local_ss_q) and needs_screen_uia_context(query, has_active_task=has_task)
@@ -1527,8 +1528,14 @@ class IntentRouter:
 
         # Check explicit screenshot intents BEFORE screen_qa so "jo screen par dikh raha hai uska screenshot le lo"
         # captures locally instead of being treated as screen_qa("read").
-        ss_ai_raw = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
+        ss_ai_raw = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), last_app=self.last_app, reply_lang=self.last_reply_lang)
         if ss_ai_raw is not None:
+            if ss_ai_raw.args.get("reuse_last"):
+                _cm_t = self.context_mgr.get_active_task() if getattr(self, "context_mgr", None) is not None else None
+                _cm_ents = _cm_t.get("entities") if isinstance(_cm_t, dict) else getattr(_cm_t, "entities", None)
+                _ls = str((_cm_ents or {}).get("last_screenshot") or "")
+                if _ls:
+                    ss_ai_raw.args["last_screenshot"] = _ls
             return [ss_ai_raw]
 
         ss_local_raw = _match_local_screenshot(text, reply_lang=self.last_reply_lang)
@@ -1565,6 +1572,14 @@ class IntentRouter:
         ctrl_prio = _match_compound_control_priority(self._split_compound(cleaned), cleaned)
         if ctrl_prio is not None:
             return ctrl_prio
+        # Keep Hinglish browser-media resume phrases ('chrome open kar ke usse play kar do')
+        # from being split at 'kar ke' into a stray LLM google_search call.
+        lmc_pre = _match_local_media_control(cleaned)
+        if lmc_pre is not None and lmc_pre.args.get("player") in {"chrome", "edge", "brave", "browser"}:
+            return [lmc_pre]
+        rw_pre = _match_resume_work(text)
+        if rw_pre is not None:
+            return [rw_pre]
 
         # Custom voice shortcut/macro & approved learned alias expansion (guarded against recursive cycles)
         if _macro_depth == 0:
@@ -2230,6 +2245,14 @@ class IntentRouter:
         ctrl_prio = _match_compound_control_priority(self._split_compound(cleaned), cleaned)
         if ctrl_prio is not None:
             return ctrl_prio
+        # Keep Hinglish browser-media resume phrases ('chrome open kar ke usse play kar do')
+        # from being split at 'kar ke' into a stray LLM google_search call.
+        lmc_pre = _match_local_media_control(cleaned)
+        if lmc_pre is not None and lmc_pre.args.get("player") in {"chrome", "edge", "brave", "browser"}:
+            return [lmc_pre]
+        rw_pre = _match_resume_work(text)
+        if rw_pre is not None:
+            return [rw_pre]
         if _SLEEP_VOICE_RE.match(cleaned) and low not in {"stop listening"} and "band" not in low and "rok" not in low:
             return [Intent("control", target="sleep_voice", raw_text=cleaned)]
         if _EXIT_VOICE_RE.match(cleaned):
@@ -2411,8 +2434,14 @@ class IntentRouter:
         ide_it = _match_ide_inspect(text)
         if ide_it is not None:
             return [ide_it]
-        ss_ai_it = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), reply_lang=self.last_reply_lang)
+        ss_ai_it = _match_screenshot_to_ai(text, last_ai_site=self._last_ai_site(), last_app=self.last_app, reply_lang=self.last_reply_lang)
         if ss_ai_it is not None:
+            if ss_ai_it.args.get("reuse_last"):
+                _cm_t = self.context_mgr.get_active_task() if getattr(self, "context_mgr", None) is not None else None
+                _cm_ents = _cm_t.get("entities") if isinstance(_cm_t, dict) else getattr(_cm_t, "entities", None)
+                _ls = str((_cm_ents or {}).get("last_screenshot") or "")
+                if _ls:
+                    ss_ai_it.args["last_screenshot"] = _ls
             return [ss_ai_it]
         ss_local_it = _match_local_screenshot(text, reply_lang=self.last_reply_lang)
         if ss_local_it is not None:
@@ -2533,6 +2562,31 @@ class IntentRouter:
         raw_clean = " ".join((text or "").replace("’", "'").split()).strip(" .,!?;:")
         raw_clean = _POLITE_PREFIX.sub("", raw_clean).strip()
         raw_clean = _TRAILING_PLEASE.sub("", raw_clean).strip(" .,!?;:")
+        # Phase 12.2 / 3.1 Wave 3: consult CognitiveCore strictly on ambiguous/unmatched turns
+        # with the cached production 146-skill registry (0 ms fast-paths already returned above).
+        try:
+            from .cognitive import CognitiveMode, get_shared_core, resolve_cognitive_mode
+
+            _cog_mode = resolve_cognitive_mode()
+            if _cog_mode != CognitiveMode.OFF:
+                _cog_reg = getattr(self, "_cog_registry", None)
+                if _cog_reg is None:
+                    from .skill_registry import build_default_registry
+
+                    _cog_reg = build_default_registry()
+                    self._cog_registry = _cog_reg
+                _cog_core = get_shared_core(memory=self.memory, registry=_cog_reg)
+                _cog_res = _cog_core.process_request(
+                    raw_clean or cleaned,
+                    allow_model=False,
+                    router_action="none",
+                    router_disagreement="router_unmatched_ambiguous",
+                )
+                _cog_dec = _cog_res.get("decision")
+                if _cog_mode == CognitiveMode.ON and _cog_dec is not None and _cog_dec.needs_clarification and _cog_dec.clarification_question:
+                    return [Intent("ask_user", target=_cog_dec.clarification_question, args={"slot": "detail", "original_text": raw_clean or cleaned}, raw_text=text)]
+        except Exception:
+            pass
         llm_text = redact_spoken_secrets(raw_clean if (_DEVANAGARI_WORD_RE.search(text or "") and raw_clean) else cleaned)
         ctx = self._build_llm_context(llm_text)
         reply_lang = self.last_reply_lang
@@ -2710,6 +2764,7 @@ class IntentRouter:
             "click_target with params={\"label\":\"<visible UI label>\"}; fill_field with params={\"field\":\"...\",\"text\":\"...\"}; "
             "send_message with params={\"to\":\"<person or phone>\",\"text\":\"<message body>\"} (NEVER output placeholder 'contact'). "
             "For Chrome profiles, use open_app with params={\"app\":\"chrome\",\"profile\":\"Work\"}. "
+            "Never use google_search for desktop, browser-window, or media-playback commands (e.g., 'open Chrome', 'resume/play/pause movie', 'pehle se play kiya hua'). Prefer media_key, focus_app, or ask_user. "
             "For navigating to a folder or season subfolder (e.g. 'go to demon school, open season 3 folder'), emit ONE open_folder step with the combined name (params={\"folder\":\"demon school season 3\"}). "
             "For multi-step Hinglish ('chrome open karke work profile kholkar youtube par pehle video par click karo'), emit ordered steps."
             f"{mcp_line} "
@@ -2820,6 +2875,30 @@ class IntentRouter:
             return out
         return self._resolve_single_llm_pick(picked, raw_text=raw_text)
 
+    @staticmethod
+    def _is_explicit_web_search_request(raw_text: str) -> bool:
+        """Allow LLM-emitted google_search only when user clearly wants web/info search (never desktop/media commands)."""
+        low = " ".join((raw_text or "").lower().split()).strip()
+        if not low:
+            return False
+        explicit_search = bool(
+            re.search(
+                r"\b(?:search|google|look\s+up|lookup|who\s+is|what\s+is|what\s+are|where\s+is|when\s+is|"
+                r"how\s+to|meaning\s+of|define|price\s+of|weather|news|dhundho|dhoondho|khojo|kya\s+hai|kaise)\b",
+                low,
+            )
+        )
+        desktop_or_media = bool(
+            re.search(
+                r"\b(?:chrome\s+open|open\s+chrome|khol\s*ke|open\s+kar\s*ke|resume|unpause|pause|pehle\s+se|pale\s+se|"
+                r"already\s+play|already\s+open|usse\s+play|use\s+play|isko\s+play|movie\s+pause|video\s+pause|kar\s+do|chalu\s+kar)\b",
+                low,
+            )
+        )
+        if desktop_or_media and not re.search(r"\b(?:search|google|dhundho|dhoondho|khojo)\b", low):
+            return False
+        return explicit_search
+
     def _resolve_single_llm_pick(self, picked: dict, *, raw_text: str) -> list[Intent]:
         tool = str(picked.get("tool") or "").strip().lower()
         arg = str(picked.get("arg") or "").strip()
@@ -2854,6 +2933,18 @@ class IntentRouter:
         if tool == "youtube_search" and arg:
             return self._route_single(f"youtube {arg}")
         if tool == "google_search" and arg:
+            if not self._is_explicit_web_search_request(raw_text):
+                lang = self.last_reply_lang
+                q = (
+                    "क्या मैं इसे Google पर सर्च करूँ या किसी खुले हुए ऐप/वीडियो को चलाना है?"
+                    if lang == "hi"
+                    else (
+                        "Kya main ise Google par search karoon, ya kisi open app/video ko resume/control karna hai?"
+                        if lang == "hinglish"
+                        else "Did you want me to search Google for that, or control an already-open app or video?"
+                    )
+                )
+                return [Intent("ask_user", target=q, args={"slot": "detail", "original_text": raw_text}, raw_text=raw_text)]
             return self._route_single(f"search {arg}")
         if tool == "media_key" and arg in {"play_pause", "next", "prev", "stop"}:
             return [Intent("media_key", target=arg, raw_text=raw_text)]
@@ -3427,16 +3518,37 @@ class IntentRouter:
             if keys:
                 return [Intent("hotkey", target="+".join(keys), raw_text=text)]
 
+        # Deterministic fullscreen toggle (EN / Hindi / Hinglish / mixed normalized STT like 'फूल screen par kar do')
+        if re.search(r"(?:\bfull\b|(?:फूल|फुल))\s*-?\s*(?:\bscreen\b|स्क्रीन)", text, re.I) and re.search(
+            r"(?:\b(?:kar\s*do|karo|on|enable|make|put|switch|exit|band|hatao|off|toggle)\b|कर\s*दो|करो|हटाओ|बंद)",
+            text,
+            re.I,
+        ):
+            return [Intent("hotkey", target="f11", raw_text=text)]
+
         # Close/quit an app gracefully (must precede bare resolve_app so "close chrome" never opens Chrome)
         close_target = None
         m_close = re.match(r"^(?:close|quit|exit|kill|stop)\s+(?:the\s+)?(.+?)(?:\s+app)?$", text, re.I)
         if m_close:
             close_target = m_close.group(1).strip()
         else:
-            m_close_hi = re.match(r"^(.+?)\s+(?:band\s+(?:karo?|kar\s+do)|close\s+(?:karo?|kar\s+do))$", text, re.I)
+            m_close_hi = re.match(
+                r"^(.+?)\s+(?:(?:ko|को)\s+)?(?:band\s+(?:karo?|kar\s+do)|बंद\s+(?:करो|कर\s+दो)|close\s+(?:karo?|kar\s+do))$",
+                text,
+                re.I,
+            )
             if m_close_hi:
                 close_target = m_close_hi.group(1).strip()
         if close_target:
+            ct_low = close_target.lower().strip(" .!?,।")
+            if re.search(r"(?:ब्रेब|ब्रेव|\bbreb\b|\bbrave\b)", ct_low):
+                close_target = "brave"
+            elif re.search(r"(?:क्रोम|\bchrome\b)", ct_low):
+                close_target = "chrome"
+            elif re.search(r"(?:एज|\bedge\b)", ct_low):
+                close_target = "edge"
+            elif ct_low in {"browser", "ब्राउजर"} and (self.last_app or "").lower() in {"brave", "google chrome", "chrome", "microsoft edge", "edge", "firefox"}:
+                close_target = self.last_app
             app = self.app_index.resolve_app(close_target)
             if app:
                 procs = self.app_index.resolve_process_names(app)
@@ -3647,7 +3759,16 @@ class IntentRouter:
                         raw_text=text,
                     )
                 ]
-            if play_target.lower() in {"video", "my video", "the video", "this video", "movie", "my movie", "the movie"}:
+            pt_low = play_target.lower().strip()
+            m_pt_browser = re.match(
+                r"^(?:the\s+|my\s+|this\s+)?(?:paused\s+)?(?:video|movie|film|playback|media)\s+(?:in|on)\s+((?:google\s+)?chrome|crome|krome|(?:microsoft\s+)?edge|msedge|brave(?:\s+browser)?|browser)$",
+                pt_low,
+            )
+            if m_pt_browser:
+                b_raw = " ".join(m_pt_browser.group(1).split())
+                b_norm = "chrome" if b_raw in {"chrome", "google chrome", "crome", "krome"} else ("edge" if "edge" in b_raw else ("brave" if "brave" in b_raw else "browser"))
+                return [Intent("local_media_control", target="resume", args={"player": b_norm}, raw_text=text)]
+            if pt_low in {"video", "my video", "the video", "this video", "movie", "my movie", "the movie", "paused movie", "paused video"}:
                 return [Intent("local_media_control", target="resume", args={"player": ""}, raw_text=text)]
             yt_url = self.app_index.resolve_url(play_target)
             if yt_url in {"https://music.youtube.com", "https://www.youtube.com"}:

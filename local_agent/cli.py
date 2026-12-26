@@ -320,8 +320,12 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="status",
-        choices=("status", "use", "key", "remove-key", "list-providers", "add-provider", "remove-provider", "byo", "vault-status", "vault-migrate"),
+        choices=("status", "use", "key", "remove-key", "list-providers", "add-provider", "remove-provider", "byo", "vault-status", "vault-migrate", "cognitive"),
     )
+    p_brain.add_argument("--trace", action="store_true", help="With 'cognitive': include recent scrubbed trace rows")
+    p_brain.add_argument("--proposals", action="store_true", help="With 'cognitive': include pending learning proposals")
+    p_brain.add_argument("--validate", action="store_true", help="With 'cognitive': run dry-run live-validation preflight & mic probe (zero desktop actions)")
+    p_brain.add_argument("--limit", type=int, default=10, help="With 'cognitive': max trace/proposal rows")
     p_brain.add_argument("items", nargs="*", help="Mode, provider name, or [key]")
     p_brain.add_argument("--base-url", default="", help="OpenAI-compatible or Anthropic base URL for add-provider / byo add")
     p_brain.add_argument("--vision", action="store_true", help="Mark custom provider as multimodal (supports images)")
@@ -489,10 +493,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--speak", action="store_true", help="Speak the briefing summary via TTS")
 
     p_resv = subs.add_parser("resume", help="Resume yesterday's or last watched video/file", parents=[common])
-    p_resv.add_argument("action", nargs="?", default="video", choices=("video", "list"))
+    p_resv.add_argument("action", nargs="?", default="video", choices=("video", "list", "work"))
     p_resv.add_argument("--yesterday", action="store_true", help="Prefer yesterday's calendar day")
     p_resv.add_argument("--query", default="", help="Optional title keyword filter")
     p_resv.add_argument("--limit", type=int, default=15)
+    p_resv.add_argument("--list", action="store_true", dest="list_only", help="With 'work': list unfinished tasks without executing")
 
     p_web = subs.add_parser("web", help="Dedicated-profile Chrome CDP actions (UIA/OCR fallback when closed)", parents=[common])
     p_web.add_argument("action", nargs="?", default="status", choices=("status", "launch", "read", "elements", "click", "fill", "open", "search"))
@@ -1440,6 +1445,72 @@ def _cmd_brain(args: argparse.Namespace) -> int:
     brain = _make_brain(args)
     act = args.action
     items = args.items
+    if act == "cognitive":
+        from .cognitive import get_shared_core
+        from .learning import LearningEngine
+        from .skill_registry import build_default_registry
+
+        mem = MemoryStore()
+        if getattr(args, "validate", False):
+            from .cognitive.capability_intel import audit_capabilities
+            from .cognitive.live_validation import probe_microphone_readonly, run_live_validation
+            from .process_supervisor import ProcessSupervisor
+            from .resource_budget import get_shared_resource_budget
+            from .voice_diagnostics import run_readonly_voice_report
+
+            reg = build_default_registry()
+            val_rep = run_live_validation(dry_run=True)
+            mic_rep = probe_microphone_readonly()
+            aud = audit_capabilities(reg, pressure_level=str(val_rep["preflight"]["level"]), use_adapter_probe=True, live_probe=False)
+            sup_rep = ProcessSupervisor().inspect_all(prune_orphans=False)
+            budget_rep = get_shared_resource_budget().snapshot()
+            voice_rep = run_readonly_voice_report(limit=100, include_mic_probe=False)
+            out_data = {
+                "mode": get_shared_core(memory=mem, registry=reg).mode.value,
+                "validation": val_rep,
+                "microphone": mic_rep,
+                "supervisor": sup_rep,
+                "resource_budget": budget_rep,
+                "voice_diagnostics": voice_rep,
+                "capability_health": {
+                    "total": aud["total"],
+                    "available_count": aud["available_count"],
+                    "unconfigured_count": aud["unconfigured_count"],
+                    "verified_e2e_count": aud["verified_e2e_count"],
+                    "verification_maturity": aud["verification_maturity"],
+                    "probed_at": aud["probed_at"],
+                },
+            }
+            human = (
+                f"Validation dry-run: mode={val_rep['mode']} | executed={val_rep['executed_count']} "
+                f"| pressure={val_rep['preflight']['level']} | mic_available={mic_rep['available']} "
+                f"| e2e_verified={aud['verified_e2e_count']}/{aud['total']} "
+                f"| supervisor_healthy={sup_rep['healthy']} | bottleneck={voice_rep.get('bottleneck_stage') or 'none'}"
+            )
+            _emit(json_mode=args.json, ok=True, command="brain", status="ok", data=out_data, human_text=human)
+            return 0
+        core = get_shared_core(memory=mem)
+        snap = core.get_status_snapshot()
+        lim = max(1, min(50, int(getattr(args, "limit", 10) or 10)))
+        traces: list[dict[str, Any]] = []
+        if getattr(args, "trace", False) and core.trace_path.is_file():
+            try:
+                for ln in core.trace_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-lim:]:
+                    if ln.strip():
+                        traces.append(json.loads(ln))
+            except Exception:
+                pass
+        proposals: list[dict[str, Any]] = []
+        if getattr(args, "proposals", False):
+            rq = LearningEngine(mem).review_queue(scan_habits_now=False)
+            for grp in ("pending_aliases", "pending_failures", "pending_patterns", "pending_preferences"):
+                for it in (rq.get(grp) or [])[:lim]:
+                    if isinstance(it, dict):
+                        proposals.append({"group": grp, "item_id": it.get("item_id"), "status": it.get("status")})
+        out_data = {**snap, "traces": traces, "proposals": proposals}
+        human = f"Cognitive Core mode={snap['mode']} | active={snap['active']} | traces={snap['trace_count']} | pending_lessons={snap['pending_learning_count']}"
+        _emit(json_mode=args.json, ok=True, command="brain", status="ok", data=out_data, human_text=human)
+        return 0
     if act == "status":
         cfg = brain.load_config()
         data = {
@@ -1994,6 +2065,34 @@ def _cmd_email(args: argparse.Namespace) -> int:
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
+    if str(getattr(args, "action", "") or "") == "work":
+        from .executor import WindowsExecutor
+        from .work_resume import list_unfinished_work
+
+        mem = MemoryStore()
+        q = str(getattr(args, "query", "") or "").strip()
+        lim = max(1, min(20, int(getattr(args, "limit", 5) or 5)))
+        if getattr(args, "list_only", False) or getattr(args, "dry_run", False):
+            items = list_unfinished_work(memory=mem, query=q, limit=lim)
+            human = (
+                "\n".join(f"  [{i + 1}] {it['source'].upper()} {it['status']} — {it['title']} ({it.get('next_step') or ''})" for i, it in enumerate(items))
+                if items
+                else "No unfinished missions, goal checkpoints, or saved projects found."
+            )
+            _emit(json_mode=bool(getattr(args, "json", False)), ok=True, command="resume", status="ok", data={"items": items}, human_text=human)
+            return 0
+        ex = WindowsExecutor(memory=mem)
+        res = ex.run_one(Intent("resume_work", target=q, args={"finish": True}, raw_text=f"resume work {q}".strip()), reply_lang="en")
+        _emit(
+            json_mode=bool(getattr(args, "json", False)),
+            ok=res.ok,
+            command="resume",
+            status=res.action_taken or ("ok" if res.ok else "failed"),
+            data={"message": res.message, "verified": res.verified},
+            human_text=res.message,
+            error=None if res.ok else res.message,
+        )
+        return 0 if res.ok else 1
     return _cli_jobs._cmd_resume(args, cli_mod=sys.modules[__name__])
 
 

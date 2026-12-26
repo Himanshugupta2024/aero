@@ -137,10 +137,12 @@ class VoiceStandbyController:
         popen_fn: Callable[..., Any] = subprocess.Popen,
         stop_signal_fn: Callable[[str], Any] = request_remote_stop,
         log_fn: Callable[[str], None] = _append_log,
+        supervisor: Any = None,
     ) -> None:
         self._popen = popen_fn
         self._stop_signal = stop_signal_fn
         self._log = log_fn
+        self._supervisor = supervisor
         self._lock = threading.Lock()
         self._proc: Any = None
         self._started_ts: float = 0.0
@@ -166,6 +168,10 @@ class VoiceStandbyController:
             "state": str(state.get("state") or ("idle" if running else "stopped")),
             "color": str(state.get("color") or ("#38bdf8" if running else "#64748b")),
             "egress_provider": str(state.get("egress_provider") or ""),
+            "active_mic": str(state.get("active_mic") or ""),
+            "wake_engine": str(state.get("wake_engine") or ""),
+            "wake_state": str(state.get("wake_state") or ""),
+            "audio_level_dbfs": state.get("audio_level_dbfs"),
             "last_error": redact_text(err)[:180] if err else "",
         }
 
@@ -185,6 +191,15 @@ class VoiceStandbyController:
             env.setdefault("PYTHONUTF8", "1")
             env.setdefault("PYTHONIOENCODING", "utf-8")
             env.setdefault("AERO_MIC_ASCII", "1")
+            if not (env.get("AERO_WAKE_ENGINE") or "").strip():
+                wake_dir = DEFAULT_HOME_DIR / "wake"
+                has_sherpa = False
+                try:
+                    if wake_dir.is_dir():
+                        has_sherpa = any(wake_dir.rglob("tokens.txt")) or any(wake_dir.rglob("*.onnx"))
+                except OSError:
+                    has_sherpa = False
+                env["AERO_WAKE_ENGINE"] = "sherpa" if has_sherpa else "legacy"
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             try:
                 APP_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -205,8 +220,18 @@ class VoiceStandbyController:
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 self._close_log_locked()
+                if self._supervisor is not None:
+                    try:
+                        self._supervisor.record_failure("voice_standby", self._last_error)
+                    except Exception:
+                        pass
                 self._log(f"Voice standby failed to start: {self._last_error}")
                 return {"ok": False, "running": False, "error": redact_text(self._last_error)[:180]}
+        if self._supervisor is not None and pid > 0:
+            try:
+                self._supervisor.register("voice_standby", pid)
+            except Exception:
+                pass
         self._log(f"Started voice standby (pid={pid}).")
         return {"ok": True, "running": True, "pid": pid, "message": "Voice standby started."}
 
@@ -236,6 +261,11 @@ class VoiceStandbyController:
         with self._lock:
             self._proc = None
             self._close_log_locked()
+        if self._supervisor is not None:
+            try:
+                self._supervisor.mark_stopped("voice_standby")
+            except Exception:
+                pass
         self._log("Stopped voice standby.")
         return {"ok": True, "running": False, "message": "Voice standby stopped."}
 
@@ -384,9 +414,12 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
 
         try:
             from .dashboard import create_dashboard_server
+            from .process_supervisor import ProcessSupervisor
             from .quick_bar import QuickBarSession
 
-            voice = VoiceStandbyController()
+            supervisor = ProcessSupervisor()
+            supervisor.register("command_center", os.getpid(), meta={"mode": "desktop_app"})
+            voice = VoiceStandbyController(supervisor=supervisor)
             session = QuickBarSession()
             cmd_guard = CommandIdempotencyGuard(window_s=10.0)
             shutdown_evt = threading.Event()
@@ -397,6 +430,15 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
                 force = bool(payload.get("force", False))
                 if not cmd_text:
                     return {"ok": False, "error": "Enter a command."}
+                if cmd_text.lower().strip(" .!?,।") in {"hey aero", "aero", "hi aero", "hello aero"}:
+                    return {
+                        "ok": True,
+                        "status": "ok",
+                        "dry_run": dry,
+                        "message": "Quick Command is text-only (it doesn't wake the mic). Type a command directly here, or say 'Hey Aero' / press Ctrl+Alt+Space for voice.",
+                        "plan": "",
+                        "needs_confirm": False,
+                    }
                 if not force:
                     is_dup, age_s, prev_out = cmd_guard.check(cmd_text, dry_run=dry)
                     if is_dup and prev_out is not None:
@@ -475,6 +517,7 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
                     except Exception:
                         pass
                 voice.stop()
+                supervisor.mark_stopped("command_center")
                 try:
                     server.shutdown()
                     server.server_close()

@@ -203,7 +203,9 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
             <div>
               <div class="row" style="margin-bottom:4px">
                 <h1 class="hero-title" id="heroState">Aero Voice Standby</h1>
-                <span class="tag live" id="heroTag" title="Live status from desktop_state.json">LIVE</span>
+                <span class="tag off" id="heroTag" title="Actual voice worker lifecycle state">VOICE: STOPPED</span>
+                <span class="tag live" id="dashTag" title="Dashboard API polling connectivity">DASH: CONNECTED</span>
+                <span class="tag off" id="micTag" title="Microphone availability (separate from worker state)">MIC: UNKNOWN</span>
               </div>
               <div class="hero-sub" id="heroSub">Say "Hey Aero" or press Ctrl+Alt+Space anytime. Runs locally with zero console window.</div>
             </div>
@@ -310,6 +312,7 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
             </div>
           </div>
           <div id="voicePerfTable"></div>
+          <div id="voiceDiagSummary" style="margin-top:10px"></div>
         </div>
       </section>
 
@@ -433,6 +436,10 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
           <div id="resourceSummary"></div>
           <div id="systemTrends" class="spark-grid"></div>
         </div>
+        <div class="card wide">
+          <div class="card-hdr"><h2>Process Supervisor &amp; Resource Budget</h2><span class="tag cached">READ-ONLY</span></div>
+          <div id="supervisorBudgetBox"></div>
+        </div>
         <div class="card wide"><h2>GPU Process Memory (Windows PDH)</h2><div id="gpu" class="tbl-wrap"></div></div>
         <div class="card"><h2>MCP Servers</h2><div id="mcp"></div></div>
         <div class="card"><h2>Raw Audit Failures</h2><div id="fails"></div></div>
@@ -448,6 +455,25 @@ select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
             </div>
           </div>
           <div id="approvals" class="tbl-wrap"></div>
+        </div>
+        <div class="card wide">
+          <div class="card-hdr">
+            <h2>External AI Handoff (Gemini)</h2>
+            <span class="pill" id="handoffStatePill">IDLE</span>
+          </div>
+          <div id="handoffPanel" class="tbl-wrap"></div>
+          <div class="row" style="margin-top:8px">
+            <button onclick="handoffEdit()">Edit Prompt</button>
+            <button class="err" onclick="handoffCancel()">Cancel Handoff</button>
+          </div>
+        </div>
+        <div class="card wide">
+          <div class="card-hdr">
+            <h2>Cognitive Core &amp; Learning Queue</h2>
+            <span class="pill" id="cogModePill">shadow</span>
+          </div>
+          <div id="cognitiveStatus" class="tbl-wrap"></div>
+          <div id="learningQueue" class="tbl-wrap" style="margin-top:8px"></div>
         </div>
         <div class="card wide"><h2>Authorized Credentials (Vault Metadata Only)</h2><div id="creds" class="tbl-wrap"></div></div>
       </section>
@@ -1088,12 +1114,44 @@ async function refresh(force=false) {
       pp.className = "pill " + (pLvl === "critical" ? "err" : (pLvl === "constrained" ? "warn" : "ok"));
     }
     const on = Boolean(vs.running || vs.standby_running);
-    document.getElementById("voiceDot").className = "dot" + (on ? " on" : "");
+    const vh = d.voice_health || {};
+    const vw = d.voice_worker || {};
+    const wState = String(vw.worker_state || (on ? "PAUSED" : "STOPPED")).toUpperCase();
+    const micSt = String(vw.mic_status || "UNKNOWN").toUpperCase();
+    const dashSt = String(d.dashboard_state || "CONNECTED").toUpperCase();
+    const liveMic = (on && vh.device) ? vh.device : (mic.device || "default");
+    const wsKey = String(vh.wake_state || vs.wake_state || "").toLowerCase();
+    const heroText = wState === "STOPPED"
+      ? "Voice Standby OFF"
+      : (wState === "ERROR"
+          ? `Voice Worker ERROR (${vw.reason || "check mic/worker"})`
+          : (wState === "STARTING"
+              ? "Voice Worker Starting..."
+              : (wState === "LISTENING"
+                  ? "Listening (active turn)"
+                  : (vs.label || "Voice Standby Paused"))));
+    document.getElementById("voiceDot").className = "dot" + (wState === "LISTENING" ? " on" : "");
     const vp = document.getElementById("voicePill");
-    vp.textContent = vs.label || (on ? "Standby ON" : "Standby OFF");
-    vp.className = "pill " + (on ? "ok" : "warn");
-    document.getElementById("heroState").textContent = on ? (vs.label || "Voice Standby Active") : "Voice Standby OFF";
-    document.getElementById("heroSub").textContent = `Mic: ${mic.device || "default"} · Say "Hey Aero" or press Ctrl+Alt+Space anytime.`;
+    vp.textContent = `Voice: ${wState}`;
+    vp.className = "pill " + (wState === "LISTENING" ? "ok" : (wState === "ERROR" ? "err" : (wState === "PAUSED" || wState === "STARTING" ? "warn" : "")));
+    document.getElementById("heroState").textContent = heroText;
+    const hTag = document.getElementById("heroTag");
+    if (hTag) {
+      hTag.textContent = `VOICE: ${wState}`;
+      hTag.className = "tag " + (wState === "LISTENING" ? "live" : (wState === "ERROR" ? "err" : (wState === "PAUSED" || wState === "STARTING" ? "warn" : "off")));
+      hTag.title = `Worker state derived from lifecycle/heartbeat (${vw.reason || wState})`;
+    }
+    const dTag = document.getElementById("dashTag");
+    if (dTag) {
+      dTag.textContent = `DASH: ${dashSt}`;
+      dTag.className = "tag " + (dashSt === "CONNECTED" ? "live" : (dashSt === "STALE" ? "warn" : "err"));
+    }
+    const mTag = document.getElementById("micTag");
+    if (mTag) {
+      mTag.textContent = `MIC: ${micSt}`;
+      mTag.className = "tag " + (micSt === "AVAILABLE" ? "live" : (micSt === "UNAVAILABLE" ? "err" : "off"));
+    }
+    document.getElementById("heroSub").textContent = `Mic: ${liveMic} · Say "Hey Aero" or press Ctrl+Alt+Space anytime.`;
     const aprLen = (d.approvals || []).length;
     const badge = document.getElementById("aprBadge");
     badge.textContent = String(aprLen);
@@ -1121,6 +1179,28 @@ async function refresh(force=false) {
     renderVoiceHealth(d.voice_health || {device: mic.device, standby_running: on, state_label: vs.label});
     syncVoiceConfigForm(d);
     renderVoicePerf(d.voice_perf || {historical: lat, session: {count: 0}});
+    const vdBox = document.getElementById("voiceDiagSummary");
+    if (vdBox) {
+      const vd = d.voice_diagnostics || {};
+      const lb = vd.language_breakdown || {};
+      const fmtLang = (k) => lb[k] ? `${lb[k].failures}/${lb[k].total} fail (${lb[k].failure_rate_pct}%)` : "—";
+      vdBox.innerHTML =
+        kv("Bottleneck Stage (last 100)", vd.bottleneck_stage ? `${esc(vd.bottleneck_stage)} (p95=${esc(vd.bottleneck_p95_ms)} ms)` : "Insufficient latency samples") +
+        kv("Language Failure Rate", `EN: ${fmtLang("english")} · HI: ${fmtLang("hindi")} · Hinglish: ${fmtLang("hinglish")}`) +
+        (vd.recommendation ? kv("Hint", esc(vd.recommendation)) : "");
+    }
+    const sbBox = document.getElementById("supervisorBudgetBox");
+    if (sbBox) {
+      const sp = d.supervisor || {};
+      const rb = d.resource_budget || {};
+      const lim = rb.limits || {};
+      const act = rb.active || {};
+      const roleKeys = Object.keys(sp.roles || {});
+      sbBox.innerHTML =
+        kv("Supervisor Health", sp.healthy === false ? `DEGRADED (orphans=${(sp.orphans||[]).length}, stale=${(sp.stale||[]).length})` : `HEALTHY (${roleKeys.length} tracked roles)`) +
+        kv("Tracked Roles", roleKeys.length ? roleKeys.map(k => `${esc(k)}:${esc((sp.roles[k]||{}).status||"?")}`).join(" · ") : "none registered yet") +
+        kv("Shared Budget Leases", `level=${esc(rb.pressure_level||"—")} · model=${esc(act.local_model||0)}/${esc(lim.local_model||0)} · capture=${esc(act.capture_perception||0)}/${esc(lim.capture_perception||0)} · mission=${esc(act.mission_worker||0)}/${esc(lim.mission_worker||0)}`);
+    }
     renderActiveMission(d.missions || []);
     renderErrors(d.errors || [], d.command_history || []);
     renderVisionAndProviders(d.vision || {is_live: false}, d.providers || {}, ol);
@@ -1155,6 +1235,8 @@ async function refresh(force=false) {
         }).join("")
       : `<div class="empty">No pending approvals.</div>`;
     renderAutonomy(d.autonomy || {}, d.resources || {});
+    renderCognitive(d.cognitive || {}, d.learning_queue || []);
+    renderHandoff(d.gemini_handoff || {});
 
     const m = d.mcp || {};
     document.getElementById("mcp").innerHTML =
@@ -1243,7 +1325,23 @@ async function refresh(force=false) {
     renderHistory();
     renderCmdHistory();
     setMsg("Updated " + new Date().toLocaleTimeString());
-  } catch (e) { setMsg("Error: " + e.message, "err"); }
+    window.__AERO_LAST_OK_MS = Date.now();
+  } catch (e) {
+    const ageS = window.__AERO_LAST_OK_MS ? ((Date.now() - window.__AERO_LAST_OK_MS) / 1000) : 999;
+    const dTag = document.getElementById("dashTag");
+    if (dTag) {
+      dTag.textContent = ageS > 15 ? "DASH: DISCONNECTED" : "DASH: STALE";
+      dTag.className = "tag " + (ageS > 15 ? "err" : "warn");
+    }
+    const hTag = document.getElementById("heroTag");
+    if (hTag && hTag.classList.contains("live")) {
+      hTag.textContent = "VOICE: STALE";
+      hTag.className = "tag warn";
+    }
+    const vd = document.getElementById("voiceDot");
+    if (vd) vd.className = "dot";
+    setMsg("Error: " + e.message, "err");
+  }
 }
 function renderHistory() {
   const src = window.__AERO_HIST || {chat: [], episodes: []};
@@ -1313,7 +1411,9 @@ function renderAutonomy(au, resSnap) {
     sg.innerHTML =
       kv("Current Effective Mode", `${au.effective_label || mode} (${mode})`) +
       kv("Pending Approvals / Mission", `${au.pending_approvals || 0} pending · Mission: ${au.active_mission_status || "IDLE"}`) +
-      kv("Turbo Resource Scaling", `level=${tc.level||"normal"} · max_readonly_workers=${tc.max_readonly_workers||1} · batch=${tc.batch_enabled?"ON":"OFF"}`) +
+      kv("Turbo Resource Scaling", `level=${tc.level||"normal"} · effective_workers=${tc.max_readonly_workers||1} · batch=${tc.batch_enabled?"ON":"OFF"}`) +
+      kv("Turbo Throttle Reason", esc(tc.reason || "resources_normal")) +
+      kv("Recovery Condition", esc(tc.recovery_condition || "Free RAM/commit headroom to scale up.")) +
       kv("RAM / Commit Free", `${(resSnap||{}).ram_avail_mb||0} MB / ${(resSnap||{}).commit_avail_mb||0} MB`);
   }
   const inv = document.getElementById("mandatoryInvList");
@@ -1370,6 +1470,106 @@ async function editApprovalPrompt(id) {
     const parsed = JSON.parse(raw);
     const r = await api(`/api/approvals/${encodeURIComponent(id)}/edit`, "POST", {action: parsed});
     setMsg(r.message || "Updated approval action.", "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+function renderHandoff(hf) {
+  const pill = document.getElementById("handoffStatePill");
+  const st = String(hf.state || "IDLE").toUpperCase();
+  if (pill) {
+    pill.textContent = st;
+    pill.className = "pill " + (st === "RESPONSE_RECEIVED" ? "ok" : (st === "FAILED" || st === "UNKNOWN" ? "err" : (st === "AWAITING_SEND_APPROVAL" ? "warn" : "")));
+  }
+  const el = document.getElementById("handoffPanel");
+  if (!el) return;
+  el.innerHTML =
+    kv("Provider / Browser", `${esc(hf.provider || "Gemini")} · ${hf.browser_connected ? "CDP CONNECTED" : "CDP OFFLINE (clipboard fallback)"}`) +
+    kv("Destination", esc(hf.destination || "https://gemini.google.com/app")) +
+    kv("Prompt Inserted / Verified", `${hf.prompt_inserted ? "YES" : "NO"} / ${hf.prompt_verified ? "VERIFIED" : "NO"}`) +
+    kv("Prompt Preview", esc(hf.prompt_preview || "—") + (hf.prompt_chars ? ` (${hf.prompt_chars} chars · #${esc(hf.prompt_fingerprint || "")})` : "")) +
+    kv("Approval / Send Status", `${esc(hf.approval_status || "none")}${hf.approval_expires_in_s ? ` (${hf.approval_expires_in_s}s left)` : ""} · ${esc(hf.send_status || "not_sent")}`) +
+    kv("Response Status", esc(hf.response_status || "idle")) +
+    kv("Response Viewer", esc(hf.response_text || "—")) +
+    (hf.failure_reason ? kv("Failure / Recovery", `${esc(hf.failure_reason)} — ${esc(hf.recovery_hint || "")}`) : "");
+}
+async function handoffEdit() {
+  const nxt = window.prompt("Updated Gemini prompt (invalidates prior approval token):", "");
+  if (!nxt) return;
+  try {
+    const r = await api("/api/handoff/edit", "POST", {prompt: nxt});
+    setMsg(r.ok ? "Prompt updated; fresh approval required." : (r.error || "Edit failed"), r.ok ? "ok" : "err");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function handoffCancel() {
+  try {
+    await api("/api/handoff/cancel", "POST", {});
+    setMsg("Gemini handoff cancelled.", "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+function renderCognitive(cog, q) {
+  const mp = document.getElementById("cogModePill");
+  const mode = String(cog.mode || "shadow");
+  if (mp) {
+    mp.textContent = mode.toUpperCase();
+    mp.className = "pill " + (mode === "on" ? "ok" : (mode === "off" ? "" : "warn"));
+  }
+  const el = document.getElementById("cognitiveStatus");
+  if (el) {
+    const ld = cog.last_decision || null;
+    const lr = cog.last_reflection || null;
+    const lx = cog.last_execution || null;
+    const ldis = cog.last_disagreement || null;
+    const cs = cog.capability_summary || {};
+    const mc = cog.missing_capabilities || [];
+    const integrityLbl = ld ? (ld.integrity_ok === false ? `BLOCKED (${ld.integrity_reason || "integrity"})` : "OK") : "—";
+    const verifyLbl = lx ? `${lx.verified === true ? "VERIFIED" : (lx.verified === false ? "FAILED" : "UNKNOWN")}` : (lr ? esc(lr.verdict) : "—");
+    const vm = cs.verification_maturity || {};
+    const pSkills = cs.priority_skills || [];
+    const pTxt = pSkills.length
+      ? pSkills.map(s => `${esc(s.name)}: ${esc(s.maturity)}${s.configured ? "" : " (unconfigured)"}`).join(" · ")
+      : "—";
+    el.innerHTML =
+      kv("Status", cog.active ? `Active (${cog.trace_count || 0} traces)` : `Idle (${mode})`) +
+      kv("Runtime Capabilities", cs.total ? `${cs.available_count}/${cs.total} available (${cs.unconfigured_count || 0} unconfigured, ${cs.restricted_count || 0} gated, ${cs.verified_e2e_count || 0} E2E verified)` : "—") +
+      kv("Verification Maturity", cs.total ? `E2E=${vm.end_to_end_verified || 0} · Simulated=${vm.simulated_execution || 0} · Unverified=${vm.unverified || 0}` : "—") +
+      kv("Priority Skills", pTxt) +
+      kv("Unavailable / Missing", mc.length ? esc(mc.join(", ")) : "none") +
+      kv("Interpreted Goal", ld ? esc(ld.interpreted_goal || "—") : "—") +
+      kv("Selected Capability", ld ? `${esc(ld.selected_action)} (${esc(ld.confidence_band || "—")}${ld.confidence!=null?` · ${Math.round(ld.confidence*100)}%`:""})` : "—") +
+      kv("Decision Summary", ld ? esc(ld.selection_reason_summary || "—") : "—") +
+      kv("Intent Integrity", esc(integrityLbl)) +
+      kv("Risk & Permissions", ld ? `${esc(ld.risk_level || "—")} · ${esc(ld.permissions_required || "—")}${ld.requires_approval ? " · APPROVAL REQ" : ""}` : "—") +
+      kv("Router Disagreement", ldis ? `${esc(ldis.router_action || "none")} vs ${esc(ldis.cognitive_action || "—")} (${esc(ldis.reason || "diff")})` : "none recorded") +
+      kv("Final Verification", `${verifyLbl} · ${Number(cog.pending_learning_count || q.length || 0)} pending lessons`);
+  }
+  const lq = document.getElementById("learningQueue");
+  if (lq) {
+    lq.innerHTML = (q && q.length)
+      ? q.map(it => `<div class="kv"><span><span class="pill warn">${esc(it.kind)}</span> <span class="mono">${esc(it.item_id)}</span> ${esc(it.summary)}</span><span class="row">${it.kind==='alias'?`<button onclick="checkLearning('${esc(it.item_id)}')">Check</button><button onclick="editLearning('${esc(it.item_id)}')">Edit</button>`:''}<button onclick="decideLearning('${esc(it.item_id)}','defer')">Defer</button><button class="ok" onclick="decideLearning('${esc(it.item_id)}','approve')">Approve</button><button class="err" onclick="decideLearning('${esc(it.item_id)}','reject')">Reject</button></span></div>`).join("")
+      : `<div class="empty">No pending learning proposals.</div>`;
+  }
+}
+async function checkLearning(id) {
+  try {
+    const r = await api(`/api/learning/${encodeURIComponent(id)}/evaluate`, "POST", {});
+    setMsg(`${id} -> ${r.recommendation || "checked"} (safety=${r.safety_ok}, conflicts=${(r.regression_conflicts||[]).length})`, r.safety_ok ? "ok" : "err");
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function editLearning(id) {
+  const nxt = window.prompt(`Updated target command for ${id} (stays pending approval):`, "");
+  if (!nxt) return;
+  try {
+    const r = await api(`/api/learning/${encodeURIComponent(id)}/edit`, "POST", {target_command: nxt});
+    setMsg(r.message || `Updated ${id}.`, "ok");
+    refresh(true);
+  } catch (e) { setMsg("Error: " + e.message, "err"); }
+}
+async function decideLearning(id, dec) {
+  try {
+    const r = await api(`/api/learning/${encodeURIComponent(id)}/${dec}`, "POST", {});
+    setMsg(r.message || `Learning ${id} ${dec}d.`, "ok");
     refresh(true);
   } catch (e) { setMsg("Error: " + e.message, "err"); }
 }

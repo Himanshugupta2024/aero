@@ -251,6 +251,72 @@ class TestAntigravityVoiceFixes(unittest.TestCase):
         self.assertTrue(any("repeat" in s.lower() or "catch" in s.lower() for s in spoken), msg=spoken)
         self.assertEqual(executed, [("open_app", "Antigravity")])
 
+    def test_05_antigravity_screenshot_handoff_and_clarify_dedupe(self) -> None:
+        from PIL import Image
+
+        from local_agent.executor import WindowsExecutor
+        from local_agent.router import Intent, combine_clarification_reply
+        from local_agent.router_matchers import _match_ide_relay
+
+        # 1. "Take screenshot and send to antigravity." routes directly (never asks ChatGPT/Gemini/Claude).
+        it1 = self.router.route("Take screenshot and send to antigravity.")
+        self.assertEqual(len(it1), 1)
+        self.assertEqual(it1[0].kind, "screenshot_to_ai")
+        self.assertEqual(it1[0].target, "antigravity")
+        self.assertTrue(it1[0].confirm)
+
+        # 2. Duplicate "send to" stripped in screenshot_dest clarification merge.
+        merged = combine_clarification_reply("take screenshot and send to", "screenshot_dest", "Send to antigravity IDE.")
+        self.assertEqual(merged, "take screenshot and send to antigravity")
+
+        # 3. "Now this screenshot sent to antigravity." reuses last_screenshot and is NEVER hijacked by ide_relay.
+        self.router.last_app = "Antigravity"
+        shot_p = str(Path(self._tmp.name) / "shot.png")
+        self.router.context_mgr.create_task(
+            task_type="screenshot",
+            user_intent="take screenshot",
+            entities={"last_screenshot": shot_p},
+        )
+        self.assertIsNone(_match_ide_relay("Now this screenshot sent to antigravity.", allow_implicit_antigravity=True))
+        self.assertIsNone(_match_ide_relay("Now send the screenshot to this draft.", allow_implicit_antigravity=True))
+
+        it2 = self.router.route("Now this screenshot sent to antigravity.")
+        self.assertEqual(len(it2), 1)
+        self.assertEqual(it2[0].kind, "screenshot_to_ai")
+        self.assertEqual(it2[0].target, "antigravity")
+        self.assertTrue(it2[0].args.get("reuse_last"))
+        self.assertEqual(it2[0].args.get("last_screenshot"), shot_p)
+
+        it3 = self.router.route("Now send the screenshot to this draft.")
+        self.assertEqual(len(it3), 1)
+        self.assertEqual(it3[0].kind, "screenshot_to_ai")
+        self.assertEqual(it3[0].target, "antigravity")
+
+        # 4. Pure text Antigravity relay still routes to ide_relay(draft).
+        ir = _match_ide_relay("read Antigravity's latest response and draft a reply", allow_implicit_antigravity=True)
+        self.assertIsNotNone(ir)
+        self.assertEqual(ir.kind, "ide_relay")
+
+        # 5. Executor reuses last_screenshot, copies to clipboard, focuses Antigravity IDE (manual Ctrl+V).
+        shot = Path(self._tmp.name) / "shot.png"
+        Image.new("RGB", (64, 64), (16, 24, 39)).save(shot)
+        ex = WindowsExecutor(memory=self.router.memory)
+        with (
+            mock.patch("local_agent.permission_policy.is_protected_path", return_value=(False, "")),
+            mock.patch("local_agent.screen_find.write_clipboard_image_png", return_value=True) as m_cb,
+            mock.patch("local_agent.window_reuse.list_visible_windows", return_value=[{"hwnd": 77, "title": "aero-public - Antigravity IDE", "proc": "Antigravity.exe"}]),
+            mock.patch("local_agent.window_reuse.focus_and_restore", return_value=True) as m_foc,
+        ):
+            res = ex._screenshot_to_ai(
+                Intent("screenshot_to_ai", target="antigravity", args={"reuse_last": True, "last_screenshot": str(shot)}),
+                reply_lang="en",
+            )
+        self.assertTrue(res.ok and res.verified)
+        self.assertEqual(res.action_taken, "screenshot_to_antigravity_handoff")
+        self.assertIn("Ctrl+V", res.message)
+        m_cb.assert_called_once()
+        m_foc.assert_called_once_with(77)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import threading
+import time
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
@@ -110,6 +111,50 @@ def _scrub_obj(obj: Any, extra_secrets: list[str]) -> Any:
 
 
 _LOGO_SVG_PATH = Path(__file__).resolve().parent.parent / "assets" / "aero-logo.svg"
+
+
+def _get_handoff_status_safe() -> dict[str, Any]:
+    try:
+        from .gemini_handoff import get_shared_gemini_handoff
+
+        return get_shared_gemini_handoff().current_status()
+    except Exception:
+        return {"provider": "Gemini", "state": "IDLE", "browser_connected": False}
+
+
+_VOICE_DIAG_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
+def _get_runtime_ops_snapshots() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Read-only snapshots for ProcessSupervisor, ResourceBudget, and 30s-cached voice diagnostics."""
+    global _VOICE_DIAG_CACHE
+    sup_snap: dict[str, Any] = {"healthy": True, "roles": {}, "orphans": [], "stale": []}
+    budget_snap: dict[str, Any] = {"pressure_level": "unknown", "limits": {}, "active": {}}
+    vd_snap: dict[str, Any] = {"rows_analyzed": 0, "bottleneck_stage": None, "language_breakdown": {}}
+    try:
+        from .process_supervisor import ProcessSupervisor
+
+        sup_snap = ProcessSupervisor().inspect_all(prune_orphans=False)
+    except Exception:
+        pass
+    try:
+        from .resource_budget import get_shared_resource_budget
+
+        budget_snap = get_shared_resource_budget().snapshot()
+    except Exception:
+        pass
+    now_m = time.monotonic()
+    if _VOICE_DIAG_CACHE is not None and (now_m - _VOICE_DIAG_CACHE[0]) < 30.0:
+        vd_snap = dict(_VOICE_DIAG_CACHE[1])
+    else:
+        try:
+            from .voice_diagnostics import run_readonly_voice_report
+
+            vd_snap = run_readonly_voice_report(limit=100, include_mic_probe=False)
+            _VOICE_DIAG_CACHE = (now_m, dict(vd_snap))
+        except Exception:
+            pass
+    return sup_snap, budget_snap, vd_snap
 
 
 def _read_live_voice_state() -> dict[str, Any]:
@@ -306,6 +351,11 @@ def collect_dashboard_status(
     voice_state = _read_live_voice_state()
     errors_list, cmd_hist_list = command_center.classify_error_events(failures, utt_rows, pressure=pressure, limit=25)
     voice_health = command_center.build_voice_health(mic, voice_state, lat, channels=mic_ch)
+    from .status_contracts import classify_dashboard_connectivity, classify_voice_worker_state
+
+    mic_ok_val: bool | None = bool(mic.get("online")) if "online" in mic else (None if not mic.get("device") else ("offline" not in str(mic.get("device") or "").lower()))
+    voice_worker = classify_voice_worker_state(voice_state, mic_available=mic_ok_val)
+    dashboard_state = classify_dashboard_connectivity(0.0, connected=True)
     vision_snap = command_center.build_vision_snapshot(voice_state)
     provider_diag = command_center.build_provider_diagnostics(br, ollama, lat)
     episodes_rows: list[dict[str, str]] = []
@@ -372,6 +422,52 @@ def collect_dashboard_status(
     except Exception:
         missions_list = []
         artifacts_list = []
+    cognitive_snap: dict[str, Any] = {"mode": "shadow", "active": False, "trace_count": 0, "pending_learning_count": 0}
+    learning_queue_items: list[dict[str, Any]] = []
+    try:
+        from .cognitive import get_shared_core
+        from .learning import LearningEngine
+        from .skill_registry import build_default_registry
+
+        global _COG_RUNTIME_REGISTRY
+        try:
+            _COG_RUNTIME_REGISTRY
+        except NameError:
+            _COG_RUNTIME_REGISTRY = build_default_registry()
+        c_core = get_shared_core(memory=mem, registry=_COG_RUNTIME_REGISTRY)
+        cognitive_snap = c_core.get_status_snapshot()
+        rq = LearningEngine(mem).review_queue(scan_habits_now=False)
+        for grp, kind_lbl in (
+            ("pending_aliases", "alias"),
+            ("pending_failures", "failure"),
+            ("pending_patterns", "pattern"),
+            ("pending_preferences", "preference"),
+        ):
+            for it in (rq.get(grp) or [])[:5]:
+                if isinstance(it, dict) and it.get("item_id"):
+                    learning_queue_items.append(
+                        {
+                            "item_id": str(it["item_id"]),
+                            "kind": kind_lbl,
+                            "summary": scrub_secrets(
+                                str(
+                                    it.get("source_phrase")
+                                    or it.get("command")
+                                    or it.get("suggested_name")
+                                    or it.get("pref_key")
+                                    or it["item_id"]
+                                )
+                            )[:110],
+                            "detail": scrub_secrets(
+                                str(it.get("target_command") or it.get("error_detail") or it.get("reason") or "")
+                            )[:140],
+                            "status": str(it.get("status") or "pending"),
+                        }
+                    )
+        cognitive_snap["pending_learning_count"] = len(learning_queue_items)
+    except Exception:
+        pass
+    sup_snap, budget_snap, vd_snap = _get_runtime_ops_snapshots()
     payload: dict[str, Any] = {
         "resources": {
             "summary": resources.format_resource_summary(snap),
@@ -424,6 +520,8 @@ def collect_dashboard_status(
             "stt_language": str(v_settings.get("stt_language") or "auto"),
         },
         "voice_state": voice_state,
+        "voice_worker": voice_worker,
+        "dashboard_state": dashboard_state,
         "voice_health": voice_health,
         "voice_perf": voice_perf,
         "voice_latency": lat,
@@ -433,6 +531,12 @@ def collect_dashboard_status(
         "mcp": mcp_h,
         "autonomy": _collect_autonomy_snapshot(pressure=pressure, pending_approvals=len(approvals), missions=missions_list),
         "approvals": [_enrich_approval_safe(a) for a in approvals],
+        "cognitive": cognitive_snap,
+        "gemini_handoff": _get_handoff_status_safe(),
+        "supervisor": sup_snap,
+        "resource_budget": budget_snap,
+        "voice_diagnostics": vd_snap,
+        "learning_queue": learning_queue_items[:12],
         "recent_failures": failures,
         "chat_history": chat_history,
         "episodes": episodes_rows,
@@ -640,15 +744,28 @@ def create_dashboard_server(
                     else:
                         snap = dict(get_status(False, force=force))
                     if "voice_status" in hooks:
+                        from .status_contracts import classify_voice_worker_state
+
                         vs = hooks["voice_status"]()
                         snap["voice_state"] = vs
+                        mic_prev = snap.get("mic") if isinstance(snap.get("mic"), dict) else {}
+                        mic_ok_live: bool | None = bool(mic_prev.get("online")) if "online" in mic_prev else (None if not mic_prev.get("device") else ("offline" not in str(mic_prev.get("device") or "").lower()))
+                        snap["voice_worker"] = classify_voice_worker_state(vs, mic_available=mic_ok_live)
+                        snap["dashboard_state"] = "CONNECTED"
                         if isinstance(snap.get("voice_health"), dict):
+                            live_mic = str(vs.get("active_mic") or "").strip()
+                            live_eng = str(vs.get("wake_engine") or "").strip()
+                            live_ws = str(vs.get("wake_state") or "").strip()
+                            is_on = bool(vs.get("running") or vs.get("standby_running"))
                             snap["voice_health"] = {
                                 **snap["voice_health"],
-                                "standby_running": bool(vs.get("running") or vs.get("standby_running")),
+                                "standby_running": is_on,
+                                "device": live_mic if (is_on and live_mic) else snap["voice_health"].get("device"),
+                                "wake_engine": live_eng or snap["voice_health"].get("wake_engine"),
+                                "audio_level_dbfs": vs.get("audio_level_dbfs") if isinstance(vs.get("audio_level_dbfs"), (int, float)) else snap["voice_health"].get("audio_level_dbfs"),
                                 "state_label": str(vs.get("label") or snap["voice_health"].get("state_label") or ""),
                                 "state_key": str(vs.get("state") or snap["voice_health"].get("state_key") or ""),
-                                "wake_state": "active_standby" if (vs.get("running") or vs.get("standby_running")) else "stopped",
+                                "wake_state": live_ws if (is_on and live_ws) else ("active_standby" if is_on else "stopped"),
                             }
                     self._send_json(HTTPStatus.OK, snap)
                 except Exception as exc:
@@ -782,6 +899,22 @@ def create_dashboard_server(
                 res_g = mgr.set_extra_confirm_prompts(bool(req_g["extra_confirm_prompts"]), actor="dashboard")
                 mem.log_audit(source="dashboard", action="guardrails_extra_confirm", target="global", permission="reversible", ok=bool(res_g.get("ok")), verifier="result_ok", detail=f"extra_confirm={req_g['extra_confirm_prompts']}")
                 self._send_json(HTTPStatus.OK if res_g.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR, {**res_g, "autonomy": mgr.snapshot()})
+                return
+            if parsed.path == "/api/handoff/cancel":
+                from .gemini_handoff import get_shared_gemini_handoff
+
+                self._send_json(HTTPStatus.OK, get_shared_gemini_handoff().cancel())
+                return
+            if parsed.path == "/api/handoff/edit":
+                try:
+                    req_h = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                from .gemini_handoff import get_shared_gemini_handoff
+
+                out_h = get_shared_gemini_handoff().edit_prompt(str((req_h or {}).get("prompt") or ""))
+                self._send_json(HTTPStatus.OK if out_h.get("ok") else HTTPStatus.CONFLICT, out_h)
                 return
             if parsed.path == "/api/approvals/approve-safe":
                 from .autonomy_modes import ActionRiskClass, enrich_approval_item
@@ -1164,6 +1297,47 @@ def create_dashboard_server(
                     self._send_json(HTTPStatus.OK, {"ok": True, "id": aid, "status": dec, "message": note})
                 else:
                     self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": msg})
+                return
+            if parsed.path.startswith("/api/learning/"):
+                parts_l = [p for p in parsed.path.split("/") if p]
+                if len(parts_l) == 4 and parts_l[3] in {"approve", "reject", "defer", "edit", "evaluate"}:
+                    lid = parts_l[2].strip().upper()
+                    verb_l = parts_l[3]
+                    if not re.match(r"^(?:AL|PT|FL|PR|FB)-\d{1,8}$", lid):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid learning item ID."})
+                        return
+                    from .learning import LearningEngine
+
+                    l_eng = LearningEngine(mem)
+                    if verb_l == "approve":
+                        l_res = l_eng.approve_item(lid, actor="dashboard")
+                    elif verb_l == "reject":
+                        l_res = l_eng.reject_item(lid, actor="dashboard")
+                    elif verb_l == "defer":
+                        l_res = l_eng.defer_item(lid, actor="dashboard")
+                    elif verb_l == "edit":
+                        try:
+                            eb = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                        except Exception:
+                            eb = {}
+                        new_tgt = str((eb or {}).get("target_command") or "").strip()
+                        l_res = l_eng.edit_alias_item(lid, new_tgt, actor="dashboard")
+                    else:
+                        from .cognitive.learning_eval import evaluate_alias_proposal
+                        from .router import IntentRouter
+
+                        row_hit = next((x for x in l_eng.list_corrections(limit=200) if x.get("item_id") == lid), None)
+                        if row_hit is None:
+                            l_res = {"ok": False, "error": f"Evaluation currently supports alias proposals (AL-N); '{lid}' not found."}
+                        else:
+                            l_res = evaluate_alias_proposal(
+                                str(row_hit.get("source_phrase") or ""),
+                                str(row_hit.get("target_command") or ""),
+                                router=IntentRouter(memory=mem),
+                            )
+                    self._send_json(HTTPStatus.OK if l_res.get("ok") else HTTPStatus.CONFLICT, l_res)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown learning endpoint."})
                 return
             mm = _MISSION_PATH_RE.match(parsed.path)
             if mm:

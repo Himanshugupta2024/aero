@@ -158,7 +158,7 @@ def _classify_error_category(action: str, detail: str, status: str = "") -> str:
         return "window_focus_failure"
     if any(k in blob for k in ("verif", "postcondition", "mismatch", "not_verified")):
         return "verification_failure"
-    if any(k in blob for k in ("unrecognized", "not understood", "unclear", "no_match", "unknown_intent")):
+    if any(k in blob for k in ("unrecognized", "not understood", "not_understood", "unclear", "no_match", "unknown_intent")):
         return "unrecognized_utterance"
     return "llm_api_error" if "error" in blob else "verification_failure"
 
@@ -344,14 +344,18 @@ def build_voice_health(
 ) -> dict[str, Any]:
     """Assemble Voice Health Center payload with honest live/cached/historical status."""
     requested = str(mic_info.get("requested") or "").strip()
-    resolved = str(mic_info.get("resolved_label") or requested or "default").strip()
+    live_active_mic = str(voice_state.get("active_mic") or "").strip()
+    resolved = live_active_mic if (bool(voice_state.get("running") or voice_state.get("standby_running")) and live_active_mic) else str(mic_info.get("resolved_label") or requested or "default").strip()
     fallback = bool(mic_info.get("fallback_to_default"))
     conn_state = "fallback_active" if fallback else ("connected" if resolved and resolved != "default" else "unknown")
-    wake_raw = (os.environ.get("AERO_WAKE_ENGINE") or "").strip().lower()
+    live_wake_eng = str(voice_state.get("wake_engine") or "").strip().lower()
+    wake_raw = live_wake_eng or (os.environ.get("AERO_WAKE_ENGINE") or "").strip().lower()
     if wake_raw in {"sherpa", "sherpa-onnx", "sherpa_onnx", "kws"}:
         wake_mode = "sherpa"
     elif wake_raw == "legacy":
         wake_mode = "legacy"
+    elif wake_raw == "error":
+        wake_mode = "error"
     else:
         wake_dir = Path(os.environ.get("AERO_HOME") or (Path.home() / ".aero")) / "wake"
         has_sherpa = False
@@ -363,9 +367,12 @@ def build_voice_health(
         wake_mode = "sherpa" if has_sherpa else "legacy"
     running = bool(voice_state.get("running") or voice_state.get("standby_running"))
     audio_lvl = voice_state.get("audio_level_dbfs")
+    live_ws = str(voice_state.get("wake_state") or "").strip().lower()
+    wake_state_out = live_ws if (running and live_ws) else ("active_standby" if running else "stopped")
     return {
         "requested_mic": requested or resolved,
         "device": resolved,
+        "active_mic_live": live_active_mic,
         "connection_state": conn_state,
         "fallback_active": fallback,
         "hostapi": str(mic_info.get("resolved_host") or ""),
@@ -374,7 +381,7 @@ def build_voice_health(
         "variants": len(mic_info.get("variants") or []),
         "audio_level_dbfs": audio_lvl if isinstance(audio_lvl, (int, float)) else None,
         "wake_engine": wake_mode,
-        "wake_state": "active_standby" if running else "stopped",
+        "wake_state": wake_state_out,
         "stt_provider": str(lat_hist.get("last_stt_provider") or ""),
         "last_wake_ts": float(lat_hist.get("last_wake_ts") or 0.0) or None,
         "last_wake_ms": float(lat_hist.get("last_wake_ms") or 0.0) or None,

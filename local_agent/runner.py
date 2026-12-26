@@ -2063,6 +2063,12 @@ async def _run_voice(
                     rearm_listening = True
                     return "ai_unavailable"
                 print(_not_understood_hint(text), flush=True)
+                _clip_s = round(len(audio) / max(1.0, float(rate) * 2.0), 2) if audio else 0.0
+                if turn_wake_source == "ptt" and 0.0 < _clip_s < 1.1:
+                    print(
+                        f"[Mic hint] Short clip ({_clip_s:.2f}s) on {mic_label} — speak slightly after Ctrl+Alt+Space or check Bluetooth HFP mic warmup.",
+                        flush=True,
+                    )
                 _set_ov_state("waiting", "Not understood — try open/play/ask", fallback_color="#f59e0b")
                 _log_v("not_understood", intents=[], ok=False, lang=reply_lang, app_title=get_foreground_title())
                 if len(text.split()) >= 2:
@@ -2406,8 +2412,33 @@ async def _run_voice(
             last_rate = rate
             if ks.stopped:
                 continue
+            cur_dbfs = rms_dbfs(pcm)
             _meter_lbl = "ACTIVE" if active else ("WAKE:off" if wake_engine_failed else ("WAKE:sherpa" if wake_engine_active else "STANDBY"))
-            mic_meter.update(rms_dbfs(pcm), label=_meter_lbl)
+            mic_meter.update(cur_dbfs, label=_meter_lbl)
+            _ov_state_path = getattr(overlay, "state_path", None)
+            _now_vpub = time.monotonic()
+            if _ov_state_path is not None and (_now_vpub - locals().get("_last_vpub_ts", 0.0)) >= 0.75:
+                _last_vpub_ts = _now_vpub
+                try:
+                    from .desktop_state import publish_desktop_state as _pub_ds
+
+                    _idle_lbl, _idle_c = _idle_status()
+                    _w_eng = "error" if wake_engine_failed else ("sherpa" if wake_engine_active else "legacy")
+                    _w_st = "active" if active else ("error" if wake_engine_failed else ("standby" if standby else "paused"))
+                    _pub_ds(
+                        _idle_lbl,
+                        _idle_c,
+                        path=_ov_state_path,
+                        state=("listening" if active else "idle"),
+                        voice={
+                            "active_mic": str(mic_label or ""),
+                            "wake_engine": _w_eng,
+                            "wake_state": _w_st,
+                            "audio_level_dbfs": round(float(cur_dbfs), 1),
+                        },
+                    )
+                except Exception:
+                    pass
             if standby and not active and (wake_engine_active or wake_engine_failed):
                 # Phase 9 streaming wake path: never run Whisper/cloud STT while in standby.
                 if wake_engine_failed:

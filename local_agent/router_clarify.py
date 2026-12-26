@@ -571,14 +571,22 @@ def combine_clarification_reply(
             )
         ):
             return "save screenshot locally"
-        ai_hit = _resolve_ai_site(re.sub(r"^(?:to|on|in|par|pe|ko)\s+", "", low_rep).strip())
+        cleaned_dest = re.sub(
+            r"^(?:(?:please|just)\s+)?(?:(?:send|sent|share|upload|attach)(?:\s+(?:it|this|the\s+screenshot|screenshot))?\s+)?(?:to|on|in|into|par|pe|ko)\s+",
+            "",
+            low_rep,
+            flags=re.I,
+        ).strip(" .!?।")
+        if re.fullmatch(r"anti[\s-]*gravit(?:y|a)(?:\s+ide)?", cleaned_dest):
+            return "take screenshot and send to antigravity"
+        ai_hit = _resolve_ai_site(cleaned_dest)
         if ai_hit is not None:
             return f"take screenshot and send to {ai_hit[0]}"
         if re.search(r"\b(?:whatsapp|email|gmail|mail)\b", low_rep):
-            return f"take screenshot and send on {rep}"
+            return f"take screenshot and send on {cleaned_dest or rep}"
         if len(rep.split()) >= 5 or re.search(r"(?:screenshot|screen|chat\s*gpt|chatgpt|gemini|claude)", rep, re.I):
             return rep
-        return f"take screenshot and send to {rep}"
+        return f"take screenshot and send to {cleaned_dest or rep}"
     if slot == "image_prompt":
         m_site = re.search(rf"\bon\s+({_AI_SITE_ALT})\b", orig, re.I)
         site = m_site.group(1) if m_site else "gemini"

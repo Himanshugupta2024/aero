@@ -26,6 +26,7 @@ DEFAULT_UTTERANCE_LOG_PATH = DEFAULT_HOME_DIR / "utterances.jsonl"
 _ATOMIC_MAX_BYTES = 16_384
 _CAPTURE_PRESERVE_MAX_AGE_S = 20.0
 _CAPTURE_KEYS = ("capture_state", "capture_fps", "dropped_frames", "cloud_sharing", "egress_provider")
+_VOICE_TELEMETRY_KEYS = ("active_mic", "wake_engine", "wake_state", "audio_level_dbfs")
 
 
 def _clean_egress_provider(value: Any) -> str:
@@ -110,6 +111,7 @@ def publish_desktop_state(
     path: Path | None = None,
     state: str = "",
     capture: dict[str, Any] | None = None,
+    voice: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically publish the latest Aero voice/overlay status for the floating Control Bar."""
     dst = path or DEFAULT_DESKTOP_STATE_PATH
@@ -151,6 +153,29 @@ def publish_desktop_state(
                             payload["egress_provider"] = _clean_egress_provider(prev.get("egress_provider"))
             except Exception:
                 pass
+    if isinstance(voice, dict):
+        am = scrub_secrets(" ".join(str(voice.get("active_mic") or "").split()).strip())[:96]
+        if am:
+            payload["active_mic"] = am
+        we = str(voice.get("wake_engine") or "").strip().lower()[:24]
+        if we:
+            payload["wake_engine"] = we
+        ws = str(voice.get("wake_state") or "").strip().lower()[:24]
+        if ws:
+            payload["wake_state"] = ws
+        lvl = voice.get("audio_level_dbfs")
+        if isinstance(lvl, (int, float)):
+            payload["audio_level_dbfs"] = round(float(lvl), 1)
+    elif dst.is_file():
+        try:
+            if dst.stat().st_size <= _ATOMIC_MAX_BYTES:
+                prev_v = json.loads(dst.read_text(encoding="utf-8"))
+                if isinstance(prev_v, dict) and (cur_ts - float(prev_v.get("ts") or 0.0)) <= 60.0:
+                    for vk in _VOICE_TELEMETRY_KEYS:
+                        if vk in prev_v:
+                            payload[vk] = prev_v[vk]
+        except Exception:
+            pass
     return _atomic_write_json(dst, payload)
 
 
@@ -213,6 +238,9 @@ def read_desktop_state(
             out["cloud_sharing"] = bool(raw.get("cloud_sharing", False))
         elif "cloud_sharing" in raw:
             out["cloud_sharing"] = bool(raw.get("cloud_sharing", False))
+        for vk in _VOICE_TELEMETRY_KEYS:
+            if vk in raw:
+                out[vk] = raw[vk]
         return out
     except Exception:
         return fallback

@@ -2226,6 +2226,46 @@ class LearningEngine:
         self._log_event(itype, fid_str, "approved", actor=actor, before=before, after=after, detail=f"Approved {fid_str}")
         return {"ok": True, "item_id": fid_str, "status": "approved", "item": after}
 
+    def defer_item(self, item_id: str, *, actor: str = "cli") -> dict[str, Any]:
+        """Defer a learning proposal out of the active pending queue without deleting or approving it."""
+        itype, row_id = parse_item_id(item_id)
+        if itype is None or row_id is None:
+            return {"ok": False, "error": f"Invalid learning ID '{item_id}'."}
+        table = _TYPE_TO_TABLE[itype]
+        now = time.time()
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, itype, row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Item '{item_id}' not found."}
+                if str(before.get("status")) == "approved":
+                    return {"ok": False, "error": f"Item '{item_id}' is already approved; use undo/reject instead."}
+                conn.execute(f"UPDATE {table} SET status='deferred', decided_at=? WHERE id=?", (now, row_id))
+                after = self._row_dict(conn, itype, row_id)
+        self._log_event(itype, item_id, "deferred", actor=actor, detail="Deferred out of active inbox.")
+        return {"ok": True, "item_id": item_id, "status": "deferred", "item": after, "message": f"Deferred {item_id}."}
+
+    def edit_alias_item(self, item_id: str, target_command: str, *, actor: str = "cli") -> dict[str, Any]:
+        """Update a pending/deferred alias proposal's target command; stays pending for fresh approval."""
+        itype, row_id = parse_item_id(item_id)
+        if itype != "alias" or row_id is None:
+            return {"ok": False, "error": "Only alias proposals (AL-N) support target editing."}
+        ok_t, clean_t, err_t = validate_target_command(target_command)
+        if not ok_t:
+            return {"ok": False, "error": err_t, "blocked": True}
+        with self.memory._lock:
+            with self.memory._db() as conn:
+                before = self._row_dict(conn, itype, row_id)
+                if before is None:
+                    return {"ok": False, "error": f"Item '{item_id}' not found."}
+                conn.execute(
+                    "UPDATE learned_aliases SET target_command=?, status='pending', decided_at=NULL WHERE id=?",
+                    (clean_t, row_id),
+                )
+                after = self._row_dict(conn, itype, row_id)
+        self._log_event("alias", item_id, "edited", actor=actor, detail=f"Updated target command to '{clean_t[:80]}' (remains pending).")
+        return {"ok": True, "item_id": item_id, "status": "pending", "item": after, "message": f"Updated {item_id} (still pending approval)."}
+
     def reject_item(self, item_id: str, *, actor: str = "cli") -> dict[str, Any]:
         itype, row_id = parse_item_id(item_id)
         if itype is None or row_id is None:

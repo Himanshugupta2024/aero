@@ -769,6 +769,9 @@ class WindowsExecutor:
         if k == "resume_media":
             return self._resume_media(intent, reply_lang=reply_lang)
 
+        if k == "resume_work":
+            return self._resume_work(intent, reply_lang=reply_lang)
+
         if k == "site_search":
             return self._site_search(intent, reply_lang=reply_lang)
 
@@ -979,13 +982,74 @@ class WindowsExecutor:
         from .router_matchers import _resolve_ai_site
         from .screen_find import capture_screen_frame, uia_password_rects_checked, write_clipboard_image_png
         from .user_config import screenshot_auto_send
-        from .window_reuse import find_matching_browser_tab, focus_and_restore
+        from .window_reuse import find_matching_browser_tab, focus_and_restore, list_visible_windows
+
+        lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
+        if str(intent.target or "").strip().lower() == "antigravity":
+            img_obj = None
+            reused_name = ""
+            if intent.args.get("reuse_last"):
+                cand_p = str(intent.args.get("last_screenshot") or "").strip()
+                if cand_p:
+                    try:
+                        from PIL import Image
+
+                        from .permission_policy import is_protected_path
+
+                        p_obj = Path(cand_p)
+                        is_prot, _ = is_protected_path(p_obj)
+                        if not is_prot and p_obj.is_file() and (time.time() - p_obj.stat().st_mtime) <= 600.0:
+                            with Image.open(p_obj) as _im:
+                                img_obj = _im.convert("RGB")
+                            reused_name = p_obj.name
+                    except Exception:
+                        img_obj = None
+            if img_obj is None:
+                snap_ag = capture_screen_frame(allow_sensitive=False)
+                if snap_ag is None:
+                    self._status("Screenshot blocked", "#f59e0b")
+                    return ExecutionResult(
+                        False,
+                        "Screenshot blocked (sensitive window detected or capture unavailable).",
+                        verified=True,
+                        action_taken="screenshot_to_antigravity_blocked",
+                    )
+                img_obj = snap_ag[0]
+            if not write_clipboard_image_png(img_obj):
+                return ExecutionResult(
+                    False,
+                    "Could not copy the screenshot to the clipboard.",
+                    verified=True,
+                    action_taken="screenshot_to_antigravity_failed",
+                )
+            ag_win = None
+            for w in list_visible_windows():
+                title_l = str(w.get("title") or "").lower()
+                proc_l = str(w.get("proc") or "").lower()
+                if "antigravity" in title_l or "antigravity" in proc_l:
+                    ag_win = w
+                    break
+            src_note = f" ({reused_name})" if reused_name else ""
+            if ag_win and focus_and_restore(int(ag_win.get("hwnd") or 0)):
+                self._status("Copied & focused Antigravity", "#22c55e")
+                return ExecutionResult(
+                    True,
+                    f"Screenshot copied{src_note} and focused Antigravity IDE. Press Ctrl+V to attach and send manually.",
+                    verified=True,
+                    action_taken="screenshot_to_antigravity_handoff",
+                )
+            self._status("Copied screenshot (open IDE)", "#f59e0b")
+            return ExecutionResult(
+                True,
+                f"Screenshot copied to clipboard{src_note}, but Antigravity IDE isn't open — open it and press Ctrl+V.",
+                verified=True,
+                action_taken="screenshot_to_antigravity_copied_only",
+            )
 
         hit = _resolve_ai_site(intent.target)
         if hit is None:
             return ExecutionResult(False, f"Unsupported AI destination: '{intent.target}'.", verified=True, action_taken="screenshot_to_ai_blocked")
         _norm_k, url, label = hit
-        lang = reply_lang if reply_lang in {"hi", "hinglish", "en"} else "en"
         auto_send = bool(screenshot_auto_send())
 
         if auto_send:
@@ -1482,9 +1546,15 @@ class WindowsExecutor:
         web_ai_prompt = str(intent.args.get("web_ai_prompt") or "").strip()
         if web_ai_prompt and not copy_prompt:
             copy_prompt = web_ai_prompt
+        from .status_contracts import classify_external_ai_handoff
+
         prompt_note = ""
+        copied_ok = False
+        pasted_ok = False
+        submitted_ok = False
         if copy_prompt:
             if _write_clipboard_text(copy_prompt):
+                copied_ok = True
                 prompt_note = " — prompt copied, press Ctrl+V and Enter"
             else:
                 prompt_note = f" — prompt: {copy_prompt[:80]}"
@@ -1502,12 +1572,23 @@ class WindowsExecutor:
                     auto_submit=bool(intent.args.get("auto_submit", False)),
                 )
                 if ai_res.get("ok"):
-                    sub_txt = " and submitted" if ai_res.get("submitted") else " (review and press Enter)"
+                    pasted_ok = True
+                    submitted_ok = bool(ai_res.get("submitted", False))
+                    sub_txt = " and submitted" if submitted_ok else " (review and press Enter)"
                     prompt_note = f" — prompt filled via CDP{sub_txt}"
                 elif ai_res.get("needs_user"):
                     prompt_note = f" — {ai_res.get('error')} (prompt copied; press Ctrl+V after)"
             except Exception:
                 pass
+        if copy_prompt or web_ai_prompt:
+            h_info = classify_external_ai_handoff(
+                url_opened=True,
+                prompt_copied=copied_ok,
+                prompt_pasted=pasted_ok,
+                user_submitted=submitted_ok,
+                response_received=False,
+            )
+            prompt_note += f" [handoff={h_info['state']}]"
 
         # v0.5: optional YouTube first-video click + playback verification via loopback CDP.
         if bool(intent.args.get("verify_video")) and "youtube.com/results" in url.lower():
@@ -2294,17 +2375,27 @@ class WindowsExecutor:
         )
 
     def _local_media_control(self, intent: Intent) -> ExecutionResult:
-        from .media_agent import control_local_player
+        from .media_agent import control_browser_media, control_local_player, normalize_browser_player
         from .screen_find import mean_abs_diff
 
         act = str(intent.target or "resume").strip().lower()
         player = str(intent.args.get("player") or "").strip().lower()
-        res = control_local_player(
-            act,
-            player=player,
-            capture_fn=frame_mad,
-            diff_fn=mean_abs_diff,
-        )
+        b_player = normalize_browser_player(player)
+        if b_player:
+            res = control_browser_media(act, browser=b_player, capture_fn=frame_mad, diff_fn=mean_abs_diff)
+        else:
+            res = control_local_player(
+                act,
+                player=player,
+                capture_fn=frame_mad,
+                diff_fn=mean_abs_diff,
+            )
+            # If no local player (VLC/WMP/mpv) is open and user gave no player name,
+            # automatically check for an already-open browser media window (YouTube/Netflix/etc.).
+            if not player and str(res.get("status") or "") == "player_not_running":
+                b_res = control_browser_media(act, browser="browser", capture_fn=frame_mad, diff_fn=mean_abs_diff)
+                if b_res.get("status") != "browser_not_running":
+                    res = b_res
         ok = bool(res.get("ok"))
         verified = bool(res.get("verified"))
         msg = str(res.get("message") or "Local player control finished.")
@@ -3303,6 +3394,89 @@ class WindowsExecutor:
             return played
         return ExecutionResult(True, f"Resumed '{title}' ({note}).", verified=True, action_taken="resume_media")
 
+    def _resume_work(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
+        """Reopen and resume unfinished mission, goal checkpoint, or saved project safely."""
+        from .autonomy_modes import get_mode_manager
+        from .mission_engine import MissionEngine
+        from .work_resume import format_choices_prompt, resolve_unfinished_work
+
+        if self.killswitch is not None and self.killswitch.stopped:
+            return ExecutionResult(False, "Stopped by KillSwitch — resume cancelled.", verified=True, action_taken="resume_work_cancelled")
+
+        query = str(intent.target or intent.args.get("query") or "").strip()
+        explicit_id = str(intent.args.get("item_id") or "").strip()
+        mode_mgr = get_mode_manager()
+        eng = MissionEngine(memory=self.memory)
+        res = resolve_unfinished_work(
+            memory=self.memory,
+            mission_store=eng.store,
+            query=explicit_id or query,
+        )
+        st_kind = str(res.get("status") or "none")
+        if st_kind == "none":
+            msg = (
+                "अभी कोई अधूरा मिशन, गोल या सेव किया प्रोजेक्ट नहीं मिला। कौन सा काम खोलूँ?"
+                if reply_lang == "hi"
+                else (
+                    "Abhi koi adhura mission, goal ya saved project nahi mila. Kaunsa kaam kholoon?"
+                    if reply_lang == "hinglish"
+                    else "No unfinished mission, goal checkpoint, or saved project found. Which task should I open?"
+                )
+            )
+            return ExecutionResult(False, msg, verified=True, action_taken="resume_work_none")
+        if st_kind == "ambiguous":
+            cands = list(res.get("candidates") or [])
+            prompt = format_choices_prompt(cands, lang=reply_lang)
+            return ExecutionResult(True, prompt, verified=True, action_taken="resume_work_choose")
+
+        item = dict(res.get("item") or {})
+        src = str(item.get("source") or "")
+        raw_id = str(item.get("raw_id") or "")
+        title = str(item.get("title") or raw_id)
+        if src == "mission":
+            m_res = eng.run_mission(raw_id, killswitch=self.killswitch, mode_manager=mode_mgr)
+            m_st = str(m_res.get("status") or "error")
+            ok = m_st in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}
+            summary = str(m_res.get("result_summary") or m_res.get("error") or "")
+            return ExecutionResult(ok, f"Mission {raw_id} [{m_st}]: {summary}", verified=(m_st == "COMPLETED"), action_taken=f"resume_work_mission_{m_st.lower()}")
+        if src == "goal":
+            goal_txt = str(item.get("target") or title)
+            return self._run_goal(
+                Intent(
+                    "goal_task",
+                    target=goal_txt,
+                    args={"checkpoint_id": raw_id, "resume": True, "max_turns": 8, "context": intent.raw_text},
+                    raw_text=intent.raw_text or goal_txt,
+                ),
+                reply_lang=reply_lang,
+            )
+        if src == "project":
+            tgt = str(item.get("target") or "").strip()
+            nxt = str(item.get("next_step") or "").strip()
+            opened_note = ""
+            if tgt:
+                if tgt.lower().startswith(("http://", "https://")):
+                    o_res = self._open_url(Intent("open_url", target=tgt, args={"label": title}, raw_text=intent.raw_text), reply_lang=reply_lang)
+                    opened_note = o_res.message if o_res.ok else f"Could not open URL ({o_res.message})"
+                else:
+                    from .permission_policy import is_protected_path
+
+                    is_prot, why = is_protected_path(tgt)
+                    if is_prot:
+                        return ExecutionResult(False, f"Refused protected project path: {why}", verified=True, action_taken="resume_work_blocked")
+                    p_obj = Path(tgt)
+                    if p_obj.is_dir():
+                        o_res = self._open_folder(tgt)
+                        opened_note = o_res.message
+                    elif p_obj.is_file():
+                        o_res = self._open_folder(str(p_obj.parent))
+                        opened_note = f"Opened folder for '{p_obj.name}' ({o_res.message})"
+                    else:
+                        opened_note = f"Project path not found: {tgt}"
+            nxt_note = f" Next step: {nxt}" if nxt else ""
+            return ExecutionResult(True, f"Reopened {title}. {opened_note}{nxt_note}".strip(), verified=True, action_taken="resume_work_project")
+        return ExecutionResult(False, f"Unsupported unfinished work source '{src}'.", verified=True, action_taken="resume_work_unsupported")
+
     def _site_search(self, intent: Intent, *, reply_lang: str = "en") -> ExecutionResult:
         """Search across known websites directly or via loopback CDP search box."""
         from .site_search import build_site_search_url
@@ -3450,7 +3624,9 @@ class WindowsExecutor:
             use_id = _latest_id()
             if not use_id:
                 return ExecutionResult(False, "No mission to resume.", verified=True, action_taken="mission_resume")
-            res = eng.run_mission(use_id, killswitch=self.killswitch)
+            from .autonomy_modes import get_mode_manager
+
+            res = eng.run_mission(use_id, killswitch=self.killswitch, mode_manager=get_mode_manager())
             st = str(res.get("status") or "error")
             ok = st in {"COMPLETED", "WAITING_APPROVAL", "PARTIAL"}
             return ExecutionResult(ok, f"Mission {use_id} [{st}]: {res.get('result_summary') or res.get('error', '')}", verified=ok, action_taken="mission_resume")

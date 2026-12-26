@@ -1139,17 +1139,87 @@ _LOCAL_PLAYER_ALT = r"vlc(?:\s+media\s+player|\s+player)?|windows\s+media\s+play
 
 _LOCAL_PLAYER_NAME_RE = re.compile(rf"\b({_LOCAL_PLAYER_ALT})\b", re.I)
 
-_ONLINE_MEDIA_RE = re.compile(r"\b(?:youtube|yt|google|spotify|netflix|hotstar|prime|online|internet|web|browser|search(?:\s+for)?|dhundho|dhoondho)\b", re.I)
+_BROWSER_MEDIA_ALT = r"(?:google\s+)?chrome|crome|krome|(?:microsoft\s+)?edge|msedge|brave(?:\s+browser)?|browser"
+
+_BROWSER_MEDIA_NORM_RE = re.compile(rf"\b({_BROWSER_MEDIA_ALT})\b", re.I)
+
+_ONLINE_MEDIA_RE = re.compile(r"\b(?:youtube|yt|google|spotify|netflix|hotstar|prime|online|internet|web|search(?:\s+for)?|dhundho|dhoondho)\b", re.I)
+
+
+def _norm_browser_token(raw: str) -> str:
+    low = " ".join((raw or "").lower().split()).strip()
+    if low in {"chrome", "google chrome", "crome", "krome"}:
+        return "chrome"
+    if low in {"edge", "microsoft edge", "msedge"}:
+        return "edge"
+    if low in {"brave", "brave browser"}:
+        return "brave"
+    return "browser"
 
 
 def _match_local_media_control(text: str, *, active_player_fn: Any = None) -> Intent | None:
-    """Prioritize explicit local players (VLC, WMP, mpv, PotPlayer) and verified active player over YouTube/web search."""
+    """Prioritize explicit local players (VLC, WMP, mpv, PotPlayer), paused browser media, and active player over search."""
     s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
     if not s:
         return None
-    s_clean = re.sub(r"^(?:(?:can|could|would)\s+you|please|plz|kindly|zara|hey\s+aero|aero|abhi)\s+", "", s, flags=re.I).strip()
+    s_clean = re.sub(
+        r"^(?:(?:can|could|would)\s+you|please|plz|kindly|zara|hey\s+aero|aero|now|ab|abhi|phir|fir|to|aur)\s+",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
+    s_clean = re.sub(r"^(?:now|ab|abhi)\s+", "", s_clean, flags=re.I).strip()
     low = s_clean.lower()
-    if _ONLINE_MEDIA_RE.search(low):
+
+    # Keep explicit search/YouTube/Spotify/streaming queries out of active-player control.
+    if re.search(r"\b(?:search(?:\s+for)?|dhundho|dhoondho|find|youtube|yt|spotify|netflix|hotstar|prime)\b", low):
+        return None
+
+    # Browser paused/already-open media control (English + Hinglish):
+    # - "now resume my movie in chrome" / "play my paused movie in chrome" / "pause movie in chrome"
+    # - "chrome me movie pause hai play karo" / "chrome open karke usse play kar do"
+    # - "mai pale/pehle se hi play kiya hua hu to chrome open kar ke usse play kar do"
+    m_b_token = _BROWSER_MEDIA_NORM_RE.search(low)
+    if m_b_token and not _LOCAL_PLAYER_NAME_RE.search(low):
+        b_name = _norm_browser_token(m_b_token.group(1))
+        has_search_verb = bool(re.search(r"\b(?:search|google|find|browse|visit|login|sign\s+in|jobs?|linkedin|naukri|indeed)\b", low))
+        if not has_search_verb:
+            is_b_pause = bool(
+                re.match(
+                    rf"^(?:pause|roko)\s+(?:my\s+|the\s+|this\s+)?(?:movie|video|film|show|episode|media|playback|usse|use|isko|ise)\s+(?:in|on|me|mein|par)\s+(?:{_BROWSER_MEDIA_ALT})$",
+                    low,
+                )
+                or re.match(
+                    rf"^(?:{_BROWSER_MEDIA_ALT})\s+(?:me|mein|par|pe)\s+(?:movie|video|film|playback|media|usse|use|isko|ise)\s+(?:pause|roko)(?:\s+karo|\s+kar\s+do)?$",
+                    low,
+                )
+                or re.match(rf"^(?:pause|roko)\s+(?:in|on)\s+(?:{_BROWSER_MEDIA_ALT})$", low)
+            )
+            is_b_resume = bool(
+                re.match(
+                    rf"^(?:continue|resume|unpause|play)\s+(?:my\s+|the\s+|this\s+)?(?:paused\s+)?(?:movie|video|film|show|episode|playback|media)\s+(?:in|on|me|mein|par)\s+(?:{_BROWSER_MEDIA_ALT})$",
+                    low,
+                )
+                or re.match(
+                    rf"^(?:{_BROWSER_MEDIA_ALT})\s+(?:me|mein|par|pe)\s+(?:(?:my|the|mera|meri)\s+)?(?:movie|video|film|playback|media)?\s*(?:paused?\s+(?:hai|he|tha|thi)\s+)?(?:play|resume|unpause|continue|chalao|chalu(?:\s+karo|\s+kar\s+do)?|chala\s+do|play\s+kar(?:\s*do|o)?)$",
+                    low,
+                )
+                or re.match(
+                    rf"^(?:{_BROWSER_MEDIA_ALT})\s+(?:open\s+kar\s*ke|khol\s*ke|khol\s*kar)\s+(?:(?:my|the|mera|meri|wo|woh|usse|use|isko|ise|movie|video|film)\s+)*(?:play|resume|unpause|continue|chalao|chalu)(?:\s+karo|\s+kar\s+do|\s+do)?$",
+                    low,
+                )
+                or (
+                    re.search(r"\b(?:pehle|pale|pahle|phle|already)\s+(?:se(?:\s+hi)?|played|paused|open)\b", low)
+                    and re.search(r"\b(?:play|resume|unpause|continue|chalu|chalao)\b", low)
+                )
+                or re.match(rf"^(?:resume|unpause|continue)\s+(?:in|on)\s+(?:{_BROWSER_MEDIA_ALT})$", low)
+            )
+            if is_b_pause:
+                return Intent("local_media_control", target="pause", args={"player": b_name}, raw_text=s)
+            if is_b_resume:
+                return Intent("local_media_control", target="resume", args={"player": b_name}, raw_text=s)
+
+    if _ONLINE_MEDIA_RE.search(low) or "browser" in low:
         return None
 
     m_player = _LOCAL_PLAYER_NAME_RE.search(low)
@@ -1240,6 +1310,50 @@ def _match_resume_video(text: str) -> Intent | None:
     ):
         return Intent("resume_media", target="video", args={"day_offset": None, "query": ""}, raw_text=s)
     return None
+
+
+def _match_resume_work(text: str) -> Intent | None:
+    """Match HI/Hinglish/EN 'reopen and finish my unfinished work' (never hijacks media/movie resume)."""
+    s = " ".join((text or "").replace("’", "'").split()).strip(" .!?,।")
+    if not s:
+        return None
+    low = re.sub(r"^(?:(?:can|could|would)\s+you|please|plz|kindly|zara|hey\s+aero|aero|now|ab|abhi)\s+", "", s, flags=re.I).strip().lower()
+    # Keep media/video/movie playback owned by _match_local_media_control / _match_resume_video.
+    if re.search(r"\b(?:movie|video|film|song|gaana|gana|music|episode|youtube|vlc|spotify|netflix|hotstar|prime)\b|मूवी|वीडियो|गाना", low):
+        return None
+
+    # 1. Hindi Devanagari: "जो काम छोड़ दिया था उसे खोल कर पूरा करो" / "अधूरा काम पूरा करो"
+    hi_match = bool(
+        re.search(r"(?:जो\s+काम|अधूरा\s+काम|पिछला\s+काम|छोड़ा\s+हुआ\s+काम)", low)
+        and re.search(r"(?:खोल|पूरा|कंप्लीट|कम्प्लीट|जारी|चालू|शुरू|रिज़्यूम|रेज़्यूम|करो|कर\s+दो|करदे)", low)
+    )
+    # 2. Hinglish: "jo kaam (maine) chhod diya tha use open karke pura karo" / "mera adhura kaam pura karo"
+    hinglish_match = bool(
+        (
+            re.search(r"\b(?:jo\s+kaam|adhura\s+kaam|adhure\s+kaam|pichla\s+kaam|baki\s+kaam|baaki\s+kaam|chhod(?:a|e)?\s+(?:diya|hua))\b", low)
+            and re.search(r"\b(?:open|khol|pura|poora|complete|finish|continue|resume|chalu|karo|kar\s+do|karde|karna)\b", low)
+        )
+        or re.search(
+            r"\b(?:mera|meri)\s+(?:kaam|work|task|mission)\s+(?:open\s+kar\s*ke|khol\s*ke|khol\s*kar)\s+(?:pura|poora|complete|finish)\s*(?:karo|kar\s+do|karde)?\b",
+            low,
+        )
+    )
+    # 3. English: "finish what I was working on" / "reopen and finish my unfinished work" / "resume my unfinished task"
+    en_match = bool(
+        re.match(
+            r"^(?:reopen\s+and\s+)?(?:finish|complete|resume|continue)\s+(?:my\s+|the\s+)?(?:unfinished|pending|incomplete|paused|abandoned|left(?:\s+over)?)\s+(?:work|task|mission|job|project)(?:\s+(.+))?$",
+            low,
+        )
+        or re.match(r"^(?:reopen\s+and\s+)?(?:finish|complete)\s+what\s+i\s+(?:was\s+working\s+on|left(?:\s+unfinished)?)$", low)
+        or re.match(r"^(?:reopen|open)\s+and\s+(?:finish|complete)\s+(?:my|the)\s+(?:work|task|mission|project)(?:\s+(.+))?$", low)
+    )
+    if not (hi_match or hinglish_match or en_match):
+        return None
+    hint = ""
+    m_named = re.search(r"\b(?:project|mission|task)\s+([a-z0-9._-]{2,40})\b", low)
+    if m_named:
+        hint = m_named.group(1).strip()
+    return Intent("resume_work", target=hint, args={"finish": True}, raw_text=s)
 
 
 def _match_site_search(text: str) -> Intent | None:
@@ -1347,6 +1461,9 @@ def _match_ide_relay(text: str, *, allow_implicit_antigravity: bool = False) -> 
     combined = f"{raw} {low}"
 
     if _IDE_RELAY_EXTERNAL_EXCLUDE_RE.search(low):
+        return None
+    # Never hijack screenshot/image handoff commands into text-only IDE reply drafts.
+    if re.search(r"\b(?:screenshot|screen\s+shot|ss|image|photo|pic)\b|स्क्रीनशॉट|स्क्रीन\s+शॉट", low):
         return None
     # Do not hijack pure code-editing requests unless user also asks to read/check latest output/response.
     if re.search(r"\b(?:code\s+likho|write\s+code|coding\s+karo|edit\s+code|fix\s+the\s+bug)\b", low) and not re.search(
@@ -1896,7 +2013,7 @@ _LOCAL_SS_NEGATE_RE = re.compile(
     re.I,
 )
 _LOCAL_SS_MENTION_RE = re.compile(
-    r"(?:\b(?:screenshot|screen\s*shot|screnshot|screen\s*sot|skreem\s*sot|ss)\b|(?:स्क्रीन|स्क्रीम|स्क्रिम|सक्रीन|सक्रिम)\s*(?:शॉट|सोट|सॉट)|\bcurrent\s+screen\s+capture\b|\bcapture\s+(?:the\s+|my\s+|this\s+)?(?:current\s+)?screen\b)",
+    r"(?:\b(?:screenshot|screen\s*shot|screnshot|screen\s*sot|skreem\s*sot|skreenshop|ss)\b|(?:स्क्रीन|स्क्रीम|स्क्रिम|सक्रीन|सक्रिम)\s*(?:शॉट|सोट|सॉट|शॉप)|\bcurrent\s+screen\s+capture\b|\bcapture\s+(?:the\s+|my\s+|this\s+)?(?:current\s+)?screen\b)",
     re.I,
 )
 _LOCAL_SS_VERB_RE = re.compile(
@@ -1974,9 +2091,10 @@ def _match_screenshot_to_ai(
     text: str,
     *,
     last_ai_site: str = "",
+    last_app: str = "",
     reply_lang: str = "en",
 ) -> Intent | None:
-    """Match 'take screenshot and send/share to ChatGPT/Gemini/Claude' (always confirm=True)."""
+    """Match 'take screenshot and send/share to ChatGPT/Gemini/Claude/Antigravity' (always confirm=True)."""
     raw = (text or "").strip()
     if not raw:
         return None
@@ -1984,11 +2102,25 @@ def _match_screenshot_to_ai(
     low = re.sub(r"\s+", " ", norm.lower()).strip(" .!?,।")
     if not re.search(r"\b(?:screenshot|screen\s+shot|ss)\b", low):
         return None
-    if not re.search(r"\b(?:send|share|upload|bhejo|bhej\s+do|dalo|daal\s+do|dikhao|de\s+do)\b", low):
+    if not re.search(r"\b(?:send|sent|share|upload|attach|bhejo|bhej\s+do|dalo|daal\s+do|dikhao|de\s+do)\b", low):
         return None
     # Leave WhatsApp/email/team-chat sends to their dedicated outbound messaging flows.
     if re.search(r"\b(?:whatsapp|email|gmail|mail|telegram|slack|discord|teams)\b", low):
         return None
+
+    reuse_last = bool(re.search(r"\b(?:this|that|last|saved|ye|yeh|iska|us)\s+screenshot\b|\bthis\s+draft\b|\bthe\s+screenshot\b", low))
+
+    # Recognize local Antigravity IDE handoff (kept separate from _AI_WEB_SITES).
+    if re.search(r"\banti[\s-]*gravit(?:y|a)(?:\s+ide)?\b|अंटी\s*ग्रेविटी|एंटी\s*ग्रेविटी", low) or (
+        "this draft" in low and "antigravity" in (last_app or "").lower()
+    ):
+        return Intent(
+            "screenshot_to_ai",
+            target="antigravity",
+            args={"label": "Antigravity IDE", "source": "screenshot", "reuse_last": reuse_last},
+            confirm=True,
+            raw_text=raw,
+        )
 
     # Prefer an explicit AI site mentioned in the utterance.
     site_key = ""
@@ -2012,7 +2144,7 @@ def _match_screenshot_to_ai(
     return Intent(
         "screenshot_to_ai",
         target=norm_key,
-        args={"url": url, "label": label, "source": "screenshot"},
+        args={"url": url, "label": label, "source": "screenshot", "reuse_last": reuse_last},
         confirm=True,
         raw_text=raw,
     )

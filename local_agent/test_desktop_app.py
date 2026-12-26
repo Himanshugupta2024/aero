@@ -320,6 +320,62 @@ class TestDesktopAppHost(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_live_mic_telemetry_roundtrip_and_wake_env_parity(self) -> None:
+        from local_agent import command_center, desktop_state
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "desktop_state.json"
+            ok = desktop_state.publish_desktop_state(
+                "Wake ready: Hey Aero",
+                "#64748b",
+                path=sp,
+                state="idle",
+                voice={
+                    "active_mic": "IN[2] Headset (HBTS001)",
+                    "wake_engine": "sherpa",
+                    "wake_state": "standby",
+                    "audio_level_dbfs": -48.3,
+                },
+            )
+            self.assertTrue(ok)
+            read_st = desktop_state.read_desktop_state(path=sp, standby_alive=True)
+            self.assertEqual(read_st["active_mic"], "IN[2] Headset (HBTS001)")
+            self.assertEqual(read_st["wake_engine"], "sherpa")
+            self.assertEqual(read_st["wake_state"], "standby")
+            self.assertAlmostEqual(read_st["audio_level_dbfs"], -48.3)
+
+            # Follow-up status update without voice= preserves live voice telemetry.
+            desktop_state.publish_desktop_state("Listening...", "#22c55e", path=sp, state="listening")
+            read_st2 = desktop_state.read_desktop_state(path=sp, standby_alive=True)
+            self.assertEqual(read_st2["active_mic"], "IN[2] Headset (HBTS001)")
+
+            vh = command_center.build_voice_health(
+                {"requested": "", "resolved_label": "IN[1] Microphone Array (Intel® Smart)", "resolved_host": "MME", "resolved_native_rate": 44100},
+                read_st,
+                {},
+                channels=4,
+            )
+            self.assertEqual(vh["device"], "IN[2] Headset (HBTS001)")
+            self.assertEqual(vh["wake_engine"], "sherpa")
+            self.assertEqual(vh["wake_state"], "standby")
+
+            # VoiceStandbyController.start() sets AERO_WAKE_ENGINE when unset.
+            captured_env: dict[str, str] = {}
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 4242
+
+            def _fake_popen(*_a, **kw):
+                captured_env.update(kw.get("env") or {})
+                return fake_proc
+
+            with mock.patch.dict("os.environ", {"AERO_WAKE_ENGINE": ""}, clear=False):
+                ctrl = desktop_app.VoiceStandbyController(popen_fn=_fake_popen)
+                res = ctrl.start()
+                ctrl.stop()
+            self.assertTrue(res["ok"])
+            self.assertIn(captured_env.get("AERO_WAKE_ENGINE"), {"sherpa", "legacy"})
+
 
 if __name__ == "__main__":
     unittest.main()

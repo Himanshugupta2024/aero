@@ -2103,19 +2103,23 @@ def run_quick_bar(
         else:
             cloud_chip.configure(text="Local-only", fg=INDIGO, highlightbackground="#39447A")
 
-        raw_lbl = str(snap.get("label") or "Standby OFF")
-        st_key = str(snap.get("state") or "idle").lower()
-        standby_on = bool(snap.get("standby_running"))
-        state["standby_running"] = standby_on
-        dot_col = OK if st_key == "listening" else (ACCENT if st_key in {"speaking", "acting", "completed"} else (INDIGO if st_key in {"thinking", "transcribing"} else (WARN if st_key in {"confirm", "waiting"} else (DANGER if st_key in {"error", "blocked", "stopped"} else MUTED))))
-        pill_bg = OK_BG if st_key == "listening" else (DANGER_BG if st_key in {"error", "blocked", "stopped"} else (WARN_BG if st_key in {"confirm", "waiting"} else ELEV))
-        lbl_cap = 14 if (state["minimized"] or egress_txt) else 18
-        state_dot.configure(fg=dot_col, bg=pill_bg)
-        state_lbl.configure(text=raw_lbl[:lbl_cap], fg=TEXT if standby_on else MUTED, bg=pill_bg)
-        status_pill.configure(bg=pill_bg, highlightbackground=dot_col if st_key == "listening" else BORDER)
+        from .status_contracts import classify_voice_worker_state
 
-        # Gentle mic-bar animation ONLY while listening (zero idle CPU)
-        want_anim = st_key == "listening"
+        raw_lbl = str(snap.get("label") or "Standby OFF")
+        vw = classify_voice_worker_state(snap)
+        worker_st = vw["worker_state"]
+        standby_on = worker_st in {"STARTING", "LISTENING", "PAUSED"}
+        state["standby_running"] = standby_on
+        dot_col = OK if worker_st == "LISTENING" else (WARN if worker_st in {"STARTING", "PAUSED"} else (DANGER if worker_st == "ERROR" else MUTED))
+        pill_bg = OK_BG if worker_st == "LISTENING" else (DANGER_BG if worker_st == "ERROR" else (WARN_BG if worker_st in {"STARTING", "PAUSED"} else ELEV))
+        lbl_cap = 14 if (state["minimized"] or egress_txt) else 18
+        show_lbl = f"Voice: {worker_st}" if worker_st in {"STOPPED", "ERROR", "STARTING"} else raw_lbl
+        state_dot.configure(fg=dot_col, bg=pill_bg)
+        state_lbl.configure(text=show_lbl[:lbl_cap], fg=TEXT if worker_st == "LISTENING" else (DANGER if worker_st == "ERROR" else MUTED), bg=pill_bg)
+        status_pill.configure(bg=pill_bg, highlightbackground=dot_col if worker_st in {"LISTENING", "ERROR"} else BORDER)
+
+        # Gentle mic-bar animation ONLY while freshly LISTENING (never stale green!)
+        want_anim = worker_st == "LISTENING"
         if want_anim and not state["mic_anim_on"]:
             state["mic_anim_on"] = True
             _tick_mic_anim()

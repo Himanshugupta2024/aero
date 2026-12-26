@@ -457,6 +457,36 @@ def check_media_cdp(*, url_hint: str = "", resume: bool = False, port: int = DEF
         return None
 
 
+def pause_media_cdp(*, url_hint: str = "", port: int = DEFAULT_CDP_PORT) -> dict[str, Any] | None:
+    """Pause active HTML5 video/audio playback on loopback CDP without toggling already-paused media."""
+    targets = probe_cdp(port=port, timeout_s=0.2)
+    if not targets:
+        return None
+    target = _pick_target(targets, url_hint)
+    if target is None:
+        return None
+    js = (
+        "(() => {"
+        "const list = Array.from(document.querySelectorAll('video,audio'));"
+        "const active = list.filter(m => !m.paused && !m.ended && m.readyState >= 2);"
+        "let paused = false;"
+        "if (active.length > 0) {"
+        "  for (const m of active) { try { m.pause(); paused = true; } catch(e) {} }"
+        "}"
+        "const stillPlaying = list.some(m => !m.paused && !m.ended && m.readyState >= 2);"
+        "return JSON.stringify({hasMedia: list.length > 0, wasPlaying: active.length > 0, playing: stillPlaying, paused, title: String(document.title || '')});"
+        "})()"
+    )
+    ok, val, _err = _cdp_eval(str(target["webSocketDebuggerUrl"]), js, timeout_s=1.5)
+    if not ok:
+        return None
+    try:
+        info = json.loads(val) if isinstance(val, str) else None
+        return info if isinstance(info, dict) else None
+    except Exception:
+        return None
+
+
 _AUTH_WALL_RE = re.compile(
     r"\b(?:sign\s+in|log\s+in|login\s+required|enter\s+(?:your\s+)?password|two[- ]factor|2fa|verification\s+code|enter\s+otp)\b",
     re.I,

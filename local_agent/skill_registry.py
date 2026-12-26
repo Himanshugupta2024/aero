@@ -1621,6 +1621,11 @@ def build_default_registry() -> SkillRegistry:
     ):
         for sp in pack:
             reg.register(sp)
+    # Phase 12.5: Register real-backed core desktop/safety skills in the production registry
+    # (deduplicated; zero stubs; shutdown stays gated_manual_handoff + financial_destructive).
+    from .cognitive.capability_intel import register_core_cognitive_skills
+
+    register_core_cognitive_skills(reg)
     return reg
 
 
@@ -1652,15 +1657,29 @@ def probe_skill_adapters(
     except Exception:
         pil_ok = False
 
-    # Inspect verified mission executions if TaskStateStore exists.
-    verified_skills: set[str] = set()
+    # Inspect verified mission executions if TaskStateStore exists (never invent timestamps or evidence).
+    verified_skills: dict[str, dict[str, Any]] = {}
     try:
         from .task_state import TaskStateStore
 
         for m in TaskStateStore().list_missions(limit=50):
+            m_ts = m.get("completed_ts") or m.get("updated_ts") or m.get("created_ts")
+            cp_by_step = {
+                str(cp.get("step_id") or ""): cp.get("ts")
+                for cp in (m.get("checkpoints") or [])
+                if isinstance(cp, dict) and cp.get("step_id") and cp.get("ts") is not None
+            }
             for st in m.get("steps") or []:
-                if st.get("status") == "completed" and (st.get("verification") or {}).get("ok"):
-                    verified_skills.add(str(st.get("skill") or ""))
+                ver = st.get("verification") or {}
+                if st.get("status") == "completed" and ver.get("ok"):
+                    sn = str(st.get("skill") or "")
+                    sid = str(st.get("step_id") or "")
+                    if sn and sn not in verified_skills:
+                        verified_skills[sn] = {
+                            "task_id": str(m.get("task_id") or ""),
+                            "verified_at": cp_by_step.get(sid) or st.get("finished_at") or st.get("completed_at") or m_ts,
+                            "evidence_keys": sorted(str(k) for k in ver.keys()),
+                        }
     except Exception:
         pass
 
@@ -1818,10 +1837,22 @@ def probe_skill_adapters(
                 note = "RSS live ok" if reachable else str(out.get("error") or "RSS unreachable")[:80]
             else:
                 note = "Google News RSS adapter (online; pass --live to probe)"
+        elif name == "desktop.screenshot":
+            import importlib.util
+
+            mss_ok = importlib.util.find_spec("mss") is not None
+            configured = bool(pil_ok or mss_ok)
+            reachable = configured
+            note = "Local sensitive-window-guarded screenshot (WGC/MSS/PIL)" if configured else "No local capture backend (install pillow or mss)"
+        elif name == "desktop.resume_work":
+            configured = True
+            reachable = True
+            note = "Local unfinished-work scanner (work_resume.list_unfinished_work)"
         elif mode == "gated_manual_handoff":
             reachable = False
             note = "Manual confirmation / handoff only (never auto-executes)"
 
+        v_meta = verified_skills.get(name)
         rows.append({
             "name": name,
             "group": sp["group"],
@@ -1830,7 +1861,10 @@ def probe_skill_adapters(
             "implemented": True,
             "configured": configured,
             "reachable": reachable,
-            "verified_e2e": name in verified_skills,
+            "verified_e2e": v_meta is not None,
+            "verified_task_id": v_meta["task_id"] if v_meta else "",
+            "verified_at": v_meta["verified_at"] if v_meta else None,
+            "verified_evidence_keys": v_meta["evidence_keys"] if v_meta else [],
             "note": note,
         })
     return rows

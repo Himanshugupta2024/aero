@@ -1119,7 +1119,11 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertFalse(rep_res[-1].ok)
         self.assertIn("RepeatGuard", rep_res[-1].message)
 
-        with mock.patch("local_agent.executor.uia_act", return_value=(True, 200, 200, "Email (ValuePattern)")):
+        with (
+            mock.patch("local_agent.executor._foreground_info", return_value=(100, "Untitled - Notepad")),
+            mock.patch("local_agent.executor._proc_name_for_hwnd", return_value="notepad.exe"),
+            mock.patch("local_agent.executor.uia_act", return_value=(True, 200, 200, "Email (ValuePattern)")),
+        ):
             f_res = ex.run_one(ff1)
             self.assertTrue(f_res.ok)
             self.assertIn("UIA", f_res.message)
@@ -3575,6 +3579,43 @@ class TestLocalAgentRouter(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(any("anything else" in s.lower() or "open a file" in s.lower() for s in spoken), spoken)
         self.assertEqual(final_status, "Standby: Hey Aero")
+
+    def test_browser_movie_resume_and_google_search_guard(self) -> None:
+        cases = (
+            ("now resume my movie in chrome", "resume", "chrome"),
+            ("play my movie in chrome", "resume", "chrome"),
+            ("mai pale se hi play kiya hua hu to chrome open kar ke usse play kar do", "resume", "chrome"),
+            ("chrome me movie pause hai play karo", "resume", "chrome"),
+            ("pause movie in chrome", "pause", "chrome"),
+            ("chrome open karke usse play kar do", "resume", "chrome"),
+        )
+        for text, want_tgt, want_player in cases:
+            with self.subTest(text=text):
+                its = self.router.route(text)
+                self.assertEqual(len(its), 1, its)
+                self.assertEqual(its[0].kind, "local_media_control")
+                self.assertEqual(its[0].target, want_tgt)
+                self.assertEqual(its[0].args.get("player"), want_player)
+
+        # Negative: specific movie title must NOT be hijacked as resume.
+        its_title = self.router.route("play inception in chrome")
+        self.assertFalse(its_title and its_title[0].kind == "local_media_control", its_title)
+
+        # Hard LLM google_search guard: block Hinglish/media commands, allow explicit searches.
+        blocked = self.router._resolve_single_llm_pick(
+            {"tool": "google_search", "arg": "mai pale se hi play kiya hua hu to chrome open"},
+            raw_text="mai pale se hi play kiya hua hu to chrome open kar ke usse play kar do",
+        )
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0].kind, "ask_user")
+
+        allowed = self.router._resolve_single_llm_pick(
+            {"tool": "google_search", "arg": "python decorators"},
+            raw_text="search python decorators on google",
+        )
+        self.assertEqual(len(allowed), 1)
+        self.assertEqual(allowed[0].kind, "open_url")
+        self.assertIn("google.com/search?q=python+decorators", allowed[0].target)
 
 
 if __name__ == "__main__":
