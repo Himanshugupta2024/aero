@@ -148,7 +148,7 @@ jobs:
           dotnet publish native/AeroCaptureBridge/AeroCaptureBridge.csproj -c Release -r win-x64 --self-contained false --nologo -o dist/AeroCaptureBridge
 
       - name: Upload AeroCaptureBridge artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aero-capture-bridge-win-x64
           path: dist/AeroCaptureBridge
