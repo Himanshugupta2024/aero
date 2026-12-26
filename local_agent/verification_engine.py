@@ -37,22 +37,82 @@ def verify_file_exists(output: dict[str, Any], _expect: dict[str, Any]) -> tuple
 
 
 def verify_git_diff_and_tests(output: dict[str, Any], expect: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-    """Verify tests exit code and git diff evidence explicitly."""
+    """Verify tests, optional lint/typecheck/build, git diff bounds, and suppression hygiene."""
+    from .audit import scrub_audit_detail
+    from .diff_guard import DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, check_unified_diff
+
+    def _fail_tail(raw_out: dict[str, Any]) -> str:
+        raw = str(raw_out.get("failure_tail") or raw_out.get("stderr") or raw_out.get("output") or raw_out.get("error") or "")
+        return scrub_audit_detail(raw[-3000:], max_chars=3000)
+
     if not output.get("ok"):
-        return False, str(output.get("error") or "Coding step returned ok=False."), {}
-    require_tests = bool(expect.get("require_tests", False))
-    if "tests_exit_code" in output:
-        rc = output.get("tests_exit_code")
-        if rc != 0:
-            return False, f"Tests failed (exit_code={rc}).", {"tests_exit_code": rc}
-    elif require_tests:
-        return False, "Missing tests_exit_code evidence.", {}
+        rc_hint = str(output.get("reason_code") or "STEP_FAILED").upper()
+        ev: dict[str, Any] = {"reason_code": rc_hint}
+        ft = _fail_tail(output)
+        if ft:
+            ev["failure_tail"] = ft
+        return False, str(output.get("error") or "Coding step returned ok=False."), ev
+
+    check_specs = (
+        ("build_exit_code", "require_build", "BUILD_FAIL", "Build"),
+        ("typecheck_exit_code", "require_typecheck", "TYPECHECK_FAIL", "Typecheck"),
+        ("lint_exit_code", "require_lint", "LINT_FAIL", "Lint"),
+        ("tests_exit_code", "require_tests", "TEST_FAIL", "Tests"),
+    )
+    for key, req_key, reason_code, label in check_specs:
+        if key in output:
+            rc = output.get(key)
+            if rc != 0:
+                ev = {key: rc, "reason_code": reason_code}
+                ft = _fail_tail(output)
+                if ft:
+                    ev["failure_tail"] = ft
+                return False, f"{label} failed (exit_code={rc}).", ev
+        elif bool(expect.get(req_key, False)):
+            return False, f"Missing {key} evidence.", {"reason_code": "MISSING_EVIDENCE"}
+
+    diff_text = output.get("diff_text")
+    has_diff_guard_expect = any(k in expect for k in ("max_files", "max_lines", "reject_suppressions", "require_nonempty_diff"))
+    if isinstance(diff_text, str):
+        dg = check_unified_diff(
+            diff_text,
+            max_files=int(expect.get("max_files", DEFAULT_MAX_FILES)),
+            max_lines=int(expect.get("max_lines", DEFAULT_MAX_LINES)),
+            reject_suppressions=bool(expect.get("reject_suppressions", True)),
+            allow_suppression_files=expect.get("allow_suppression_files") or (),
+            require_nonempty=bool(expect.get("require_nonempty_diff", False)),
+        )
+        ev = {
+            "tests_exit_code": output.get("tests_exit_code"),
+            "changed_files": int(dg["changed_file_count"]),
+            "added_lines": int(dg["added_lines"]),
+            "deleted_lines": int(dg["deleted_lines"]),
+            "total_lines": int(dg["total_lines"]),
+            "added_suppressions": dg["added_suppressions"],
+            "reason_code": str(dg["reason_code"]),
+            "branch": str(output.get("branch") or ""),
+        }
+        if not dg["ok"]:
+            ev["failure_tail"] = scrub_audit_detail(str(dg["message"]), max_chars=3000)
+            return False, str(dg["message"]), ev
+        return True, "Verified git/test evidence and diff guard.", ev
+
+    if has_diff_guard_expect and bool(expect.get("reject_suppressions", False)):
+        return False, "Missing diff_text required for suppression check.", {"reason_code": "MISSING_EVIDENCE"}
+
     if "diff_stat" not in output and "changed_files" not in output and not output.get("branch"):
-        return False, "Missing git diff/branch evidence.", {}
+        return False, "Missing git diff/branch evidence.", {"reason_code": "MISSING_EVIDENCE"}
+
+    ch_files = len(output.get("changed_files") or [])
+    if "max_files" in expect and ch_files > int(expect["max_files"]):
+        msg = f"Diff touches {ch_files} file(s), exceeding max_files={int(expect['max_files'])}."
+        return False, msg, {"changed_files": ch_files, "reason_code": "DIFF_TOO_MANY_FILES", "failure_tail": msg}
+
     return True, "Verified git/test evidence.", {
         "tests_exit_code": output.get("tests_exit_code"),
-        "changed_files": len(output.get("changed_files") or []),
+        "changed_files": ch_files,
         "branch": str(output.get("branch") or ""),
+        "reason_code": "OK",
     }
 
 

@@ -24,6 +24,7 @@ from aero_core.telemetry import Telemetry
 
 from . import permission_policy, planner, resources, verification_engine
 from .artifact_store import ArtifactStore
+from .audit import scrub_audit_detail
 from .model_router import (
     ProviderTelemetryLedger,
     Role,
@@ -36,6 +37,49 @@ from .skill_registry import SkillRegistry, build_default_registry, validate_skil
 from .task_state import DEFAULT_MISSIONS_DB_PATH, TaskStateStore
 
 MAX_STEP_RETRIES = 3
+DEFAULT_CODING_REPAIR_ROUNDS = 1
+REPAIRABLE_REASONS: frozenset[str] = frozenset({
+    "BUILD_FAIL",
+    "LINT_FAIL",
+    "TYPECHECK_FAIL",
+    "TEST_FAIL",
+    "SUPPRESSION_ADDED",
+    "DIFF_TOO_MANY_FILES",
+    "DIFF_TOO_MANY_LINES",
+})
+
+
+def decide_repair(
+    *,
+    attempt: int,
+    max_attempts: int,
+    reason_code: str,
+    failure_tail: str,
+    is_abandoned: bool,
+    budget_ok: bool,
+) -> dict[str, Any]:
+    """Pure Debt-Crew-style single-round repair gate using failure reason and budget."""
+    rc = str(reason_code or "").strip().upper()
+    if is_abandoned or not budget_ok or attempt >= max_attempts:
+        return {"kind": "stop", "reason_code": rc}
+    if rc not in REPAIRABLE_REASONS:
+        return {"kind": "stop", "reason_code": rc}
+    clean_tail = scrub_audit_detail(str(failure_tail or ""), max_chars=3000)
+    guidance = (
+        "Fix the root cause without adding suppression comments (# noqa, # type: ignore, eslint-disable, @ts-ignore, NOSONAR)."
+        if rc == "SUPPRESSION_ADDED"
+        else f"Repair only the failure below (reason={rc}) while staying within diff caps."
+    )
+    return {
+        "kind": "repair",
+        "reason_code": rc,
+        "repair_context": {
+            "previous_attempt": int(attempt),
+            "previous_reason": rc,
+            "failure_tail": clean_tail,
+            "guidance": guidance,
+        },
+    }
 MIN_STEP_TIMEOUT_S = 1.0
 MAX_STEP_TIMEOUT_S = 180.0
 MAX_PLAN_STEPS = 12
@@ -1813,10 +1857,16 @@ class MissionEngine:
                 or (dec.tier != "readonly" and not spec.idempotent)
             )
             max_att = 1 if non_retryable_side_effect else max(1, min(MAX_STEP_RETRIES, int(st["max_retries"])) + 1)
+            strict_repair = bool(st.get("verifier") == "git_diff_and_tests" or (st.get("expect") or {}).get("strict_repair"))
+            if strict_repair and not non_retryable_side_effect:
+                cap_rounds = int((st.get("expect") or {}).get("max_repair_rounds", DEFAULT_CODING_REPAIR_ROUNDS))
+                max_att = min(max_att, max(1, cap_rounds + 1))
             step_ok = False
             last_out: dict[str, Any] = {}
             last_ver: dict[str, Any] = {}
             last_err = ""
+            repair_ctx: dict[str, Any] | None = None
+            repaired_from_reason = ""
             need_idem_guard = (not spec.idempotent or dec.tier != "readonly")
             while run_attempts < max_att:
                 if killswitch is not None and getattr(killswitch, "stopped", False) is True:
@@ -1859,6 +1909,8 @@ class MissionEngine:
                         "artifact_store": self.artifacts,
                         "budget": eff_budget,
                     }
+                    if repair_ctx is not None:
+                        step_ctx["repair_context"] = dict(repair_ctx)
                     step_ctx.update(
                         self._build_mcp_ctx_fields(
                             task_id, sid, st["skill"], resolved_params, mission, explicit_approved_ids, mcp_call_count
@@ -1930,16 +1982,49 @@ class MissionEngine:
                         v_ev["live_vision_error"] = type(exc).__name__
                 last_ver = {"ok": v_ok, "reason": v_msg, "evidence": v_ev}
                 if v_ok:
+                    if repaired_from_reason:
+                        v_ev = dict(v_ev or {})
+                        v_ev["repair_rescued"] = True
+                        v_ev["repaired_from_reason"] = repaired_from_reason
+                        last_ver = {"ok": v_ok, "reason": v_msg, "evidence": v_ev}
                     step_ok = True
                     break
                 if need_idem_guard and not is_abandoned:
                     self.store.clear_inflight_key(st["idempotency_key"])
                 last_err = v_msg if not is_abandoned else str(last_out.get("error") or v_msg)
-                rec_hist.append({"step_id": sid, "attempt": attempts, "error": last_err, "ts": round(time.time(), 3)})
+                fail_rc = str((v_ev or {}).get("reason_code") or "").upper()
+                rec_hist.append({
+                    "step_id": sid,
+                    "attempt": attempts,
+                    "reason_code": fail_rc,
+                    "error": last_err,
+                    "ts": round(time.time(), 3),
+                })
                 if paused_hit:
                     break
                 if is_abandoned:
                     break
+                if strict_repair:
+                    ftail = str((v_ev or {}).get("failure_tail") or last_err)
+                    r_dec = decide_repair(
+                        attempt=run_attempts,
+                        max_attempts=max_att,
+                        reason_code=fail_rc,
+                        failure_tail=ftail,
+                        is_abandoned=is_abandoned,
+                        budget_ok=not cancelled,
+                    )
+                    if r_dec["kind"] != "repair":
+                        break
+                    repair_ctx = dict(r_dec["repair_context"])
+                    repaired_from_reason = fail_rc
+                    rec_hist.append({
+                        "step_id": sid,
+                        "event": "repair_started",
+                        "previous_attempt": attempts,
+                        "previous_reason": fail_rc,
+                        "ts": round(time.time(), 3),
+                    })
                 self.store.transition(task_id, "EXECUTING")
 
             if cancelled:

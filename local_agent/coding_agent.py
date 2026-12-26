@@ -21,7 +21,9 @@ from aero_core.safety.procs import run_tracked
 
 from .atomic_config import atomic_write_text
 from .audit import scrub_audit_detail
+from .brain import scrub_secrets
 from .dev_copilot import _is_safe_repo_path, extract_error_location, inspect_repo
+from .diff_guard import DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, check_unified_diff
 from .permission_policy import is_protected_path
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -161,6 +163,17 @@ def apply_bounded_edit(
     return {"ok": True, "path": str(cand), "changed_files": [rel_path], "backup": str(cand.with_name(cand.name + ".bak"))}
 
 
+def _read_diff_text(ws: Path, *, max_chars: int = 120_000) -> str:
+    """Return bounded unified git diff text preserving newlines & hunk headers for diff_guard."""
+    try:
+        rc, out, _ = _git(ws, ["diff", "--no-color"])
+        if rc != 0 or not out:
+            return ""
+        return scrub_secrets(out[:max_chars])
+    except Exception:
+        return ""
+
+
 def run_project_checks(
     workspace: str | Path,
     *,
@@ -266,18 +279,24 @@ def run_project_checks(
         }
 
     combined = scrub_audit_detail((out_s + "\n" + err_s).strip(), max_chars=1200)
-    return {
+    payload: dict[str, Any] = {
         "ok": rc == 0,
         "preset": kind,
         "tests_exit_code": int(rc),
         "branch": chk["branch"],
         "diff_stat": f"dirty={chk['dirty_count']}",
+        "diff_text": _read_diff_text(ws),
         "output": combined,
     }
+    if kind in {"ruff", "flake8", "eslint"}:
+        payload["lint_exit_code"] = int(rc)
+    elif kind == "tsc":
+        payload["typecheck_exit_code"] = int(rc)
+    return payload
 
 
 def review_diff(workspace: str | Path, *, max_chars: int = 4000) -> dict[str, Any]:
-    """Return secret-scrubbed git status, diff --stat, and bounded diff text."""
+    """Return secret-scrubbed git status, diff --stat, bounded diff text, and diff_text for diff_guard."""
     chk = check_workspace_safety(workspace)
     if not chk.get("ok"):
         return chk
@@ -294,6 +313,7 @@ def review_diff(workspace: str | Path, *, max_chars: int = 4000) -> dict[str, An
         "changed_files": changed,
         "diff_stat": scrub_audit_detail(stat_out.strip() or "no_changes", max_chars=600),
         "diff": scrub_audit_detail(diff_out, max_chars=max_chars),
+        "diff_text": scrub_secrets(diff_out[:120_000]) if diff_out else "",
     }
 
 
@@ -425,6 +445,9 @@ def run_bounded_fix_loop(
     max_attempts: int = 2,
     rollback_on_failure: bool = True,
     timeout_s: float = 60.0,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_lines: int = DEFAULT_MAX_LINES,
+    reject_suppressions: bool = True,
 ) -> dict[str, Any]:
     """Run a bounded (max 2 attempts) edit -> test -> optional rollback loop inside an approved workspace."""
     chk = check_workspace_safety(workspace)
@@ -456,7 +479,17 @@ def run_bounded_fix_loop(
             continue
         res = run_project_checks(ws, preset=preset, timeout_s=timeout_s)
         last_check = res
-        passed = bool(res.get("ok"))
+        diff_txt = str(res.get("diff_text") or "")
+        dg = check_unified_diff(
+            diff_txt,
+            max_files=max_files,
+            max_lines=max_lines,
+            reject_suppressions=reject_suppressions,
+        )
+        passed = bool(res.get("ok")) and bool(dg["ok"])
+        reason_code = (
+            "OK" if passed else (str(dg["reason_code"]) if res.get("ok") else "TEST_FAIL")
+        )
         rolled_back = False
         if not passed and rollback_on_failure and ed.get("backup"):
             bak = Path(ed["backup"])
@@ -467,13 +500,14 @@ def run_bounded_fix_loop(
                     rolled_back = True
                 except Exception:
                     rolled_back = False
-        loc = extract_error_location(str(res.get("output") or ""), ws) if not passed else None
+        loc = extract_error_location(str(res.get("output") or ""), ws) if (not passed and not res.get("ok")) else None
         attempts.append({
             "attempt": idx,
             "rel_path": rel,
             "edit_ok": True,
             "tests_exit_code": int(res.get("tests_exit_code", -1)),
             "passed": passed,
+            "reason_code": reason_code,
             "rolled_back": rolled_back,
             "location": loc,
         })
@@ -485,16 +519,23 @@ def run_bounded_fix_loop(
                 "tests_exit_code": 0,
                 "branch": chk["branch"],
                 "changed_files": [rel],
+                "diff_text": diff_txt,
+                "diff_guard": dg,
+                "reason_code": "OK",
                 "message": f"Fixed and verified on attempt {idx}/{cap} ({rel}).",
             }
 
+    last_diff = str(last_check.get("diff_text") or "")
+    last_rc = attempts[-1].get("reason_code", "TEST_FAIL") if attempts else "TEST_FAIL"
     return {
         "ok": False,
         "verified_fixed": False,
         "attempts": attempts,
         "tests_exit_code": int(last_check.get("tests_exit_code", -1)),
         "branch": chk["branch"],
-        "message": f"Bounded fix loop exhausted ({len(attempts)}/{cap} attempt(s)); tests still failing.",
+        "diff_text": last_diff,
+        "reason_code": last_rc,
+        "message": f"Bounded fix loop exhausted ({len(attempts)}/{cap} attempt(s)); tests/diff guard failed ({last_rc}).",
     }
 
 
@@ -518,6 +559,8 @@ def build_completion_report(
         "branch": diff["branch"],
         "changed_files": diff["changed_files"],
         "diff_stat": diff["diff_stat"],
+        "diff_text": diff.get("diff_text", ""),
+        "diff_guard": check_unified_diff(str(diff.get("diff_text") or "")),
         "tests_exit_code": exit_code,
         "verified_fixed": verified_fixed,
         "attempts": list(attempts or []),

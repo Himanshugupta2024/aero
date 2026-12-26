@@ -549,6 +549,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_task.add_argument("--agentic", action="store_true", help="Use bounded observe -> decide -> verify -> reflect loop")
     p_task.add_argument("--budget", choices=("quick", "normal", "long"), default="normal", help="Execution budget profile (quick=60s, normal=600s, long=3600s)")
     p_task.add_argument("--live", action="store_true", help="With 'task skills', probe live reachability")
+    p_task.add_argument("--digest", action="store_true", help="With 'task report', show factual multi-run SQLite digest")
+    p_task.add_argument("--hours", type=float, default=None, help="With 'task report', lookback window in hours for multi-run digest")
 
     p_eval = subs.add_parser("eval", help="Run unified offline routing + visual + safety evaluation suite", parents=[common])
     p_eval.add_argument("--save", action="store_true", help="Save JSON report under ~/.aero/runs/")
@@ -2920,6 +2922,31 @@ def _cmd_task(args: argparse.Namespace) -> int:
 
     if act_low in {"status", "report"}:
         tid = items[0].strip() if items else ""
+        hours_opt = getattr(args, "hours", None)
+        want_digest = act_low == "report" and (
+            bool(getattr(args, "digest", False))
+            or hours_opt is not None
+            or tid.lower() in {"all", "summary", "digest"}
+        )
+        if want_digest:
+            from .run_report import build_run_report, format_run_report_markdown
+
+            hrs = 24.0 if hours_opt is None else max(0.01, float(hours_opt))
+            filter_tid = "" if (not tid or tid.lower() in {"all", "summary", "digest"}) else tid
+            facts = build_run_report(
+                eng.store,
+                since_ts=(time.time() - hrs * 3600.0) if not filter_tid else None,
+                task_id=filter_tid,
+            )
+            _emit(
+                json_mode=args.json,
+                ok=True,
+                command="task",
+                status="ok",
+                data=facts,
+                human_text=format_run_report_markdown(facts),
+            )
+            return 0
         if not tid:
             rows = eng.store.list_missions(limit=1)
             m = rows[0] if rows else None
